@@ -44,6 +44,52 @@ fn label(o: &Option<Outcome>) -> &'static str {
     }
 }
 
+#[test]
+fn negated_bit_read_spends_the_same_allowance_as_the_read() {
+    let cfg = Config::default()
+        .with_simplify_fuel(1 << 14)
+        .with_samples(0)
+        .with_escalation(false);
+    let bit = "extract<6, 1>((x + y) & 63)";
+    let (set, read) = ask(bit, Width::W16, &cfg);
+    let (clear, negated) = ask(&format!("~{bit}"), Width::W16, &cfg);
+    assert_eq!(label(&set), "refuted");
+    assert_eq!(label(&clear), "proved");
+    assert!(negated.simplification.decided);
+    assert_eq!(negated.nodes, 0);
+    assert_eq!(negated.simplification.spent, read.simplification.spent);
+}
+
+#[test]
+fn negated_bit_read_preserves_the_original_scope_and_model() {
+    let mut cx = Context::new();
+    let x = cx.symbol("x", Width::W8).unwrap();
+    let bit = cx.bit(x, 3).unwrap();
+    let clear = cx.not(bit).unwrap();
+    let zero = cx.zero(Width::W8).unwrap();
+    let x_zero = cx.eq(x, zero).unwrap();
+    let mut scope = bitwright::Assumptions::new();
+    scope.assume_true(&mut cx, x_zero).unwrap();
+    let cfg = Config::default().with_samples(0);
+    for certified in [false, true] {
+        let cfg = cfg.with_certificate(certified);
+        let mut q = Question::valid_under(&mut cx, clear, Some(&scope), &cfg).unwrap();
+        let Outcome::Proved(proof) = q.solve(&mut cx, cfg.limits()).unwrap() else {
+            panic!("bit 3 is clear when x is zero");
+        };
+        assert_eq!(proof.is_some(), certified);
+        if let Some(proof) = proof {
+            assert!(!q.stats().simplification.ran);
+            proof.check().unwrap();
+        }
+    }
+    let mut q = Question::valid(&mut cx, clear, &cfg).unwrap();
+    let Outcome::Refuted(model) = q.solve(&mut cx, cfg.limits()).unwrap() else {
+        panic!("bit 3 need not be clear without the scope");
+    };
+    assert!(cx.eval(&[clear], &model[..]).unwrap()[0].is_zero());
+}
+
 /// Fuel from none to the default on one question: every budget gives the same answer on
 /// every run, never one that contradicts another; the engine spends within its caps and says
 /// which one stopped it; what it settled before stopping stays settled, so the circuit left

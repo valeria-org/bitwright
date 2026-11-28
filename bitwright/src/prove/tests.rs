@@ -9,6 +9,7 @@ use crate::{BinOp, CmpOpExt, ParseOptions, UnOp};
 
 mod bitvectors;
 mod carry_save;
+mod cases;
 mod cuts;
 mod parity_encoding;
 mod peepholes;

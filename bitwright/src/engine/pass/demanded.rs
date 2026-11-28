@@ -1816,7 +1816,7 @@ const MAX_WHOLE: usize = 4096;
 /// `select` its arms on the bits read of it. `None` beyond [`MAX_WHOLE`] nodes.
 #[cfg(feature = "prove")]
 #[allow(clippy::type_complexity)]
-fn demands(
+pub(super) fn demands(
     r: &mut Runner<'_, '_>,
     cx: &Context,
     root: u32,
@@ -3510,6 +3510,9 @@ pub(crate) struct State {
     /// Gates and propagations spent on speculative view equalities in this call.
     #[cfg(feature = "prove")]
     pub(crate) view_work: u64,
+    /// Pass work spent by the semantic classes phase in this call (see `classes::merge`).
+    #[cfg(feature = "prove")]
+    pub(crate) classes_work: u64,
     /// The demanded-bits pass's memo, empty between calls.
     pub(crate) memo: Memo,
     /// The operands the demanded-bits pass found nothing to simplify under a mask, for the

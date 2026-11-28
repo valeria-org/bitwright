@@ -532,7 +532,9 @@ fn asked(
     let mut q = prove::Question::equal(&mut scx, lhs, rhs, &cfg1)?;
     let mut out = q.solve(&mut scx, cfg1.limits())?;
     let mut early: Option<(usize, u64)> = None;
-    if let Outcome::Unknown(Unknown::Budget { .. }) = &out {
+    if let Outcome::Unknown(u) = &out
+        && matches!(u.reason(), Unknown::Budget { .. })
+    {
         let rest = propagations - q.stats().propagations.min(propagations);
         if rest != 0 && q.stats().rewritten {
             early = Some((q.stats().nodes, q.stats().propagations));
@@ -550,7 +552,10 @@ fn asked(
     let grown = scx.len() - grown;
     let mut stats = q.stats();
     let mut nodes = match &out {
-        Outcome::Unknown(Unknown::TooLarge { nodes }) => *nodes,
+        Outcome::Unknown(u) => match u.reason() {
+            Unknown::TooLarge { nodes } => *nodes,
+            _ => stats.nodes,
+        },
         _ => stats.nodes,
     };
     // (Both circuits and both searches are charged, and the nodes the sums were written in.)
@@ -714,7 +719,9 @@ fn proved(
                 Ok(Said::Refuted)
             }
             // Stopped short of the pass's own cap: more pass work may decide it.
-            Outcome::Unknown(Unknown::Budget { .. }) if propagations < cap => {
+            Outcome::Unknown(u)
+                if matches!(u.reason(), Unknown::Budget { .. }) && propagations < cap =>
+            {
                 c.unknown += 1;
                 Err(Fin::capped(crate::engine::Exhausted::PassWork))
             }

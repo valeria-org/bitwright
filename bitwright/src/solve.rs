@@ -202,6 +202,7 @@ impl Config {
             .with_sweeping(false)
             .with_max_conflicts(1_000)
             .with_max_nodes(50_000)
+            .with_enumeration_work(0)
     }
 }
 
@@ -3356,7 +3357,7 @@ fn satisfy_within(
         match q.solve(cx, slice)? {
             Outcome::Proved(_) => return Ok(Ok(None)),
             Outcome::Refuted(m) => return Ok(Ok(Some(m))),
-            Outcome::Unknown(Unknown::Budget { .. }) => {
+            Outcome::Unknown(u) if matches!(u.reason(), Unknown::Budget { .. }) => {
                 let done = q.stats();
                 if done.conflicts >= total.conflicts || done.propagations >= total.propagations {
                     return Ok(Err(Unknown::Budget {

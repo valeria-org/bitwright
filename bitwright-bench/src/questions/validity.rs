@@ -30,7 +30,14 @@ fn config(text: &str) -> Result<Config> {
     c.max_nodes = number("max_nodes: ")?.try_into()?;
     c.max_conflicts = number("max_conflicts: ")?;
     c.max_propagations = number("max_propagations: ")?;
-    if format!("{c:?}") != text {
+    // Records written before the case stage end at `sweeping`: the case stage and enumeration
+    // then take their defaults.
+    let ours = format!("{c:?}");
+    let ours = match ours.split_once(", case_splits:") {
+        Some((head, _)) if !text.contains("case_splits:") => format!("{head} }}"),
+        _ => ours,
+    };
+    if ours != text {
         return Err("unsupported recorded configuration".into());
     }
     Ok(c)
@@ -38,9 +45,17 @@ fn config(text: &str) -> Result<Config> {
 
 fn recoverable(o: &Outcome) -> bool {
     matches!(
-        o,
-        Outcome::Unknown(Unknown::Budget { .. } | Unknown::TooLarge { .. })
+        why(o),
+        Some(Unknown::Budget { .. } | Unknown::TooLarge { .. })
     )
+}
+
+/// Why `o` is undecided ([`Unknown::reason`]).
+fn why(o: &Outcome) -> Option<&Unknown> {
+    match o {
+        Outcome::Unknown(u) => Some(u.reason()),
+        _ => None,
+    }
 }
 
 fn reduce(
@@ -132,7 +147,7 @@ fn check(text: &str, engines: &Retry, recover: bool) -> Result<(&'static str, &'
         let mut q = Question::valid(&mut cx, valid, &residual)?;
         stage = "residual";
         outcome = q.solve(&mut cx, cfg.limits())?;
-        if matches!(outcome, Outcome::Unknown(Unknown::TooLarge { .. })) {
+        if matches!(why(&outcome), Some(Unknown::TooLarge { .. })) {
             // Spend more on the word expression only when its residual will not fit.
             // Rebuilding an unchanged residual with the same node cap cannot help.
             let smaller = reduce(&mut cx, &engines.word, bad, 1 << 22, 2)?;
@@ -146,7 +161,7 @@ fn check(text: &str, engines: &Retry, recover: bool) -> Result<(&'static str, &'
                 outcome = q.solve(&mut cx, cfg.limits())?;
             }
         }
-        if matches!(outcome, Outcome::Unknown(Unknown::Budget { .. })) {
+        if matches!(why(&outcome), Some(Unknown::Budget { .. })) {
             // Resume the same search: no clause loss, rebuilding or repeated warmup.
             stage = "search";
             outcome = q.solve(
@@ -156,7 +171,7 @@ fn check(text: &str, engines: &Retry, recover: bool) -> Result<(&'static str, &'
                     propagations: 20_000_000,
                 },
             )?;
-            if matches!(outcome, Outcome::Unknown(Unknown::Budget { .. })) {
+            if matches!(why(&outcome), Some(Unknown::Budget { .. })) {
                 // Try bounded proofs of shared subexpressions and selector cases
                 // instead of spending a third budget on the same SAT instance.
                 let split_cfg = cfg
@@ -191,7 +206,7 @@ fn check(text: &str, engines: &Retry, recover: bool) -> Result<(&'static str, &'
         if recoverable(&outcome) && ring::proved(&mut cx, &engines.word, bad)? {
             return Ok(("proved", "word-equality"));
         }
-        if matches!(outcome, Outcome::Unknown(Unknown::TooLarge { .. })) {
+        if matches!(why(&outcome), Some(Unknown::TooLarge { .. })) {
             // Only rebuild if the circuit, rather than the search, hit its ceiling.
             // A failed wide attempt can still benefit from word-level splits.
             const WIDE_NODES: usize = 1 << 19;
@@ -206,7 +221,7 @@ fn check(text: &str, engines: &Retry, recover: bool) -> Result<(&'static str, &'
                         propagations: 200_000,
                     },
                 )?;
-                if matches!(outcome, Outcome::Unknown(Unknown::Budget { .. })) {
+                if matches!(why(&outcome), Some(Unknown::Budget { .. })) {
                     outcome = wide.solve(
                         &mut cx,
                         Limits {

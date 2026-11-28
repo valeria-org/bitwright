@@ -96,7 +96,28 @@ assert!(prove::rule_all_widths(absorb, 64, &Config::default())?.every_width);
 `prove::valid`, `valid_under` and `equal` answer `Proved`, `Refuted` with a counterexample, or
 `Unknown` with the reason: `Budget` (the search reached `max_conflicts` or `max_propagations`; a
 larger budget may decide it), `TooLarge` (the circuit passed `max_nodes`, whatever the budget)
-or `Unsupported`. A caller that retries undecided questions under larger budgets keeps a
+or `Unsupported`. A question the prover split into cases it decided all but some of is
+`Guarded`: it holds wherever the expression `unless` is false, it fails wherever `unless` holds
+where `exact`, and `why` (also `Unknown::reason`) is why the rest is undecided. A check no
+search here decides (a hash of an input compared with a constant, a subset sum against a
+target) comes back as that `unless`: the value is one thing where the check passes and another
+where it does not.
+
+The prover spends nothing on such a check (`Config::opaque_checks`). It recognizes one by its
+values, never its spelling: a comparison no sample meets, about as wide as the inputs it reads
+(so about one input meets it), each of whose input bits moves many of the bits it compares.
+Those values are also an invertible mixer's, which the simplifier undoes into `x == c`, so the
+reading is taken where the simplifier cannot be what undoes the check. Before simplifying, of
+a check of more nodes than a quarter of the simplifier's node visits: the question is then
+asked without the check, once with it at the value every sample gave it and once at the other.
+A counterexample of a side is the question's, a question both sides hold is proved, and where
+the common side holds the answer is the guard, with `why` `Opaque` where the other side fails.
+The check itself is neither simplified, blasted nor searched. After simplifying, of the goal
+as it is left: where the common side folds to `true`, the answer is the same guard and no
+circuit is built. `Opaque` is the same under any budget, and `is_budget` is false of it, so a
+caller that retries undecided questions with more does not retry these.
+
+A caller that does retry undecided questions under larger budgets keeps a
 `prove::Question` instead. The question is simplified, blasted and encoded once, and each
 `solve` goes on where the last one stopped, learned clauses included. Asking under 5,000
 conflicts and then 15,000 more does what asking under 20,000 once does.
@@ -109,7 +130,7 @@ Propagations bound time more closely than conflicts do, since a conflict costs m
 propagation on a larger circuit.
 
 ```rust
-use bitwright::prove::{Config, Limits, Outcome, Question, Unknown};
+use bitwright::prove::{Config, Limits, Outcome, Question};
 use bitwright::{Context, ParseOptions, Width};
 
 let mut cx = Context::new();
@@ -120,7 +141,7 @@ let mut q = Question::valid(&mut cx, p, &cfg)?;
 let mut budget = 10;
 let answer = loop {
     match q.solve(&mut cx, Limits::conflicts(budget))? {
-        Outcome::Unknown(Unknown::Budget { .. }) => budget *= 2,
+        Outcome::Unknown(why) if why.is_budget() => budget *= 2,
         other => break other,
     }
 };
@@ -171,10 +192,11 @@ assert!(matches!(q.solve(&mut cx, Limits::conflicts(1_000))?, Outcome::Proved(_)
 let s = q.stats();
 assert!(s.simplification.decided && s.nodes == 0 && s.conflicts == 0);
 // Too little fuel to get there: the engine says which cap stopped it, and the search, which
-// finds this question hard, takes over.
+// finds this question hard, takes over. (Split on `x == y`, each case folds at once: the
+// escalation, off here, decides it when the first search runs out; see Solving.)
 let mut cx = Context::new();
 let p = cx.parse(&src, &o)?;
-let cfg = Config::default().with_simplify_fuel(16);
+let cfg = Config::default().with_simplify_fuel(16).with_escalation(false);
 let mut q = Question::valid(&mut cx, p, &cfg)?;
 assert_eq!(q.stats().simplification.stopped, Some(Exhausted::NodeVisits));
 for n in 1..=2 {

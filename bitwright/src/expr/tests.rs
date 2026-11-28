@@ -63,6 +63,111 @@ fn construction_is_sound_against_the_reference() {
 }
 
 #[test]
+fn quotient_product_bounds_and_overflow_flags() {
+    for bits in [1, 4, 64, 129] {
+        let mut cx = Context::new();
+        let o = ParseOptions::width(width(bits));
+        let zero = cx.bool(false).unwrap();
+        let one = cx.bool(true).unwrap();
+        for (src, want) in [("x <u d * udiv(x, d)", zero), ("x >=u udiv(x, d) * d", one)] {
+            assert_eq!(cx.parse(src, &o).unwrap(), want, "{src}");
+        }
+        for rem in ["x - %0", "srem(x, d)"] {
+            let head = format!("let %0 = d * sdiv(x, d); let %1 = (x ^ ({rem})) & (%0 ^ x);");
+            for (reader, want) in [
+                (format!("extract<{}, 1>(%1)", bits - 1), zero),
+                ("%1 <s 0".to_owned(), zero),
+                ("0 <=s %1".to_owned(), one),
+            ] {
+                let src = format!("{head} {reader}");
+                assert_eq!(cx.parse(&src, &o).unwrap(), want, "{src}");
+            }
+        }
+    }
+
+    // Check the full words, before the sign read folds, for all four-bit pairs,
+    // including d=0, both signs of d, and signed MIN/-1.
+    let mut cx = Context::new();
+    let o = ParseOptions::width(width(4));
+    let up = cx.parse("udiv(x, d) * d", &o).unwrap();
+    let masks = ["x - %0", "srem(x, d)"].map(|r| {
+        cx.parse(
+            &format!("let %0 = d * sdiv(x, d); (({r}) ^ x) & (%0 ^ x)"),
+            &o,
+        )
+        .unwrap()
+    });
+    for x in 0..16 {
+        for d in 0..16 {
+            let env = HashMap::from([
+                (SymbolKey::from("x"), BitVec::wrapping_from_u64(width(4), x)),
+                (SymbolKey::from("d"), BitVec::wrapping_from_u64(width(4), d)),
+            ]);
+            let values = cx.eval(&[up, masks[0], masks[1]], &env).unwrap();
+            assert!(values[0].to_u64().unwrap() <= x);
+            assert!(!values[1].msb() && !values[2].msb());
+        }
+    }
+}
+
+#[test]
+fn quotient_product_near_misses_have_counterexamples() {
+    let mut cx = Context::new();
+    let o = ParseOptions::width(Width::W8);
+    for (src, x, y) in [
+        ("x <u udiv(y, 3) * 3", 1, 3),
+        ("x <u udiv(x, 3) * 6", 5, 0),
+        ("x <u sdiv(x, 2) * 2", 253, 0),
+        ("udiv(x, 3) * 3 <u x", 5, 0),
+        ("trunc<4>(x) <u trunc<4>(udiv(x, 3) * 3)", 16, 0),
+        (
+            "let %0 = sdiv(x, 5) * 5; ((srem(x, 2) ^ x) & (%0 ^ x)) <s 0",
+            252,
+            0,
+        ),
+        (
+            "let %0 = sdiv(x, 3) * 4; ((x - %0 ^ x) & (%0 ^ x)) <s 0",
+            127,
+            0,
+        ),
+        (
+            "let %0 = sdiv(x, 3) * 3; ((%0 - x ^ x) & (%0 ^ x)) <s 0",
+            254,
+            0,
+        ),
+        (
+            "let %0 = udiv(x, 3) * 3; ((x - %0 ^ x) & (%0 ^ x)) <s 0",
+            128,
+            0,
+        ),
+        (
+            "let %0 = sdiv(x, 3) * 3; ((x - %0 ^ x) & (%0 ^ y)) <s 0",
+            250,
+            0,
+        ),
+        (
+            "let %0 = sdiv(x, 3) * 3; extract<1, 1>((x - %0 ^ x) & (%0 ^ x))",
+            5,
+            0,
+        ),
+    ] {
+        let e = cx.parse(src, &o).unwrap();
+        assert!(cx.as_const(e).unwrap().is_none(), "{src}");
+        let env = HashMap::from([
+            (
+                SymbolKey::from("x"),
+                BitVec::wrapping_from_u64(Width::W8, x),
+            ),
+            (
+                SymbolKey::from("y"),
+                BitVec::wrapping_from_u64(Width::W8, y),
+            ),
+        ]);
+        assert!(!cx.eval(&[e], &env).unwrap()[0].is_zero(), "{src}");
+    }
+}
+
+#[test]
 fn a_context_fork_accepts_existing_expressions_and_keeps_new_nodes_local() {
     let mut cx = Context::new();
     let w = Width::W64;

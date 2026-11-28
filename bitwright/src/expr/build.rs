@@ -66,6 +66,51 @@ impl Context {
         }
     }
 
+    /// The quotient in `(x / d) * d`, signed or unsigned. Match the actual divisor node:
+    /// a truncated quotient or a product at another width need not have the same bounds.
+    pub(crate) fn product_quotient(&self, p: u32) -> Option<Node> {
+        let p = self.node(p);
+        if p.op != OpCode::Mul {
+            return None;
+        }
+        [(p.a, p.b), (p.b, p.a)].into_iter().find_map(|(q, d)| {
+            let q = self.node(q);
+            (matches!(q.op, OpCode::UDiv | OpCode::SDiv) && q.b == d).then_some(q)
+        })
+    }
+
+    /// The subtraction overflow mask `(x ^ p) & (x ^ r)`, with `p = sdiv(x,d)*d`
+    /// and `r = x-p` (possibly already `srem(x,d)`). Only its sign bit is known zero.
+    /// Truncation toward zero puts p between x and zero, so the subtraction cannot
+    /// overflow. When d=0 the product is zero; for MIN/-1 its wrapped bits equal MIN.
+    fn signed_remainder_overflow_mask(&self, left: u32, right: u32) -> bool {
+        let (a, b) = (self.node(left), self.node(right));
+        if a.op != OpCode::Xor || b.op != OpCode::Xor {
+            return false;
+        }
+        let (x, u, v) = if a.a == b.a {
+            (a.a, a.b, b.b)
+        } else if a.a == b.b {
+            (a.a, a.b, b.a)
+        } else if a.b == b.a {
+            (a.b, a.a, b.b)
+        } else if a.b == b.b {
+            (a.b, a.a, b.a)
+        } else {
+            return false;
+        };
+        [(u, v), (v, u)].into_iter().any(|(p, r)| {
+            let Some(q) = self.product_quotient(p) else {
+                return false;
+            };
+            let r = self.node(r);
+            q.op == OpCode::SDiv
+                && q.a == x
+                && r.a == x
+                && ((r.op == OpCode::Sub && r.b == p) || (r.op == OpCode::SRem && r.b == q.b))
+        })
+    }
+
     fn c_zero(&mut self, w: u16) -> Result<u32, Error> {
         if w <= 64 {
             return self.mk_const_u64(w, 0);
@@ -185,6 +230,9 @@ impl Context {
                 }
                 if self.is_ones(b) {
                     return Ok(a);
+                }
+                if w == 1 && self.signed_remainder_overflow_mask(a, b) {
+                    return self.c_bool(false);
                 }
             }
             BinOp::Or => {
@@ -322,6 +370,15 @@ impl Context {
         }
         let smin = |v: &BitVec| *v == BitVec::smin(v.width());
         let smax = |v: &BitVec| *v == BitVec::smax(v.width());
+        // floor(x/d)*d <= x without wrapping; when d is zero the product is zero.
+        let unsigned_bound = |x, p| {
+            self.product_quotient(p)
+                .is_some_and(|q| q.op == OpCode::UDiv && q.a == x)
+        };
+        let nonnegative_remainder_mask = |i| {
+            let n = self.node(i);
+            n.op == OpCode::And && self.signed_remainder_overflow_mask(n.a, n.b)
+        };
         let decided = match op {
             CmpOp::Ult if self.is_zero(b) || self.is_ones(a) => Some(false),
             CmpOp::Ule if self.is_zero(a) || self.is_ones(b) => Some(true),
@@ -331,6 +388,10 @@ impl Context {
             CmpOp::Sle if self.is_const_where(a, smin) || self.is_const_where(b, smax) => {
                 Some(true)
             }
+            CmpOp::Ult if unsigned_bound(a, b) => Some(false),
+            CmpOp::Ule if unsigned_bound(b, a) => Some(true),
+            CmpOp::Slt if self.is_zero(b) && nonnegative_remainder_mask(a) => Some(false),
+            CmpOp::Sle if self.is_zero(a) && nonnegative_remainder_mask(b) => Some(true),
             _ => None,
         };
         if let Some(d) = decided {
@@ -402,6 +463,11 @@ impl Context {
         let n = self.node(a);
         let inner_w = |cx: &Self| cx.wid(n.a);
         match n.op {
+            OpCode::And
+                if len == 1 && lo == w - 1 && self.signed_remainder_overflow_mask(n.a, n.b) =>
+            {
+                return self.c_bool(false);
+            }
             OpCode::Extract => return self.c_extract(n.a, n.b as u16 + lo, len),
             OpCode::Zext => {
                 let iw = inner_w(self);

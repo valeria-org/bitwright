@@ -88,6 +88,7 @@ macro_rules! setters {
 
 #[cfg(feature = "prove")]
 pub mod batch;
+pub mod cases;
 #[cfg(feature = "check")]
 pub mod check;
 mod cobra;

@@ -209,8 +209,9 @@ pub struct Config {
     /// the opaque-constant sweep).
     #[cfg(feature = "mba")]
     pub mba: Option<crate::mba::MbaConfig>,
-    /// How a hub is proved constant, when not as [`prove`](Self::prove) says: a hub is
-    /// one of many, and a search that a question deserves is long for each of them.
+    /// How to prove an intermediate hub constant or two hubs equal. By default it uses
+    /// [`prove`](Self::prove) without escalation: a missed optimization need not consume
+    /// a second search on every intermediate node. Explicit hub settings take precedence.
     pub hub: Option<prove::Config>,
     /// Where questions are cut.
     pub split: Split,
@@ -1895,9 +1896,10 @@ impl Session {
     /// [`Config::mba`] is then theirs to have set.
     pub fn with_simplifiers(mut config: Config, simplifiers: Simplifiers) -> Session {
         config.prove.certificate = false;
-        if let Some(h) = &mut config.hub {
-            h.certificate = false;
-        }
+        config
+            .hub
+            .get_or_insert_with(|| config.prove.with_escalation(false))
+            .certificate = false;
         Session {
             config,
             simplifiers,
@@ -3299,8 +3301,9 @@ impl Session {
                         matches!(
                             &st.graph.jobs[l].state,
                             State::Done(e) if matches!(
-                                e.res,
-                                Res::Unknown(Unknown::Budget { .. } | Unknown::TooLarge { .. })
+                                &e.res,
+                                Res::Unknown(u)
+                                    if matches!(u.reason(), Unknown::Budget { .. } | Unknown::TooLarge { .. })
                             )
                         )
                     });
@@ -3546,8 +3549,9 @@ impl Session {
                         && !fallback
                         && depth < self.config.split.cases
                         && matches!(
-                            res,
-                            Res::Unknown(Unknown::Budget { .. } | Unknown::TooLarge { .. })
+                            &res,
+                            Res::Unknown(u)
+                                if matches!(u.reason(), Unknown::Budget { .. } | Unknown::TooLarge { .. })
                         )
                         && let Some(halves) = self.split_cases(st, j, pred, depth)?
                     {
@@ -3852,6 +3856,9 @@ impl Session {
         let env = Env {
             simplifiers: &self.simplifiers,
             deadline,
+            escalated: false,
+            after: None,
+            opaque: crate::prove::OPAQUE_DEPTH,
         };
         let before_build = cost.simplify;
         let mut q = Question::build(&mut cx, root, assumptions, &[], cfg, env)?;
@@ -3877,10 +3884,17 @@ impl Session {
                     propagations: left.propagations.min(SLICE.propagations),
                 },
             };
-            match q.solve(&mut cx, slice)? {
-                Outcome::Unknown(Unknown::Budget { .. }) if slice != left && !wanted.stopped() => {}
-                Outcome::Unknown(Unknown::Budget { .. }) if slice != left => break None,
-                Outcome::Unknown(Unknown::Deadline) => break None,
+            match q.solve_until(&mut cx, slice, deadline)? {
+                Outcome::Unknown(u)
+                    if matches!(u.reason(), Unknown::Budget { .. })
+                        && slice != left
+                        && !wanted.stopped() => {}
+                Outcome::Unknown(u)
+                    if matches!(u.reason(), Unknown::Budget { .. }) && slice != left =>
+                {
+                    break None;
+                }
+                Outcome::Unknown(u) if matches!(u.reason(), Unknown::Deadline) => break None,
                 o => break Some(o),
             }
         };

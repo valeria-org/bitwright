@@ -284,7 +284,8 @@ fn scoped_sampling_keeps_late_refutations_and_certificates_on_the_original_path(
         .with_word_sampling(true)
         .with_sample_mode(SampleMode::Small)
         .with_samples(64)
-        .with_max_nodes(0);
+        .with_max_nodes(0)
+        .with_enumeration_work(0);
     let partial = Question::valid_under(&mut cx, almost, Some(&assumptions), &cfg).unwrap();
     assert!(matches!(partial.outcome(), Some(Outcome::Unknown(_))));
     let full =

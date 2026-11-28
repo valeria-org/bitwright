@@ -3,6 +3,24 @@ use crate::prove::{Limits, Outcome, Question};
 use crate::testutil::{Gen, Rng, ref_bin};
 use bitwright_ref as reference;
 
+#[test]
+fn single_word_sampling_finds_both_signed_wrap_boundaries() {
+    let mut cx = Context::new();
+    for predicate in ["x:64 <=s x + 1", "x:64 - 1 <=s x"] {
+        let root = cx
+            .parse(predicate, &crate::ParseOptions::default())
+            .unwrap();
+        let cfg = Config::default().with_samples(64);
+        let trial = try_sample(&mut cx, root.index(), &[], None, &cfg).unwrap();
+        let model = trial.model.expect("a signed wrap has one counterexample");
+        assert_eq!(
+            cx.eval(&[root], &model[..]).unwrap(),
+            [BitVec::from_bool(false)]
+        );
+    }
+}
+
+/// The word sampler alone: no enumeration of small domains, which would decide first.
 fn ordered_config(mode: SampleMode, samples: u32) -> Config {
     Config::default()
         .with_simplify(false)
@@ -10,6 +28,7 @@ fn ordered_config(mode: SampleMode, samples: u32) -> Config {
         .with_sample_mode(mode)
         .with_samples(samples)
         .with_max_nodes(0)
+        .with_enumeration_work(0)
 }
 
 #[test]

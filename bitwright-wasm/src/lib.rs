@@ -462,6 +462,7 @@ fn custom_strategy(names: &[String]) -> Result<Strategy, String> {
             "invert" => Phase::Invert,
             "division" => Phase::Division,
             "carries" => Phase::Carries,
+            "classes" => Phase::Classes,
             "words" => Phase::Words,
             "mba" => Phase::Mba(
                 MbaConfig::default()

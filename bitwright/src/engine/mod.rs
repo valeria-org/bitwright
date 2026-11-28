@@ -137,6 +137,20 @@ pub enum Phase {
     /// among the built-in strategies.
     #[cfg(feature = "prove")]
     Carries,
+    /// Semantic classes: the nodes of a root's DAG that compute one value, or one value up to
+    /// a complement, a negation, or a constant added or xored, are merged into the smallest
+    /// spelling before the later phases read them, so what they recognize does not depend on
+    /// how a value is written (`popcnt(rotl(x, k))` beside `popcnt(x)`, `select(!c, b, a)`
+    /// beside `select(c, a, b)`, a flag a lifter computed twice). Classes are nominated by the
+    /// nodes' values at fixed points and each member is proved against its representative by
+    /// the word-level procedures or a bounded circuit equality; nothing is merged unproved.
+    /// It runs once the rounds have converged, on the root as the call found it and as the
+    /// rounds left it, and the rounds run again over each merged root; the result is kept only
+    /// where it is smaller than the rounds' own (reported as `Stage::Classes`), so what the
+    /// other passes recognize by form they have had their turn at first. Prover escalation
+    /// enables this stage; direct engine callers opt in by adding it to `Strategy::phases`.
+    #[cfg(feature = "prove")]
+    Classes,
     /// Limb arithmetic read as arithmetic on the words: digits of wide values computed apart,
     /// with the carries and borrows between them written as comparisons of the digits below
     /// (`(a >>u k) + (b >>u k) + zext(trunc<k>(a + b) <u trunc<k>(a))`), products by constants
@@ -173,6 +187,8 @@ impl Phase {
             Phase::Division => "division",
             #[cfg(feature = "prove")]
             Phase::Carries => "carries",
+            #[cfg(feature = "prove")]
+            Phase::Classes => "classes",
             Phase::Words => "words",
             #[cfg(feature = "mba")]
             Phase::Mba(_) => "mba",
@@ -612,6 +628,8 @@ struct Inner {
     proven: Arc<[bool]>,
     strategy: Strategy,
     phases: Vec<PhaseImpl>,
+    #[cfg(feature = "prove")]
+    classes_phase: Option<usize>,
     #[cfg(feature = "mba")]
     mba: MbaService,
     verify: Verify,
@@ -995,6 +1013,11 @@ impl EngineBuilder {
                     id = combine(id, 15);
                     phases.push(PhaseImpl::Pass(pass::PassKind::Words));
                 }
+                #[cfg(feature = "prove")]
+                Phase::Classes => {
+                    id = combine(id, 16);
+                    phases.push(PhaseImpl::Pass(pass::PassKind::Classes));
+                }
                 #[cfg(feature = "mba")]
                 Phase::Mba(cfg) => {
                     use core::hash::{Hash, Hasher};
@@ -1031,6 +1054,10 @@ impl EngineBuilder {
                 host: self.host.into(),
                 proven,
                 strategy,
+                #[cfg(feature = "prove")]
+                classes_phase: phases
+                    .iter()
+                    .position(|p| matches!(p, PhaseImpl::Pass(pass::PassKind::Classes))),
                 phases,
                 #[cfg(feature = "mba")]
                 mba: self.mba.clone(),
@@ -1424,6 +1451,7 @@ impl Scratch {
             self.demanded.view_refuted.clear();
             self.demanded.view_sigs.clear();
             self.demanded.view_work = 0;
+            self.demanded.classes_work = 0;
         }
         self.demanded.memo.clear();
         self.demanded.same.clear();
@@ -1537,6 +1565,8 @@ impl<'r, 'a> Runner<'r, 'a> {
             #[cfg(feature = "prove")]
             rooted: core::mem::take(&mut scratch.rooted),
             late: false,
+            round_base: 0,
+            last_round: 0,
             held: false,
             turned: None,
             #[cfg(feature = "prove")]
@@ -1756,6 +1786,11 @@ struct Runner<'r, 'a> {
     /// reading that may stand in the way of what the rounds read better (the step at the
     /// root, for the readings that leave a sum no fewer terms).
     late: bool,
+    /// What an observer's round numbers are offset by: the rounds the classes stage runs again
+    /// are numbered after the rounds before them (see `classes_stage`).
+    round_base: u8,
+    /// The last round number an observer was told of.
+    last_round: u8,
     /// Whether a pass left a reading to the late stage in the round under way (see `hold`).
     held: bool,
     /// The root, and what was known of it, when the late stage began.
@@ -2074,6 +2109,15 @@ impl Runner<'_, '_> {
 
     /// Normalizes `root` under a `Local` phase.
     fn local(&mut self, cx: &mut Context, phase: usize, root: u32) -> Result<(u32, Fin), Stop> {
+        // Semantic classes run after the rounds have converged (`classes_stage`), not in them:
+        // the phase only enables the stage.
+        #[cfg(feature = "prove")]
+        if matches!(
+            self.inner.phases[phase],
+            PhaseImpl::Pass(pass::PassKind::Classes)
+        ) {
+            return Ok((root, Fin::FINAL));
+        }
         let out = self.walked(cx, phase, root)?;
         #[cfg(feature = "prove")]
         let out = if matches!(
@@ -3697,7 +3741,7 @@ impl Runner<'_, '_> {
     ) {
         if self.observing() {
             self.emit(Event::PhaseEnd {
-                round,
+                round: round.saturating_add(self.round_base),
                 phase,
                 root: cx.handle(root),
                 spent: self.meter.spent.saturating_sub(&spent0),
@@ -3740,6 +3784,95 @@ impl Runner<'_, '_> {
     /// reading was held back, and those above them. Results made under the flag are kept
     /// for the call only (see `set`).
     fn rounds(
+        &mut self,
+        cx: &mut Context,
+        cur: u32,
+        fin: Fin,
+    ) -> Result<(u32, Fin), (u32, Fin, Stop)> {
+        #[cfg(feature = "prove")]
+        let spent0 = self.meter.spent.pass_work;
+        let out = self.rounds_late(cx, cur, fin);
+        #[cfg(feature = "prove")]
+        if let Some(phase) = self.inner.classes_phase
+            && let Ok((r, f)) = out
+        {
+            let rounds_work = self.meter.spent.pass_work.saturating_sub(spent0);
+            return self.classes_stage(cx, phase, (cur, fin), (r, f), rounds_work);
+        }
+        out
+    }
+
+    /// The semantic classes stage ([`Phase::Classes`]), once the rounds have converged from
+    /// `start` on `end`: the classes of each are merged and the rounds run again over the
+    /// merged root. From `start`, because the passes rewrite two spellings of one value into
+    /// forms that can stop being nodes of their own (a sum flattened into its parent); from
+    /// `end`, because the passes expose classes the input did not have. The smallest root
+    /// these rounds end on is kept where it is smaller than `end`, so the stage never leaves a
+    /// root larger than the rounds did, and what the passes recognize by form they have
+    /// already had their turn at (`Stage::Classes`). An origin is tried only while twice the
+    /// pass work the rounds took (`rounds_work`) is left: a run that completed is not turned
+    /// into one a cap stops.
+    #[cfg(feature = "prove")]
+    fn classes_stage(
+        &mut self,
+        cx: &mut Context,
+        phase: usize,
+        start: (u32, Fin),
+        end: (u32, Fin),
+        rounds_work: u64,
+    ) -> Result<(u32, Fin), (u32, Fin, Stop)> {
+        if cx.is_const(end.0) || self.quarantined_passes.contains(&pass::PassKind::Classes) {
+            return Ok(end);
+        }
+        let max = self.inner.strategy.max_rounds.max(1);
+        let mut best: Result<(u32, Fin), (u32, Fin, Stop)> = Ok(end);
+        let mut best_root = end.0;
+        let froms = if start.0 == end.0 {
+            &[end][..]
+        } else {
+            &[start, end][..]
+        };
+        // An observer is told of each root the stage moves to (`Stage::Classes`), and of the
+        // rounds it runs again, numbered after the rounds before them; where the stage keeps
+        // nothing, it is told of the return to `end`.
+        let mut shown = end.0;
+        for &(from, ff) in froms {
+            if self.meter.left_in(|b| b.pass_work) < rounds_work.saturating_mul(2) {
+                break;
+            }
+            self.begin(cx, phase, from);
+            let Ok(Some((e, mf))) = pass::classes::merge(self, cx, from) else {
+                continue;
+            };
+            self.rewritten.insert((from, e), ());
+            if shown != from {
+                self.emit_stage(cx, Stage::Classes, shown, from);
+            }
+            self.emit_stage(cx, Stage::Classes, from, e);
+            self.round_base = self.last_round.saturating_add(1);
+            let out = self.rounds_within(cx, e, ff.and(mf), max, false);
+            self.round_base = 0;
+            let (root, stopped) = match &out {
+                Ok((r, _)) => (*r, false),
+                Err((r, _, _)) => (*r, true),
+            };
+            shown = root;
+            if root != best_root && smaller(cx, root, best_root) {
+                best = out;
+                best_root = root;
+            }
+            if stopped {
+                break;
+            }
+        }
+        if shown != best_root {
+            self.emit_stage(cx, Stage::Classes, shown, best_root);
+        }
+        best
+    }
+
+    /// [`rounds`](Self::rounds) before the semantic classes stage, with the late stage's guard.
+    fn rounds_late(
         &mut self,
         cx: &mut Context,
         cur: u32,
@@ -3825,7 +3958,8 @@ impl Runner<'_, '_> {
             (cur, fin)
         };
         loop {
-            self.stats.rounds = self.stats.rounds.max(u32::from(round) + 1);
+            let shown = round.saturating_add(self.round_base);
+            self.stats.rounds = self.stats.rounds.max(u32::from(shown) + 1);
             self.held = false;
             if round > 0 && !again {
                 #[cfg(feature = "mba")]
@@ -3875,8 +4009,9 @@ impl Runner<'_, '_> {
                 self.settled = cur == start;
                 self.phase_name = p.name();
                 if self.observing() {
+                    self.last_round = round.saturating_add(self.round_base);
                     self.emit(Event::PhaseBegin {
-                        round,
+                        round: self.last_round,
                         phase,
                         root: cx.handle(cur),
                     });

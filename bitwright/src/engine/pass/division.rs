@@ -1153,14 +1153,8 @@ fn quotient_term(cx: &Context, t: u32) -> Option<(u32, u32, BinOp, BitVec)> {
             Some((node.a, node.b, rem(node.op)?, d))
         }
         OpCode::Mul => {
-            let one = BitVec::one(cx.width_of(t));
-            [(node.a, node.b), (node.b, node.a)]
-                .into_iter()
-                .find_map(|(q, z)| {
-                    let qn = cx.node(q);
-                    (qn.b == z).then_some(())?;
-                    Some((qn.a, z, rem(qn.op)?, one))
-                })
+            let q = cx.product_quotient(t)?;
+            Some((q.a, q.b, rem(q.op)?, BitVec::one(cx.width_of(t))))
         }
         _ => None,
     }
@@ -1990,6 +1984,26 @@ mod tests {
             let want = cx.parse(want, &o).unwrap();
             let out = eng.simplify(&mut cx, e).unwrap();
             assert_eq!(out.expr, want, "{src}: {}", cx.display(out.expr));
+        }
+    }
+
+    #[test]
+    fn quotient_product_flags_fold_as_magic_divisions_are_recovered() {
+        let eng = alone();
+        let o = ParseOptions::width(Width::W32);
+        for src in [
+            "x <u (umulhi(x, 0xaaaaaaab) >>u 1) * 3",
+            "let %0 = (smulhi(x, 0x55555556) - (x >>s 31)) * 3; \
+             extract<31, 1>((x ^ %0) & (x ^ (x - %0)))",
+        ] {
+            let mut cx = Context::new();
+            let root = cx.parse(src, &o).unwrap();
+            assert!(cx.as_const(root).unwrap().is_none());
+            // No comparison pass or second sweep: rebuilding the reader must see the
+            // recovered quotient and, for the signed case, the recovered remainder.
+            let run = Run::default().with_per_call(crate::engine::Budget::fuel(1 << 14));
+            let out = eng.run(&mut cx, &[root], run).unwrap();
+            assert_eq!(out.roots[0].expr, cx.bool(false).unwrap(), "{src}");
         }
     }
 

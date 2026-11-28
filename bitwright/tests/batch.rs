@@ -606,8 +606,11 @@ fn a_node_constant_under_the_assumptions_is_a_proof_of_its_own() {
     let plain = plain.with_split(plain.split.with_assumed(false));
     let session = Session::new(plain);
     let reply = session.run(&mut cx, &asks[1..2]).unwrap().remove(0);
-    let Answer::Unknown(prove::Unknown::Budget { propagations, .. }) = reply.answer else {
+    let Answer::Unknown(why) = &reply.answer else {
         panic!("{:?}", reply.answer);
+    };
+    let &prove::Unknown::Budget { propagations, .. } = why.reason() else {
+        panic!("{why:?}");
     };
     // The limits are each proof's: what the last one did is in the answer (its search, to
     // the limit, and the sweep before it, to half the limit), what all of them did in the

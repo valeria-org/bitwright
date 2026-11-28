@@ -347,8 +347,58 @@ impl Program {
         if index == u64::MAX {
             return Some((Exhausted::Holds, total));
         }
-        let values = self
-            .symbols
+        Some((Exhausted::Fails(self.assignment(index)), index + 1))
+    }
+
+    /// The goal's truth at every assignment of the program's unknown input bits (it is to have
+    /// no constraints): how many make it true and false, each counted at least to 2, and the
+    /// first of each in index order (meaningful where its count is 1). `None` when it has more
+    /// than `limit` unknown bits. Once both counts reach 2 the rest is not evaluated: what is
+    /// asked of a census (a constant, or one assignment where it differs) is settled.
+    pub(in crate::prove) fn census(&self, limit: u8) -> Option<Census> {
+        if !self.constraints.is_empty() || self.inputs > u32::from(limit.min(63)) {
+            return None;
+        }
+        let plan = Plan::new(self);
+        let total = 1u64 << self.inputs;
+        // Visit blocks in order: even a census that finds no rewrite must charge its
+        // caller for the blocks it inspected, independently of thread scheduling.
+        let mut result = Census {
+            trues: 0,
+            falses: 0,
+            first_true: u64::MAX,
+            first_false: u64::MAX,
+        };
+        let mut values = vec![[0u64; LANES]; plan.steps.len()];
+        let mut base = 0;
+        while base < total {
+            let valid = (total - base).min(LANES as u64) as usize;
+            let all = u128::MAX >> (LANES - valid);
+            let failing = plan.block(base, valid, &mut values);
+            let holding = all & !failing;
+            if failing != 0 {
+                if result.falses == 0 {
+                    result.first_false = base + u64::from(failing.trailing_zeros());
+                }
+                result.falses += u64::from(failing.count_ones());
+            }
+            if holding != 0 {
+                if result.trues == 0 {
+                    result.first_true = base + u64::from(holding.trailing_zeros());
+                }
+                result.trues += u64::from(holding.count_ones());
+            }
+            if result.trues >= 2 && result.falses >= 2 {
+                break;
+            }
+            base += valid as u64;
+        }
+        Some(result)
+    }
+
+    /// Each symbol's value at assignment `index`.
+    pub(in crate::prove) fn assignment(&self, index: u64) -> Vec<u64> {
+        self.symbols
             .iter()
             .map(|symbol| {
                 symbol
@@ -358,9 +408,20 @@ impl Program {
                         v | (((index >> coordinate) & 1) << bit)
                     })
             })
-            .collect();
-        Some((Exhausted::Fails(values), index + 1))
+            .collect()
     }
+}
+
+/// What [`Program::census`] found.
+pub(in crate::prove) struct Census {
+    /// Assignments where the goal holds (at least 2 when the census stopped early).
+    pub(in crate::prove) trues: u64,
+    /// Assignments where it does not (likewise).
+    pub(in crate::prove) falses: u64,
+    /// The first where it holds, `u64::MAX` for none.
+    pub(in crate::prove) first_true: u64,
+    /// The first where it does not, `u64::MAX` for none.
+    pub(in crate::prove) first_false: u64,
 }
 
 #[cfg(test)]

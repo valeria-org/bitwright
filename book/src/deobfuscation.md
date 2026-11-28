@@ -362,6 +362,21 @@ combines with MBA, all in the same run:
   key with the preimage (see [Invertibility](invertibility.md)).
 - **Path conditions.** Under [assumptions](constraints.md), what the branches taken so far
   imply is used too, and each result names the assumptions it relied on.
+- **One value, several spellings** (opt in with `strategy.phases.push(Phase::Classes)`, feature
+  `prove`). Prover escalation enables this stage; ordinary simplification skips its cost. Every pass
+  recognizes what it solves by form, so two spellings of one value (a parity as `popcnt` and as
+  a xor of bits, a flag a lifter computed twice, `select(c, a, b)` beside `select(!c, b, a)`)
+  are two unrelated inputs to it. Once the rounds converge, the nodes whose values agree at
+  fixed points, or agree up to a complement, a negation, or a constant added or xored, are
+  proved equal to the smallest of them and written as that relation of it, and the rounds run
+  again; the result is kept where it is smaller. A merged guard is one node, so
+  [cases](#values-by-cases) split on it wherever it occurs.
+- **A guard by what it computes** (the same stage). A 1-bit value that reads at most 20 bits
+  of its inputs (the bits the demanded-bits analysis says reach it) is evaluated at all of
+  them; one that is constant, or true (or false) at a single value of them, becomes that
+  constant or the equality of those bits with that value. A keyed hash of a byte compared
+  with a constant, a subset sum of a field's bits against a target and an MBA over it are
+  then one spelling, `trunc<8>(x) == 55` or `t == 0x5a4d`, whatever the obfuscator wrote.
 
 ```rust
 use bitwright::engine::{Engine, Strategy};
@@ -385,6 +400,46 @@ assert_eq!(cx.display(out.expr).to_string(), "x + y");
 ```
 
 [Examples](examples.md) has one section for each of them.
+
+## Values by cases
+
+Branch-free code selects a value with arithmetic: a flag times a difference, a mask, a
+`select` hidden in an MBA. Such a value is no constant, and the condition that moves it is
+often a needle (a tag against its label, a vendor string, a status code) that no sample of the
+inputs meets. `cases::decompose` simplifies the value, then splits it on the small 1-bit
+conditions it contains: each condition replaced by `true` and by `false`, each side simplified
+and split again, until the leaves are constants or nothing more splits. The tree is exact
+(each leaf is the value wherever its path of conditions holds, and the paths partition the
+inputs), so `Case::to_expr` is equal to the value, and `Case::values` lists the constants a
+fully split value takes. A two-way branch, a guarded constant and a chain of case labels all
+come out as trees with constant leaves. The conditions of the few `select`s nearest the value
+are split on whatever their size: a check no search decides, a hash of an input or a subset sum
+of its bits compared with a constant, becomes the guard of a tree whose leaves are the two
+values it chooses between. The prover reports such a check of a question it does not decide as
+`Unknown::Guarded` (see [Checking](checking.md)).
+
+```rust
+use bitwright::cases::{self, Case};
+use bitwright::engine::Engine;
+use bitwright::{Context, ParseOptions, Width};
+
+let mut cx = Context::new();
+let o = ParseOptions::width(Width::W64);
+let e = cx.parse(
+    "select(trunc<8>(k) == 3, 0x1000, select(trunc<8>(k) == 9, 0x2000, 0x3000)) + 8",
+    &o,
+)?;
+let d = cases::decompose(&mut cx, &Engine::standard(), e, None, &cases::Config::default())?;
+let values: Vec<u64> = d.cases.values(&cx).unwrap().iter().map(|v| v.to_u64().unwrap()).collect();
+assert_eq!(values, [0x1008, 0x2008, 0x3008]);
+let Case::Split { guard, .. } = &d.cases else { panic!("a split") };
+assert_eq!(cx.display(*guard).to_string(), "trunc<8>(k) == 3");
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The prover reads questions the same way ([Solving](solving.md)): a question its search leaves
+open, or whose circuit is too large, is split into these cases, and one fails where a search
+of its few path conditions finds a model.
 
 ## Synthesis (feature `prove`)
 

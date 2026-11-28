@@ -8,6 +8,8 @@ mod borrows;
 pub(super) mod carries;
 mod cases;
 pub(super) mod casts;
+#[cfg(feature = "prove")]
+pub(super) mod classes;
 pub(super) mod compares;
 mod conditions;
 pub(crate) mod context;
@@ -396,6 +398,9 @@ pub(crate) enum PassKind {
     /// Carry and borrow networks, proved by the native prover.
     #[cfg(feature = "prove")]
     Carries,
+    /// Semantic classes, read at the root alone (see `classes`).
+    #[cfg(feature = "prove")]
+    Classes,
     /// Limb arithmetic read as arithmetic on the words.
     Words,
 }
@@ -417,6 +422,8 @@ impl PassKind {
             PassKind::Mba => "mba",
             #[cfg(feature = "prove")]
             PassKind::Carries => "carries",
+            #[cfg(feature = "prove")]
+            PassKind::Classes => "classes",
             PassKind::Words => "words",
         }
     }
@@ -449,6 +456,9 @@ pub(super) fn step(
         PassKind::Division => division::step(r, cx, n),
         #[cfg(feature = "prove")]
         PassKind::Carries => carries::step(r, cx, n),
+        // Read at the root by the engine, not node by node.
+        #[cfg(feature = "prove")]
+        PassKind::Classes => Ok(Step::Normal(Fin::FINAL)),
         PassKind::Words => words::step(r, cx, n),
         // Dispatched with its configuration by the engine.
         PassKind::Mba => Ok(Step::Normal(Fin::FINAL)),

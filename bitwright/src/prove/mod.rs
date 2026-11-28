@@ -43,10 +43,12 @@ mod incremental;
 mod lean;
 pub mod lrat;
 pub mod mixer;
+mod opaque;
 mod relations;
 mod rule;
 mod sample_words;
 pub mod sat;
+mod split;
 mod sums;
 mod sweep;
 #[cfg(test)]
@@ -65,6 +67,8 @@ pub use incremental::{Incremental, Prepared};
 pub(crate) use lean::lean_equation;
 pub use lean::lean_theorem;
 pub use rule::{RuleOutcome, WidthReport, rule, rule_all_widths};
+pub(crate) use sample_words::{GuardTruth, guard_truth};
+pub use split::CaseSplits;
 
 use aig::{Aig, Cnf, L};
 use blast::Bits;
@@ -218,6 +222,58 @@ pub struct Config {
     /// first search; and with a [`certificate`](Self::certificate) its lemmas are logged so the
     /// certificate still checks. See [`Stats::sweeping`]. On by default.
     pub sweeping: bool,
+    /// Split a question that the search leaves open, or whose circuit is too large, into the
+    /// cases of the small 1-bit conditions of its simplified goal (see [`crate::cases`]), at
+    /// most this many conditions deep, and decide each case as a question of its own: a case
+    /// that fails refutes the question wherever its path of conditions can hold, which a
+    /// search of those few conditions finds where no sample meets them, and the question holds
+    /// when every case does. Needs [`simplify`](Self::simplify); not for a
+    /// [`certificate`](Self::certificate). The cases' searches share the question's limits;
+    /// their work is in [`Stats::cases`]. 0: never. 3 by default.
+    pub case_splits: u8,
+    /// What finding the cases ([`case_splits`](Self::case_splits)) may spend on
+    /// simplification: [`Budget::fuel`](crate::engine::Budget::fuel)`(1 << 18)` by default.
+    pub case_budget: crate::engine::Budget,
+    /// Decide a question by evaluating it at every legal assignment wherever that costs at
+    /// most this much: `2^inputs` assignments times the instructions of its word program (the
+    /// question's unknown input bits, for bounded integer DAGs of at most 64-bit words, as
+    /// [`exhaustive_inputs`](Self::exhaustive_inputs)). A value read through a few bits of its
+    /// inputs (a 16-bit field under a hash comparison) is then decided at once where a search
+    /// would look for its one satisfying value. A failing assignment is replayed on the
+    /// question as asked. Not for a [`certificate`](Self::certificate); a set
+    /// `exhaustive_inputs` decides instead. 2^26 by default; 0: never.
+    pub enumeration_work: u64,
+    /// Ask a question again where the first attempt leaves it open (its search runs out, or
+    /// its circuit is too large): a new question of the same predicate and constraints, with
+    /// the values it compares simplified before it, the semantic classes stage in its engine
+    /// ([`Phase::Classes`](crate::engine::Phase)), [`enumeration_work`](Self::enumeration_work)
+    /// and [`case_splits`](Self::case_splits), searched within the limits of the search that
+    /// ran out. The first attempt is the prover as it was without them, so a question it
+    /// decides is decided as before, at the same cost, and what the escalation adds can only
+    /// decide more. Needs
+    /// [`simplify`](Self::simplify); not for a [`certificate`](Self::certificate). On by
+    /// default; see [`Stats::escalated`].
+    pub escalation: bool,
+    /// Spend nothing on a check no search here decides: a comparison that no sample meets,
+    /// that reads about as many input bits as it compares (so about one input meets it, and
+    /// more than enumeration reaches), and whose every input bit moves many of the bits of
+    /// the difference it compares, as a hash's or a subset sum's do. It is read by its values,
+    /// never its spelling, and only where the simplifier cannot be what undoes it:
+    ///
+    /// - before simplifying, a check of more nodes than a quarter of
+    ///   [`simplify_budget`](Self::simplify_budget)'s node visits. The question is asked
+    ///   without it, by its two sides: the question with the check at the value every sample
+    ///   gave it, and at the other. It holds where both do; a side's counterexample is the
+    ///   question's where it gives the check that side's value; and where the common side
+    ///   holds, the answer is [`Unknown::Guarded`] by the check: the question fails exactly
+    ///   where the check passes and the other side fails. The check is neither simplified,
+    ///   built into a circuit nor searched ([`Stats::opaque`]);
+    /// - in the goal as the simplifier left it. Where the side the inputs take folds to
+    ///   `true`, the answer is that guard, for [`Unknown::Opaque`], and no circuit is built.
+    ///
+    /// Needs [`simplify`](Self::simplify); not for a [`certificate`](Self::certificate). On
+    /// by default.
+    pub opaque_checks: bool,
 }
 
 impl Default for Config {
@@ -244,6 +300,11 @@ impl Default for Config {
             shared_sums: false,
             divisions: false,
             sweeping: true,
+            case_splits: 3,
+            case_budget: crate::engine::Budget::fuel(1 << 18),
+            enumeration_work: 1 << 26,
+            escalation: true,
+            opaque_checks: true,
         }
     }
 }
@@ -270,6 +331,11 @@ setters!(Config {
     with_shared_sums: shared_sums: bool,
     with_divisions: divisions: bool,
     with_sweeping: sweeping: bool,
+    with_case_splits: case_splits: u8,
+    with_case_budget: case_budget: crate::engine::Budget,
+    with_enumeration_work: enumeration_work: u64,
+    with_escalation: escalation: bool,
+    with_opaque_checks: opaque_checks: bool,
 });
 
 impl Config {
@@ -299,8 +365,9 @@ impl Config {
 /// which owns one. Answers are the same either way: the solver's memo returns what solving
 /// again would, at the same cost.
 pub struct Simplifiers {
-    /// As asked for, strict, and with the limb pass proved.
-    engines: [std::sync::OnceLock<crate::engine::Engine>; 3],
+    /// As asked for, strict, and with the limb pass proved; then the same three with the
+    /// semantic classes stage, for a question's escalation (see [`Config::escalation`]).
+    engines: [std::sync::OnceLock<crate::engine::Engine>; 6],
     divisions: std::sync::OnceLock<crate::engine::Engine>,
     /// The MBA phase, when not the prover's own.
     #[cfg(feature = "mba")]
@@ -332,6 +399,9 @@ impl Simplifiers {
     pub const fn new() -> Simplifiers {
         Simplifiers {
             engines: [
+                std::sync::OnceLock::new(),
+                std::sync::OnceLock::new(),
+                std::sync::OnceLock::new(),
                 std::sync::OnceLock::new(),
                 std::sync::OnceLock::new(),
                 std::sync::OnceLock::new(),
@@ -388,9 +458,21 @@ impl Simplifiers {
     /// The engine for [`Config::strict`] and [`Config::proved_words`] as given: with `strict`
     /// without the pass that commits rewrites it has derived but neither proved nor matched
     /// against a proved rule ([`Phase::Words`](crate::engine::Phase)), or with `proved` with
-    /// that pass writing only what a circuit and a search prove.
+    /// that pass writing only what a circuit and a search prove. It is the deobfuscation
+    /// strategy without the semantic classes stage, which a question's escalation adds.
     pub fn engine(&self, strict: bool, proved: bool) -> &crate::engine::Engine {
-        let which = if strict { 1 } else { 2 * usize::from(proved) };
+        self.engine_of(strict, proved, false)
+    }
+
+    /// [`engine`](Self::engine), with the semantic classes stage where `classes`
+    /// ([`Phase::Classes`](crate::engine::Phase)).
+    pub(crate) fn engine_of(
+        &self,
+        strict: bool,
+        proved: bool,
+        classes: bool,
+    ) -> &crate::engine::Engine {
+        let which = if strict { 1 } else { 2 * usize::from(proved) } + 3 * usize::from(classes);
         self.engines[which].get_or_init(|| {
             #[cfg(feature = "mba")]
             let mut strategy = crate::engine::Strategy::deobfuscate().with_mba(
@@ -401,6 +483,9 @@ impl Simplifiers {
             let mut strategy = crate::engine::Strategy::deobfuscate();
             if strict {
                 (strategy.phases).retain(|p| !matches!(p, crate::engine::Phase::Words));
+            }
+            if classes {
+                strategy.phases.push(crate::engine::Phase::Classes);
             }
             strategy.words_proved = proved;
             strategy.basis_sums = self.basis_sums;
@@ -436,10 +521,32 @@ impl Simplifiers {
                 .unwrap_or_else(|_| crate::engine::Engine::standard())
         })
     }
+
+    /// Simplifiers whose every engine is `engine`: an escalation's, which carries the engine
+    /// of the question it escalates.
+    fn of_engine(engine: crate::engine::Engine) -> Simplifiers {
+        let s = Simplifiers::new();
+        for slot in &s.engines {
+            let _ = slot.set(engine.clone());
+        }
+        s
+    }
 }
+
+/// The checks no search here decides that one question is asked without, one inside another
+/// ([`Config::opaque_checks`]).
+pub(crate) const OPAQUE_DEPTH: u8 = 4;
 
 /// The engines of the entry points that are given none.
 static PROCESS: Simplifiers = Simplifiers::new();
+
+/// Rebuilding the same circuit repeats its deterministic search. In that case only
+/// word-level simplification, enumeration and the cases can decide anything new.
+#[derive(Copy, Clone)]
+pub(crate) enum Previous<'a> {
+    Searched { goal: u32, cons: &'a [u32] },
+    TooLarge { size: u32, nodes: usize },
+}
 
 /// What a question is built with besides its configuration.
 #[derive(Copy, Clone)]
@@ -448,6 +555,13 @@ pub(crate) struct Env<'a> {
     pub(crate) simplifiers: &'a Simplifiers,
     /// Stops the simplification, and has the question answer [`Unknown::Deadline`].
     pub(crate) deadline: Option<crate::engine::Deadline<'a>>,
+    /// Whether this is a question's escalation ([`Config::escalation`]): the values compared
+    /// simplified first, the semantic classes stage, enumeration and the case stage.
+    pub(crate) escalated: bool,
+    pub(crate) after: Option<Previous<'a>>,
+    /// The checks no search here decides that the question may still be asked without, one
+    /// inside another ([`Config::opaque_checks`]).
+    pub(crate) opaque: u8,
 }
 
 impl Env<'static> {
@@ -455,8 +569,32 @@ impl Env<'static> {
         Env {
             simplifiers: &PROCESS,
             deadline: None,
+            escalated: false,
+            after: None,
+            opaque: OPAQUE_DEPTH,
         }
     }
+}
+
+/// Keep a single-bit read at the root of its simplification: a leading `Not` changes
+/// which word rewrites run before fuel runs out, but it need not be simplified itself.
+fn simplify_goal(
+    cx: &mut Context,
+    goal: u32,
+    engine: &crate::engine::Engine,
+    run: crate::engine::Run<'_>,
+) -> Result<crate::engine::RootOutcome, Error> {
+    let n = cx.node(goal);
+    if n.op != OpCode::Not || n.width != 1 || cx.node(n.a).op != OpCode::Extract {
+        return Ok(engine.run(cx, &[cx.handle(goal)], run)?.roots[0]);
+    }
+    let mut out = engine.run(cx, &[cx.handle(n.a)], run)?.roots[0];
+    out.expr = if out.changed {
+        cx.not(out.expr)?
+    } else {
+        cx.handle(goal)
+    };
+    Ok(out)
 }
 
 /// `p` as the prover's simplifier leaves it within [`Config::simplify_budget`]: an expression
@@ -464,11 +602,8 @@ impl Env<'static> {
 /// of. Asked again of an expression a question was posed about, it costs a lookup.
 pub fn simplified(cx: &mut Context, p: Expr, cfg: &Config) -> Result<Expr, Error> {
     let run = crate::engine::Run::default().with_per_call(cfg.simplify_budget);
-    Ok(PROCESS
-        .engine(cfg.strict, cfg.proved_words)
-        .run(cx, &[p], run)?
-        .roots[0]
-        .expr)
+    let goal = cx.id(p)?;
+    Ok(simplify_goal(cx, goal, PROCESS.engine(cfg.strict, cfg.proved_words), run)?.expr)
 }
 
 /// Clauses and a DRUP proof that they are unsatisfiable, or, for a proof by complete
@@ -583,12 +718,47 @@ pub enum Unknown {
     /// A caller's deadline passed ([`crate::solve::Solver::check_within`]): more time may
     /// decide it. Unlike the budgets, this depends on timing.
     Deadline,
+    /// The question turns on a check no search here decides ([`Config::opaque_checks`]): a
+    /// hash of its inputs, or a subset sum of their bits, compared with a constant. No search
+    /// was spent on it, and none would find where it holds. The same under any budget: a
+    /// caller that retries undecided questions with more does not retry this one.
+    Opaque,
+    /// Not decided, for the reason `why`, but split into cases
+    /// ([`Config::case_splits`], in the question's [escalation](Config::escalation)) every one
+    /// of which is decided but those where `unless` holds: the question holds wherever
+    /// `unless` (a 1-bit expression of the question's inputs, in its context) is false and
+    /// the constraints hold. Where `exact`, it fails wherever `unless` and the constraints
+    /// hold: the question is the negation of `unless`, the condition no search here decided
+    /// (often a check of a hash, or of a subset sum, that some input passes or none does; where
+    /// nothing split, the question's simplified goal negated). A caller that matches on the
+    /// reason reads [`Unknown::reason`].
+    Guarded {
+        /// Where the question may fail.
+        unless: Expr,
+        /// Whether the question fails wherever `unless` holds.
+        exact: bool,
+        /// Why the cases where it holds are not decided.
+        why: Box<Unknown>,
+    },
 }
 
 impl Unknown {
-    /// Whether a larger search budget may decide the question ([`Unknown::Budget`]).
+    /// Whether a larger search budget may decide the question ([`Unknown::Budget`], or
+    /// [`Unknown::Guarded`] for that reason).
     pub fn is_budget(&self) -> bool {
-        matches!(self, Unknown::Budget { .. })
+        match self {
+            Unknown::Budget { .. } => true,
+            Unknown::Guarded { why, .. } => why.is_budget(),
+            _ => false,
+        }
+    }
+
+    /// The reason itself: `why` of an [`Unknown::Guarded`], this one otherwise.
+    pub fn reason(&self) -> &Unknown {
+        match self {
+            Unknown::Guarded { why, .. } => why.reason(),
+            u => u,
+        }
     }
 }
 
@@ -603,10 +773,25 @@ impl core::fmt::Display for Unknown {
                 "no answer within {conflicts} conflicts ({propagations} propagations)"
             ),
             Unknown::Deadline => write!(f, "the deadline passed"),
+            Unknown::Opaque => write!(f, "it turns on a check no search here decides"),
             Unknown::TooLarge { nodes } => {
                 write!(f, "the circuit is too large ({nodes} nodes built)")
             }
             Unknown::Unsupported(why) => f.write_str(why),
+            Unknown::Guarded {
+                exact: true, why, ..
+            } => {
+                write!(
+                    f,
+                    "{why}; it fails exactly where an undecided condition holds"
+                )
+            }
+            Unknown::Guarded { why, .. } => {
+                write!(
+                    f,
+                    "{why}; it holds wherever an undecided condition is false"
+                )
+            }
         }
     }
 }
@@ -622,6 +807,12 @@ pub struct Stats {
     /// What sweeping the circuit did ([`Config::sweeping`]); its conflicts, decisions,
     /// propagations and lemmas are also counted in the totals below.
     pub sweeping: Sweeping,
+    /// What splitting the question into cases did ([`Config::case_splits`]); its searches
+    /// are not counted in the totals below.
+    pub cases: CaseSplits,
+    /// Whether the question was asked again ([`Config::escalation`]); what that cost is not in
+    /// the totals below, and its case stage is in [`cases`](Self::cases).
+    pub escalated: bool,
     /// AIG nodes of the circuit (inputs and gates).
     pub nodes: usize,
     /// Whether the circuit is of the question with its sums written again
@@ -661,6 +852,9 @@ pub struct Stats {
     pub last_propagations: u64,
     /// Clauses the last search learned.
     pub last_lemmas: u64,
+    /// Whether the question was asked by the two sides of a check no search here decides
+    /// ([`Config::opaque_checks`]): search counts are cumulative across the two sides.
+    pub opaque: bool,
 }
 
 impl Stats {
@@ -1280,8 +1474,12 @@ struct Search {
 /// let mut cx = Context::new();
 /// let o = ParseOptions::width(Width::W16);
 /// let p = cx.parse("x * x != 0x1234", &o)?;
-/// // Without the engine's simplification first, which decides it by residues.
-/// let cfg = Config::default().with_samples(0).with_simplify(false);
+/// // Without the engine's simplification first, which decides it by residues, and without
+/// // evaluating all 2^16 inputs, which decides it too.
+/// let cfg = Config::default()
+///     .with_samples(0)
+///     .with_simplify(false)
+///     .with_enumeration_work(0);
 /// let mut q = Question::valid(&mut cx, p, &cfg)?;
 /// let mut out = q.solve(&mut cx, Limits::conflicts(10))?;
 /// while let Outcome::Unknown(why) = &out {
@@ -1301,6 +1499,50 @@ pub struct Question {
     search: Option<Box<Search>>,
     outcome: Option<Outcome>,
     stats: Stats,
+    /// The case stage, until the search runs out or the circuit is too large
+    /// ([`Config::case_splits`]); an escalation's.
+    cases: Option<Box<split::CaseStage>>,
+    /// The question asked again, until the search runs out or the circuit is too large
+    /// ([`Config::escalation`]).
+    escalation: Option<Box<Escalation>>,
+    /// Where the question may fail, and whether it does wherever that holds, as its case
+    /// stage or its escalation's left it ([`Unknown::Guarded`]).
+    guard: Option<(Expr, bool)>,
+    /// The question by the two sides of a check no search here decides
+    /// ([`Config::opaque_checks`]).
+    sides: Option<Box<Sides>>,
+}
+
+/// A question asked by the two sides of a check no search here decides
+/// ([`Config::opaque_checks`]): the question with the check replaced by each of its values.
+/// It holds where both sides do; a side that fails at an assignment fails the question where
+/// the check has that side's value there; and where the common side holds, the question
+/// fails exactly at the needle, where the other side does ([`Unknown::Guarded`]).
+struct Sides {
+    /// Where the check has the value no point read gave it (the needle).
+    at_needle: Expr,
+    /// The question with the check at that value.
+    needle_p: Expr,
+    /// The question with the check at the value every point read gave it.
+    common: Question,
+    /// The question at the needle (`needle_p`), asked once `common` is proved.
+    needle: Question,
+}
+
+/// What a question's escalation is built of ([`Config::escalation`]).
+struct Escalation {
+    /// The predicate as asked.
+    p: Expr,
+    assumptions: Option<Assumptions>,
+    cfg: Config,
+    /// The engine with the semantic classes stage.
+    engine: crate::engine::Engine,
+    /// [`Env::opaque`] of the question.
+    opaque: u8,
+    /// The encoded goal and constraints, unless the primary circuit used a compact retry.
+    searched: Option<(u32, Vec<u32>)>,
+    /// Cumulative counts, including preparation, at which the primary search can escalate.
+    threshold: Limits,
 }
 
 impl core::fmt::Debug for Question {
@@ -1385,6 +1627,9 @@ impl Question {
         let env = Env {
             simplifiers,
             deadline: None,
+            escalated: false,
+            after: None,
+            opaque: OPAQUE_DEPTH,
         };
         Self::build(cx, p, assumptions, &[], cfg, env)
     }
@@ -1412,6 +1657,27 @@ impl Question {
             search: None,
             outcome: None,
             stats: Stats::default(),
+            cases: None,
+            escalation: None,
+            guard: None,
+            sides: None,
+        };
+        // Only questions that need a search or a retry have to retain this state.
+        let prepare = |searched, threshold| {
+            (!env.escalated && cfg.escalation && cfg.simplify && !cfg.certificate).then(|| {
+                Box::new(Escalation {
+                    p,
+                    assumptions: assumptions.cloned(),
+                    cfg: *cfg,
+                    engine: env
+                        .simplifiers
+                        .engine_of(cfg.strict, cfg.proved_words, true)
+                        .clone(),
+                    opaque: env.opaque,
+                    searched,
+                    threshold,
+                })
+            })
         };
         let decided = |mut q: Question, o: Outcome| {
             q.outcome = Some(o);
@@ -1424,6 +1690,7 @@ impl Question {
                 cons.push(cx.id(predicate)?);
             }
         }
+        let external_constraints = cons.len();
         // The root checked by evaluation: `p` where the constraints hold, as `¬(c1 ∧ …) ∨ p`.
         let mut root = pi;
         for &c in &cons {
@@ -1465,12 +1732,113 @@ impl Question {
                 return decided(q, outcome);
             }
         }
+        // A check no search here decides that the simplifier cannot be what undoes: one of
+        // more nodes than it may visit four times over, or of `opaque::LARGE`. The question
+        // is asked without it, by its two sides, before anything is spent on simplifying it.
+        if cfg.opaque_checks
+            && cfg.simplify
+            && !cfg.certificate
+            && env.opaque != 0
+            && let Some(check) = opaque::find(
+                cx,
+                goal_node,
+                assumptions,
+                (cfg.simplify_budget.node_visits / 4).clamp(1, opaque::LARGE),
+            )?
+        {
+            let goal = cx.handle(goal_node);
+            let g = cx.handle(check.node);
+            let side = |cx: &mut Context, value: bool| -> Result<Expr, Error> {
+                let k = cx.bool(value)?;
+                Ok(cx.substitute(&[goal], &[(g, k)])?[0])
+            };
+            let (common_p, needle_p) = (side(cx, check.common)?, side(cx, !check.common)?);
+            let inner = Env {
+                opaque: env.opaque - 1,
+                after: None,
+                ..env
+            };
+            let common = Question::build(cx, common_p, assumptions, &[], cfg, inner)?;
+            // (A side that fails where the check has its common value fails the question; the
+            // other side is then not asked.)
+            if let Some(Outcome::Refuted(model)) = common.outcome()
+                && let Some(o) = q.side_refuted(cx, model.clone())?
+            {
+                q.stats = Stats {
+                    opaque: true,
+                    ..common.stats
+                };
+                return decided(q, o);
+            }
+            let needle = Question::build(cx, needle_p, assumptions, &[], cfg, inner)?;
+            q.sides = Some(Box::new(Sides {
+                at_needle: match check.common {
+                    true => cx.un(crate::UnOp::Not, g)?,
+                    false => g,
+                },
+                needle_p,
+                common,
+                needle,
+            }));
+            q.sides_step(cx, None, env.deadline)?;
+            return Ok(q);
+        }
         let remaining_batches = cfg.samples.div_ceil(64) - (q.stats.samples / 64) as u32;
+        let guard_sampled = q.stats.samples != 0;
         let mut joint_fallback: Option<u32> = None;
         let mut owned_assumptions: Option<Assumptions> = None;
         if cfg.simplify && !cfg.certificate {
             let mut allowance = crate::engine::Allowance::new(cfg.simplify_budget);
-            let engine = (env.simplifiers).engine(cfg.strict, cfg.proved_words);
+            let engine = (env.simplifiers).engine_of(cfg.strict, cfg.proved_words, env.escalated);
+            // One batch of samples of the question as asked before any simplification: one
+            // that fails at random points is refuted for the cost of evaluating it.
+            if env.escalated
+                && cfg.sample_mode == SampleMode::Random
+                && !cfg.word_sampling
+                && cfg.samples >= 64
+                && let Some(trial) = sample_words::try_sample(
+                    cx,
+                    pi,
+                    &cons,
+                    assumptions,
+                    &Config {
+                        samples: 64,
+                        ..*cfg
+                    },
+                )
+            {
+                q.stats.samples += trial.samples;
+                if let Some(mut model) = trial.model {
+                    complete_model(cx, q.root, &mut model)?;
+                    let outcome = q.refuted(cx, model)?;
+                    return decided(q, outcome);
+                }
+            }
+            // The terms first, then the predicate (see `split`): the values a comparison
+            // compares are simplified alone, within half of the budget, before it is.
+            if env.escalated {
+                let run = crate::engine::Run::default()
+                    .with_per_call(split::half(&cfg.simplify_budget))
+                    .with_allowance(&mut allowance);
+                let run = match assumptions {
+                    Some(a) => run.with_assumptions(a),
+                    None => run,
+                };
+                let run = match env.deadline {
+                    Some(d) => run.with_deadline(d),
+                    None => run,
+                };
+                goal_node = split::simplify_terms(cx, engine, goal_node, run)?;
+                if cx.const_val(goal_node).is_some_and(|v| !v.is_zero()) {
+                    q.stats.simplification = Simplification {
+                        ran: true,
+                        spent: allowance.spent(),
+                        stopped: None,
+                        decided: true,
+                    };
+                    return decided(q, Outcome::Proved(None));
+                }
+            }
 
             // Decompose top-level negated conjunctions `~(c1 & ... & ck)` and disjunctions
             // `d1 | ... | dk` into counterexample conjuncts `u1 & ... & uk` (`!goal <=> /\ ui`).
@@ -1845,8 +2213,7 @@ impl Question {
                     Some(d) => run.with_deadline(d),
                     None => run,
                 };
-                let goal = cx.handle(goal_node);
-                let mut out = engine.run(cx, &[goal], run)?.roots[0];
+                let mut out = simplify_goal(cx, goal_node, engine, run)?;
                 let mut s = cx.id(out.expr)?;
                 let mut proved = cx.const_val(s).is_some_and(|v| !v.is_zero());
                 // When MBA solver calls/steps stop round 0 early while the cheap algebraic passes
@@ -2146,7 +2513,7 @@ impl Question {
             || (cfg.simplify
                 && !cfg.certificate
                 && cfg.samples >= 128
-                && (q.stats.samples == 0 || owned_assumptions.is_some()));
+                && (!guard_sampled || owned_assumptions.is_some()));
         if run_post_simp_word_sample && cfg.samples != 0 {
             let trial_opt = if explicit_word_sample {
                 sample_words::try_sample(cx, goal_node, &cons, eff_assumptions, cfg)
@@ -2189,6 +2556,112 @@ impl Question {
                 None => exhausted = true,
             }
         }
+        // Every legal assignment, where that is cheap enough ([`Config::enumeration_work`]).
+        if env.escalated
+            && cfg.exhaustive_inputs == 0
+            && cfg.enumeration_work != 0
+            && !cfg.certificate
+            && let Some((failure, evaluated)) = sample_words::try_enumerate(
+                cx,
+                goal_node,
+                &cons,
+                eff_assumptions,
+                cfg.enumeration_work,
+            )
+        {
+            q.stats.samples += evaluated;
+            let outcome = match failure {
+                Some(mut model) => {
+                    complete_model(cx, q.root, &mut model)?;
+                    q.refuted(cx, model)?
+                }
+                None => Outcome::Proved(None),
+            };
+            return decided(q, outcome);
+        }
+        // A check no search here decides that only the simplified goal shows: where the side
+        // the inputs take holds, the question is its guard.
+        if cfg.opaque_checks
+            && cfg.simplify
+            && !cfg.certificate
+            && env.opaque != 0
+            && let Some(check) = opaque::find(cx, goal_node, eff_assumptions, 0)?
+        {
+            let engine = (env.simplifiers).engine_of(cfg.strict, cfg.proved_words, env.escalated);
+            let per_side = split::half(&split::half(&cfg.simplify_budget));
+            let goal = cx.handle(goal_node);
+            let g = cx.handle(check.node);
+            let mut sides = [goal; 2];
+            for (side, value) in sides.iter_mut().zip([check.common, !check.common]) {
+                let k = cx.bool(value)?;
+                let s = cx.substitute(&[goal], &[(g, k)])?[0];
+                let run = crate::engine::Run::default().with_per_call(per_side);
+                let run = match eff_assumptions {
+                    Some(a) => run.with_assumptions(a),
+                    None => run,
+                };
+                let run = match env.deadline {
+                    Some(d) => run.with_deadline(d),
+                    None => run,
+                };
+                let out = engine.run(cx, &[s], run)?.roots[0];
+                if out.end
+                    == crate::engine::End::BudgetTerminated(crate::engine::Exhausted::Deadline)
+                {
+                    return decided(q, Outcome::Unknown(Unknown::Deadline));
+                }
+                *side = out.expr;
+            }
+            let [common, needle] = sides;
+            if cx.as_const(common)?.is_some_and(|v| !v.is_zero()) {
+                // Where the check has the value no point gave it.
+                let mut at_needle = match check.common {
+                    true => cx.un(crate::UnOp::Not, g)?,
+                    false => g,
+                };
+                for &unit in &cons[external_constraints..] {
+                    at_needle = cx.bin(crate::BinOp::And, at_needle, cx.handle(unit))?;
+                }
+                let outcome = match cx.as_const(needle)? {
+                    Some(v) if !v.is_zero() => Outcome::Proved(None),
+                    Some(_) => Outcome::Unknown(Unknown::Guarded {
+                        unless: at_needle,
+                        exact: true,
+                        why: Box::new(Unknown::Opaque),
+                    }),
+                    None => {
+                        let fails = cx.un(crate::UnOp::Not, needle)?;
+                        Outcome::Unknown(Unknown::Guarded {
+                            unless: cx.bin(crate::BinOp::And, at_needle, fails)?,
+                            exact: true,
+                            why: Box::new(Unknown::Opaque),
+                        })
+                    }
+                };
+                // A first attempt hands the question to its escalation at once, unsearched: a
+                // simplification that sees more may still remove the check.
+                if matches!(outcome, Outcome::Unknown(_)) {
+                    q.escalation = prepare(None, cfg.limits());
+                }
+                if q.escalation.is_some()
+                    && let Some(o) = q.escalate(cx, cfg.limits(), None, env.deadline)?
+                {
+                    return decided(q, o);
+                }
+                return decided(q, outcome);
+            }
+        }
+        if env.escalated && cfg.case_splits != 0 && cfg.simplify && !cfg.certificate {
+            q.cases = Some(Box::new(split::CaseStage {
+                engine: (env.simplifiers)
+                    .engine_of(cfg.strict, cfg.proved_words, true)
+                    .clone(),
+                goal: goal_node,
+                cons: cons.clone(),
+                external_constraints,
+                cfg: *cfg,
+            }));
+        }
         if !cfg.certificate {
             // Factor common sub-sums across single-use `Add` chains before bit-blasting so
             // multi-round state words share one ripple/carry circuit instead of duplicating it.
@@ -2220,6 +2693,34 @@ impl Question {
                 q.stats.rewritten = true;
                 return decided(q, Outcome::Proved(None));
             }
+        }
+        if let Some(Previous::Searched { goal, cons: old }) = env.after
+            && goal == goal_node
+            && old == cons.as_slice()
+        {
+            if let Some(o) = q.run_cases(cx, cfg.limits(), false, env.deadline)? {
+                return decided(q, o);
+            }
+            // The caller retains the original SAT state and its cumulative work counts.
+            let why = q.guarded(Unknown::Budget {
+                conflicts: 0,
+                propagations: 0,
+            });
+            return decided(q, Outcome::Unknown(why));
+        }
+        // An escalation of a question whose circuit passed its cap, with a goal not half the
+        // size of that question's: blasting it would pass the cap again.
+        if let Some(Previous::TooLarge { size, nodes }) = env.after
+            && !matches!(
+                cx.dag_size(&[cx.handle(goal_node)], size / 2)?,
+                crate::Bounded::Exact(n) if n < size / 2
+            )
+        {
+            if let Some(o) = q.run_cases(cx, cfg.limits(), true, env.deadline)? {
+                return decided(q, o);
+            }
+            let why = q.guarded(Unknown::TooLarge { nodes });
+            return decided(q, Outcome::Unknown(why));
         }
         let mut use_cons = true;
         let mut tried_asked = false;
@@ -2299,11 +2800,30 @@ impl Question {
                     }
                 }
                 Ok(_) => {
-                    let why = Unknown::TooLarge { nodes: b.g.len() };
+                    let nodes = b.g.len();
+                    drop(b);
+                    q.escalation = prepare(None, cfg.limits());
+                    if let Some(o) =
+                        q.escalate_large(cx, goal_node, nodes, cfg.limits(), env.deadline)?
+                    {
+                        return decided(q, o);
+                    }
+                    let why = q.guarded(Unknown::TooLarge { nodes });
                     return decided(q, Outcome::Unknown(why));
                 }
                 Err(e) => {
                     let why = b.unknown(e)?;
+                    drop(b);
+                    // (A circuit that passed its cap while it was built, as one that did after.)
+                    if let Unknown::TooLarge { nodes } = why {
+                        q.escalation = prepare(None, cfg.limits());
+                        if let Some(o) =
+                            q.escalate_large(cx, goal_node, nodes, cfg.limits(), env.deadline)?
+                        {
+                            return decided(q, o);
+                        }
+                    }
+                    let why = q.guarded(why);
                     return decided(q, Outcome::Unknown(why));
                 }
             }
@@ -2504,6 +3024,13 @@ impl Question {
         q.stats.conflicts = swept.conflicts;
         q.stats.decisions = swept.decisions;
         q.stats.propagations = solver.propagations + swept.propagations;
+        q.escalation = prepare(
+            (use_cons && !compact_retry).then_some((goal_node, cons)),
+            Limits {
+                conflicts: q.stats.conflicts.saturating_add(cfg.max_conflicts),
+                propagations: q.stats.propagations.saturating_add(cfg.max_propagations),
+            },
+        );
         q.search = Some(Box::new(Search {
             solver,
             cnf,
@@ -2520,8 +3047,22 @@ impl Question {
     /// from there. Once decided (here or when built), the answer is kept and returned again.
     /// `cx` is the context the question was built in.
     pub fn solve(&mut self, cx: &mut Context, limits: Limits) -> Result<Outcome, Error> {
+        self.solve_until(cx, limits, None)
+    }
+
+    pub(crate) fn solve_until(
+        &mut self,
+        cx: &mut Context,
+        limits: Limits,
+        deadline: Option<crate::engine::Deadline<'_>>,
+    ) -> Result<Outcome, Error> {
         if let Some(o) = &self.outcome {
             return Ok(o.clone());
+        }
+        if self.sides.is_some()
+            && let Some(o) = self.sides_step(cx, Some(limits), deadline)?
+        {
+            return Ok(o);
         }
         if self.search.is_none() {
             return Err(Error::Contract(
@@ -2571,10 +3112,22 @@ impl Question {
             }
             match answer {
                 Answer::Unknown => {
-                    return Ok(Outcome::Unknown(Unknown::Budget {
+                    // A cancellation slice is a pause, not a fresh simplification budget.
+                    if searching
+                        && self.escalation.as_ref().is_none_or(|e| {
+                            after.0 >= e.threshold.conflicts || after.2 >= e.threshold.propagations
+                        })
+                        && let Some(o) = self.escalate(cx, limits, None, deadline)?
+                    {
+                        if matches!(o, Outcome::Unknown(Unknown::Deadline)) {
+                            return Ok(o);
+                        }
+                        break o;
+                    }
+                    return Ok(Outcome::Unknown(self.guarded(Unknown::Budget {
                         conflicts: after.0,
                         propagations: after.2,
-                    }));
+                    })));
                 }
                 Answer::Unsat => {
                     let s = self.search.as_mut().expect("checked");
@@ -2624,6 +3177,136 @@ impl Question {
         Ok(o)
     }
 
+    /// The answer by the two sides of the question's check ([`Sides`]), each searched within
+    /// what `limits` leave (`None`: neither is searched): `None` where nothing was asked and
+    /// nothing is decided, else the answer, kept where it is final.
+    fn sides_step(
+        &mut self,
+        cx: &mut Context,
+        limits: Option<Limits>,
+        deadline: Option<crate::engine::Deadline<'_>>,
+    ) -> Result<Option<Outcome>, Error> {
+        let Some(mut s) = self.sides.take() else {
+            return Ok(None);
+        };
+        let answer = self.sides_ask(cx, &mut s, limits, deadline)?;
+        let proved = matches!(s.common.outcome(), Some(Outcome::Proved(_)));
+        let asked = if proved { &s.needle } else { &s.common };
+        self.stats = Stats {
+            opaque: true,
+            conflicts: s
+                .common
+                .stats
+                .conflicts
+                .saturating_add(s.needle.stats.conflicts),
+            propagations: s
+                .common
+                .stats
+                .propagations
+                .saturating_add(s.needle.stats.propagations),
+            decisions: s
+                .common
+                .stats
+                .decisions
+                .saturating_add(s.needle.stats.decisions),
+            ..asked.stats
+        };
+        match &answer {
+            Some((o, true)) => self.outcome = Some(o.clone()),
+            _ => self.sides = Some(s),
+        }
+        Ok(answer.map(|(o, _)| o))
+    }
+
+    /// [`sides_step`](Self::sides_step) of `s`: the answer, and whether it is final.
+    fn sides_ask(
+        &self,
+        cx: &mut Context,
+        s: &mut Sides,
+        limits: Option<Limits>,
+        deadline: Option<crate::engine::Deadline<'_>>,
+    ) -> Result<Option<(Outcome, bool)>, Error> {
+        let mut left = limits;
+        // A side's answer where it is decided (`Ok`); else what a search within what is left
+        // of the limits said, if there are any.
+        let mut ask = |cx: &mut Context, q: &mut Question| -> Result<Result<Outcome, _>, Error> {
+            if let Some(o) = q.outcome() {
+                return Ok(Ok(o.clone()));
+            }
+            let Some(l) = left else {
+                return Ok(Err(None));
+            };
+            let before = q.stats;
+            let o = q.solve_until(cx, l, deadline)?;
+            left = Some(Limits {
+                conflicts: (l.conflicts).saturating_sub(q.stats.conflicts - before.conflicts),
+                propagations: (l.propagations)
+                    .saturating_sub(q.stats.propagations - before.propagations),
+            });
+            Ok(match q.outcome() {
+                Some(_) => Ok(o),
+                None => Err(Some((o, false))),
+            })
+        };
+        let common = match ask(cx, &mut s.common)? {
+            Ok(o) => o,
+            Err(open) => return Ok(open),
+        };
+        let unknown = |u| Ok(Some((Outcome::Unknown(u), true)));
+        match common {
+            Outcome::Refuted(model) => Ok(Some(match self.side_refuted(cx, model)? {
+                Some(o) => (o, true),
+                // (The model meets the check: it says nothing of this side.)
+                None => (Outcome::Unknown(Unknown::Opaque), true),
+            })),
+            // Where this side holds but under a guard, so does the question, away from the
+            // needle.
+            Outcome::Unknown(Unknown::Guarded { unless, why, .. }) => unknown(Unknown::Guarded {
+                unless: cx.bin(crate::BinOp::Or, s.at_needle, unless)?,
+                exact: false,
+                why,
+            }),
+            Outcome::Unknown(u) => unknown(u),
+            Outcome::Proved(_) => {
+                let needle = match ask(cx, &mut s.needle)? {
+                    Ok(o) => o,
+                    Err(open) => return Ok(open),
+                };
+                // Where the question fails: at the needle, where its side does.
+                let fails = |cx: &mut Context| -> Result<Expr, Error> {
+                    if cx.as_const(s.needle_p)?.is_some_and(|v| v.is_zero()) {
+                        return Ok(s.at_needle);
+                    }
+                    let not = cx.un(crate::UnOp::Not, s.needle_p)?;
+                    cx.bin(crate::BinOp::And, s.at_needle, not)
+                };
+                match needle {
+                    Outcome::Proved(_) => Ok(Some((Outcome::Proved(None), true))),
+                    Outcome::Refuted(model) => match self.side_refuted(cx, model)? {
+                        Some(o) => Ok(Some((o, true))),
+                        None => unknown(Unknown::Guarded {
+                            unless: fails(cx)?,
+                            exact: true,
+                            why: Box::new(Unknown::Opaque),
+                        }),
+                    },
+                    Outcome::Unknown(Unknown::Guarded { unless, exact, why }) => {
+                        unknown(Unknown::Guarded {
+                            unless: cx.bin(crate::BinOp::And, s.at_needle, unless)?,
+                            exact,
+                            why,
+                        })
+                    }
+                    Outcome::Unknown(u) => unknown(Unknown::Guarded {
+                        unless: fails(cx)?,
+                        exact: true,
+                        why: Box::new(u),
+                    }),
+                }
+            }
+        }
+    }
+
     /// The answer, once decided.
     pub fn outcome(&self) -> Option<&Outcome> {
         self.outcome.as_ref()
@@ -2648,6 +3331,119 @@ impl Question {
                 (k.clone(), BitVec::wrapping_from_limbs(*w, &limbs))
             })
             .collect()
+    }
+
+    /// The question's escalation, once ([`Config::escalation`]), or, for an escalation, its
+    /// case stage, within `limits`: the answer, where it decides. `too_large` where the
+    /// question's circuit passed its cap.
+    fn escalate(
+        &mut self,
+        cx: &mut Context,
+        limits: Limits,
+        too_large: Option<(u32, usize)>,
+        deadline: Option<crate::engine::Deadline<'_>>,
+    ) -> Result<Option<Outcome>, Error> {
+        if deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
+            return Ok(Some(Outcome::Unknown(Unknown::Deadline)));
+        }
+        let Some(e) = self.escalation.take() else {
+            return self.run_cases(cx, limits, too_large.is_some(), deadline);
+        };
+        self.stats.escalated = true;
+        let simplifiers = Simplifiers::of_engine(e.engine);
+        let env = Env {
+            simplifiers: &simplifiers,
+            deadline,
+            escalated: true,
+            after: match too_large {
+                Some((size, nodes)) => Some(Previous::TooLarge { size, nodes }),
+                None => e
+                    .searched
+                    .as_ref()
+                    .map(|(goal, cons)| Previous::Searched { goal: *goal, cons }),
+            },
+            opaque: e.opaque,
+        };
+        let mut again = Question::build(cx, e.p, e.assumptions.as_ref(), &[], &e.cfg, env)?;
+        let out = again.solve_until(cx, e.cfg.limits(), deadline)?;
+        self.stats.cases = again.stats.cases;
+        Ok(match out {
+            Outcome::Proved(c) => Some(Outcome::Proved(c)),
+            // A model the escalation checked on its own root, which is this one's.
+            Outcome::Refuted(model) => self.try_refuted(cx, model)?,
+            Outcome::Unknown(Unknown::Guarded { unless, exact, .. }) => {
+                self.guard = Some((unless, exact));
+                None
+            }
+            Outcome::Unknown(Unknown::Deadline) => Some(Outcome::Unknown(Unknown::Deadline)),
+            Outcome::Unknown(_) => None,
+        })
+    }
+
+    /// [`escalate`](Self::escalate) for a question whose circuit passed its cap with `goal`,
+    /// at `nodes` gates.
+    fn escalate_large(
+        &mut self,
+        cx: &mut Context,
+        goal: u32,
+        nodes: usize,
+        limits: Limits,
+        deadline: Option<crate::engine::Deadline<'_>>,
+    ) -> Result<Option<Outcome>, Error> {
+        if self.escalation.is_none() {
+            return self.run_cases(cx, limits, true, deadline);
+        }
+        let size = match cx.dag_size(&[cx.handle(goal)], u32::MAX)? {
+            crate::Bounded::Exact(n) | crate::Bounded::AtLeast(n) => n,
+        };
+        self.escalate(cx, limits, Some((size, nodes)), deadline)
+    }
+
+    /// `why`, with the question's guard where its cases left one ([`Unknown::Guarded`]).
+    fn guarded(&self, why: Unknown) -> Unknown {
+        match self.guard {
+            Some((unless, exact)) => Unknown::Guarded {
+                unless,
+                exact,
+                why: Box::new(why),
+            },
+            None => why,
+        }
+    }
+
+    /// The case stage, once ([`Config::case_splits`]), within `limits`: the answer, where it
+    /// decides. `large` where the question's circuit passed its cap.
+    fn run_cases(
+        &mut self,
+        cx: &mut Context,
+        limits: Limits,
+        large: bool,
+        deadline: Option<crate::engine::Deadline<'_>>,
+    ) -> Result<Option<Outcome>, Error> {
+        let Some(stage) = self.cases.take() else {
+            return Ok(None);
+        };
+        Ok(
+            match stage.run(cx, limits, &mut self.stats.cases, large, deadline)? {
+                split::Verdict::Deadline => Some(Outcome::Unknown(Unknown::Deadline)),
+                split::Verdict::Proved => Some(Outcome::Proved(None)),
+                split::Verdict::Refuted(mut model) => {
+                    complete_model(cx, self.root, &mut model)?;
+                    self.try_refuted(cx, model)?
+                }
+                split::Verdict::Open(guard) => {
+                    self.guard = guard;
+                    None
+                }
+            },
+        )
+    }
+
+    /// [`try_refuted`](Self::try_refuted) of a model of one side of the question's check: the
+    /// symbols only the check reads take their declared values, or 0.
+    fn side_refuted(&self, cx: &mut Context, mut model: Model) -> Result<Option<Outcome>, Error> {
+        complete_model(cx, self.root, &mut model)?;
+        self.try_refuted(cx, model)
     }
 
     /// `Some(Refuted(ce))` if `ce` refutes `self.root` under `cx.eval`, else `None`.
@@ -2880,9 +3676,11 @@ pub(crate) fn circuit_equality(
     let (verdict, nodes) = match out {
         Outcome::Proved(_) => (EqualityVerdict::Proved, stats.nodes),
         Outcome::Refuted(_) => (EqualityVerdict::Refuted, stats.nodes),
-        Outcome::Unknown(Unknown::Budget { .. }) => (EqualityVerdict::Budget, stats.nodes),
-        Outcome::Unknown(Unknown::TooLarge { nodes }) => (EqualityVerdict::Unknown, nodes),
-        Outcome::Unknown(_) => (EqualityVerdict::Unknown, stats.nodes),
+        Outcome::Unknown(u) => match u.reason() {
+            Unknown::Budget { .. } => (EqualityVerdict::Budget, stats.nodes),
+            Unknown::TooLarge { nodes } => (EqualityVerdict::Unknown, *nodes),
+            _ => (EqualityVerdict::Unknown, stats.nodes),
+        },
     };
     Ok(EqualityAnswer {
         verdict,

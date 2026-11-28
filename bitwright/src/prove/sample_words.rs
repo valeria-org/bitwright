@@ -130,6 +130,73 @@ fn signed(value: u64, width: u16) -> i64 {
     }
 }
 
+/// How a 1-bit value is true over the bits of its inputs it reads (see [`guard_truth`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GuardTruth {
+    /// At no assignment (`false`) or at every one (`true`).
+    Constant(bool),
+    /// At exactly one assignment (`true`), or at every one but one (`false`): that assignment,
+    /// as each symbol whose bits are read with those bits and their values there.
+    Point(bool, Vec<(SymbolKey, u64, u64)>),
+}
+
+/// What the 1-bit `goal` is over every assignment of the bits `read` gives of each symbol
+/// (a symbol it gives none of is read whole; its other bits are taken as the declared ones,
+/// else 0, so `read` must cover every bit `goal` depends on), with the cost: assignments inspected
+/// times the program's instructions. The outer `None` means no census ran; the inner `None`
+/// means it ran and ruled out both a constant and a point.
+pub(crate) fn guard_truth(
+    cx: &mut Context,
+    goal: u32,
+    read: &dyn Fn(&SymbolKey) -> Option<u64>,
+    max_inputs: u8,
+    work: u64,
+) -> Option<(Option<GuardTruth>, u64)> {
+    if cx.wid(goal) != 1 {
+        return None;
+    }
+    let (mut program, _) = Program::lower(cx, goal, &[], MAX_NODES)?;
+    for symbol in &mut program.symbols {
+        if let Some(m) = read(&symbol.key) {
+            symbol.free &= m;
+        }
+    }
+    program.number_inputs();
+    if program.inputs > u32::from(max_inputs) {
+        return None;
+    }
+    let cost = (1u64 << program.inputs).saturating_mul(program.ops.len().max(1) as u64);
+    if cost > work {
+        return None;
+    }
+    let census = program.census(max_inputs)?;
+    let point = |index: u64, holds: bool| {
+        let values = program.assignment(index);
+        let fields = (program.symbols.iter().zip(values))
+            .filter(|(s, _)| s.free != 0)
+            .map(|(s, v)| (s.key.clone(), s.free, v & s.free))
+            .collect();
+        GuardTruth::Point(holds, fields)
+    };
+    let cost = (census.trues + census.falses) * program.ops.len() as u64;
+    let truth = match census {
+        exhaust::Census { trues: 0, .. } => GuardTruth::Constant(false),
+        exhaust::Census { falses: 0, .. } => GuardTruth::Constant(true),
+        exhaust::Census {
+            trues: 1,
+            first_true,
+            ..
+        } => point(first_true, true),
+        exhaust::Census {
+            falses: 1,
+            first_false,
+            ..
+        } => point(first_false, false),
+        _ => return Some((None, cost)),
+    };
+    Some((Some(truth), cost))
+}
+
 impl Program {
     fn compile(
         cx: &mut Context,
@@ -151,20 +218,25 @@ impl Program {
         if assumptions.is_some() || !program.constraints.is_empty() {
             program.fix_scoped_bits(assumptions, &slots, limit)?;
         }
+        program.number_inputs();
+        Some(program)
+    }
+
+    /// Gives each free bit of each symbol its coordinate in an assignment index.
+    fn number_inputs(&mut self) {
         // Coordinate streams are used by ordered and bit-sliced sampling, never by
         // guard sampling, which supplies one complete word per symbol.
-        for symbol in &mut program.symbols {
+        for symbol in &mut self.symbols {
             let mut free = symbol.free;
             symbol.unknown.reserve_exact(free.count_ones() as usize);
             while free != 0 {
                 symbol
                     .unknown
-                    .push((free.trailing_zeros() as u16, program.inputs));
-                program.inputs += 1;
+                    .push((free.trailing_zeros() as u16, self.inputs));
+                self.inputs += 1;
                 free &= free - 1;
             }
         }
-        Some(program)
     }
 
     fn lower(
@@ -1163,8 +1235,10 @@ fn try_sample_with_limit(
         Vec::new()
     };
     for batch in 0..cfg.samples.div_ceil(64) {
+        let signed_edges = batch == 0 && cfg.sample_mode == SampleMode::Random;
         for (k, word) in inputs.iter_mut().enumerate() {
             *word = match cfg.sample_mode {
+                SampleMode::Random if signed_edges => (sample(0, k as u32) & !0b1100) | 8,
                 SampleMode::Random => sample(batch, k as u32),
                 SampleMode::Small => small_sample(batch, k as u32),
                 SampleMode::Words => {
@@ -1173,6 +1247,18 @@ fn try_sample_with_limit(
                     mapping[k].map_or(0, |bit| small_sample(round, bit))
                 }
             };
+        }
+        if signed_edges {
+            // Lanes 2/3 start at zero/ones for each free bit. Flip only free sign
+            // bits to cover the signed extrema of each symbol's declared domain.
+            // number_inputs stores the free bits in ascending order.
+            for s in &program.symbols {
+                if let Some(&(bit, wire)) = s.unknown.last()
+                    && bit + 1 == s.width.bits()
+                {
+                    inputs[wire as usize] ^= 0b1100;
+                }
+            }
         }
         let mut bad = 0u64;
         for lane in 0..64 {
@@ -1572,6 +1658,32 @@ pub(super) fn try_exhaust(
     limit: u8,
 ) -> Option<(Option<Model>, u64)> {
     let program = Program::compile(cx, goal, constraints, assumptions)?;
+    exhausted(&program, limit)
+}
+
+/// [`try_exhaust`] where it costs at most `work`: `2^inputs` assignments times the program's
+/// instructions.
+pub(super) fn try_enumerate(
+    cx: &mut Context,
+    goal: u32,
+    constraints: &[u32],
+    assumptions: Option<&Assumptions>,
+    work: u64,
+) -> Option<(Option<Model>, u64)> {
+    let program = Program::compile(cx, goal, constraints, assumptions)?;
+    let inputs = program.inputs;
+    let cost = 1u64
+        .checked_shl(inputs)?
+        .saturating_mul(program.ops.len().max(1) as u64);
+    if inputs > 63 || cost > work {
+        return None;
+    }
+    exhausted(&program, inputs as u8)
+}
+
+/// Every legal assignment of `program`, when it has at most `limit` unknown input bits: the
+/// first failing assignment's model, and the assignments evaluated.
+fn exhausted(program: &Program, limit: u8) -> Option<(Option<Model>, u64)> {
     let (found, evaluated) = program.exhaust(limit)?;
     let model = match found {
         exhaust::Exhausted::Holds => None,

@@ -531,10 +531,14 @@ pub enum Stage {
     /// The late stage of the rounds given up: the root it began from, where the rounds left
     /// a root that is no smaller (see `Runner::rounds`).
     Late,
+    /// The semantic classes stage after the rounds converged: the root with its proved
+    /// classes merged, as the rounds left it again (see [`Phase::Classes`](super::Phase)).
+    #[cfg(feature = "prove")]
+    Classes,
 }
 
 impl Stage {
-    /// A short name: `context`, `sweep`, `cases`, `whole` or `late`.
+    /// A short name: `context`, `sweep`, `cases`, `whole`, `late` or `classes`.
     pub fn name(self) -> &'static str {
         match self {
             Stage::Context => "context",
@@ -542,6 +546,8 @@ impl Stage {
             Stage::Cases => "cases",
             Stage::Whole => "whole",
             Stage::Late => "late",
+            #[cfg(feature = "prove")]
+            Stage::Classes => "classes",
         }
     }
 }

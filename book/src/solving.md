@@ -73,7 +73,23 @@ says which:
    blasting for multi-operand sums and products).
 
 Most satisfiable path conditions end at 3, 5, 6 or 7, and most questions about obfuscated
-arithmetic at 8, in the simplifier. A check never runs longer than its budgets, and with a deadline
+arithmetic at 8, in the simplifier.
+
+Inside the prover (`prove::Config`), a question the first attempt leaves open (its search out
+of limits, or its circuit too large) is asked again, once (`escalation`): the first attempt is
+the prover as it was before these stages, so what it decides it decides as before, and the
+escalation can only decide more. The escalation simplifies the values the predicate compares
+before the predicate, so a comparison's rewrites do not stop the passes that fold its operands;
+its engine has the semantic classes stage. A question with few unknown input bits is decided
+by evaluating it at all of them, wherever that costs at most `enumeration_work` (2^26
+instruction evaluations by default): a hash of a 16-bit field compared with a constant is a
+needle no search finds as fast. What is still open is split into the cases of the small
+conditions in its simplified goal (`case_splits`, 3 deep by default; see
+[Values by cases](deobfuscation.md#values-by-cases)), and each case is asked through this
+solver's front end: the cases that fail are found by a search of their few path conditions,
+and the question holds when every case does (`Stats::cases`).
+
+A check never runs longer than its budgets, and with a deadline
 ([`check_within`](https://docs.rs/bitwright/latest/bitwright/solve/struct.Solver.html#method.check_within))
 not much longer than that.
 
