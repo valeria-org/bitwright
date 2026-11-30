@@ -13,6 +13,167 @@ fn walk() -> Config {
         .with_max_nodes(200_000)
 }
 
+#[test]
+fn retry_credits_are_bounded_by_unspent_work() {
+    use crate::engine::Budget;
+    let cfg = walk();
+    let spent = cfg.simplify_budget;
+    let left = Limits {
+        conflicts: 970,
+        propagations: 0,
+    };
+    let retry = recovery_config(&cfg, &spent, left);
+    assert_eq!(retry.limits(), left);
+    assert_eq!(retry.simplify_budget, split::share(&spent, 16));
+    assert_eq!(retry.enumeration_work, 64 * spent.pass_work);
+    assert_eq!(retry.max_nodes, cfg.max_nodes / 16);
+    assert!(!retry.sweeping);
+    let cfg = cfg.with_enumeration_work(7);
+    let ample = recovery_config(&cfg, &Budget::ZERO, Limits::conflicts(u64::MAX));
+    assert_eq!(ample.simplify_budget, spent);
+    assert_eq!(ample.limits(), cfg.limits());
+    assert_eq!(ample.enumeration_work, 7);
+}
+
+#[cfg(feature = "mba")]
+#[test]
+fn a_reduced_word_finishes_within_the_alternate_allowance() {
+    use std::fmt::Write;
+
+    // The prefix is a shared, deep spelling of one word. For any resulting t,
+    // (~t & mask) + t - (t & !mask) = mask, so f vanishes modulo 2^64.
+    let mut src = String::from("let n0 = x:64;");
+    for i in 1..=8 {
+        let j = i - 1;
+        write!(src, "let n{i} = (((n{j} ^ y) + 2*(n{j} & y)) - y) ^ {i};").unwrap();
+    }
+    let mask = 0xda15_1515_u64;
+    let c = 0xb6db_6db6_db6d_b6db_u64;
+    write!(
+        src,
+        "let t = rotl(n8 + 7,13); let a = ~t & {mask}; let d = t & {}; \
+         let b = a+t; let f = b*{c} - d*{c} - {}; \
+         zext<64>(~extract<11,32>(rotl(f*(t^127),6)+8192) & 0x400101) == 0x400101",
+        !mask,
+        mask.wrapping_mul(c),
+    )
+    .unwrap();
+    let budget = crate::engine::Budget::fuel(16384)
+        .with_pass_work(6144)
+        .with_mba_steps(0);
+    let cfg = walk()
+        .with_simplify_budget(budget)
+        .with_max_conflicts(1)
+        .with_max_propagations(100);
+    let mut cx = Context::new();
+    let p = cx.parse(&src, &ParseOptions::width(Width::W64)).unwrap();
+    let mut q = Question::valid(&mut cx, p, &cfg).unwrap();
+    assert!(matches!(
+        q.solve(&mut cx, cfg.limits()).unwrap(),
+        Outcome::Proved(_)
+    ));
+    let stats = q.stats().totals();
+    assert!(stats.simplification.decided);
+    assert!(stats.simplification.spent.pass_work <= 2 * budget.pass_work);
+    assert_eq!(
+        (stats.conflicts, stats.propagations, stats.nodes),
+        (0, 0, 0)
+    );
+}
+
+#[test]
+fn residual_case_discovery_has_a_ceiling_even_with_unused_primary_fuel() {
+    use crate::engine::Budget;
+    let mut cx = Context::new();
+    let p = cx
+        .parse(
+            "select(x == 1, select(y == 2, 3, 4), 5) == 3",
+            &ParseOptions::width(Width::W64),
+        )
+        .unwrap();
+    let id = cx.id(p).unwrap();
+    let cfg = walk().with_simplify_budget(Budget::UNLIMITED);
+    let cap = Budget::fuel(1 << 13);
+    let credit = split::residual_case_budget(&cx, id, &cfg, Budget::ZERO);
+    assert_eq!(credit.with_pass_work(cap.pass_work), cap);
+    assert!(credit.pass_work < cap.pass_work);
+    let cfg = cfg.with_case_budget(Budget::fuel(128));
+    assert_eq!(
+        split::residual_case_budget(&cx, id, &cfg, Budget::ZERO).node_visits,
+        128
+    );
+
+    // Without two distinct choices even the unsuccessful probe is charged.
+    let p = cx
+        .parse(
+            "select(x == 1, y, 5) == 3",
+            &ParseOptions::width(Width::W64),
+        )
+        .unwrap();
+    let left = Budget::fuel(50);
+    let credit = split::residual_case_budget(&cx, cx.id(p).unwrap(), &cfg, left);
+    assert_eq!(credit.with_pass_work(left.pass_work), left);
+    assert!(credit.pass_work < left.pass_work);
+}
+
+#[test]
+fn saturated_leaf_admission_includes_external_constraints() {
+    // The false leaf by itself is trivial, and its constraint is satisfiable.
+    // Admit the full constrained problem by visits, not by remaining rewrite work.
+    let mut cx = Context::new();
+    let p = cx
+        .parse("x:64 == 123", &ParseOptions::width(Width::W64))
+        .unwrap();
+    let never = cx.bool(false).unwrap();
+    let goal = cx.id(never).unwrap();
+    let constraint = cx.id(p).unwrap();
+    for (visits, fits) in [(8, false), (12, true)] {
+        let stage = split::CaseStage {
+            engine: crate::engine::Engine::standard(),
+            goal,
+            source: goal,
+            cons: vec![constraint],
+            external_constraints: 1,
+            cfg: walk().with_case_budget(crate::engine::Budget::fuel(visits).with_pass_work(0)),
+        };
+        let mut stats = CaseSplits::default();
+        let verdict = stage
+            .run(&mut cx, Limits::conflicts(0), &mut stats, false, None)
+            .unwrap();
+        if fits {
+            assert!(matches!(verdict, split::Verdict::Refuted(_)));
+        } else {
+            assert!(matches!(verdict, split::Verdict::Open(Some((_, true)))));
+            assert_eq!((stats.cases, stats.open), (1, 1));
+        }
+    }
+}
+
+#[test]
+fn a_false_case_is_not_a_counterexample_under_inconsistent_constraints() {
+    let mut cx = Context::new();
+    let never = cx.bool(false).unwrap();
+    let never = cx.id(never).unwrap();
+    let stage = split::CaseStage {
+        engine: crate::engine::Engine::standard(),
+        goal: never,
+        source: never,
+        cons: vec![never],
+        external_constraints: 1,
+        cfg: walk(),
+    };
+    let verdict = stage
+        .run(
+            &mut cx,
+            Limits::conflicts(0),
+            &mut CaseSplits::default(),
+            false,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(verdict, split::Verdict::Proved));
+}
+
 /// Whether `src` (64-bit) is `value` everywhere, under `cfg`; the outcome and `src`.
 fn ask(cx: &mut Context, src: &str, value: u64, cfg: &Config) -> (Outcome, Expr) {
     let e = cx.parse(src, &ParseOptions::width(Width::W64)).unwrap();
@@ -28,6 +189,23 @@ fn refutes(cx: &mut Context, e: Expr, value: u64, out: &Outcome) {
         panic!("expected a refutation, got {out:?}");
     };
     assert_ne!(cx.eval(&[e], &model[..]).unwrap()[0].to_u64(), Some(value));
+}
+
+#[test]
+fn projected_case_labels_can_refute_without_sat() {
+    let mut cx = Context::new();
+    let cfg = walk()
+        .with_max_conflicts(0)
+        .with_max_propagations(0)
+        .with_max_nodes(0)
+        .with_enumeration_work(0)
+        .with_case_splits(0);
+    // Both words have to hit independent 32-bit labels; ordinary random samples
+    // almost always take the fallback. High bits need not be constrained.
+    let src = "select(trunc<32>(a:64) == 0x12345678, \
+               select(trunc<32>(b:64) == 0x8abcdef0, c:64, 0x1111), 0x1111)";
+    let (out, e) = ask(&mut cx, src, 0x1111, &cfg);
+    refutes(&mut cx, e, 0x1111, &out);
 }
 
 #[test]

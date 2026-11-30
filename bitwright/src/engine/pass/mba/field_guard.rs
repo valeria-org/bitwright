@@ -165,15 +165,21 @@ mod tests {
     use crate::{BitVec, ParseOptions, Width};
 
     #[test]
-    fn masked_bias_agrees_only_below_the_first_different_offset_bit() {
+    fn masked_bias_tracks_known_carries_without_assuming_unknown_ones() {
         let mut cx = Context::new();
         let p = ParseOptions::default();
         let guard = cx.parse("(extract<2,4>(x:8 + 23) | 5) == 7", &p).unwrap();
         let hit = cx.parse("((trunc<6>(x:8) + 23) & 40) == 8", &p).unwrap();
         let miss = cx.parse("((trunc<6>(x:8) + 23) & 40) == 0", &p).unwrap();
         let ambiguous = cx.parse("((trunc<6>(x:8) + 7) & 40) == 8", &p).unwrap();
+        let carry = cx.parse("((x:8 + 15) & 32) == 32", &p).unwrap();
         let g = field(&cx, guard.index()).unwrap();
-        for (test, expected) in [(hit, Some(true)), (miss, Some(false)), (ambiguous, None)] {
+        for (test, expected) in [
+            (hit, Some(true)),
+            (miss, Some(false)),
+            (ambiguous, None),
+            (carry, Some(false)),
+        ] {
             assert_eq!(g.implies(field(&cx, test.index()).unwrap()), expected);
             let mut seen = [false; 2];
             for x in 0..256 {

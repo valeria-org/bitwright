@@ -10,11 +10,15 @@
 //! - against a constant through an even multiplier (`x·c == k`, `x << t == k`): the low bits
 //!   of `x` are compared with the preimage of `k` without its low zeros, and the comparison is
 //!   a constant when `k` has none there;
+//! - two affine maps of the same value (`a·x + b == c·x + d`): compare the low bits of `x`
+//!   after dividing `(a−c)·x == d−b` by the common power of two, or decide it outright;
 //! - some bits of a value against a constant (`(y | m) == k`, and `(y & c) == k` with `y` a
 //!   slice or a zero extension): the same bits of the value itself, `(x & c') == k'`, or the
 //!   slice of them where they are one run;
 //! - a value the facts leave one bit of against 0 or 1: that bit or its complement, the
 //!   truncation pushed into the value, when that is a smaller tree;
+//! - a full signed product by a constant against a sign extension: the low half must agree
+//!   and the multiplicand must belong to the exact interval where the product fits;
 //! - when none of those decides it, truncations and slices (`extract<lo, k>(f(x))`) pushed
 //!   into their operands and tried again at their own width, where a map that is no bijection at
 //!   the full width can be one of the bits read (`trunc<17>(2x² + x) == trunc<17>(2y² + y)` is
@@ -119,6 +123,13 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                     }
                 }
             }
+            None if matches!(
+                (cx.node(node.a).op, cx.node(node.b).op),
+                (OpCode::Sext, OpCode::Concat) | (OpCode::Concat, OpCode::Sext)
+            ) && let Some(e) = signed_product_fit(cx, &mut o, op, node.a, node.b)? =>
+            {
+                Some(e)
+            }
             None => match cancel(cx, &mut o, op, n, node.a, node.b)? {
                 Some(e) => Some(e),
                 None => match (narrowed(cx, &mut o, node.a)?, narrowed(cx, &mut o, node.b)?) {
@@ -177,6 +188,94 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
     }
 }
 
+/// `sext(A) == concat(smulhi(X,K), X*K)` iff `A == X*K` and the signed product fits.
+/// Invert the latter comparison over the integers, not by dividing a wrapped product.
+fn signed_product_fit(
+    cx: &mut Context,
+    o: &mut Calls<'_, '_, '_>,
+    op: CmpOp,
+    a: u32,
+    b: u32,
+) -> Result<Option<u32>, Stop> {
+    let (ext, pair) = if cx.node(a).op == OpCode::Sext {
+        (cx.node(a), cx.node(b))
+    } else {
+        (cx.node(b), cx.node(a))
+    };
+    let (hi, lo) = (cx.node(pair.a), cx.node(pair.b));
+    if hi.op != OpCode::SMulHi || hi.width != lo.width || cx.wid(ext.a) != lo.width {
+        return Ok(None);
+    }
+    let Some(k) = cx.const_val(hi.b) else {
+        return Ok(None);
+    };
+    let x = hi.a;
+    let w = k.width();
+    let one = BitVec::one(w);
+    // The low product may have folded a unit or combined two constant factors. Do not
+    // assume an arbitrary low half belongs to the multiply-high.
+    let same_product = (lo.op == OpCode::Mul && lo.a == x && lo.b == hi.b)
+        || (k == one && pair.b == x)
+        || (k.is_ones() && lo.op == OpCode::Neg && lo.a == x)
+        || (lo.op == OpCode::Mul && {
+            let inner = cx.node(x);
+            inner.op == OpCode::Mul
+                && lo.a == inner.a
+                && cx
+                    .const_val(inner.b)
+                    .zip(cx.const_val(lo.b))
+                    .is_some_and(|(c, d)| BitVec::bin_unchecked(BinOp::Mul, &c, &k) == d)
+        });
+    if !same_product {
+        return Ok(None);
+    }
+    o.charge(1)?;
+    let min = BitVec::smin(w);
+    let fits = if k.is_ones() {
+        // MIN / -1 would wrap. At W=1 the bit pattern one is signed -1 too.
+        compare(o, cx, CmpOp::Ne, x, &min)?
+    } else if k.is_zero() || k == one {
+        truth(o, cx, true)?
+    } else {
+        let max = BitVec::smax(w);
+        let (left, right) = if k.msb() { (max, min) } else { (min, max) };
+        // The lower endpoint is nonpositive, the upper nonnegative. Truncating division
+        // therefore rounds the former up and the latter down, exactly as required.
+        let mut lower = BitVec::bin_unchecked(BinOp::SDiv, &left, &k);
+        let upper = BitVec::bin_unchecked(BinOp::SDiv, &right, &k);
+        let span = BitVec::bin_unchecked(BinOp::Sub, &upper, &lower);
+        if let Some(gaps @ 0..=7) = span.to_u64() {
+            // Small preimages expose individual equalities to the existing inverse solver.
+            o.charge(gaps + 1)?;
+            let mut any = compare(o, cx, CmpOp::Eq, x, &lower)?;
+            for _ in 0..gaps {
+                lower = BitVec::bin_unchecked(BinOp::Add, &lower, &one);
+                let member = compare(o, cx, CmpOp::Eq, x, &lower)?;
+                any = o.r.build(cx, |cx| cx.c_bin(BinOp::Or, any, member))?;
+            }
+            any
+        } else {
+            // One wrapped unsigned interval, independent of the number of fit values.
+            o.r.build(cx, |cx| {
+                let lo = cx.mk_const(&lower)?;
+                let delta = cx.c_bin(BinOp::Sub, x, lo)?;
+                let span = cx.mk_const(&span)?;
+                cx.c_cmp(CmpOp::Ule, delta, span)
+            })?
+        }
+    };
+    let e = o.r.build(cx, |cx| {
+        let same = cx.c_cmp(CmpOp::Eq, ext.a, pair.b)?;
+        let both = cx.c_bin(BinOp::And, same, fits)?;
+        if op == CmpOp::Ne {
+            cx.c_un(crate::ops::UnOp::Not, both)
+        } else {
+            Ok(both)
+        }
+    })?;
+    Ok(Some(e))
+}
+
 /// `x·c op k` for an even constant `c = 2^t·d` (or `x << t op k`): the product's low `t`
 /// bits are zero, so the comparison is decided when `k`'s are not, and otherwise it is
 /// `trunc<w−t>(x)·d op k >> t` at `w − t` bits, where the odd `d` has an inverse:
@@ -192,15 +291,14 @@ fn halved(
 ) -> Result<Option<u32>, Stop> {
     let node = cx.node(lhs);
     let w = node.width;
-    let zeros = |v: &BitVec| (0..w).take_while(|&i| v.bit(i) == Some(false)).count() as u16;
-    let (x, t, odd) = match node.op {
+    let (x, t, scale) = match node.op {
         OpCode::Mul => {
             let (x, c) = match (cx.const_val(node.a), cx.const_val(node.b)) {
                 (None, Some(c)) => (node.a, c),
                 (Some(c), None) => (node.b, c),
                 _ => return Ok(None),
             };
-            (x, zeros(&c), Some(c))
+            (x, crate::facts::known::trailing_zeros(&c) as u16, Some(c))
         }
         OpCode::Shl => match cx.const_val(node.b).and_then(|c| c.to_u64()) {
             Some(t) if t < u64::from(w) => (node.a, t as u16, None),
@@ -211,28 +309,38 @@ fn halved(
     if t == 0 || t >= w {
         return Ok(None);
     }
+    low_congruence(cx, o, op, x, t, scale, k)
+}
+
+/// Solves `scale·x == k` (or `!=`) where `scale` has exactly `t` trailing zeros
+/// (`0 < t < W`); `None` denotes the pure power `2^t`.
+fn low_congruence(
+    cx: &mut Context,
+    o: &mut Calls<'_, '_, '_>,
+    op: CmpOp,
+    x: u32,
+    t: u16,
+    scale: Option<BitVec>,
+    k: &BitVec,
+) -> Result<Option<u32>, Stop> {
     o.r.meter.charge(Counter::PassWork, 1)?;
-    if zeros(k) < t {
+    if crate::facts::known::trailing_zeros(k) < u32::from(t) {
         return Ok(Some(truth(o, cx, op == CmpOp::Ne)?));
     }
-    let m = w - t;
+    let m = cx.wid(x) - t;
     let width = crate::Width::new(m).map_err(|e| Stop::Error(e.into()))?;
     let slice = |v: &BitVec| v.extract(t, width).map_err(|e| Stop::Error(e.into()));
-    let k = slice(k)?;
-    let odd = match odd {
-        Some(c) => Some(slice(&c)?),
-        None => None,
-    };
-    let narrow = o.r.build(cx, |cx| {
-        let low = cx.c_extract(x, 0, m)?;
-        match odd {
-            Some(d) if d != BitVec::one(width) => {
-                let d = cx.mk_const(&d)?;
-                cx.c_bin(BinOp::Mul, low, d)
-            }
-            _ => Ok(low),
+    let mut k = slice(k)?;
+    if let Some(scale) = scale {
+        let odd = slice(&scale)?;
+        if odd != BitVec::one(width) && !k.is_zero() {
+            let Some(inv) = invert::mul_inverse(&odd) else {
+                return Ok(None);
+            };
+            k = BitVec::bin_unchecked(BinOp::Mul, &k, &inv);
         }
-    })?;
+    }
+    let narrow = o.r.build(cx, |cx| cx.c_extract(x, 0, m))?;
     Ok(Some(match solve(cx, o, op, narrow, &k)? {
         Some(e) => e,
         None => compare(o, cx, op, narrow, &k)?,
@@ -608,7 +716,19 @@ fn cancel_semantic(
                 depth: 0,
             };
             let (m1, m2) = (ma.unwrap_or_else(|| id(x)), mb.unwrap_or_else(|| id(y)));
-            if m1.depth + m2.depth >= 2 && m1.inner != m2.inner {
+            if m1.inner == m2.inner {
+                o.charge(u64::from(m1.depth + m2.depth))?;
+                let scale = BitVec::bin_unchecked(BinOp::Sub, &m1.scale, &m2.scale);
+                let k = BitVec::bin_unchecked(BinOp::Sub, &m2.offset, &m1.offset);
+                if scale.is_zero() {
+                    return Ok(Some(truth(o, cx, k.is_zero() == (op == CmpOp::Eq))?));
+                }
+                // Both original scales are odd. Their nonzero difference is even, not a
+                // unit: all high t bits of the common input must remain unconstrained.
+                let t = crate::facts::known::trailing_zeros(&scale) as u16;
+                return low_congruence(cx, o, op, m1.inner, t, Some(scale), &k);
+            }
+            if m1.depth + m2.depth >= 2 {
                 o.charge(u64::from(m1.depth + m2.depth))?;
                 let mut best: Option<(u32, u32)> = None;
                 for (lhs, rhs) in [(&m1, &m2), (&m2, &m1)] {

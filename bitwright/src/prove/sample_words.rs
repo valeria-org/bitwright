@@ -868,6 +868,41 @@ fn binary(op: BinOp, a: u64, b: u64, w: u16) -> u64 {
     }
 }
 
+/// Counterexamples lie between two literal bounds on the same computed word.
+/// Inspect only the Boolean spine and the two comparisons, not the word's DAG.
+pub(super) fn excludes_interval(cx: &Context, goal: u32) -> bool {
+    let n = cx.node(goal);
+    let (pair, want) = match n.op {
+        OpCode::Not if cx.node(n.a).op == OpCode::And => (cx.node(n.a), true),
+        OpCode::Or => (n, false),
+        _ => return false,
+    };
+    let bound = |i| {
+        let n = cx.node(i);
+        let (n, want) = if n.op == OpCode::Not {
+            (cx.node(n.a), !want)
+        } else {
+            (n, want)
+        };
+        let signed = match n.op {
+            OpCode::Ult | OpCode::Ule => false,
+            OpCode::Slt | OpCode::Sle => true,
+            _ => return None,
+        };
+        let (word, upper) = if cx.node(n.a).op == OpCode::Const {
+            (n.b, !want)
+        } else if cx.node(n.b).op == OpCode::Const {
+            (n.a, want)
+        } else {
+            return None;
+        };
+        (!matches!(cx.node(word).op, OpCode::Sym | OpCode::Const) && cx.wid(word) <= 64)
+            .then_some((word, signed, upper))
+    };
+    matches!((bound(pair.a), bound(pair.b)),
+        (Some((a, sa, hi)), Some((b, sb, lo))) if a == b && sa == sb && hi != lo)
+}
+
 pub(super) fn try_sample(
     cx: &mut Context,
     goal: u32,
@@ -875,7 +910,7 @@ pub(super) fn try_sample(
     assumptions: Option<&Assumptions>,
     cfg: &Config,
 ) -> Option<Trial> {
-    try_sample_with_limit(cx, goal, constraints, assumptions, cfg, MAX_NODES, false)
+    try_sample_with_limit(cx, goal, constraints, assumptions, cfg, MAX_NODES, 0)
 }
 
 pub(super) fn try_sample_post_simplify(
@@ -894,7 +929,7 @@ pub(super) fn try_sample_post_simplify(
         assumptions,
         cfg,
         POST_SIMP_MAX_NODES,
-        allow_cone_heuristics,
+        if allow_cone_heuristics { u64::MAX } else { 0 },
     )
 }
 
@@ -906,22 +941,20 @@ fn low_prefix_u64(m: u64) -> u64 {
     }
 }
 
-enum SmallCone {
-    /// Conjunct `(slot, want)` has zero satisfying assignments across its entire exact support.
-    Unsat(u64),
-    /// Single-symbol exact satisfying bit-patterns `(sym_idx, eff_mask, patterns)`.
-    Witnesses(usize, u64, Vec<u64>),
-}
-
 type ConePin = (usize, u64, Vec<u64>);
 
 /// Evaluates any required conjunct `(slot, want)` whose demanded support inside `p` depends on at
 /// most 10 free bits of a single symbol (`<= 1024` points) and zero free bits of all other symbols.
-fn analyze_small_cones(p: &Program, terms: &[(usize, bool)]) -> (Option<u64>, Vec<ConePin>) {
+fn analyze_small_cones(
+    p: &Program,
+    terms: &[(usize, bool)],
+    mut eval_work: u64,
+) -> (Option<u64>, Vec<ConePin>) {
     let mut pins: Vec<ConePin> = Vec::new();
     let mut dem: IdMap<usize, u64> = IdMap::default();
     let mut cone: Vec<usize> = Vec::new();
     let mut vals: Vec<u64> = Vec::new();
+    let mut overlap_work = 4096;
 
     for &(slot, want) in terms.iter().take(24) {
         dem.clear();
@@ -1086,32 +1119,31 @@ fn analyze_small_cones(p: &Program, terms: &[(usize, bool)]) -> (Option<u64>, Ve
         if !(1..=10).contains(&k) {
             continue;
         }
-        if pins
-            .iter()
-            .any(|&(s, m, _)| s == sym_idx && (m & eff_free) != 0)
-        {
+        let prior = pins
+            .iter_mut()
+            .find(|(s, m, _)| *s == sym_idx && *m & eff_free != 0);
+        let total_pts = 1u64 << k;
+        let work = if let Some((_, mask, patterns)) = prior.as_deref() {
+            // Filtering is exact only when the old support contains every free
+            // bit read here. Never form a Cartesian product on partial overlaps.
+            let work = patterns.len() * cone.len();
+            if eff_free & !mask != 0 || work > overlap_work {
+                continue;
+            }
+            overlap_work -= work;
+            work as u64
+        } else {
+            total_pts * cone.len() as u64
+        };
+        let Some(remaining) = eval_work.checked_sub(work) else {
             continue;
-        }
-
-        let mut bit_positions = [0u16; 10];
-        let mut tmp = eff_free;
-        for bp in bit_positions.iter_mut().take(k as usize) {
-            *bp = tmp.trailing_zeros() as u16;
-            tmp &= tmp - 1;
-        }
+        };
+        eval_work = remaining;
         if vals.len() < slot + 1 {
             vals.resize(slot + 1, 0);
         }
-        let total_pts = 1u64 << k;
-        let mut found = Vec::new();
         let base_ones = p.symbols[sym_idx].ones;
-        for pt in 0..total_pts {
-            let mut patch = 0u64;
-            for (b, &pos) in bit_positions.iter().enumerate().take(k as usize) {
-                if (pt >> b) & 1 != 0 {
-                    patch |= 1u64 << pos;
-                }
-            }
+        let mut accepts = |patch: u64| {
             let sym_val = base_ones | patch;
             for &u in &cone {
                 let ins = &p.ops[u];
@@ -1154,22 +1186,33 @@ fn analyze_small_cones(p: &Program, terms: &[(usize, bool)]) -> (Option<u64>, Ve
                     }
                 } & ins.mask;
             }
-            if (vals[slot] != 0) == want {
+            (vals[slot] != 0) == want
+        };
+        if let Some((_, mask, patterns)) = prior {
+            patterns.retain(|&patch| accepts(patch));
+            if patterns.is_empty() {
+                return (Some(1 << mask.count_ones()), Vec::new());
+            }
+            continue;
+        }
+        let mut found = Vec::new();
+        let mut patch = 0u64;
+        loop {
+            if accepts(patch) {
                 found.push(patch);
             }
-        }
-        let res = if found.is_empty() {
-            SmallCone::Unsat(total_pts)
-        } else {
-            SmallCone::Witnesses(sym_idx, eff_free, found)
-        };
-        match res {
-            SmallCone::Unsat(pts) => return (Some(pts), pins),
-            SmallCone::Witnesses(s, m, pats) => {
-                if pats.len() < (total_pts as usize) {
-                    pins.push((s, m, pats));
-                }
+            if patch == eff_free {
+                break;
             }
+            // Increment the selected bits as a packed integer, in the same
+            // ascending assignment order regardless of the gaps in the mask.
+            patch = patch.wrapping_sub(eff_free) & eff_free;
+        }
+        if found.is_empty() {
+            return (Some(total_pts), pins);
+        }
+        if found.len() != total_pts as usize {
+            pins.push((sym_idx, eff_free, found));
         }
     }
     (None, pins)
@@ -1198,19 +1241,19 @@ fn collect_required_program_conjuncts(p: &Program) -> Vec<(usize, bool)> {
     out
 }
 
-fn try_sample_with_limit(
+pub(super) fn try_sample_with_limit(
     cx: &mut Context,
     goal: u32,
     constraints: &[u32],
     assumptions: Option<&Assumptions>,
     cfg: &Config,
     limit: usize,
-    use_small_cones: bool,
+    cone_work: u64,
 ) -> Option<Trial> {
     let mut program = Program::compile_with_limit(cx, goal, constraints, assumptions, limit)?;
-    let (unsat_pts, cone_pins) = if use_small_cones {
+    let (unsat_pts, cone_pins) = if cone_work != 0 {
         let req_terms = collect_required_program_conjuncts(&program);
-        analyze_small_cones(&program, &req_terms)
+        analyze_small_cones(&program, &req_terms, cone_work)
     } else {
         (None, Vec::new())
     };
@@ -1227,17 +1270,35 @@ fn try_sample_with_limit(
         program.prioritize_words();
     }
     let mut values = vec![0; program.ops.len()];
+    Some(sample_compiled(
+        &program,
+        cfg.sample_mode,
+        cfg.samples,
+        cx.meta[goal as usize].ops & (1 << OpCode::Select as u8) != 0,
+        &cone_pins,
+        &mut values,
+    ))
+}
+
+fn sample_compiled(
+    program: &Program,
+    mode: SampleMode,
+    samples: u32,
+    has_select: bool,
+    cone_pins: &[ConePin],
+    values: &mut [u64],
+) -> Trial {
     let mut inputs = vec![0; program.inputs as usize];
     let mut count = 0;
-    let streams = if cfg.sample_mode == SampleMode::Words {
+    let streams = if mode == SampleMode::Words {
         program.streams()
     } else {
         Vec::new()
     };
-    for batch in 0..cfg.samples.div_ceil(64) {
-        let signed_edges = batch == 0 && cfg.sample_mode == SampleMode::Random;
+    for batch in 0..samples.div_ceil(64) {
+        let signed_edges = batch == 0 && mode == SampleMode::Random;
         for (k, word) in inputs.iter_mut().enumerate() {
-            *word = match cfg.sample_mode {
+            *word = match mode {
                 SampleMode::Random if signed_edges => (sample(0, k as u32) & !0b1100) | 8,
                 SampleMode::Random => sample(batch, k as u32),
                 SampleMode::Small => small_sample(batch, k as u32),
@@ -1259,14 +1320,47 @@ fn try_sample_with_limit(
                     inputs[wire as usize] ^= 0b1100;
                 }
             }
+            // A selector can take its fallback when *all* words are at their signed
+            // extrema. Try the selected payload at an endpoint with independent
+            // selector inputs, using four lanes of the same random batch.
+            if matches!(
+                program.ops[program.goal].op,
+                Op::Compare(CmpOp::Slt | CmpOp::Sle, ..)
+            ) && has_select
+                && let Some((t, e)) =
+                    program.ops[..=program.goal]
+                        .iter()
+                        .rev()
+                        .find_map(|ins| match ins.op {
+                            Op::Select(_, t, e) => Some((t, e)),
+                            _ => None,
+                        })
+            {
+                for arm in [t, e] {
+                    if let Op::Symbol(i) = program.ops[arm].op {
+                        let s = &program.symbols[i];
+                        for &(bit, wire) in &s.unknown {
+                            let endpoints = if bit + 1 == s.width.bits() {
+                                0x50
+                            } else {
+                                0xa0
+                            };
+                            let word = &mut inputs[wire as usize];
+                            *word = (*word & !0xf0) | endpoints;
+                        }
+                    }
+                }
+            }
         }
-        let mut bad = 0u64;
-        for lane in 0..64 {
+        // Charge a batch as in the circuit sampler, but the scalar interpreter
+        // can stop at its first legal witness instead of evaluating later lanes.
+        count += 64;
+        let witness = (0..64).find(|&lane| {
             if !cone_pins.is_empty() && (batch > 0 || lane >= 2) {
                 program.evaluate_with(
                     |s| {
                         let mut v = Program::symbol_value(&program.symbols[s], &inputs, lane);
-                        for &(ps, pm, ref pats) in &cone_pins {
+                        for &(ps, pm, ref pats) in cone_pins {
                             if ps == s {
                                 let idx = (batch as usize * 64 + lane as usize) % pats.len();
                                 v = (v & !pm) | pats[idx];
@@ -1274,18 +1368,14 @@ fn try_sample_with_limit(
                         }
                         v
                     },
-                    &mut values,
+                    values,
                 );
             } else {
-                program.evaluate(&inputs, lane, &mut values);
+                program.evaluate(&inputs, lane, values);
             }
-            if values[program.goal] == 0 && program.constraints.iter().all(|&c| values[c] != 0) {
-                bad |= 1 << lane;
-            }
-        }
-        count += 64;
-        if bad != 0 {
-            let lane = bad.trailing_zeros();
+            values[program.goal] == 0 && program.constraints.iter().all(|&c| values[c] != 0)
+        });
+        if let Some(lane) = witness {
             let model = program
                 .symbols
                 .iter()
@@ -1293,7 +1383,7 @@ fn try_sample_with_limit(
                 .map(|(si, s)| {
                     let mut v = Program::symbol_value(s, &inputs, lane);
                     if !cone_pins.is_empty() && (batch > 0 || lane >= 2) {
-                        for &(ps, pm, ref pats) in &cone_pins {
+                        for &(ps, pm, ref pats) in cone_pins {
                             if ps == si {
                                 let idx = (batch as usize * 64 + lane as usize) % pats.len();
                                 v = (v & !pm) | pats[idx];
@@ -1303,17 +1393,17 @@ fn try_sample_with_limit(
                     (s.key.clone(), BitVec::from_u64(s.width, v).unwrap())
                 })
                 .collect();
-            return Some(Trial {
+            return Trial {
                 samples: count,
                 model: Some(model),
                 complete: false,
-            });
+            };
         }
         // Only the joint ordered stream visits every assignment. Individual and diagonal
         // word streams cannot certify a Cartesian product, even when each word was exhausted.
         // Joint word mappings fix coordinates >= 32 at zero. Conservatively keep both
         // ordered modes on the circuit path when the domain has 32 or more unknown bits.
-        let joint_batches = match cfg.sample_mode {
+        let joint_batches = match mode {
             SampleMode::Small => u64::from(batch) + 1,
             SampleMode::Words if (batch as usize).is_multiple_of(streams.len()) => {
                 u64::from(batch / streams.len() as u32) + 1
@@ -1321,24 +1411,28 @@ fn try_sample_with_limit(
             _ => 0,
         };
         if program.inputs < 32 && joint_batches * 64 >= (1u64 << program.inputs) {
-            return Some(Trial {
+            return Trial {
                 samples: count,
                 model: None,
                 complete: true,
-            });
+            };
         }
     }
-    Some(Trial {
+    Trial {
         samples: count,
         model: None,
         complete: false,
-    })
+    }
 }
 
 /// A uniform random word essentially never equals a specific 64-bit case label.
-/// Spend one sample batch on the original DAG, biasing each symbol toward its own
-/// comparison literals. This is witness search only: a miss says nothing.
-pub(super) fn guard_samples(cx: &mut Context, root: u32) -> Option<(u64, Option<Model>)> {
+/// Start with a comparison-directed batch. A bounded predicate can spend one
+/// further batch on ordinary free coordinates. Neither kind of miss is a proof.
+pub(super) fn guard_samples(
+    cx: &mut Context,
+    root: u32,
+    budget: u32,
+) -> Option<(u64, Option<Model>)> {
     // A short select chain can return its fallback on almost every random input,
     // even when a few simultaneous tag equalities reach a different word.
     let n = cx.node(root);
@@ -1357,6 +1451,8 @@ pub(super) fn guard_samples(cx: &mut Context, root: u32) -> Option<(u64, Option<
     let mut terms = Vec::new();
     let mut stack = vec![(root, false)];
     let mut word_guard = false;
+    let mut bounds = 0;
+    let mut offset_bits = Vec::new();
     for _ in 0..128 {
         let Some((i, want)) = stack.pop() else { break };
         let n = cx.node(i);
@@ -1371,12 +1467,26 @@ pub(super) fn guard_samples(cx: &mut Context, root: u32) -> Option<(u64, Option<
                 word_guard |= matches!(n.op, OpCode::Eq | OpCode::Ne)
                     && (n.op == OpCode::Eq) == want
                     && cx.wid(n.a) >= 8;
+                bounds += usize::from(
+                    matches!(n.op, OpCode::Ult | OpCode::Ule | OpCode::Slt | OpCode::Sle)
+                        && (cx.const_val(n.a).is_some() || cx.const_val(n.b).is_some()),
+                );
+                if n.op == OpCode::Extract && n.width == 1 && n.b < 64 && offset_bits.len() < 16 {
+                    let src = cx.node(n.a);
+                    if src.op == OpCode::Add
+                        && cx.node(src.a).op == OpCode::Sym
+                        && let Some(bias) = cx.const_val(src.b).and_then(|v| v.to_u64())
+                    {
+                        let bit = 1u64 << n.b;
+                        offset_bits.push((src.a as usize, bit, bias, if want { bit } else { 0 }));
+                    }
+                }
                 terms.push((i as usize, want));
             }
         }
     }
-    let guarded = word_guard && (terms.len() > 1 || single_word_target);
-    if !selected_equality && !guarded && !tall {
+    let guarded = (word_guard && (terms.len() > 1 || single_word_target)) || offset_bits.len() >= 2;
+    if !selected_equality && !guarded && bounds < 2 && !tall {
         return None;
     }
     let limit = if tall || selected_equality {
@@ -1384,8 +1494,16 @@ pub(super) fn guard_samples(cx: &mut Context, root: u32) -> Option<(u64, Option<
     } else {
         127
     };
-    let (p, slots) = Program::lower(cx, root, &[], limit)?;
-    let compact_guard = guarded && p.ops.len() < 128 && (terms.len() > 1 || p.ops.len() >= 12);
+    let (mut p, slots) = Program::lower(cx, root, &[], limit)?;
+    offset_bits.sort_unstable_by_key(|&(_, bit, _, _)| bit);
+    for (s, ..) in &mut offset_bits {
+        let Op::Symbol(symbol) = p.ops[slots[&(*s as u32)]].op else {
+            return None;
+        };
+        *s = symbol;
+    }
+    let compact_guard =
+        (guarded || bounds >= 2) && p.ops.len() < 128 && (terms.len() > 1 || p.ops.len() >= 12);
     if !selected_equality && !compact_guard && p.ops.len() < 128 {
         return None;
     }
@@ -1398,11 +1516,26 @@ pub(super) fn guard_samples(cx: &mut Context, root: u32) -> Option<(u64, Option<
         let Some(target) = guard::Target::literal(&p, a, b) else {
             continue;
         };
-        if let Op::Symbol(s) = p.ops[target.slot].op {
-            if labels[s].len() < 8 && !labels[s].contains(&target.value) {
-                labels[s].push(target.value);
-            }
-        } else if matches!(op, CmpOp::Eq | CmpOp::Ne) && cases.len() < 64 {
+        // A low-word case label is a useful full-word seed too (high bits zero).
+        // Keep the projected comparison as an inversion target on other lanes.
+        let label = match p.ops[target.slot].op {
+            Op::Symbol(s) => Some(s),
+            Op::Extract(base, 0) if matches!(op, CmpOp::Eq | CmpOp::Ne) => match p.ops[base].op {
+                Op::Symbol(s) => Some(s),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(s) = label
+            && labels[s].len() < 8
+            && !labels[s].contains(&target.value)
+        {
+            labels[s].push(target.value);
+        }
+        if !matches!(p.ops[target.slot].op, Op::Symbol(_))
+            && matches!(op, CmpOp::Eq | CmpOp::Ne)
+            && cases.len() < 64
+        {
             cases.push(target);
         }
     }
@@ -1504,22 +1637,42 @@ pub(super) fn guard_samples(cx: &mut Context, root: u32) -> Option<(u64, Option<
         })
         .collect();
     let ranges = guard::intervals(&p, &terms);
-    let (_, cone_pins) = analyze_small_cones(&p, &terms);
+    let (_, cone_pins) = analyze_small_cones(&p, &terms, u64::MAX);
     let mut best = assignment.clone();
     let mut distance = u32::MAX;
     let mut offset = None;
     let field_constrained = !fields.is_empty() || !bit_pins.is_empty() || !cone_pins.is_empty();
+    let mut boundary = None;
     for lane in 0..64 {
         // A known field has a constructive inverse. Vary its free bits on
         // fresh lanes instead of repairing unrelated internal case labels.
         let field_lane = field_constrained && terms.len() > 1 && (8..48).contains(&lane);
         // Try the structural inverse and weighted terms first. Later lanes
         // can repair one hidden addend, each from the same legal zero seed.
-        let coordinate = (lane >= 32)
-            .then(|| (lane - 32) as usize)
-            .filter(|&s| s < p.symbols.len())
-            .zip(offset);
-        let patch = if let Some((s, delta)) = coordinate {
+        let coordinate = (lane as usize).checked_sub(32).and_then(|i| {
+            let (d, both_signs): (u64, bool) = offset?;
+            let (s, delta) = if both_signs {
+                (
+                    i / 2,
+                    if i.is_multiple_of(2) {
+                        d
+                    } else {
+                        d.wrapping_neg()
+                    },
+                )
+            } else {
+                (i, d)
+            };
+            (s < p.symbols.len()).then_some((s, delta))
+        });
+        // Spend the last two lanes of a missed implication on a correlated pair.
+        // No proposal is an answer until the whole original predicate fails.
+        if lane == 62 && terms.len() > 1 {
+            boundary = guard::BoundaryPair::find(&p, &terms);
+        }
+        let patch = if let Some(pair) = &boundary {
+            pair.point(&p, &values, &mut assignment, lane == 62)
+        } else if let Some((s, delta)) = coordinate {
             for (v, sym) in assignment.iter_mut().zip(&p.symbols) {
                 *v = sym.ones;
             }
@@ -1542,7 +1695,7 @@ pub(super) fn guard_samples(cx: &mut Context, root: u32) -> Option<(u64, Option<
         };
         if let Some((s, v)) = patch {
             assignment[s] = v;
-        } else if !mixer_seed.is_empty() && (lane == 2 || lane == 3) {
+        } else if boundary.is_none() && !mixer_seed.is_empty() && (lane == 2 || lane == 3) {
             let fill = if lane == 2 { 0 } else { u64::MAX };
             for (i, val) in assignment.iter_mut().enumerate() {
                 *val = p.symbols[i].ones | (fill & p.symbols[i].free);
@@ -1551,7 +1704,7 @@ pub(super) fn guard_samples(cx: &mut Context, root: u32) -> Option<(u64, Option<
                 let sym = &p.symbols[s];
                 assignment[s] = sym.ones | (mv & sym.free);
             }
-        } else {
+        } else if boundary.is_none() {
             for (i, val) in assignment.iter_mut().enumerate() {
                 let rand = sample(lane + 1, i as u32);
                 if !field_lane && lane >= 32 && lane % 4 == 3 && terms.len() > 1 && rand & 3 != 0 {
@@ -1561,6 +1714,12 @@ pub(super) fn guard_samples(cx: &mut Context, root: u32) -> Option<(u64, Option<
                 let v = match lane {
                     0 => 0,
                     1 => u64::MAX,
+                    // A large guard already tried the unsigned endpoints in lanes 0/1.
+                    // Try the signed endpoints too, before biasing words toward labels.
+                    4 | 5 if !compact_guard => {
+                        let sign = 1 << (p.symbols[i].width.bits() - 1);
+                        if lane == 4 { sign } else { !sign }
+                    }
                     _ if !labels[i].is_empty() && rand & 7 != 0 => {
                         labels[i][(rand >> 32) as usize % labels[i].len()]
                     }
@@ -1598,12 +1757,32 @@ pub(super) fn guard_samples(cx: &mut Context, root: u32) -> Option<(u64, Option<
                 }
             }
         }
+        // Flipping bit j flips bit j of x + k and leaves every lower bit
+        // unchanged. Repair low bits first, without guessing a carry or changing
+        // any declared bit. Preserve half the original lanes for other repairs.
+        if lane >= 32 {
+            for &(s, bit, bias, target) in &offset_bits {
+                let flip = (assignment[s].wrapping_add(bias) ^ target) & bit;
+                assignment[s] ^= flip & p.symbols[s].free;
+            }
+        }
         p.evaluate_with(|s| assignment[s], &mut values);
-        if lane == 0
-            && terms.len() == 2
-            && let [interval] = ranges.as_slice()
-        {
-            offset = interval.offset(&values);
+        if lane == 0 {
+            offset = match terms.as_slice() {
+                // An equality can hide an additive input on either side. If its net
+                // coefficient is ±1, moving just that input by the mismatch repairs
+                // it. Other coefficients merely give a sample that must still replay.
+                &[(i, want)] => match p.ops[i].op {
+                    Op::Compare(op @ (CmpOp::Eq | CmpOp::Ne), a, b, _)
+                        if (op == CmpOp::Eq) == want =>
+                    {
+                        Some((values[a].wrapping_sub(values[b]), true))
+                    }
+                    _ => None,
+                },
+                [_, _] if ranges.len() == 1 => ranges[0].offset(&values).map(|d| (d, false)),
+                _ => None,
+            };
         }
         if values[p.goal] == 0 {
             let model = p
@@ -1644,50 +1823,50 @@ pub(super) fn guard_samples(cx: &mut Context, root: u32) -> Option<(u64, Option<
             }
         }
     }
+    // Labels can steer lanes away from a nonzero masked bit or a differing
+    // selected payload. Sample free coordinates before simplifying away those
+    // words or separating a range's bounds. Reuse the lowered program and
+    // leave a batch for the ordinary circuit on a miss.
+    if budget >= 192
+        && p.ops.len() <= 1024
+        && (terms.len() > 2 && ranges.iter().any(|r| r.two_sided(&p))
+            || n.op == OpCode::Eq
+                && cx.const_val(n.b).is_some_and(|v| v.is_zero())
+                && cx.node(n.a).op == OpCode::And
+            || selected_equality && p.ops.len() >= 128)
+    {
+        p.number_inputs();
+        let trial = sample_compiled(&p, SampleMode::Random, 64, false, &cone_pins, &mut values);
+        return Some((64 + trial.samples, trial.model));
+    }
     Some((64, None))
 }
 
-/// Decides the goal under the constraints by evaluating every legal assignment, when the word
-/// program has at most `limit` unknown input bits. Returns the first failing assignment's model
-/// (`None` when the goal holds everywhere) and the number of assignments evaluated.
-pub(super) fn try_exhaust(
-    cx: &mut Context,
-    goal: u32,
-    constraints: &[u32],
-    assumptions: Option<&Assumptions>,
-    limit: u8,
-) -> Option<(Option<Model>, u64)> {
-    let program = Program::compile(cx, goal, constraints, assumptions)?;
-    exhausted(&program, limit)
-}
-
-/// [`try_exhaust`] where it costs at most `work`: `2^inputs` assignments times the program's
-/// instructions.
+/// Full enumeration when the caller explicitly admits the input width, or when escalation's
+/// work allowance covers the entire program. Incomplete coverage never yields a proof.
 pub(super) fn try_enumerate(
     cx: &mut Context,
     goal: u32,
     constraints: &[u32],
     assumptions: Option<&Assumptions>,
-    work: u64,
-) -> Option<(Option<Model>, u64)> {
+    cfg: &Config,
+    deadline: Option<crate::engine::Deadline<'_>>,
+) -> Option<(super::Outcome, u64)> {
     let program = Program::compile(cx, goal, constraints, assumptions)?;
-    let inputs = program.inputs;
-    let cost = 1u64
-        .checked_shl(inputs)?
-        .saturating_mul(program.ops.len().max(1) as u64);
-    if inputs > 63 || cost > work {
-        return None;
-    }
-    exhausted(&program, inputs as u8)
-}
-
-/// Every legal assignment of `program`, when it has at most `limit` unknown input bits: the
-/// first failing assignment's model, and the assignments evaluated.
-fn exhausted(program: &Program, limit: u8) -> Option<(Option<Model>, u64)> {
-    let (found, evaluated) = program.exhaust(limit)?;
-    let model = match found {
-        exhaust::Exhausted::Holds => None,
-        exhaust::Exhausted::Fails(values) => Some(
+    let limit = if cfg.exhaustive_inputs != 0 {
+        cfg.exhaustive_inputs
+    } else {
+        let total = 1u64.checked_shl(program.inputs)?;
+        if total > cfg.enumeration_work / program.ops.len().max(1) as u64 {
+            return None;
+        }
+        program.inputs as u8
+    };
+    let (found, evaluated) = program.exhaust(limit, deadline)?;
+    let outcome = match found {
+        exhaust::Exhausted::Holds => super::Outcome::Proved(None),
+        exhaust::Exhausted::Deadline => super::Outcome::Unknown(super::Unknown::Deadline),
+        exhaust::Exhausted::Fails(values) => super::Outcome::Refuted(
             program
                 .symbols
                 .iter()
@@ -1696,7 +1875,7 @@ fn exhausted(program: &Program, limit: u8) -> Option<(Option<Model>, u64)> {
                 .collect(),
         ),
     };
-    Some((model, evaluated))
+    Some((outcome, evaluated))
 }
 
 #[cfg(test)]

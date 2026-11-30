@@ -61,6 +61,69 @@ fn negated_bit_read_spends_the_same_allowance_as_the_read() {
 }
 
 #[test]
+fn escalation_does_not_divert_work_from_a_decisive_predicate() {
+    use std::fmt::Write;
+
+    // The high bit cannot be set, regardless of the deep 32-bit word below it.
+    // Normalizing that word before comparing would spend budget unnecessarily.
+    let mut src = String::from("let %0 = x:32; ");
+    for i in 1..=20 {
+        let j = i - 1;
+        write!(src, "let %{i} = (rotl(%{j}, 5) ^ y:32) + %{j}; ").unwrap();
+    }
+    src.push_str("zext<64>(%20) != 0x100000000");
+    let cfg = Config::default()
+        .with_simplify_fuel(16384)
+        .with_sweeping(false);
+    let (plain, a) = ask(&src, Width::W64, &cfg.with_escalation(false));
+    let (on, b) = ask(&src, Width::W64, &cfg.with_escalation(true));
+    assert_eq!(label(&plain), "proved");
+    assert_eq!(label(&on), "proved");
+    assert!(a.simplification.decided);
+    assert_eq!(a.simplification.spent, b.simplification.spent);
+    assert_eq!(b.nodes, 0);
+}
+
+/// This cold, unscoped query lost its checked refutation at the caller's search limits.
+#[cfg(feature = "mba")]
+#[test]
+fn non_inline_guard_split_refutes_at_recorded_limits() {
+    use bitwright::mba::{MbaConfig, NfOptions, NormalFormSolver};
+    use bitwright::prove::Simplifiers;
+    use std::sync::Arc;
+
+    let record = include_str!("questions/lost-refutation-0x14020c820-seq142.txt");
+    let (_, body) = record.split_once("\n#ROOT ").unwrap();
+    let predicate = body.trim_end().strip_suffix("\n#END").unwrap();
+    let mut cx = Context::new();
+    let root = cx
+        .parse(predicate, &ParseOptions::width(Width::W64))
+        .unwrap();
+    let mut cfg = Config::default()
+        .with_simplify_fuel(1 << 14)
+        .with_sweeping(false);
+    cfg.max_nodes = 200_000;
+    cfg.max_conflicts = 2_000;
+    cfg.max_propagations = 20_000;
+
+    // The non-inline caller keeps basis sums and does not override kept_steps.
+    let solver = NormalFormSolver::new(
+        NfOptions::default()
+            .with_memo(1 << 14)
+            .with_basis_sums(true),
+    );
+    let simplifiers = Simplifiers::new()
+        .with_mba(MbaConfig::default().with_opaque_sweep(true))
+        .with_mba_solver(Arc::new(solver));
+    let mut q = Question::valid_under_with(&mut cx, root, None, &cfg, &simplifiers).unwrap();
+    let answer = q.solve(&mut cx, cfg.limits()).unwrap();
+    let Outcome::Refuted(model) = answer else {
+        panic!("expected a refutation at the recorded limits, got {answer:?}");
+    };
+    assert!(cx.eval(&[root], &model[..]).unwrap()[0].is_zero());
+}
+
+#[test]
 fn negated_bit_read_preserves_the_original_scope_and_model() {
     let mut cx = Context::new();
     let x = cx.symbol("x", Width::W8).unwrap();

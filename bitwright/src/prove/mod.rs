@@ -175,11 +175,11 @@ pub struct Config {
     /// Decide a question by evaluating it at every legal assignment when it has at most this
     /// many unknown input bits, before bit-blasting. It applies to bounded integer DAGs of at
     /// most 64-bit words, the same as [`word_sampling`](Self::word_sampling), and costs
-    /// `2^bits` evaluations, in parallel across threads; it is not bounded by the search
-    /// limits. A failing assignment is replayed on the original question. A proof asked for
-    /// with a [`certificate`](Self::certificate) comes with an [`Exhaustion`], which checks the
-    /// question's bit-blasted circuit at every assignment of its inputs, independently of the
-    /// word-level decision. If that circuit has more inputs than this bound (it may keep bits
+    /// `2^bits` evaluations, in parallel unless a caller's deadline is supplied; it is not
+    /// bounded by SAT search limits. A failing assignment is replayed on the original question.
+    /// A proof asked for with a [`certificate`](Self::certificate) comes with an [`Exhaustion`],
+    /// which checks the question's bit-blasted circuit at every assignment of its inputs,
+    /// independently of the word-level decision. If that circuit has more inputs than this bound (it may keep bits
     /// the word program fixes from scoped assumptions as constrained inputs), the search
     /// decides the question instead. 0 (the default): never.
     pub exhaustive_inputs: u8,
@@ -228,11 +228,12 @@ pub struct Config {
     /// that fails refutes the question wherever its path of conditions can hold, which a
     /// search of those few conditions finds where no sample meets them, and the question holds
     /// when every case does. Needs [`simplify`](Self::simplify); not for a
-    /// [`certificate`](Self::certificate). The cases' searches share the question's limits;
-    /// their work is in [`Stats::cases`]. 0: never. 3 by default.
+    /// [`certificate`](Self::certificate). The cases share the SAT allowance **left** by the
+    /// main search; even with none left, word-level path repair can refute. 0: never. 3 by default.
     pub case_splits: u8,
-    /// What finding the cases ([`case_splits`](Self::case_splits)) may spend on
-    /// simplification: [`Budget::fuel`](crate::engine::Budget::fuel)`(1 << 18)` by default.
+    /// Shared simplification cap for case discovery and all leaves, additionally limited
+    /// to 8,192 fuel. With SAT exhausted, at most eight leaves share the remaining work.
+    /// [`Budget::fuel`](crate::engine::Budget::fuel)`(1 << 18)` by default.
     pub case_budget: crate::engine::Budget,
     /// Decide a question by evaluating it at every legal assignment wherever that costs at
     /// most this much: `2^inputs` assignments times the instructions of its word program (the
@@ -241,18 +242,22 @@ pub struct Config {
     /// inputs (a 16-bit field under a hash comparison) is then decided at once where a search
     /// would look for its one satisfying value. A failing assignment is replayed on the
     /// question as asked. Not for a [`certificate`](Self::certificate); a set
-    /// `exhaustive_inputs` decides instead. 2^26 by default; 0: never.
+    /// `exhaustive_inputs` decides instead. 2^26 by default; 0: never. Automatic enumeration
+    /// also admits at most 64 lane-instructions per configured unit of simplifier pass work.
     pub enumeration_work: u64,
-    /// Ask a question again where the first attempt leaves it open (its search runs out, or
-    /// its circuit is too large): a new question of the same predicate and constraints, with
-    /// the values it compares simplified before it, the semantic classes stage in its engine
-    /// ([`Phase::Classes`](crate::engine::Phase)), [`enumeration_work`](Self::enumeration_work)
-    /// and [`case_splits`](Self::case_splits), searched within the limits of the search that
-    /// ran out. The first attempt is the prover as it was without them, so a question it
-    /// decides is decided as before, at the same cost, and what the escalation adds can only
-    /// decide more. Needs
-    /// [`simplify`](Self::simplify); not for a [`certificate`](Self::certificate). On by
-    /// default; see [`Stats::escalated`].
+    /// Try word-level recovery when the configured search runs out or its circuit is too large.
+    /// A saturated search keeps its SAT state: try the operands of the residual comparison,
+    /// enumeration and cases instead of preparing and searching a second full circuit.
+    /// A question stopped before search can also be simplified again with semantic classes
+    /// ([`Phase::Classes`](crate::engine::Phase)). Recovery gets the unspent simplification
+    /// counters plus one sixteenth of the configured counters, never more than the original
+    /// allowance, and at most one sixteenth of the original circuit cap per construction.
+    /// After plain simplification, a deep comparison may try a second ordering within
+    /// separate credit capped at the lesser of the caller's budget and 16,384 fuel.
+    /// An original operand gets at most half that credit. A much smaller residual left by
+    /// an unfinished word pass can use the full credit instead. Keep a proof or a smaller residual.
+    /// Cases obey [`case_budget`](Self::case_budget); SAT budgets are not refilled. Needs [`simplify`](Self::simplify);
+    /// not for a [`certificate`](Self::certificate). On by default; see [`Stats::escalated`].
     pub escalation: bool,
     /// Spend nothing on a check no search here decides: a comparison that no sample meets,
     /// that reads about as many input bits as it compares (so about one input meets it, and
@@ -540,14 +545,6 @@ pub(crate) const OPAQUE_DEPTH: u8 = 4;
 /// The engines of the entry points that are given none.
 static PROCESS: Simplifiers = Simplifiers::new();
 
-/// Rebuilding the same circuit repeats its deterministic search. In that case only
-/// word-level simplification, enumeration and the cases can decide anything new.
-#[derive(Copy, Clone)]
-pub(crate) enum Previous<'a> {
-    Searched { goal: u32, cons: &'a [u32] },
-    TooLarge { size: u32, nodes: usize },
-}
-
 /// What a question is built with besides its configuration.
 #[derive(Copy, Clone)]
 pub(crate) struct Env<'a> {
@@ -558,14 +555,15 @@ pub(crate) struct Env<'a> {
     /// Whether this is a question's escalation ([`Config::escalation`]): the values compared
     /// simplified first, the semantic classes stage, enumeration and the case stage.
     pub(crate) escalated: bool,
-    pub(crate) after: Option<Previous<'a>>,
+    /// Previous goal size and gate count for an oversized-circuit retry.
+    pub(crate) after: Option<(u32, usize)>,
     /// The checks no search here decides that the question may still be asked without, one
     /// inside another ([`Config::opaque_checks`]).
     pub(crate) opaque: u8,
 }
 
 impl Env<'static> {
-    fn process() -> Self {
+    pub(crate) fn process() -> Self {
         Env {
             simplifiers: &PROCESS,
             deadline: None,
@@ -595,6 +593,42 @@ fn simplify_goal(
         cx.handle(goal)
     };
     Ok(out)
+}
+
+/// Is an untried operand pass on the original still useful after predicate simplification?
+/// `end` is absent when guards were lifted: the scoped residual is not the whole question.
+fn needs_word_retry(
+    cx: &mut Context,
+    original: u32,
+    residual: u32,
+    end: Option<crate::engine::End>,
+) -> Result<bool, Error> {
+    use crate::engine::{End, Exhausted};
+    if end == Some(End::Completed) && split::compares_leaves(cx, residual) {
+        return Ok(false);
+    }
+    if matches!(
+        end,
+        Some(
+            End::Completed
+                | End::BudgetTerminated(
+                    Exhausted::MbaSteps | Exhausted::MbaCalls | Exhausted::PassWork
+                )
+        )
+    ) && split::reduced_ordering(cx, original, residual)?
+    {
+        return Ok(false);
+    }
+    // The membership tests still share one word. If they kept that structure but
+    // shed most of the DAG, use the smaller circuit, even on a pass-work stop.
+    // This does not turn the stop into a completed simplification.
+    Ok(!(original != residual
+        && matches!(
+            end,
+            Some(End::Completed | End::BudgetTerminated(Exhausted::PassWork))
+        )
+        && split::retains_word_membership(cx, original, residual)
+        && split::more_than_halved(cx, original, residual, 2048)?))
 }
 
 /// `p` as the prover's simplifier leaves it within [`Config::simplify_budget`]: an expression
@@ -1537,12 +1571,34 @@ struct Escalation {
     cfg: Config,
     /// The engine with the semantic classes stage.
     engine: crate::engine::Engine,
-    /// [`Env::opaque`] of the question.
-    opaque: u8,
-    /// The encoded goal and constraints, unless the primary circuit used a compact retry.
-    searched: Option<(u32, Vec<u32>)>,
+    /// Residual goal, constraints, and number of caller-supplied (not lifted) constraints.
+    residual: Option<(u32, Vec<u32>, usize)>,
+    /// A folded predicate and its equivalent comparison with the selector still explicit.
+    selected_form: Option<(u32, u32)>,
     /// Cumulative counts, including preparation, at which the primary search can escalate.
     threshold: Limits,
+}
+
+/// Limits for recovery, not another copy of every budget for each stage.
+fn recovery_config(cfg: &Config, spent: &crate::engine::Budget, left: Limits) -> Config {
+    let budget = cfg.simplify_budget;
+    Config {
+        simplify_budget: budget
+            .saturating_sub(spent)
+            .saturating_add(&split::share(&budget, 16))
+            .min(&budget),
+        enumeration_work: cfg
+            .enumeration_work
+            .min(budget.pass_work.saturating_mul(64)),
+        // An explicit input-width enumeration was already available on the first attempt.
+        exhaustive_inputs: 0,
+        // Preparation itself is expensive even when no SAT propagation is left.
+        max_nodes: cfg.max_nodes / 16,
+        max_conflicts: left.conflicts.min(cfg.max_conflicts),
+        max_propagations: left.propagations.min(cfg.max_propagations),
+        sweeping: false,
+        ..*cfg
+    }
 }
 
 impl core::fmt::Debug for Question {
@@ -1662,23 +1718,6 @@ impl Question {
             guard: None,
             sides: None,
         };
-        // Only questions that need a search or a retry have to retain this state.
-        let prepare = |searched, threshold| {
-            (!env.escalated && cfg.escalation && cfg.simplify && !cfg.certificate).then(|| {
-                Box::new(Escalation {
-                    p,
-                    assumptions: assumptions.cloned(),
-                    cfg: *cfg,
-                    engine: env
-                        .simplifiers
-                        .engine_of(cfg.strict, cfg.proved_words, true)
-                        .clone(),
-                    opaque: env.opaque,
-                    searched,
-                    threshold,
-                })
-            })
-        };
         let decided = |mut q: Question, o: Outcome| {
             q.outcome = Some(o);
             Ok(q)
@@ -1719,12 +1758,20 @@ impl Question {
         }
         // Reserve at least one ordinary circuit batch. Sample the *original implication*
         // so even constraints hidden inside the predicate participate in witness validation.
+        // With external premises, reserve the second batch for the scoped
+        // sampler below: it numbers only the coordinates left free by those premises.
+        let guard_budget = if external_constraints == 0 {
+            cfg.samples
+        } else {
+            64
+        };
         if cfg.simplify
             && !cfg.certificate
             && !cfg.word_sampling
             && cfg.sample_mode == SampleMode::Random
             && cfg.samples >= 128
-            && let Some((tested, model)) = sample_words::guard_samples(cx, root)
+            && !env.escalated
+            && let Some((tested, model)) = sample_words::guard_samples(cx, root, guard_budget)
         {
             q.stats.samples = tested;
             if let Some(model) = model {
@@ -1736,6 +1783,7 @@ impl Question {
         // more nodes than it may visit four times over, or of `opaque::LARGE`. The question
         // is asked without it, by its two sides, before anything is spent on simplifying it.
         if cfg.opaque_checks
+            && !env.escalated
             && cfg.simplify
             && !cfg.certificate
             && env.opaque != 0
@@ -1783,10 +1831,41 @@ impl Question {
             q.sides_step(cx, None, env.deadline)?;
             return Ok(q);
         }
-        let remaining_batches = cfg.samples.div_ceil(64) - (q.stats.samples / 64) as u32;
-        let guard_sampled = q.stats.samples != 0;
+        let mut remaining_batches = cfg.samples.div_ceil(64) - (q.stats.samples / 64) as u32;
+        let mut guard_sampled = q.stats.samples != 0;
+        let mut post_cfg = (q.stats.samples >= 128)
+            .then(|| cfg.with_samples(cfg.samples.saturating_sub(q.stats.samples as u32)));
+        // Comparison-directed lanes can miss an interval on a computed word, or a
+        // payload under a few bit tests or tag constraints. Move one ordinary batch
+        // before simplification; the final circuit still has a batch on a miss.
+        if guard_sampled
+            && remaining_batches >= 2
+            && external_constraints != 0
+            && (sample_words::excludes_interval(cx, pi)
+                || cons.len() <= 4
+                    && cons.iter().all(|&i| {
+                        let n = cx.node(i);
+                        let n = if n.op == OpCode::Not { cx.node(n.a) } else { n };
+                        n.op == OpCode::Extract && n.width == 1
+                            || matches!(n.op, OpCode::Eq | OpCode::Ne)
+                                && cx.node(n.a).op == OpCode::Sym
+                                && cx.node(n.b).op == OpCode::Const
+                    }))
+            && let Some(trial) =
+                sample_words::try_sample(cx, pi, &cons, assumptions, &cfg.with_samples(64))
+        {
+            q.stats.samples += trial.samples;
+            remaining_batches -= 1;
+            post_cfg = Some(cfg.with_samples(cfg.samples - q.stats.samples as u32));
+            if let Some(mut model) = trial.model {
+                complete_model(cx, q.root, &mut model)?;
+                let outcome = q.refuted(cx, model)?;
+                return decided(q, outcome);
+            }
+        }
         let mut joint_fallback: Option<u32> = None;
         let mut owned_assumptions: Option<Assumptions> = None;
+        let mut selected_form = None;
         if cfg.simplify && !cfg.certificate {
             let mut allowance = crate::engine::Allowance::new(cfg.simplify_budget);
             let engine = (env.simplifiers).engine_of(cfg.strict, cfg.proved_words, env.escalated);
@@ -1814,9 +1893,19 @@ impl Question {
                     return decided(q, outcome);
                 }
             }
-            // The terms first, then the predicate (see `split`): the values a comparison
-            // compares are simplified alone, within half of the budget, before it is.
-            if env.escalated {
+            // A lone expensive word compared to a literal can normalize better before
+            // guard lifting. Keep the predicate-first order for compound sibling checks.
+            // This is primary preparation in either escalation mode, on the same allowance.
+            let mut units = if env.escalated {
+                None
+            } else {
+                Some(extract_counterexample_conjuncts(cx, goal_node, 128)?)
+            };
+            let guarded_word = units
+                .as_deref()
+                .filter(|_| assumptions.is_none() && split::prefer_terms(cx, goal_node))
+                .and_then(|u| lone_guarded_word(cx, u));
+            if env.escalated || guarded_word == Some(GuardedWord::OperandFirst) {
                 let run = crate::engine::Run::default()
                     .with_per_call(split::half(&cfg.simplify_budget))
                     .with_allowance(&mut allowance);
@@ -1828,7 +1917,11 @@ impl Question {
                     Some(d) => run.with_deadline(d),
                     None => run,
                 };
-                goal_node = split::simplify_terms(cx, engine, goal_node, run)?;
+                let next = split::simplify_terms(cx, engine, goal_node, run, false)?;
+                if next != goal_node {
+                    goal_node = next;
+                    units = None;
+                }
                 if cx.const_val(goal_node).is_some_and(|v| !v.is_zero()) {
                     q.stats.simplification = Simplification {
                         ran: true,
@@ -1846,7 +1939,31 @@ impl Question {
             // into a scoped `Assumptions` overlay lets `Engine` specialize heavy sibling
             // subgraphs (such as multi-round hashes or subset-sum guards) in one pass while
             // retaining every guard in `cons` as a level-0 unit clause for sampling and SAT.
-            let initial_units = extract_counterexample_conjuncts(cx, goal_node, 128)?;
+            let mut initial_units = match units {
+                Some(units) => units,
+                None => extract_counterexample_conjuncts(cx, goal_node, 128)?,
+            };
+            if let Some(scope) = assumptions {
+                let before = initial_units.len();
+                if !split::prune_congruent(cx, scope, &mut initial_units, &mut allowance) {
+                    q.stats.simplification = Simplification {
+                        ran: true,
+                        spent: allowance.spent(),
+                        stopped: None,
+                        decided: true,
+                    };
+                    return decided(q, Outcome::Proved(None));
+                }
+                if initial_units.len() != before {
+                    // All removed units hold under the original constraints in cons.
+                    // Even when nothing remains, SAT must still find a model of cons.
+                    let mut bad = cx.mk_const_u64(1, 1)?;
+                    for &unit in &initial_units {
+                        bad = cx.c_bin(crate::BinOp::And, bad, unit)?;
+                    }
+                    goal_node = cx.c_un(crate::UnOp::Not, bad)?;
+                }
+            }
             let mut handled_by_clause_lift = false;
             if initial_units.len() >= 2 {
                 let mut deduped = Vec::with_capacity(initial_units.len());
@@ -1916,10 +2033,25 @@ impl Question {
                         .filter(|&i| in_f[i])
                         .map(|i| deduped[i])
                         .collect();
-                    let r_units: Vec<u32> = (0..deduped.len())
+                    let mut r_units: Vec<u32> = (0..deduped.len())
                         .filter(|&i| !in_f[i])
                         .map(|i| deduped[i])
                         .collect();
+
+                    // Use the original equality classes before normalizing their units.
+                    // If we removed a holdout from the scope above, check_all_f contains
+                    // that holdout too: its consequences are not available here.
+                    if guard_idxs.len() == f_units.len()
+                        && !split::prune_congruent(cx, &check_all_f, &mut r_units, &mut allowance)
+                    {
+                        q.stats.simplification = Simplification {
+                            ran: true,
+                            spent: allowance.spent(),
+                            stopped: None,
+                            decided: true,
+                        };
+                        return decided(q, Outcome::Proved(None));
+                    }
 
                     // Simplify lifted small guards in `f_units` as a single conjunction under
                     // external `assumptions` only (without spending MBA solver calls) before
@@ -2183,7 +2315,108 @@ impl Question {
                 }
             }
 
+            // One capped alternative, either before or after the predicate, never both.
+            // A miss spends none of the predicate pass's allowance.
+            let word_trial = |cx: &mut Context, base, predicate| -> Result<_, Error> {
+                let budget = cfg.simplify_budget.min(&crate::engine::Budget::fuel(16384));
+                let mut credit = crate::engine::Allowance::new(budget);
+                let resume = base != pi;
+                let run = crate::engine::Run {
+                    per_call: if resume { budget } else { split::half(&budget) },
+                    allowance: Some(&mut credit),
+                    assumptions,
+                    deadline: env.deadline,
+                    ..Default::default()
+                };
+                let mut alt = split::simplify_terms(cx, engine, base, run, true)?;
+                let result = if !cx.is_const(alt) && (resume || alt != pi && alt != predicate) {
+                    let run = crate::engine::Run {
+                        per_call: budget,
+                        allowance: Some(&mut credit),
+                        assumptions,
+                        deadline: env.deadline,
+                        ..Default::default()
+                    };
+                    let out = simplify_goal(cx, alt, engine, run)?;
+                    alt = cx.id(out.expr)?;
+                    Some(out)
+                } else {
+                    None
+                };
+                Ok((alt, credit.spent(), result))
+            };
+            let mut early_word = None;
+            let mut primary_end = None;
             if !handled_by_clause_lift {
+                let mut prepared = None;
+                if !env.escalated
+                    && cfg.escalation
+                    && goal_node == pi
+                    && split::prefer_terms(cx, pi)
+                    && let Some(cap) = split::word_trial_cap(cx, pi, cfg)?
+                {
+                    use crate::engine::{End, Exhausted};
+                    let (mut alt, spent, mut result) = word_trial(cx, pi, pi)?;
+                    // Even when the trial stopped, a selected literal comparison can
+                    // already be exactly its guard (or one guarded comparison). Keep
+                    // the actual stop and apply that identity, not another traversal.
+                    let selected = if let Some(out) = result.as_mut()
+                        && matches!(
+                            out.end,
+                            End::BudgetTerminated(
+                                Exhausted::MbaSteps | Exhausted::MbaCalls | Exhausted::PassWork
+                            )
+                        )
+                        && let Some(s) = split::selected_comparison(cx, alt)?
+                    {
+                        selected_form = Some((s, alt));
+                        alt = s;
+                        out.expr = cx.handle(s);
+                        out.changed = true;
+                        true
+                    } else {
+                        false
+                    };
+                    if cx.const_val(alt).is_some_and(|v| !v.is_zero()) {
+                        q.stats.simplification = Simplification {
+                            ran: true,
+                            spent: allowance.spent().saturating_add(&spent),
+                            stopped: None,
+                            decided: true,
+                        };
+                        return decided(q, Outcome::Proved(None));
+                    }
+                    // A completed comparison on the reduced word is already a predicate
+                    // pass under the caller's assumptions. A small ordering test exposed
+                    // by MBA also keeps its predicate result, including the stop reason.
+                    let end = result.map(|out| out.end);
+                    if alt != pi
+                        && (selected
+                            || if cap != 0 {
+                                matches!(
+                                    cx.dag_size(&[cx.handle(alt)], cap)?,
+                                    crate::Bounded::Exact(_)
+                                )
+                            } else {
+                                match end {
+                                    Some(End::Completed) => {
+                                        split::more_than_halved(cx, pi, alt, 2048)?
+                                    }
+                                    Some(End::BudgetTerminated(
+                                        Exhausted::MbaSteps | Exhausted::MbaCalls,
+                                    )) => split::reduced_ordering(cx, pi, alt)?,
+                                    _ => false,
+                                }
+                            })
+                    {
+                        goal_node = alt;
+                        // The large-goal route retains its full predicate pass on a miss.
+                        if selected || cap == 0 || end == Some(End::Completed) {
+                            prepared = result;
+                        }
+                    }
+                    early_word = Some((alt, spent));
+                }
                 let first_budget = if !cons.is_empty() && cfg.simplify_budget.node_visits >= 65536 {
                     let b = cfg.simplify_budget;
                     crate::engine::Budget {
@@ -2213,7 +2446,10 @@ impl Question {
                     Some(d) => run.with_deadline(d),
                     None => run,
                 };
-                let mut out = simplify_goal(cx, goal_node, engine, run)?;
+                let mut out = match prepared {
+                    Some(out) => out,
+                    None => simplify_goal(cx, goal_node, engine, run)?,
+                };
                 let mut s = cx.id(out.expr)?;
                 let mut proved = cx.const_val(s).is_some_and(|v| !v.is_zero());
                 // When MBA solver calls/steps stop round 0 early while the cheap algebraic passes
@@ -2432,7 +2668,10 @@ impl Question {
                 }
                 q.stats.simplification = Simplification {
                     ran: true,
-                    spent: allowance.spent(),
+                    spent: early_word.map_or_else(
+                        || allowance.spent(),
+                        |(_, spent)| allowance.spent().saturating_add(&spent),
+                    ),
                     stopped: if proved {
                         None
                     } else {
@@ -2481,8 +2720,89 @@ impl Question {
                 // A result that relies on constraints holds where they do, which is all a proof
                 // under them needs.
                 goal_node = s;
+                primary_end = Some(out.end);
+            }
+            // A guarded word already took its chosen route. In particular, don't
+            // rewalk an unscoped operand after simplifying its bit test under guards.
+            if !env.escalated
+                && guarded_word.is_none()
+                && cfg.escalation
+                && !cx.is_const(goal_node)
+                && split::prefer_terms(cx, pi)
+                && (early_word.is_some() || needs_word_retry(cx, pi, goal_node, primary_end)?)
+            {
+                let alt = if let Some((alt, _)) = early_word {
+                    alt
+                } else {
+                    let cmp = cx.node(pi);
+                    let residual_cap = match q.stats.simplification.stopped {
+                        // The ordinary passes shrank the predicate but left no work for MBA.
+                        Some(crate::engine::Exhausted::PassWork)
+                            if q.stats.simplification.spent.mba_steps == 0 =>
+                        {
+                            2048
+                        }
+                        // A surviving comparison may benefit from one uninterrupted
+                        // operand call; a lone extracted bit has no separate operand.
+                        Some(
+                            crate::engine::Exhausted::MbaSteps | crate::engine::Exhausted::MbaCalls,
+                        ) if matches!(cx.node(goal_node).op, OpCode::Eq | OpCode::Ne)
+                            && cx.wid(cx.node(goal_node).a) > 1 =>
+                        {
+                            64
+                        }
+                        _ => 0,
+                    };
+                    let base = if residual_cap != 0
+                        && goal_node != pi
+                        && cons.is_empty()
+                        && matches!(cmp.op, OpCode::Eq | OpCode::Ne)
+                        && cx.is_const(cmp.b)
+                        && split::more_than_halved(cx, pi, goal_node, residual_cap)?
+                    {
+                        goal_node
+                    } else {
+                        pi
+                    };
+                    let (alt, spent, _) = word_trial(cx, base, goal_node)?;
+                    q.stats.simplification.spent =
+                        q.stats.simplification.spent.saturating_add(&spent);
+                    alt
+                };
+                if cx.const_val(alt).is_some_and(|v| !v.is_zero()) {
+                    q.stats.simplification.decided = true;
+                    q.stats.simplification.stopped = None;
+                    return decided(q, Outcome::Proved(None));
+                }
+                if alt != pi
+                    && alt != goal_node
+                    && let crate::Bounded::Exact(size) = cx.dag_size(&[cx.handle(alt)], 4096)?
+                    && matches!(
+                        cx.dag_size(&[cx.handle(goal_node)], size)?,
+                        crate::Bounded::AtLeast(_)
+                    )
+                {
+                    goal_node = alt;
+                }
             }
         }
+        // Only questions that need a search or a retry have to retain this state.
+        let prepare = |residual, threshold| {
+            (!env.escalated && cfg.escalation && cfg.simplify && !cfg.certificate).then(|| {
+                Box::new(Escalation {
+                    p,
+                    assumptions: assumptions.cloned(),
+                    cfg: *cfg,
+                    engine: env
+                        .simplifiers
+                        .engine_of(cfg.strict, cfg.proved_words, true)
+                        .clone(),
+                    residual,
+                    selected_form,
+                    threshold,
+                })
+            })
+        };
         let eff_assumptions: Option<&Assumptions> = owned_assumptions.as_ref().or(assumptions);
         if cfg.divisions && !cfg.simplify && !cfg.certificate {
             let run = crate::engine::Run::default().with_per_call(cfg.simplify_budget);
@@ -2509,6 +2829,32 @@ impl Question {
         }
         let mut word_sampled = false;
         let explicit_word_sample = cfg.word_sampling || cfg.sample_mode == SampleMode::Words;
+        // Simplification can expose a literal compared with a selected payload. Random
+        // words rarely equal that literal; use one remaining batch to repair a selected arm.
+        let n = cx.node(goal_node);
+        if goal_node != root
+            && cons.is_empty()
+            && cfg.simplify
+            && !cfg.certificate
+            && !explicit_word_sample
+            && cfg.sample_mode == SampleMode::Random
+            && remaining_batches >= 2
+            && n.op == OpCode::Ne
+            && matches!(
+                (cx.node(n.a).op, cx.node(n.b).op),
+                (OpCode::Select, OpCode::Const) | (OpCode::Const, OpCode::Select)
+            )
+            && let Some((tested, model)) = sample_words::guard_samples(cx, goal_node, 64)
+        {
+            q.stats.samples += tested;
+            remaining_batches -= 1;
+            guard_sampled = true;
+            if let Some(mut model) = model {
+                complete_model(cx, q.root, &mut model)?;
+                let outcome = q.refuted(cx, model)?;
+                return decided(q, outcome);
+            }
+        }
         let run_post_simp_word_sample = explicit_word_sample
             || (cfg.simplify
                 && !cfg.certificate
@@ -2518,7 +2864,13 @@ impl Question {
             let trial_opt = if explicit_word_sample {
                 sample_words::try_sample(cx, goal_node, &cons, eff_assumptions, cfg)
             } else {
-                sample_words::try_sample_post_simplify(cx, goal_node, &cons, eff_assumptions, cfg)
+                sample_words::try_sample_post_simplify(
+                    cx,
+                    goal_node,
+                    &cons,
+                    eff_assumptions,
+                    post_cfg.as_ref().unwrap_or(cfg),
+                )
             };
             if let Some(trial) = trial_opt {
                 q.stats.samples += trial.samples;
@@ -2536,48 +2888,27 @@ impl Question {
         // Every legal assignment, when there are few enough. A proof that asks for a
         // certificate takes it from the circuit below, which is checked independently.
         let mut exhausted = false;
-        if cfg.exhaustive_inputs != 0
-            && let Some((failure, evaluated)) = sample_words::try_exhaust(
+        if (cfg.exhaustive_inputs != 0
+            || (env.escalated && cfg.enumeration_work != 0 && !cfg.certificate))
+            && let Some((outcome, evaluated)) = sample_words::try_enumerate(
                 cx,
                 goal_node,
                 &cons,
                 eff_assumptions,
-                cfg.exhaustive_inputs,
+                cfg,
+                env.deadline,
             )
         {
             q.stats.samples += evaluated;
-            match failure {
-                Some(mut model) => {
+            match outcome {
+                Outcome::Refuted(mut model) => {
                     complete_model(cx, q.root, &mut model)?;
                     let outcome = q.refuted(cx, model)?;
                     return decided(q, outcome);
                 }
-                None if !cfg.certificate => return decided(q, Outcome::Proved(None)),
-                None => exhausted = true,
+                Outcome::Proved(_) if cfg.certificate => exhausted = true,
+                other => return decided(q, other),
             }
-        }
-        // Every legal assignment, where that is cheap enough ([`Config::enumeration_work`]).
-        if env.escalated
-            && cfg.exhaustive_inputs == 0
-            && cfg.enumeration_work != 0
-            && !cfg.certificate
-            && let Some((failure, evaluated)) = sample_words::try_enumerate(
-                cx,
-                goal_node,
-                &cons,
-                eff_assumptions,
-                cfg.enumeration_work,
-            )
-        {
-            q.stats.samples += evaluated;
-            let outcome = match failure {
-                Some(mut model) => {
-                    complete_model(cx, q.root, &mut model)?;
-                    q.refuted(cx, model)?
-                }
-                None => Outcome::Proved(None),
-            };
-            return decided(q, outcome);
         }
         // A check no search here decides that only the simplified goal shows: where the side
         // the inputs take holds, the question is its guard.
@@ -2588,14 +2919,18 @@ impl Question {
             && let Some(check) = opaque::find(cx, goal_node, eff_assumptions, 0)?
         {
             let engine = (env.simplifiers).engine_of(cfg.strict, cfg.proved_words, env.escalated);
-            let per_side = split::half(&split::half(&cfg.simplify_budget));
+            let side_budget = split::half(&cfg.simplify_budget);
+            let per_side = split::half(&side_budget);
+            let mut side_credit = crate::engine::Allowance::new(side_budget);
             let goal = cx.handle(goal_node);
             let g = cx.handle(check.node);
             let mut sides = [goal; 2];
             for (side, value) in sides.iter_mut().zip([check.common, !check.common]) {
                 let k = cx.bool(value)?;
                 let s = cx.substitute(&[goal], &[(g, k)])?[0];
-                let run = crate::engine::Run::default().with_per_call(per_side);
+                let run = crate::engine::Run::default()
+                    .with_per_call(per_side)
+                    .with_allowance(&mut side_credit);
                 let run = match eff_assumptions {
                     Some(a) => run.with_assumptions(a),
                     None => run,
@@ -2642,6 +2977,23 @@ impl Question {
                 // simplification that sees more may still remove the check.
                 if matches!(outcome, Outcome::Unknown(_)) {
                     q.escalation = prepare(None, cfg.limits());
+                    if let Some(e) = &mut q.escalation {
+                        // The two sides often fold on substitution, leaving almost their
+                        // entire allowance. Spend that credit on the *original* operands:
+                        // the predicate's exhausted simplification may have obscured them.
+                        // Only caller assumptions hold here, not facts lifted from !p.
+                        let mut run = crate::engine::Run::default()
+                            .with_per_call(side_budget)
+                            .with_allowance(&mut side_credit);
+                        if let Some(a) = assumptions {
+                            run = run.with_assumptions(a);
+                        }
+                        if let Some(d) = env.deadline {
+                            run = run.with_deadline(d);
+                        }
+                        let reduced = split::simplify_terms(cx, &e.engine, pi, run, false)?;
+                        e.p = cx.handle(reduced);
+                    }
                 }
                 if q.escalation.is_some()
                     && let Some(o) = q.escalate(cx, cfg.limits(), None, env.deadline)?
@@ -2657,9 +3009,15 @@ impl Question {
                     .engine_of(cfg.strict, cfg.proved_words, true)
                     .clone(),
                 goal: goal_node,
+                source: pi,
                 cons: cons.clone(),
                 external_constraints,
-                cfg: *cfg,
+                cfg: Config {
+                    simplify_budget: cfg
+                        .simplify_budget
+                        .saturating_sub(&q.stats.simplification.spent),
+                    ..*cfg
+                },
             }));
         }
         if !cfg.certificate {
@@ -2684,6 +3042,14 @@ impl Question {
         }
         // The question as asked, where writing its sums again changes it.
         let asked = goal_node;
+        // After exhausting node visits the recovery has only a small fraction of
+        // those visits left. Spend them on the residual, not on a second traversal
+        // from the original predicate. Keep all caller and lifted constraints.
+        let use_residual = q.stats.simplification.ran
+            && matches!(
+                q.stats.simplification.stopped,
+                None | Some(crate::engine::Exhausted::NodeVisits)
+            );
         if cfg.shared_sums && !cfg.certificate {
             goal_node = sums::shared(cx, goal_node)?;
             if cx
@@ -2694,23 +3060,9 @@ impl Question {
                 return decided(q, Outcome::Proved(None));
             }
         }
-        if let Some(Previous::Searched { goal, cons: old }) = env.after
-            && goal == goal_node
-            && old == cons.as_slice()
-        {
-            if let Some(o) = q.run_cases(cx, cfg.limits(), false, env.deadline)? {
-                return decided(q, o);
-            }
-            // The caller retains the original SAT state and its cumulative work counts.
-            let why = q.guarded(Unknown::Budget {
-                conflicts: 0,
-                propagations: 0,
-            });
-            return decided(q, Outcome::Unknown(why));
-        }
         // An escalation of a question whose circuit passed its cap, with a goal not half the
         // size of that question's: blasting it would pass the cap again.
-        if let Some(Previous::TooLarge { size, nodes }) = env.after
+        if let Some((size, nodes)) = env.after
             && !matches!(
                 cx.dag_size(&[cx.handle(goal_node)], size / 2)?,
                 crate::Bounded::Exact(n) if n < size / 2
@@ -2802,7 +3154,10 @@ impl Question {
                 Ok(_) => {
                     let nodes = b.g.len();
                     drop(b);
-                    q.escalation = prepare(None, cfg.limits());
+                    q.escalation = prepare(
+                        use_residual.then_some((asked, cons, external_constraints)),
+                        cfg.limits(),
+                    );
                     if let Some(o) =
                         q.escalate_large(cx, goal_node, nodes, cfg.limits(), env.deadline)?
                     {
@@ -2816,7 +3171,10 @@ impl Question {
                     drop(b);
                     // (A circuit that passed its cap while it was built, as one that did after.)
                     if let Unknown::TooLarge { nodes } = why {
-                        q.escalation = prepare(None, cfg.limits());
+                        q.escalation = prepare(
+                            use_residual.then_some((asked, cons, external_constraints)),
+                            cfg.limits(),
+                        );
                         if let Some(o) =
                             q.escalate_large(cx, goal_node, nodes, cfg.limits(), env.deadline)?
                         {
@@ -3025,7 +3383,11 @@ impl Question {
         q.stats.decisions = swept.decisions;
         q.stats.propagations = solver.propagations + swept.propagations;
         q.escalation = prepare(
-            (use_cons && !compact_retry).then_some((goal_node, cons)),
+            Some(if use_cons {
+                (goal_node, cons, external_constraints)
+            } else {
+                (goal_node, Vec::new(), 0)
+            }),
             Limits {
                 conflicts: q.stats.conflicts.saturating_add(cfg.max_conflicts),
                 propagations: q.stats.propagations.saturating_add(cfg.max_propagations),
@@ -3117,7 +3479,7 @@ impl Question {
                         && self.escalation.as_ref().is_none_or(|e| {
                             after.0 >= e.threshold.conflicts || after.2 >= e.threshold.propagations
                         })
-                        && let Some(o) = self.escalate(cx, limits, None, deadline)?
+                        && let Some(o) = self.escalate(cx, rem_limits, None, deadline)?
                     {
                         if matches!(o, Outcome::Unknown(Unknown::Deadline)) {
                             return Ok(o);
@@ -3350,27 +3712,141 @@ impl Question {
             return self.run_cases(cx, limits, too_large.is_some(), deadline);
         };
         self.stats.escalated = true;
+        let cfg = recovery_config(&e.cfg, &self.stats.simplification.spent, limits);
+        let selected_form = e.selected_form;
+        if let Some((goal, cons, external_constraints)) = e.residual {
+            // The circuit was saturated or too large. Work on the word residual and
+            // its paths, retaining lifted units, including in any returned guard.
+            let mut allowance = crate::engine::Allowance::new(cfg.simplify_budget);
+            let mut run = crate::engine::Run::default()
+                .with_per_call(
+                    split::half(&cfg.simplify_budget).min(&crate::engine::Budget::fuel(8192)),
+                )
+                .with_allowance(&mut allowance);
+            if let Some(a) = e.assumptions.as_ref() {
+                run = run.with_assumptions(a);
+            }
+            if let Some(d) = deadline {
+                run = run.with_deadline(d);
+            }
+            let reduced = split::simplify_terms(cx, &e.engine, goal, run, false)?;
+            let changed = reduced != goal;
+            let goal = reduced;
+            if deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
+                return Ok(Some(Outcome::Unknown(Unknown::Deadline)));
+            }
+            if cx.const_val(goal).is_some_and(|v| !v.is_zero()) {
+                return Ok(Some(Outcome::Proved(None)));
+            }
+            // A specialized path may expose a witness directly, even when neither a
+            // second SAT propagation nor a complete enumeration is affordable.
+            if changed
+                && cfg.samples >= 64
+                && let Some(trial) = sample_words::try_sample(
+                    cx,
+                    goal,
+                    &cons,
+                    e.assumptions.as_ref(),
+                    &cfg.with_samples(64),
+                )
+            {
+                self.stats.samples += trial.samples;
+                if let Some(mut model) = trial.model {
+                    complete_model(cx, self.root, &mut model)?;
+                    return Ok(Some(self.refuted(cx, model)?));
+                }
+                if trial.complete {
+                    return Ok(Some(Outcome::Proved(None)));
+                }
+            }
+            if cfg.enumeration_work != 0
+                && let Some((out, evaluated)) = sample_words::try_enumerate(
+                    cx,
+                    goal,
+                    &cons,
+                    e.assumptions.as_ref(),
+                    &cfg,
+                    deadline,
+                )
+            {
+                self.stats.samples += evaluated;
+                return Ok(Some(match out {
+                    Outcome::Refuted(mut model) => {
+                        complete_model(cx, self.root, &mut model)?;
+                        self.refuted(cx, model)?
+                    }
+                    other => other,
+                }));
+            }
+            // Full enumeration was unaffordable. On a few words try small values of
+            // each independently; a joint prefix can leave every later word at zero.
+            // Replay the actual constrained question, not a branch stripped of its guard.
+            if cfg.enumeration_work != 0
+                && cfg.sample_mode == SampleMode::Random
+                && cfg.samples >= 64
+                && too_large.is_none() // the symbol list is built after blasting
+                && self.symbols.len() <= 4
+                && let Some(trial) = sample_words::try_sample(
+                    cx,
+                    goal,
+                    &cons,
+                    e.assumptions.as_ref(),
+                    &cfg.with_sample_mode(SampleMode::Words)
+                        .with_samples(cfg.samples.min(256)),
+                )
+            {
+                self.stats.samples += trial.samples;
+                if let Some(mut model) = trial.model {
+                    complete_model(cx, self.root, &mut model)?;
+                    return Ok(Some(self.refuted(cx, model)?));
+                }
+                if trial.complete {
+                    return Ok(Some(Outcome::Proved(None)));
+                }
+            }
+            if cfg.case_splits == 0 {
+                return Ok(None);
+            }
+            let case_credit =
+                split::residual_case_budget(cx, cx.id(e.p)?, &e.cfg, allowance.remaining());
+            // Folding a comparison of selected literals can leave just the guard
+            // (or its negation). Discovery splits on subterms, never on its root.
+            // If that exact fold survived recovery, expose the selector again for
+            // discovery alone, within the same case budget and constraints.
+            let case_goal = match selected_form {
+                Some((folded, form)) if folded == goal => form,
+                _ => goal,
+            };
+            self.cases = Some(Box::new(split::CaseStage {
+                engine: e.engine,
+                goal: case_goal,
+                source: cx.id(e.p)?,
+                cons,
+                external_constraints,
+                cfg: Config {
+                    simplify_budget: case_credit,
+                    ..cfg
+                },
+            }));
+            return self.run_cases(cx, cfg.limits(), too_large.is_some(), deadline);
+        }
         let simplifiers = Simplifiers::of_engine(e.engine);
         let env = Env {
             simplifiers: &simplifiers,
             deadline,
             escalated: true,
-            after: match too_large {
-                Some((size, nodes)) => Some(Previous::TooLarge { size, nodes }),
-                None => e
-                    .searched
-                    .as_ref()
-                    .map(|(goal, cons)| Previous::Searched { goal: *goal, cons }),
-            },
-            opaque: e.opaque,
+            after: too_large,
+            // Never spawn more subtree retries with independent simplification budgets.
+            // On the special unsearched retry, recheck the residual opaque guard rather
+            // than encoding it if normalization did not remove it.
+            opaque: u8::from(too_large.is_none()),
         };
-        let mut again = Question::build(cx, e.p, e.assumptions.as_ref(), &[], &e.cfg, env)?;
-        let out = again.solve_until(cx, e.cfg.limits(), deadline)?;
+        let mut again = Question::build(cx, e.p, e.assumptions.as_ref(), &[], &cfg, env)?;
+        let out = again.solve_until(cx, cfg.limits(), deadline)?;
         self.stats.cases = again.stats.cases;
         Ok(match out {
             Outcome::Proved(c) => Some(Outcome::Proved(c)),
-            // A model the escalation checked on its own root, which is this one's.
-            Outcome::Refuted(model) => self.try_refuted(cx, model)?,
+            Outcome::Refuted(model) => self.side_refuted(cx, model)?,
             Outcome::Unknown(Unknown::Guarded { unless, exact, .. }) => {
                 self.guard = Some((unless, exact));
                 None
@@ -3733,4 +4209,70 @@ fn is_liftable_guard(cx: &Context, mut u: u32) -> bool {
         u = cx.node(u).a;
     }
     cx.meta[u as usize].tree <= 16
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum GuardedWord {
+    OperandFirst,
+    ScopedBit,
+}
+
+/// Exactly one non-liftable word-to-literal comparison (possibly shared) and at
+/// least one liftable guard. The choice only orders simplification; the subsequent
+/// scoped pass still retains every guard and checks models against the original goal.
+fn lone_guarded_word(cx: &Context, units: &[u32]) -> Option<GuardedWord> {
+    let mut word_test = None;
+    let mut guarded = false;
+    for &u in units {
+        if is_liftable_guard(cx, u) {
+            // A single bound (including a sign test) gives the comparison a
+            // useful scope immediately. Don't normalize its word unconditionally
+            // before the engine can use that premise.
+            if units.len() == 2
+                && matches!(
+                    cx.node(u).op,
+                    OpCode::Ult | OpCode::Ule | OpCode::Slt | OpCode::Sle
+                )
+            {
+                return None;
+            }
+            guarded = true;
+        } else {
+            let n = cx.node(u);
+            if !matches!(n.op, OpCode::Eq | OpCode::Ne)
+                || cx.wid(n.a) == 1
+                || !(cx.is_const(n.a) || cx.is_const(n.b))
+                || word_test.is_some_and(|prev| prev != u)
+            {
+                return None;
+            }
+            word_test = Some(u);
+        }
+    }
+    let test = word_test.filter(|_| guarded)?;
+    // A one-bit projection needn't normalize its entire source word up front.
+    // Prefer the scoped predicate when lifting gives the engine a concrete
+    // interval on an input. Bounds between computed values need not do so.
+    if crate::expr::field::bit_literal(cx, test).0 != test
+        && units.iter().any(|&u| {
+            let n = cx.node(u);
+            let n = if n.op == OpCode::Not { cx.node(n.a) } else { n };
+            if !matches!(n.op, OpCode::Ult | OpCode::Ule | OpCode::Slt | OpCode::Sle) {
+                return false;
+            }
+            let input = if cx.is_const(n.b) {
+                cx.node(n.a)
+            } else if cx.is_const(n.a) {
+                cx.node(n.b)
+            } else {
+                return false;
+            };
+            input.op == OpCode::Sym
+                || input.op == OpCode::Extract && cx.node(input.a).op == OpCode::Sym
+        })
+    {
+        Some(GuardedWord::ScopedBit)
+    } else {
+        Some(GuardedWord::OperandFirst)
+    }
 }

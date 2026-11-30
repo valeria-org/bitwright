@@ -1877,6 +1877,53 @@ fn peel_congruence(cx: &Context, mut a: u32, mut b: u32) -> (u32, u32, u16) {
     (a, b, bits)
 }
 
+/// `v == a` and `v + k != b` are complements if `a + k` is identically `b`:
+/// adding the same `k` is a bijection even when it wraps or `k` depends on `v`.
+/// Subtraction is bijective in either operand too. Only try the polynomial
+/// check for a directly shared operand, at most once per Boolean node.
+fn translated_complements(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<bool, Stop> {
+    let node = cx.node(n);
+    let (p, q) = (cx.node(node.a), cx.node(node.b));
+    if !matches!(
+        (p.op, q.op),
+        (OpCode::Eq, OpCode::Ne) | (OpCode::Ne, OpCode::Eq)
+    ) {
+        return Ok(false);
+    }
+    for (plain, translated) in [(p, q), (q, p)] {
+        for (side, target) in [(translated.a, translated.b), (translated.b, translated.a)] {
+            let t = cx.node(side);
+            let op = match t.op {
+                OpCode::Add => BinOp::Add,
+                OpCode::Sub => BinOp::Sub,
+                _ => continue,
+            };
+            for (v, a) in [(plain.a, plain.b), (plain.b, plain.a)] {
+                let (x, y) = if t.a == v {
+                    (a, t.b)
+                } else if t.b == v {
+                    (t.a, a)
+                } else {
+                    continue;
+                };
+                if cx.is_const(v) {
+                    continue;
+                }
+                let before = cx.len() as u32;
+                let value = r.build(cx, |cx| cx.c_bin(op, x, y))?;
+                let same = if value == target {
+                    Ok(true)
+                } else {
+                    super::poly::equal(r, cx, value, target)
+                };
+                super::discard(r, cx, before);
+                return same;
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The compares pass at `n`.
 pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
     let node = cx.node(n);
@@ -2010,6 +2057,14 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
     if node.width != 1 || !(boolean_op(node.op) || node.op.as_cmp().is_some() || float_cmp(node.op))
     {
         return Ok(Step::Normal(Fin::FINAL));
+    }
+    if matches!(node.op, OpCode::And | OpCode::Or)
+        && r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(n)))
+        && translated_complements(r, cx, n)?
+    {
+        let before = cx.len() as u32;
+        let c = bool_const(r, cx, node.op == OpCode::Or)?;
+        return finish(r, cx, PassKind::Compares, n, c, before, &[], Fin::FINAL);
     }
     if let Some((mc, fin)) = exhaustive_mask_cases(r, cx, n)? {
         let before = cx.len() as u32;

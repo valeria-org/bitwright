@@ -79,14 +79,14 @@ impl Context {
         })
     }
 
-    /// The subtraction overflow mask `(x ^ p) & (x ^ r)`, with `p = sdiv(x,d)*d`
-    /// and `r = x-p` (possibly already `srem(x,d)`). Only its sign bit is known zero.
-    /// Truncation toward zero puts p between x and zero, so the subtraction cannot
-    /// overflow. When d=0 the product is zero; for MIN/-1 its wrapped bits equal MIN.
-    fn signed_remainder_overflow_mask(&self, left: u32, right: u32) -> bool {
+    /// Sign bit of `(x ^ p) & (x ^ r)`, where `p = (x/d)*d`. A signed
+    /// quotient rounds toward zero, so `x-p` cannot overflow. An unsigned one
+    /// rounds down: `x` and `p` differ in sign only between the sign boundary
+    /// and the next multiple of `d`.
+    fn remainder_overflow_bit(&mut self, left: u32, right: u32) -> Result<Option<u32>, Error> {
         let (a, b) = (self.node(left), self.node(right));
         if a.op != OpCode::Xor || b.op != OpCode::Xor {
-            return false;
+            return Ok(None);
         }
         let (x, u, v) = if a.a == b.a {
             (a.a, a.b, b.b)
@@ -97,18 +97,47 @@ impl Context {
         } else if a.b == b.b {
             (a.b, a.a, b.a)
         } else {
-            return false;
+            return Ok(None);
         };
-        [(u, v), (v, u)].into_iter().any(|(p, r)| {
-            let Some(q) = self.product_quotient(p) else {
-                return false;
+        for (p, r) in [(u, v), (v, u)] {
+            let Some(q) = self.product_quotient(p).filter(|q| q.a == x) else {
+                continue;
             };
-            let r = self.node(r);
-            q.op == OpCode::SDiv
-                && q.a == x
-                && r.a == x
-                && ((r.op == OpCode::Sub && r.b == p) || (r.op == OpCode::SRem && r.b == q.b))
-        })
+            let rem = self.node(r);
+            let difference = rem.a == x && rem.b == p && rem.op == OpCode::Sub;
+            let remainder = rem.a == x && rem.b == q.b;
+            if q.op == OpCode::SDiv {
+                if difference || (remainder && rem.op == OpCode::SRem) {
+                    return self.c_bool(false).map(Some);
+                }
+                continue;
+            }
+            let w = self.wid(x);
+            let Some(d) = self.small_const(q.b).filter(|&d| d != 0 && w <= 64) else {
+                continue;
+            };
+            let sign = 1 << (w - 1);
+            // In the crossing interval x is negative. Its remainder has its
+            // sign set iff d > sign (then p=0 and r=x throughout that interval).
+            let other_negative = if difference || (remainder && rem.op == OpCode::URem) {
+                d > sign
+            } else if let Some(c) = self.small_const(r) {
+                c & sign != 0
+            } else {
+                continue;
+            };
+            let offset = sign % d;
+            if other_negative || offset == 0 {
+                return self.c_bool(false).map(Some);
+            }
+            // [sign, ceil(sign/d)*d) in one unsigned comparison. No endpoint
+            // overflow, including for a 64-bit word.
+            let s = self.mk_const_u64(w, sign)?;
+            let biased = self.c_bin(BinOp::Xor, x, s)?;
+            let span = self.mk_const_u64(w, d - offset)?;
+            return self.c_cmp(CmpOp::Ult, biased, span).map(Some);
+        }
+        Ok(None)
     }
 
     fn c_zero(&mut self, w: u16) -> Result<u32, Error> {
@@ -231,8 +260,10 @@ impl Context {
                 if self.is_ones(b) {
                     return Ok(a);
                 }
-                if w == 1 && self.signed_remainder_overflow_mask(a, b) {
-                    return self.c_bool(false);
+                if w == 1
+                    && let Some(bit) = self.remainder_overflow_bit(a, b)?
+                {
+                    return Ok(bit);
                 }
             }
             BinOp::Or => {
@@ -370,14 +401,27 @@ impl Context {
         }
         let smin = |v: &BitVec| *v == BitVec::smin(v.width());
         let smax = |v: &BitVec| *v == BitVec::smax(v.width());
+        let sign_test = match op {
+            CmpOp::Sle if self.is_zero(a) => Some((b, true)),
+            CmpOp::Slt if self.is_zero(b) => Some((a, false)),
+            _ => None,
+        };
+        if let Some((i, invert)) = sign_test {
+            let n = self.node(i);
+            if n.op == OpCode::And
+                && let Some(bit) = self.remainder_overflow_bit(n.a, n.b)?
+            {
+                return if invert {
+                    self.c_un(UnOp::Not, bit)
+                } else {
+                    Ok(bit)
+                };
+            }
+        }
         // floor(x/d)*d <= x without wrapping; when d is zero the product is zero.
         let unsigned_bound = |x, p| {
             self.product_quotient(p)
                 .is_some_and(|q| q.op == OpCode::UDiv && q.a == x)
-        };
-        let nonnegative_remainder_mask = |i| {
-            let n = self.node(i);
-            n.op == OpCode::And && self.signed_remainder_overflow_mask(n.a, n.b)
         };
         let decided = match op {
             CmpOp::Ult if self.is_zero(b) || self.is_ones(a) => Some(false),
@@ -390,8 +434,6 @@ impl Context {
             }
             CmpOp::Ult if unsigned_bound(a, b) => Some(false),
             CmpOp::Ule if unsigned_bound(b, a) => Some(true),
-            CmpOp::Slt if self.is_zero(b) && nonnegative_remainder_mask(a) => Some(false),
-            CmpOp::Sle if self.is_zero(a) && nonnegative_remainder_mask(b) => Some(true),
             _ => None,
         };
         if let Some(d) = decided {
@@ -463,10 +505,10 @@ impl Context {
         let n = self.node(a);
         let inner_w = |cx: &Self| cx.wid(n.a);
         match n.op {
-            OpCode::And
-                if len == 1 && lo == w - 1 && self.signed_remainder_overflow_mask(n.a, n.b) =>
-            {
-                return self.c_bool(false);
+            OpCode::And if len == 1 && lo == w - 1 => {
+                if let Some(bit) = self.remainder_overflow_bit(n.a, n.b)? {
+                    return Ok(bit);
+                }
             }
             OpCode::Extract => return self.c_extract(n.a, n.b as u16 + lo, len),
             OpCode::Zext => {

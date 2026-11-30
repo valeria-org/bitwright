@@ -524,11 +524,9 @@ impl Lane {
                         (c & a) | (!c & b)
                     }
                 } else {
-                    // For non-constant `select` arms, try a shallow bit-trace on a saved
-                    // snapshot of `self.vars`; if the arms pull in too many variables or
-                    // run out of shallow depth, fall back to treating `select` as one atom
-                    // instead of aborting the whole lane proof.
-                    let (saved_keys, saved_len) = (self.keys, self.len);
+                    // Keys are append-only. If the shallow trace fails, drop its columns
+                    // before reading the whole select as an independent bit.
+                    let saved_len = self.len;
                     let sub_d = d.min(4);
                     let traced = (|| -> Option<u64> {
                         let a = self.bit(cx, n.b, j, sub_d, work)?;
@@ -548,8 +546,12 @@ impl Lane {
                     match traced {
                         Some(v) => v,
                         None => {
-                            self.keys = saved_keys;
-                            self.len = saved_len;
+                            if self.len != saved_len {
+                                // Cached truth tables use column indices, not keys. Those
+                                // indices are about to be reused for different atoms.
+                                self.memo.clear();
+                                self.len = saved_len;
+                            }
                             self.sym(cx, i, j)?
                         }
                     }
@@ -1394,13 +1396,32 @@ pub(in crate::engine::pass) fn truncated_constant(
     terms_in: &[(u32, BitVec)],
     bias: &BitVec,
 ) -> Result<Option<BitVec>, Stop> {
+    let limit = r.meter.left_in(|b| b.pass_work).min(8192);
+    let mut left = limit;
+    let value = truncated_constant_within(cx, terms_in, bias, &mut left);
+    if left != limit {
+        r.meter.charge(Counter::PassWork, limit - left)?;
+    }
+    Ok(value)
+}
+
+/// The same certificate, drawing from one allowance shared by all its caller's probes.
+pub(in crate::engine::pass) fn truncated_constant_within(
+    cx: &Context,
+    terms_in: &[(u32, BitVec)],
+    bias: &BitVec,
+    left: &mut u64,
+) -> Option<BitVec> {
     let bits = bias.width().bits();
-    if bits > 64 || !(1..=32).contains(&terms_in.len()) {
-        return Ok(None);
+    if *left == 0 || bits > 64 || !(1..=32).contains(&terms_in.len()) {
+        return None;
     }
     let mut crosses_sum = false;
     for &(i, _) in terms_in {
         let n = cx.node(i);
+        if n.width != bits {
+            return None;
+        }
         if n.op == OpCode::Extract && n.b == 0 && cx.node(n.a).width <= 64 {
             let src = cx.node(n.a);
             crosses_sum |= matches!(
@@ -1408,16 +1429,13 @@ pub(in crate::engine::pass) fn truncated_constant(
                 OpCode::Add | OpCode::Sub | OpCode::Neg | OpCode::Not
             ) || (src.op == OpCode::Mul
                 && (cx.is_const(src.a) || cx.is_const(src.b)));
-        } else if n.width != bits {
-            return Ok(None);
         }
     }
     // Direct truncations of registers have no hidden sum to flatten.
     if !crosses_sum {
-        return Ok(None);
+        return None;
     }
-    const LIMIT: u64 = 8192;
-    let mut work = Work::new(LIMIT);
+    let mut work = Work::new(*left);
     let value = (|| {
         let mask = u64::MAX >> (64 - bits);
         let mut sum = bias.to_u64()?;
@@ -1429,23 +1447,22 @@ pub(in crate::engine::pass) fn truncated_constant(
             } else {
                 i
             };
-            terms(
-                cx,
-                src,
-                k.to_u64()?,
-                &mut sum,
-                &mut parts,
-                64,
-                false,
-                &mut work,
-            )?;
+            let k = k.to_u64()?;
+            let needed = bits.saturating_sub(k.trailing_zeros() as u16);
+            if needed != 0 {
+                // Upper bits of this term are killed by its outer coefficient. An
+                // inner extension is transparent only if its source has this prefix.
+                terms_at(
+                    cx, src, k, &mut sum, &mut parts, 64, false, None, needed, &mut work,
+                )?;
+            }
         }
         cancel_parts(&mut parts, mask, &mut work)?;
         let k = constant_lanes(cx, &parts, bits, &mut work)?;
         Some(BitVec::wrapping_from_u64(bias.width(), sum.wrapping_add(k)))
     })();
-    r.meter.charge(Counter::PassWork, LIMIT - work.left)?;
-    Ok(value)
+    *left = work.left;
+    value
 }
 
 /// Exact exhaustive decision procedure for `bias + Σ k_i * t_i ≡ 0 (mod 2^bits)` when `bits <= 8`
@@ -2108,6 +2125,27 @@ fn is_sum(cx: &Context, i: u32) -> bool {
     matches!(cx.node(i).op, OpCode::Add | OpCode::Sub)
 }
 
+/// A field extracted and shifted back to its source position is a mask, not an
+/// independent input to the weighted Boolean columns.
+fn restored_field(cx: &Context, i: u32) -> Option<(u32, u64)> {
+    let shift = cx.node(i);
+    if shift.op != OpCode::Shl || shift.width > 64 {
+        return None;
+    }
+    let ext = cx.node(shift.a);
+    if ext.op != OpCode::Zext {
+        return None;
+    }
+    let field = cx.node(ext.a);
+    if field.op != OpCode::Extract
+        || cx.wid(field.a) != shift.width
+        || scalar(cx, shift.b)? != u64::from(field.b)
+    {
+        return None;
+    }
+    Some((field.a, (u64::MAX >> (64 - field.width)) << field.b))
+}
+
 /// Try the compared sum first: its inner arithmetic need not be understood
 /// when the enclosing Boolean combination cancels for every word. For a
 /// sampled bit, also decode maximal inner sums bottom up.
@@ -2197,14 +2235,28 @@ pub(super) fn reduce_columns(
         r.meter.charge(Counter::PassWork, budget - work.left)?;
         return Ok(None);
     }
-    let result = rewrite_sums(r, cx, order, |r, cx, cur| {
+    let mut decoded = false;
+    let result = rewrite_nodes(r, cx, order, |r, cx, cur, top| {
+        if !top {
+            if let Some((source, mask)) = restored_field(cx, cur) {
+                return r
+                    .build(cx, |cx| {
+                        let m = cx.mk_const_u64(cx.wid(source), mask)?;
+                        cx.c_bin(BinOp::And, source, m)
+                    })
+                    .map(Some);
+            }
+            return Ok(None);
+        }
         let w = cx.node(cur).width;
         if let Some(s) = columns(cx, cur, &mut parts, &mut work) {
+            decoded = true;
             return s.build(r, cx, w).map(Some);
         }
         if w <= 64
             && let Some((f, k)) = scaled_sum(cx, cur, w, &mut work.left)
         {
+            decoded = true;
             return r
                 .build(cx, |cx| {
                     let k = cx.mk_const_u64(w, k)?;
@@ -2215,7 +2267,8 @@ pub(super) fn reduce_columns(
         Ok(None)
     })?;
     r.meter.charge(Counter::PassWork, budget - work.left)?;
-    Ok(result.get(root))
+    // Do not change how later passes see the predicate just to respell a slice.
+    Ok(result.get(root).filter(|&i| decoded || cx.is_const(i)))
 }
 
 pub(super) fn rewrite_sums(
@@ -2850,6 +2903,23 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_select_trace_does_not_identify_the_select_with_its_arm() {
+        let mut cx = Context::new();
+        let e = cx
+            .parse("select(k == 0, x, y ^ z)", &ParseOptions::width(Width::W8))
+            .unwrap();
+        let i = cx.id(e).unwrap();
+        let mut work = Work::new(128);
+        let mut lane = Lane::default();
+        // Enough depth for the first arm, not the XOR. With k, x, y, z
+        // unconstrained, neither bit determines the other.
+        let select = lane.bit(&cx, i, 0, 2, &mut work).unwrap();
+        let arm = lane.bit(&cx, cx.node(i).b, 0, 2, &mut work).unwrap();
+        assert_ne!(select & !arm, 0);
+        assert_ne!(arm & !select, 0);
+    }
+
+    #[test]
     fn sparse_valuation_never_drops_an_unproved_lane() {
         let mut cx = Context::new();
         let x = cx
@@ -2860,6 +2930,27 @@ mod tests {
         assert_eq!(field_zeros(&cx, x, 0b0101, &mut work), 64);
         assert_eq!(field_zeros(&cx, x, 0b1101, &mut work), 3);
         assert_eq!(field_zeros(&cx, x, 0b0101, &mut Work::new(0)), 0);
+    }
+
+    #[test]
+    fn restored_field_requires_the_original_columns_and_width() {
+        let mut cx = Context::new();
+        let opt = ParseOptions::width(Width::W8);
+        let x = cx.parse("x", &opt).unwrap();
+        for (expr, mask) in [
+            ("zext<8>(extract<2, 3>(x)) << 2", Some(0x1c)),
+            ("zext<8>(extract<5, 3>(x)) << 5", Some(0xe0)),
+            ("zext<8>(extract<2, 3>(x)) << 3", None),
+            ("sext<8>(extract<2, 3>(x)) << 2", None),
+            ("zext<16>(extract<2, 3>(x:8)) << 2", None),
+        ] {
+            let e = cx.parse(expr, &opt).unwrap();
+            assert_eq!(
+                restored_field(&cx, cx.id(e).unwrap()),
+                mask.map(|m| (cx.id(x).unwrap(), m)),
+                "{expr}"
+            );
+        }
     }
 
     #[test]

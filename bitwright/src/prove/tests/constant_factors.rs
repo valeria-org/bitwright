@@ -194,6 +194,47 @@ fn factor_data_guards_reject_narrow_and_repeated_literals() {
 }
 
 #[test]
+fn transposed_scaled_differences_prove_without_bit_blasting_their_producer() {
+    use crate::prove::{Config, Outcome, Question};
+    use crate::{Context, ParseOptions, Width};
+
+    let mut cfg = Config::default()
+        .with_simplify_fuel(16384)
+        .with_sweeping(false);
+    cfg.max_conflicts = 2_000;
+    cfg.max_propagations = 20_000;
+    cfg.max_nodes = 200_000;
+    let mut cx = Context::new();
+    let root = cx
+        .parse(
+            "let %0 = smulhi(#460156:64, 0x6666666666666667) >>s 2; let %1 = %0 >>u 63; \
+         ~((%1 * -10 + #460156 == %0 * 10) & (%0 * -10 + #460156 != %1 * 10))",
+            &ParseOptions::width(Width::W64),
+        )
+        .unwrap();
+    let mut question = Question::valid(&mut cx, root, &cfg).unwrap();
+    assert!(matches!(
+        question.solve(&mut cx, cfg.limits()).unwrap(),
+        Outcome::Proved(_)
+    ));
+    assert_eq!(question.stats().totals().propagations, 0);
+
+    // Changing the magnitude of just one coefficient invalidates the identity.
+    let mut other = Context::new();
+    let near = other
+        .parse(
+            "~((s * -10 + x == q * 10) & (q * -9 + x != s * 10))",
+            &ParseOptions::width(Width::W8),
+        )
+        .unwrap();
+    let mut question = Question::valid(&mut other, near, &cfg).unwrap();
+    let Outcome::Refuted(model) = question.solve(&mut other, cfg.limits()).unwrap() else {
+        panic!("distinct coefficients must not cancel");
+    };
+    assert!(other.eval(&[near], &model[..]).unwrap()[0].is_zero());
+}
+
+#[test]
 fn affine_product_identities_prove_without_search_and_missing_corrections_refute() {
     use crate::prove::{Config, Limits, Outcome, Question};
     use crate::{BitVec, Context, SymbolKey, Width};

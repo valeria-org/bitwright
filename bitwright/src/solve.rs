@@ -570,9 +570,9 @@ impl Solver {
 
     /// [`check_assuming`](Self::check_assuming), stopping once the deadline passes with
     /// [`Unknown::Deadline`]. The clock is read between attempts and every few thousand
-    /// conflicts of a search; building a question (simplifying it, its circuit) is not
-    /// interrupted, so a check may run past the deadline by that much: bound it with
-    /// [`prove::Config::simplify_budget`] and [`prove::Config::max_nodes`].
+    /// conflicts of native search. Native simplification and word enumeration also poll it.
+    /// Circuit construction and external backends can still overrun the deadline; bound
+    /// their work with [`prove::Config::max_nodes`] and the search limits.
     pub fn check_within(
         &mut self,
         cx: &mut Context,
@@ -3345,7 +3345,11 @@ fn satisfy_within(
         return Ok(Err(Unknown::Deadline));
     }
     let np = cx.un(UnOp::Not, p)?;
-    let mut q = Question::valid(cx, np, cfg)?;
+    let env = prove::Env {
+        deadline: Some(deadline),
+        ..prove::Env::process()
+    };
+    let mut q = Question::build(cx, np, None, &[], cfg, env)?;
     let total = cfg.limits();
     loop {
         let done = q.stats();
@@ -3354,16 +3358,17 @@ fn satisfy_within(
             propagations: (total.propagations.saturating_sub(done.propagations))
                 .min(SLICE_PROPAGATIONS),
         };
-        match q.solve(cx, slice)? {
+        match q.solve_until(cx, slice, Some(deadline))? {
             Outcome::Proved(_) => return Ok(Ok(None)),
             Outcome::Refuted(m) => return Ok(Ok(Some(m))),
             Outcome::Unknown(u) if matches!(u.reason(), Unknown::Budget { .. }) => {
-                let done = q.stats();
-                if done.conflicts >= total.conflicts || done.propagations >= total.propagations {
-                    return Ok(Err(Unknown::Budget {
-                        conflicts: done.conflicts,
-                        propagations: done.propagations,
-                    }));
+                let after = q.stats();
+                if q.outcome().is_some()
+                    || after.conflicts >= total.conflicts
+                    || after.propagations >= total.propagations
+                    || (after.conflicts, after.propagations) == (done.conflicts, done.propagations)
+                {
+                    return Ok(Err(u));
                 }
                 if passed() {
                     return Ok(Err(Unknown::Deadline));

@@ -372,8 +372,8 @@ impl Exhaustion {
         let valid = lanes_mask(1usize << low);
         let failure = AtomicU64::new(u64::MAX);
         stripes(blocks, STRIPE, |start, end| {
-            if failure.load(Ordering::Relaxed) != u64::MAX {
-                return;
+            if start << low >= failure.load(Ordering::Relaxed) {
+                return false;
             }
             let mut regs = vec![[0u64; WORDS]; schedule.registers];
             for k in 0..low {
@@ -387,9 +387,10 @@ impl Exhaustion {
                 if let Some(bad) = schedule.evaluate(&mut regs, valid) {
                     let lane = first_lane(&bad) as u64;
                     failure.fetch_min((block << low) | lane, Ordering::Relaxed);
-                    return;
+                    return false;
                 }
             }
+            true
         });
         match failure.into_inner() {
             u64::MAX => Ok(()),

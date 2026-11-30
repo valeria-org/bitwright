@@ -3886,13 +3886,18 @@ impl Session {
             };
             match q.solve_until(&mut cx, slice, deadline)? {
                 Outcome::Unknown(u)
-                    if matches!(u.reason(), Unknown::Budget { .. })
-                        && slice != left
-                        && !wanted.stopped() => {}
-                Outcome::Unknown(u)
                     if matches!(u.reason(), Unknown::Budget { .. }) && slice != left =>
                 {
-                    break None;
+                    if wanted.stopped() {
+                        break None;
+                    }
+                    let after = q.stats();
+                    if q.outcome().is_some()
+                        || (after.conflicts, after.propagations)
+                            == (now.conflicts, now.propagations)
+                    {
+                        break Some(Outcome::Unknown(u));
+                    }
                 }
                 Outcome::Unknown(u) if matches!(u.reason(), Unknown::Deadline) => break None,
                 o => break Some(o),

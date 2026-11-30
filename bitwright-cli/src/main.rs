@@ -1477,7 +1477,7 @@ fn synthesized(
         "{at}note: synthesis left `{}` unproved",
         cx.display(c).to_string().replace('\n', " ")
     );
-    match why {
+    match why.reason() {
         Unknown::Budget {
             conflicts,
             propagations,
@@ -1486,7 +1486,7 @@ fn synthesized(
             ": its proof ran out of the budget (conflicts: {conflicts}, propagations: \
              {propagations}); a larger --synth-conflicts or --synth-propagations may prove it"
         ),
-        why => write!(note, ": {why}"),
+        _ => write!(note, ": {why}"),
     }
     .ok();
     eprintln!("{note}");

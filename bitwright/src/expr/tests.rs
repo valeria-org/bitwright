@@ -111,6 +111,31 @@ fn quotient_product_bounds_and_overflow_flags() {
 }
 
 #[test]
+fn unsigned_round_down_crosses_only_the_first_multiple_after_the_sign_boundary() {
+    let w = width(4);
+    let o = ParseOptions::width(w);
+    let mut cx = Context::new();
+    for d in 1..16 {
+        for arm in [format!("urem(x,{d})"), "2".into(), "14".into()] {
+            let e = cx
+                .parse(
+                    &format!("let p=udiv(x,{d})*{d}; ((x ^ p) & (x ^ {arm})) <s 0"),
+                    &o,
+                )
+                .unwrap();
+            for x in 0..16 {
+                let r = arm.parse::<u64>().unwrap_or(x % d);
+                let p = (x / d) * d;
+                let expected = (x ^ p) & (x ^ r) & 8 != 0;
+                let value = BitVec::wrapping_from_u64(w, x);
+                let env = HashMap::from([(SymbolKey::from("x"), value)]);
+                assert_eq!(cx.eval(&[e], &env).unwrap()[0], BitVec::from_bool(expected));
+            }
+        }
+    }
+}
+
+#[test]
 fn quotient_product_near_misses_have_counterexamples() {
     let mut cx = Context::new();
     let o = ParseOptions::width(Width::W8);

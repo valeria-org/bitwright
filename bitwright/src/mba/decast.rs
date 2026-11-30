@@ -264,6 +264,17 @@ fn decast_in(p: &MbaExpr, narrowing: bool) -> Option<(MbaExpr, bool)> {
             // A left shift of a node wider than the root by the root's width or more leaves
             // nothing in the low bits.
             MOp::Shl(k) if k >= wb => (m.push(MOp::Const(BitVec::zero(w)), &[]).ok()?, Some(0)),
+            // Moving a slice back to its original positions is just a mask. A truncation
+            // between the shifts is already implicit in the low form: bits above `nw`
+            // need only be cleared at an exact reader. Leaving a right shift here would
+            // give the slice an atom independent of other masked reads of the same word.
+            MOp::Shl(k) if m.nodes()[low[a] as usize].op == MOp::LShr(k) => {
+                let x = m.nodes()[low[a] as usize].args[0];
+                let by = BitVec::wrapping_from_u64(w, u64::from(k));
+                let mask = BitVec::bin_unchecked(BinOp::Shl, &BitVec::ones(w), &by);
+                let mask = m.push(MOp::Const(mask), &[]).ok()?;
+                (m.push(MOp::And, &[x, mask]).ok()?, None)
+            }
             MOp::Neg | MOp::Not | MOp::Shl(_) => (m.push(n.op, &[low[a]]).ok()?, None),
             // A right shift of a node wider than the root reads bits the low form lacks.
             MOp::LShr(_) if nodes[a].width > w => return None,

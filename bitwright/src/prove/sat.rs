@@ -826,34 +826,30 @@ impl Solver {
         let abstract_levels = learnt[1..].iter().fold(0u32, |acc, l| {
             acc | (1 << (self.level[l.var() as usize] & 31))
         });
-        let mut kept = Vec::with_capacity(learnt.len());
-        kept.push(learnt[0]);
+        let asserting = learnt[0];
         let mut to_clear = core::mem::take(&mut self.analyze_clear);
         to_clear.clear();
         to_clear.extend_from_slice(&learnt);
-        for &l in &learnt[1..] {
-            if self.reason[l.var() as usize].is_none()
+        learnt.retain(|&l| {
+            l == asserting
+                || self.reason[l.var() as usize].is_none()
                 || !self.redundant(l, abstract_levels, &mut to_clear)
-            {
-                kept.push(l);
-            }
-        }
+        });
         for &l in &to_clear {
             self.seen[l.var() as usize] = 0;
         }
-        self.analyze_learnt = learnt;
         self.analyze_clear = to_clear;
         // The backtrack level: the highest level among the rest, that literal second.
         let mut bt = 0;
-        if kept.len() > 1 {
+        if learnt.len() > 1 {
             let mut max_i = 1;
-            for i in 2..kept.len() {
-                if self.level[kept[i].var() as usize] > self.level[kept[max_i].var() as usize] {
+            for i in 2..learnt.len() {
+                if self.level[learnt[i].var() as usize] > self.level[learnt[max_i].var() as usize] {
                     max_i = i;
                 }
             }
-            kept.swap(1, max_i);
-            bt = self.level[kept[1].var() as usize];
+            learnt.swap(1, max_i);
+            bt = self.level[learnt[1].var() as usize];
         }
         let need_levels = self.decision_level() as usize + 1;
         if self.lbd_seen.len() < need_levels {
@@ -866,14 +862,14 @@ impl Solver {
         }
         let stamp = self.lbd_stamp;
         let mut lbd = 0u32;
-        for &l in &kept {
+        for &l in &learnt {
             let lv = self.level[l.var() as usize] as usize;
             if self.lbd_seen[lv] != stamp {
                 self.lbd_seen[lv] = stamp;
                 lbd += 1;
             }
         }
-        (kept, bt, lbd)
+        (learnt, bt, lbd)
     }
 
     /// Whether `l` (in the learned clause) is implied by the clause's other literals, through
@@ -1136,6 +1132,7 @@ impl Solver {
             self.bump_clause(c);
             self.assign(learnt[0], Some(c));
         }
+        self.analyze_learnt = learnt;
         self.var_inc /= 0.95;
         self.cla_inc /= 0.999;
         if self.conflicts >= self.next_reduce {

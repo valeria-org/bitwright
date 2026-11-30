@@ -8,7 +8,9 @@ mod opaque_predicate;
 mod output_set;
 mod selector_cube;
 pub(super) use bit_table::reduce as bit_table_reduce;
-pub(super) use opaque_predicate::{equal_lanes, equal_sums, truncated_constant};
+pub(super) use opaque_predicate::{
+    equal_lanes, equal_sums, truncated_constant, truncated_constant_within,
+};
 
 use super::{Fin, PassKind, Runner, Step, Stop, discard, finish, shrinks};
 use crate::engine::Exhausted;
@@ -457,6 +459,16 @@ fn sweep_inner(
     let mut order: Vec<u32> = Vec::new();
     let mut seen: crate::hash::IdMap<u32, ()> = crate::hash::IdMap::default();
     let mut stack: Vec<(u32, bool)> = vec![(root, false)];
+    // Probe paired low projections on the *unmodified* DAG. This uses the
+    // existing walk; a proved node becomes a cut, so its wide input may never
+    // need to be visited. Failed probes share one allowance across the root.
+    let allowance = if fold_cases && cfg.opaque_sweep {
+        (r.meter.left_in(|b| b.pass_work) / 16).min(8192)
+    } else {
+        0
+    };
+    let mut left = allowance;
+    let mut projected = crate::hash::IdMap::default();
     while let Some((i, expanded)) = stack.pop() {
         if expanded {
             order.push(i);
@@ -465,12 +477,56 @@ fn sweep_inner(
         if seen.insert(i, ()).is_some() {
             continue;
         }
+        if left != 0
+            && let Some(k) = super::linear_mba::projected_pair(cx, i, &mut left)
+        {
+            let e = r.build(cx, |cx| cx.mk_const(&k))?;
+            projected.insert(i, e);
+            count(r).opaque_proved += 1;
+            r.emit_part(cx, crate::engine::Stage::Sweep, i, e);
+            continue;
+        }
         stack.push((i, true));
         for c in cx.node(i).children() {
             stack.push((c, false));
         }
     }
-    r.meter.charge(Counter::PassWork, order.len() as u64)?;
+    r.meter
+        .charge(Counter::PassWork, seen.len() as u64 + (allowance - left))?;
+    if projected.is_empty() {
+        return sweep_ordered(r, cx, cfg, root, order, fold_cases);
+    }
+    // Substitution also stops at the proved nodes.
+    r.meter.charge(Counter::PassWork, seen.len() as u64)?;
+    let e = r.build(cx, |cx| Ok(cx.substitute_ids(&[root], &projected)?[0]))?;
+    r.emit_part(cx, crate::engine::Stage::Sweep, root, e);
+    if cx.is_const(e) {
+        return Ok(e);
+    }
+    // A local projection can occur inside a much larger opaque constant. Keep
+    // sweeping the remaining cones before the ordinary phases rewrite them.
+    // If that work runs out of budget, retain the projection already proved.
+    let order = cx.post_order_ids(&[e]);
+    let continued = r
+        .meter
+        .charge(Counter::PassWork, order.len() as u64)
+        .map_err(Stop::Exhausted)
+        .and_then(|()| sweep_ordered(r, cx, cfg, e, order, fold_cases));
+    match continued {
+        Err(Stop::Exhausted(why)) if why != Exhausted::Deadline => Ok(e),
+        result => result,
+    }
+}
+
+/// The ordinary sweep, with the reachable nodes of `root` in operands-first order.
+fn sweep_ordered(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    cfg: &MbaConfig,
+    root: u32,
+    mut order: Vec<u32>,
+    fold_cases: bool,
+) -> Result<u32, Stop> {
     if fold_cases
         && cfg.opaque_sweep
         && let Some(e) = large_affine(r, cx, root, &order)?

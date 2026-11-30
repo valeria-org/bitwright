@@ -392,3 +392,219 @@ fn simplification_does_not_reuse_propagated_bits_from_withdrawn_declarations() {
         assert!(current.contains(&BitVec::from_u64(Width::W8, 17).unwrap()));
     }
 }
+
+#[test]
+fn lifted_equality_decides_shared_computations_before_blasting() {
+    let mut cx = Context::new();
+    let x = cx.symbol("x", Width::W16).unwrap();
+    let y = cx.symbol("y", Width::W16).unwrap();
+    let one = cx.one(Width::W16).unwrap();
+    let polynomial = |cx: &mut Context, mut v| {
+        for _ in 0..5 {
+            let square = cx.mul(v, v).unwrap();
+            v = cx.add(square, one).unwrap();
+        }
+        v
+    };
+    let a = polynomial(&mut cx, x);
+    let b = polynomial(&mut cx, y);
+    let alias = cx.eq(x, y).unwrap();
+    let agree = cx.eq(a, b).unwrap();
+    let odd_bit = cx.and(x, one).unwrap();
+    let odd = cx.eq(odd_bit, one).unwrap();
+    let mut scope = Assumptions::new();
+    scope.assume_true(&mut cx, odd).unwrap();
+    let cfg = Config::default()
+        .with_simplify_fuel(32)
+        .with_max_nodes(256)
+        .with_samples(0)
+        .with_escalation(false)
+        .with_sweeping(false)
+        .with_opaque_checks(false)
+        .with_max_conflicts(64)
+        .with_max_propagations(1000);
+    let both = cx.and(alias, agree).unwrap();
+    let p = cx.un(UnOp::Not, both).unwrap();
+    let Outcome::Refuted(m) = valid_under(&mut cx, p, Some(&scope), &cfg).unwrap() else {
+        panic!("only the alias and original premise need a circuit");
+    };
+    let values = cx.eval(&[odd, alias, p], &m[..]).unwrap();
+    assert!(!values[0].is_zero() && !values[1].is_zero() && values[2].is_zero());
+
+    let different = cx.un(UnOp::Not, agree).unwrap();
+    let bad = cx.and(alias, different).unwrap();
+    let implication = cx.un(UnOp::Not, bad).unwrap();
+    let q = Question::valid_under(&mut cx, implication, Some(&scope), &cfg).unwrap();
+    assert!(matches!(q.outcome(), Some(Outcome::Proved(None))));
+    assert_eq!(q.stats().nodes, 0);
+
+    // The same premise supplied by the caller rather than as a conjunct.
+    scope.assume_true(&mut cx, alias).unwrap();
+    let q = Question::valid_under(&mut cx, agree, Some(&scope), &cfg).unwrap();
+    assert!(matches!(q.outcome(), Some(Outcome::Proved(None))));
+    assert_eq!(q.stats().nodes, 0);
+}
+
+#[test]
+fn scoped_congruence_respects_immediates_and_shared_work_cap() {
+    let mut cx = Context::new();
+    let x = cx.symbol("x", Width::W16).unwrap();
+    let y = cx.symbol("y", Width::W16).unwrap();
+    let mut scope = Assumptions::new();
+    let eq = cx.eq(x, y).unwrap();
+    scope.assume_true(&mut cx, eq).unwrap();
+    let lo = cx.extract(x, 0, Width::W8).unwrap();
+    let hi = cx.extract(y, 8, Width::W8).unwrap();
+    let wrong = cx.eq(lo, hi).unwrap();
+    let also_lo = cx.extract(y, 0, Width::W8).unwrap();
+    let same = cx.eq(lo, also_lo).unwrap();
+    let wrong = cx.id(wrong).unwrap();
+    let same = cx.id(same).unwrap();
+    let mut units = vec![wrong, same];
+    let mut fuel = crate::engine::Allowance::new(crate::engine::Budget::fuel(1).with_pass_work(8));
+    assert!(split::prune_congruent(&cx, &scope, &mut units, &mut fuel));
+    assert_eq!(units, [wrong, same]);
+    assert_eq!(fuel.spent().pass_work, 1);
+    let mut fuel = crate::engine::Allowance::new(crate::engine::Budget::fuel(4));
+    assert!(split::prune_congruent(&cx, &scope, &mut units, &mut fuel));
+    assert_eq!(units, [wrong]);
+}
+
+#[test]
+fn lone_guarded_word_keeps_compound_siblings_on_the_joint_path() {
+    let mut cx = Context::new();
+    let x = cx.symbol("x", Width::W8).unwrap();
+    let flag = cx.symbol("flag", Width::W1).unwrap();
+    let mut v = x;
+    for _ in 0..18 {
+        let square = cx.mul(v, v).unwrap();
+        v = cx.add(square, x).unwrap();
+    }
+    let zero = cx.zero(Width::W8).unwrap();
+    let hit = cx.eq(v, zero).unwrap();
+    let g = flag.index();
+    let h = hit.index();
+    assert_eq!(
+        lone_guarded_word(&cx, &[g, h, h]),
+        Some(GuardedWord::OperandFirst)
+    );
+    assert_eq!(lone_guarded_word(&cx, &[h]), None);
+    let other = cx.extract(v, 2, Width::W1).unwrap();
+    assert_eq!(lone_guarded_word(&cx, &[g, h, other.index()]), None);
+
+    let guarded = cx.and(flag, hit).unwrap();
+    let claim = cx.not(guarded).unwrap();
+    for escalation in [false, true] {
+        let cfg = Config::default()
+            .with_samples(0)
+            .with_escalation(escalation);
+        let Outcome::Refuted(model) = valid(&mut cx, claim, &cfg).unwrap() else {
+            panic!("zero and a set flag refute the guarded comparison");
+        };
+        assert!(cx.eval(&[claim], &model[..]).unwrap()[0].is_zero());
+    }
+}
+
+#[test]
+fn a_guarded_bit_uses_the_lifted_input_bound_before_spending_its_fuel() {
+    let mut cx = Context::new();
+    let x = cx.symbol("x", Width::W8).unwrap();
+    let y = cx.symbol("y", Width::W8).unwrap();
+    let payload = cx.symbol("payload", Width::W8).unwrap();
+    let mut costly = x;
+    for _ in 0..18 {
+        let square = cx.mul(costly, costly).unwrap();
+        costly = cx.add(square, x).unwrap();
+    }
+    let nine = cx.constant_u64(Width::W8, 9).unwrap();
+    let four = cx.constant_u64(Width::W8, 4).unwrap();
+    let bound = cx.cmp(CmpOp::Ult, y, nine).unwrap();
+    let word = cx.select(bound, payload, costly).unwrap();
+    let bit = cx.and(word, four).unwrap();
+    let set = cx.eq(bit, four).unwrap();
+    let clear = cx.not(set).unwrap();
+    let known = cx.eq(payload, four).unwrap();
+    let guards = cx.and(known, bound).unwrap();
+    let bad = cx.and(guards, clear).unwrap();
+    let claim = cx.not(bad).unwrap();
+    let cfg = Config::default()
+        .with_samples(0)
+        .with_escalation(false)
+        .with_simplify_fuel(256)
+        .with_max_nodes(0);
+    let q = Question::valid(&mut cx, claim, &cfg).unwrap();
+    assert!(matches!(q.outcome(), Some(Outcome::Proved(None))));
+    assert!(q.stats().simplification.decided);
+
+    let neighbor = cx.and(guards, set).unwrap();
+    let false_claim = cx.not(neighbor).unwrap();
+    let Outcome::Refuted(model) = valid(&mut cx, false_claim, &cfg.with_max_nodes(4096)).unwrap()
+    else {
+        panic!("the guards are feasible and force the selected bit");
+    };
+    assert!(cx.eval(&[false_claim], &model[..]).unwrap()[0].is_zero());
+}
+
+#[test]
+fn a_completed_word_trial_does_not_rewalk_the_original_comparison() {
+    let mut cx = Context::new();
+    let x = cx.symbol("x", Width::W32).unwrap();
+    let y = cx.symbol("y", Width::W32).unwrap();
+    let two = cx.constant_u64(Width::W32, 2).unwrap();
+    let mut word = x;
+    for _ in 0..20 {
+        // A deep, shared expansion of x + 20*y.
+        let bits = cx.xor(word, y).unwrap();
+        let both = cx.and(word, y).unwrap();
+        let carry = cx.mul(two, both).unwrap();
+        word = cx.add(bits, carry).unwrap();
+    }
+    let k = cx.constant_u64(Width::W32, 17).unwrap();
+    let claim = cx.eq(word, k).unwrap();
+    let cfg = Config::default().with_simplify_fuel(16384).with_samples(0);
+    let mut q = Question::valid(&mut cx, claim, &cfg).unwrap();
+    // The completed word and its comparison cost under 2k; walking the original
+    // comparison a second time costs over 18k. Leave headroom for pass changes.
+    assert!(q.stats().simplification.spent.pass_work < 8192);
+    let Outcome::Refuted(model) = q.solve(&mut cx, cfg.limits()).unwrap() else {
+        panic!("this word is not always 17");
+    };
+    assert!(cx.eval(&[claim], &model[..]).unwrap()[0].is_zero());
+}
+
+#[test]
+fn selected_word_comparisons_keep_width_and_guard_polarity() {
+    let mut cx = Context::new();
+    let w = Width::new(129).unwrap();
+    let g = cx.symbol("g", Width::W1).unwrap();
+    let ng = cx.not(g).unwrap();
+    let high = cx
+        .constant(&BitVec::from_limbs(w, &[0, 0, 1]).unwrap())
+        .unwrap();
+    let zero = cx.zero(w).unwrap();
+    let s = cx.select(g, zero, high).unwrap();
+    let inverted = cx.not(s).unwrap();
+    let masked = cx.and(inverted, high).unwrap();
+    let x = cx.symbol("x", w).unwrap();
+    let y = cx.symbol("y", w).unwrap();
+    let shared = cx.select(g, y, x).unwrap();
+    for (op, guard) in [(CmpOp::Eq, g), (CmpOp::Ne, ng)] {
+        let test = cx.cmp(op, masked, high).unwrap();
+        assert_eq!(
+            split::selected_comparison(&mut cx, test.index()).unwrap(),
+            Some(guard.index())
+        );
+        let test = cx.cmp(op, shared, x).unwrap();
+        let rest = cx.cmp(op, y, x).unwrap();
+        let expected = if op == CmpOp::Eq {
+            cx.or(ng, rest)
+        } else {
+            cx.and(g, rest)
+        }
+        .unwrap();
+        assert_eq!(
+            split::selected_comparison(&mut cx, test.index()).unwrap(),
+            Some(expected.index())
+        );
+    }
+}

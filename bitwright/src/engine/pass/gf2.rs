@@ -369,92 +369,79 @@ fn is_unit_row(r: &Row, col: usize) -> bool {
 
 /// Decomposes `rows` (`wb × wb`) into cyclic diagonals over a `w`-bit value whose bits
 /// `[valid_bits..wb)` are known zero (`valid_bits == wb` when arbitrary).
-fn build_diags(rows: &[Row], w: Width, valid_bits: usize) -> Vec<DiagTerm> {
+fn build_diags(
+    rows: &[Row],
+    w: Width,
+    valid_bits: usize,
+    column: impl Fn(usize) -> usize,
+) -> Vec<DiagTerm> {
     let wb = usize::from(w.bits());
-    let ones = BitVec::ones(w);
-    let mut terms = Vec::new();
-    for k in 0..wb {
-        let mut d_limbs = [0u64; 8];
-        let mut z_limbs = [0u64; 8];
-        let mut any = false;
-        for (i, row) in rows.iter().enumerate() {
-            let j = (i + wb - k) % wb;
-            if j >= valid_bits {
-                z_limbs[i >> 6] |= 1u64 << (i & 63);
-            } else if row_bit(row, j) {
-                d_limbs[i >> 6] |= 1u64 << (i & 63);
-                any = true;
+    if wb <= 64 {
+        index_diags(rows, w, valid_bits, column, &mut [[0; 1]; 64][..wb])
+    } else {
+        index_diags(rows, w, valid_bits, column, &mut vec![ZERO_ROW; wb])
+    }
+}
+
+fn index_diags<const LIMBS: usize>(
+    rows: &[Row],
+    w: Width,
+    valid_bits: usize,
+    column: impl Fn(usize) -> usize,
+    diagonals: &mut [[u64; LIMBS]],
+) -> Vec<DiagTerm> {
+    let wb = usize::from(w.bits());
+    // Each set coefficient (i,j) belongs to exactly one cyclic diagonal, k = i-j mod wb.
+    // Index just those coefficients instead of searching every row of every diagonal.
+    // Applying the column permutation here avoids constructing two more square matrices.
+    for (i, row) in rows.iter().enumerate() {
+        for (l, &word) in row[..valid_bits.div_ceil(64)].iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let j = l * 64 + bits.trailing_zeros() as usize;
+                if j >= valid_bits {
+                    break;
+                }
+                let j = column(j);
+                let k = if j > i { wb + i - j } else { i - j };
+                diagonals[k][i / 64] |= 1 << (i % 64);
+                bits &= bits - 1;
             }
-        }
-        if !any {
-            continue;
-        }
-        let d = BitVec::wrapping_from_limbs(w, &d_limbs);
-        let z = BitVec::wrapping_from_limbs(w, &z_limbs);
-        let d_or_z = BitVec::bin_unchecked(BinOp::Or, &d, &z);
-        if k == 0 {
-            if d_or_z.is_ones() {
-                terms.push(DiagTerm::Id);
-            } else {
-                terms.push(DiagTerm::Mask(d));
-            }
-            continue;
-        }
-        let shl_mask =
-            BitVec::bin_unchecked(BinOp::Shl, &ones, &BitVec::wrapping_from_u64(w, k as u64));
-        let low_mask = BitVec::un_unchecked(UnOp::Not, &shl_mask);
-        // `base << k` is zero below `k` and equals `rotl(base, k)` at `>= k`; positions where
-        // `rotl(base, k)` is already known zero (`z`) need no mask.
-        if BitVec::bin_unchecked(BinOp::And, &d, &low_mask).is_zero()
-            && BitVec::bin_unchecked(BinOp::Or, &d_or_z, &low_mask).is_ones()
-        {
-            terms.push(DiagTerm::Shl(k as u32));
-            continue;
-        }
-        // `base >>u (wb - k)` is zero at `>= k` and equals `rotl(base, k)` below `k`.
-        if BitVec::bin_unchecked(BinOp::And, &d, &shl_mask).is_zero()
-            && BitVec::bin_unchecked(BinOp::Or, &d_or_z, &shl_mask).is_ones()
-        {
-            terms.push(DiagTerm::LShr((wb - k) as u32));
-            continue;
-        }
-        if d_or_z.is_ones() {
-            terms.push(DiagTerm::RotL(k as u32));
-        } else {
-            terms.push(DiagTerm::RotLMask(k as u32, d));
         }
     }
+
+    let count = |n: usize| BitVec::wrapping_from_u64(w, n as u64);
+    let valid = BitVec::bin_unchecked(BinOp::LShr, &BitVec::ones(w), &count(wb - valid_bits));
+    let mut terms = Vec::new();
+    for (k, limbs) in diagonals.iter().enumerate() {
+        if limbs.iter().all(|&l| l == 0) {
+            continue;
+        }
+        let d = BitVec::wrapping_from_limbs(w, limbs);
+        let term = if k == 0 {
+            if d == valid {
+                DiagTerm::Id
+            } else {
+                DiagTerm::Mask(d)
+            }
+        } else {
+            // The live bits of a rotation in its non-wrapping and wrapping halves.
+            // Invalid source columns need no mask, since those bits are already zero.
+            let left = BitVec::bin_unchecked(BinOp::Shl, &valid, &count(k));
+            let right = BitVec::bin_unchecked(BinOp::LShr, &valid, &count(wb - k));
+            if d == left {
+                DiagTerm::Shl(k as u32)
+            } else if d == right {
+                DiagTerm::LShr((wb - k) as u32)
+            } else if d == BitVec::bin_unchecked(BinOp::Or, &left, &right) {
+                DiagTerm::RotL(k as u32)
+            } else {
+                DiagTerm::RotLMask(k as u32, d)
+            }
+        };
+        terms.push(term);
+    }
     terms
-}
-
-fn permute_cols_bswap(rows: &[Row], wb: usize) -> Rows {
-    let bytes = wb / 8;
-    rows.iter()
-        .map(|r| {
-            let mut out = ZERO_ROW;
-            for j in 0..wb {
-                if row_bit(r, j) {
-                    let dst = (bytes - 1 - j / 8) * 8 + (j % 8);
-                    row_set(&mut out, dst);
-                }
-            }
-            out
-        })
-        .collect()
-}
-
-fn permute_cols_bitrev(rows: &[Row], wb: usize) -> Rows {
-    rows.iter()
-        .map(|r| {
-            let mut out = ZERO_ROW;
-            for j in 0..wb {
-                if row_bit(r, j) {
-                    row_set(&mut out, wb - 1 - j);
-                }
-            }
-            out
-        })
-        .collect()
 }
 
 fn plan_square(rows: &[Row], w: Width, valid_bits: usize) -> SquarePlan {
@@ -478,7 +465,7 @@ fn plan_square(rows: &[Row], w: Width, valid_bits: usize) -> SquarePlan {
             return SquarePlan::AShr(s as u32);
         }
     }
-    let plain_terms = build_diags(rows, w, valid_bits);
+    let plain_terms = build_diags(rows, w, valid_bits, |j| j);
     let plain_len = plain_terms.len();
     let mut best = SquarePlan::Diags {
         pre: None,
@@ -486,7 +473,7 @@ fn plan_square(rows: &[Row], w: Width, valid_bits: usize) -> SquarePlan {
     };
     if valid_bits == wb && best.cost() > 1 {
         if wb >= 16 && wb.is_multiple_of(8) {
-            let bs_terms = build_diags(&permute_cols_bswap(rows, wb), w, wb);
+            let bs_terms = build_diags(rows, w, wb, |j| (wb / 8 - 1 - j / 8) * 8 + j % 8);
             if bs_terms.len() < plain_len || (wb > 16 && bs_terms.len() == 1) {
                 let bs = SquarePlan::Diags {
                     pre: Some(UnOp::Bswap),
@@ -498,7 +485,7 @@ fn plan_square(rows: &[Row], w: Width, valid_bits: usize) -> SquarePlan {
             }
         }
         if best.cost() > 1 && wb >= 2 {
-            let br_terms = build_diags(&permute_cols_bitrev(rows, wb), w, wb);
+            let br_terms = build_diags(rows, w, wb, |j| wb - 1 - j);
             if br_terms.len() < plain_len || br_terms.len() == 1 {
                 let br = SquarePlan::Diags {
                     pre: Some(UnOp::BitRev),
@@ -811,4 +798,33 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<O
 pub(crate) struct State {
     pub(crate) summaries: Vec<Summary>,
     pub(crate) stack: Vec<(u32, bool)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_columns_determine_diagonal_terms_across_limb_boundaries() {
+        for wb in [63, 64, 65, 129] {
+            let w = Width::new(wb as u16).unwrap();
+            let valid = 19;
+            let mut rows = vec![ZERO_ROW; wb];
+            for (i, row) in rows.iter_mut().enumerate() {
+                for k in [0, 1, wb - 4, wb - 3] {
+                    let j = (i + wb - k) % wb;
+                    if j < valid && (k != wb - 3 || i < k) {
+                        row_set(row, j);
+                    }
+                }
+                // A set coefficient outside the live input cannot contribute to a term.
+                row_set(row, wb - 1);
+            }
+            assert!(matches!(
+                build_diags(&rows, w, valid, |j| j).as_slice(),
+                [DiagTerm::Id, DiagTerm::Shl(1), DiagTerm::RotL(k), DiagTerm::LShr(3)]
+                    if *k == (wb - 4) as u32
+            ));
+        }
+    }
 }

@@ -4,6 +4,67 @@ use crate::testutil::{Gen, Rng, ref_bin};
 use bitwright_ref as reference;
 
 #[test]
+fn products_on_the_same_low_bits_need_a_joint_solution() {
+    let mut cx = Context::new();
+    for cube in [1, 27] {
+        let goal = cx
+            .parse(
+                &format!("let v = trunc<5>(x:64); ~((v*v == 9) & (v*v*v == {cube}) & (y:64 != 0))"),
+                &crate::ParseOptions::default(),
+            )
+            .unwrap();
+        let possible = (0u64..32).any(|x| x * x % 32 == 9 && x * x * x % 32 == cube);
+        let trial = try_sample_post_simplify(
+            &mut cx,
+            goal.index(),
+            &[],
+            None,
+            &Config::default().with_samples(64),
+        )
+        .unwrap();
+        if possible {
+            let model = trial.model.expect("shared low bits satisfy both products");
+            assert!(cx.eval(&[goal], &model[..]).unwrap()[0].is_zero());
+        } else {
+            assert!(trial.complete && trial.model.is_none());
+            let limited = try_sample_post_simplify(
+                &mut cx,
+                goal.index(),
+                &[],
+                None,
+                &Config::default().with_samples(1),
+            )
+            .unwrap();
+            assert!(!limited.complete && limited.model.is_none());
+        }
+    }
+}
+
+#[test]
+fn a_leaf_samples_its_path_within_node_and_cone_credit() {
+    let mut cx = Context::new();
+    let opts = crate::ParseOptions::default();
+    let leaf = cx.parse("y:64 == 0", &opts).unwrap();
+    let path = cx
+        .parse("let low = trunc<7>(x:64); low * low == 25", &opts)
+        .unwrap();
+    let constraint = cx.parse("trunc<1>(y:64) != 0", &opts).unwrap();
+    let scope = [constraint.index(), path.index()];
+    let cfg = Config::default().with_samples(64);
+    assert!(try_sample_with_limit(&mut cx, leaf.index(), &scope, None, &cfg, 2, 4096).is_none());
+    let p = Program::compile(&mut cx, leaf.index(), &scope, None).unwrap();
+    let path_term = [(p.constraints[1], true)];
+    assert!(analyze_small_cones(&p, &path_term, 1).1.is_empty());
+    assert!(!analyze_small_cones(&p, &path_term, 4096).1.is_empty());
+    let model = try_sample_with_limit(&mut cx, leaf.index(), &scope, None, &cfg, 32, 4096)
+        .unwrap()
+        .model
+        .unwrap();
+    let values = cx.eval(&[leaf, path, constraint], &model[..]).unwrap();
+    assert!(values[0].is_zero() && !values[1].is_zero() && !values[2].is_zero());
+}
+
+#[test]
 fn single_word_sampling_finds_both_signed_wrap_boundaries() {
     let mut cx = Context::new();
     for predicate in ["x:64 <=s x + 1", "x:64 - 1 <=s x"] {
@@ -18,6 +79,28 @@ fn single_word_sampling_finds_both_signed_wrap_boundaries() {
             [BitVec::from_bool(false)]
         );
     }
+}
+
+#[test]
+fn signed_wrap_in_a_selected_payload_has_a_witness_in_one_batch() {
+    let mut cx = Context::new();
+    let root = cx
+        .parse(
+            "let %0 = select(tag:64 != 0x7fffffffffffffff, x:64, 0); %0 <=s %0 + 1",
+            &crate::ParseOptions::default(),
+        )
+        .unwrap();
+    let trial = try_sample(
+        &mut cx,
+        root.index(),
+        &[],
+        None,
+        &Config::default().with_samples(64),
+    )
+    .unwrap();
+    assert_eq!(trial.samples, 64);
+    let model = trial.model.expect("wrap in the selected arm");
+    assert!(cx.eval(&[root], &model[..]).unwrap()[0].is_zero());
 }
 
 /// The word sampler alone: no enumeration of small domains, which would decide first.
@@ -62,6 +145,51 @@ fn rare_guard_witness_respects_scoped_facts_before_building_the_circuit() {
 }
 
 #[test]
+fn computed_interval_uses_a_scoped_batch_without_taking_the_last_circuit_batch() {
+    let mut cx = Context::new();
+    let x = cx.symbol("x", Width::W16).unwrap();
+    let rot = cx.constant_u64(Width::W16, 5).unwrap();
+    let mut word = x;
+    for i in 1..64 {
+        let k = cx.constant_u64(Width::W16, i).unwrap();
+        word = cx.bin(BinOp::RotL, word, rot).unwrap();
+        word = cx.xor(word, x).unwrap();
+        word = cx.add(word, k).unwrap();
+    }
+    // At the legal point x = 0xd341 this word is 19314. Neither interval
+    // endpoint is a label to assign to x.
+    let lo = cx.constant_u64(Width::W16, 19313).unwrap();
+    let hi = cx.constant_u64(Width::W16, 19315).unwrap();
+    let lower = cx.cmp(CmpOp::Ult, lo, word).unwrap();
+    let upper = cx.cmp(CmpOp::Ult, word, hi).unwrap();
+    let inside = cx.and(lower, upper).unwrap();
+    let claim = cx.not(inside).unwrap();
+    let odd = cx.bit(x, 0).unwrap();
+    let mut scope = Assumptions::new();
+    scope.assume_true(&mut cx, odd).unwrap();
+    let cfg = Config::default().with_samples(128).with_max_nodes(0);
+    let q = Question::valid_under(&mut cx, claim, Some(&scope), &cfg).unwrap();
+    assert!(q.stats().simplification.ran);
+    // Within this strict interval the computed word can only equal 19314.
+    // A bit-test scope admits the same early batch without an interval spine.
+    let middle = cx.constant_u64(Width::W16, 19314).unwrap();
+    let differs = cx.cmp(CmpOp::Ne, word, middle).unwrap();
+    for claim in [claim, differs] {
+        let q =
+            Question::valid_under(&mut cx, claim, Some(&scope), &cfg.with_samples(192)).unwrap();
+        let Some(Outcome::Refuted(model)) = q.outcome() else {
+            panic!("expected an in-range odd witness");
+        };
+        assert_eq!(
+            cx.eval(&[odd, inside], &model[..]).unwrap(),
+            [BitVec::from_bool(true), BitVec::from_bool(true)]
+        );
+        assert!(!q.stats().simplification.ran);
+        assert_eq!(q.stats().samples, 128);
+    }
+}
+
+#[test]
 fn small_selected_word_has_a_witness_away_from_its_fallback() {
     let mut cx = Context::new();
     let claim = cx.parse(
@@ -88,7 +216,7 @@ fn compact_guard_repairs_an_equality_to_a_computed_word() {
             &crate::ParseOptions::default(),
         )
         .unwrap();
-    let (tested, Some(model)) = guard_samples(&mut cx, claim.index()).unwrap() else {
+    let (tested, Some(model)) = guard_samples(&mut cx, claim.index(), 64).unwrap() else {
         panic!("could not match the computed word");
     };
     assert!(tested <= 64);
@@ -107,7 +235,7 @@ fn low_even_product_repair_does_not_constrain_the_free_high_bits() {
         "~((trunc<32>((x:64 | 0xff000000) * 0xadf30371a575ff37) * 0x371b5100 == 0x53a28700) & (key:64 == 0x9f7b3571))",
         &crate::ParseOptions::default(),
     ).unwrap();
-    let (tested, Some(model)) = guard_samples(&mut cx, claim.index()).unwrap() else {
+    let (tested, Some(model)) = guard_samples(&mut cx, claim.index(), 64).unwrap() else {
         panic!("could not match the product residue");
     };
     assert!(tested <= 64);
@@ -126,7 +254,7 @@ fn unreachable_product_residue_is_only_a_sampling_miss() {
             &crate::ParseOptions::default(),
         )
         .unwrap();
-    let (tested, model) = guard_samples(&mut cx, claim.index()).unwrap();
+    let (tested, model) = guard_samples(&mut cx, claim.index(), 64).unwrap();
     assert_eq!(tested, 64);
     assert!(model.is_none());
 }
@@ -139,6 +267,46 @@ fn large_selector(cx: &mut Context, tag: crate::Expr) -> crate::Expr {
         hash = cx.add(hash, tag).unwrap();
     }
     cx.bit(hash, 13).unwrap()
+}
+
+#[test]
+fn ordinary_payload_lanes_leave_a_circuit_batch_on_a_miss() {
+    let mut cx = Context::new();
+    let x = cx.symbol("x", Width::W64).unwrap();
+    let y = cx.symbol("y", Width::W64).unwrap();
+    let guard = large_selector(&mut cx, x);
+    let sum = cx.add(x, y).unwrap();
+    let carry = cx.and(x, y).unwrap();
+    let twice = cx.add(carry, carry).unwrap();
+    let half = cx.xor(x, y).unwrap();
+    let expanded = cx.add(half, twice).unwrap();
+    let selected = cx.select(guard, expanded, sum).unwrap();
+    let claim = cx.eq(selected, sum).unwrap();
+    for (budget, samples) in [(128, 64), (192, 128)] {
+        let (used, model) = guard_samples(&mut cx, claim.index(), budget).unwrap();
+        assert_eq!(used, samples);
+        assert!(model.is_none());
+    }
+}
+
+#[test]
+fn large_guard_batch_includes_signed_endpoints() {
+    let mut cx = Context::new();
+    let tag = cx.symbol("tag", Width::W64).unwrap();
+    let x = cx.symbol("x", Width::W64).unwrap();
+    let y = cx.symbol("y", Width::W64).unwrap();
+    let guard = large_selector(&mut cx, tag);
+    let word = cx.select(guard, x, y).unwrap();
+    let one = cx.constant_u64(Width::W64, 1).unwrap();
+    let before = cx.sub(word, one).unwrap();
+    let after = cx.add(word, one).unwrap();
+    for (lo, hi) in [(before, word), (word, after)] {
+        let root = cx.cmp(CmpOp::Sle, lo, hi).unwrap();
+        let (lanes, witness) = guard_samples(&mut cx, root.index(), 64).unwrap();
+        assert!(lanes <= 6);
+        let model = witness.expect("signed wrap at selected word's endpoint");
+        assert!(cx.eval(&[root], &model[..]).unwrap()[0].is_zero());
+    }
 }
 
 #[test]
@@ -160,7 +328,7 @@ fn masked_offset_guard_repairs_the_selected_word_in_the_existing_batch() {
     let label = cx.constant_u64(Width::W64, 0x8351_319a).unwrap();
     let claim = cx.ne(masked, label).unwrap();
 
-    let (lanes, Some(model)) = guard_samples(&mut cx, claim.index()).unwrap() else {
+    let (lanes, Some(model)) = guard_samples(&mut cx, claim.index(), 64).unwrap() else {
         panic!("masked selector lost its witness");
     };
     assert!(lanes <= 9);
@@ -199,6 +367,27 @@ fn interval_witness_can_repair_an_addend_hidden_by_boolean_arithmetic() {
 }
 
 #[test]
+fn equality_witness_can_repair_a_hidden_negative_addend() {
+    let mut cx = Context::new();
+    let x = cx.symbol("x", Width::W64).unwrap();
+    let y = cx.symbol("y", Width::W64).unwrap();
+    let s = large_selector(&mut cx, x);
+    let part = cx.select(s, x, y).unwrap();
+    let both = cx.and(x, part).unwrap();
+    let either = cx.or(x, part).unwrap();
+    let k = cx.constant_u64(Width::W64, 0xf022_6a4d_ab32_83cf).unwrap();
+    let diff = cx.sub(k, both).unwrap();
+    let claim = cx.ne(diff, either).unwrap();
+    let (_, Some(model)) = guard_samples(&mut cx, claim.index(), 64).unwrap() else {
+        panic!("no equality witness")
+    };
+    assert_eq!(
+        cx.eval(&[claim], &model[..]).unwrap(),
+        [BitVec::from_bool(false)]
+    );
+}
+
+#[test]
 fn signed_interval_uses_a_reachable_interior_word() {
     let mut cx = Context::new();
     let tag = cx.symbol("tag", Width::W64).unwrap();
@@ -219,13 +408,50 @@ fn signed_interval_uses_a_reachable_interior_word() {
     let above = cx.cmp(CmpOp::Sle, hi, word).unwrap();
     let claim = cx.or(below, above).unwrap();
 
-    let (lanes, Some(model)) = guard_samples(&mut cx, claim.index()).unwrap() else {
+    let (lanes, Some(model)) = guard_samples(&mut cx, claim.index(), 64).unwrap() else {
         panic!("no signed interval witness");
     };
     assert!(lanes <= 9);
     let replay = cx.eval(&[word, claim], &model[..]).unwrap();
     assert_eq!(replay[0].to_u64(), Some(interior));
     assert_eq!(replay[1], BitVec::from_bool(false));
+}
+
+#[test]
+fn bounded_product_range_uses_the_other_factors_lane_value() {
+    let mut cx = Context::new();
+    let claim = cx
+        .parse(
+            "let v = (x:64 * (y:64 | 1)) + 19; \
+             (v <u 0x123456789abcdef0) | (0x123456789abcdef8 <u v)",
+            &crate::ParseOptions::default(),
+        )
+        .unwrap();
+    let (tested, model) = guard_samples(&mut cx, claim.index(), 64).unwrap();
+    assert!(tested <= 64);
+    let model = model.expect("a reachable word in the narrow product interval");
+    assert!(cx.eval(&[claim], &model[..]).unwrap()[0].is_zero());
+}
+
+#[test]
+fn one_batch_meets_offset_bit_tests_with_different_carries() {
+    let mut cx = Context::new();
+    let x = cx.symbol("x", Width::W64).unwrap();
+    let mut required = cx.constant_u64(Width::W1, 1).unwrap();
+    for bit in (12..28).rev() {
+        let offset = cx.constant_u64(Width::W64, (1 << bit) - 37).unwrap();
+        let biased = cx.add(x, offset).unwrap();
+        let mut test = cx.extract(biased, bit, Width::W1).unwrap();
+        if bit % 3 != 0 {
+            test = cx.not(test).unwrap();
+        }
+        required = cx.and(required, test).unwrap();
+    }
+    let claim = cx.not(required).unwrap();
+    let (used, model) = guard_samples(&mut cx, claim.index(), 64).unwrap();
+    assert!(used <= 64);
+    let model = model.expect("each distinct position can be repaired from low to high");
+    assert!(cx.eval(&[claim], &model[..]).unwrap()[0].is_zero());
 }
 
 fn division_recomposition(cx: &mut Context, x: crate::Expr, y: crate::Expr) -> crate::Expr {

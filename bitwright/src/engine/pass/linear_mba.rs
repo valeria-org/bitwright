@@ -881,6 +881,52 @@ fn one_axis(sig: &[u64], vars: usize) -> Option<(u64, Option<usize>, u64)> {
         .then_some((bias, axis, other))
 }
 
+/// Prove a narrow sum of two scaled low projections before demand-specific
+/// rewrites can turn their shared wide operand into two different expressions.
+/// Only inspect the immediate scales and slices to admit a probe. The existing
+/// bounded lane certificate then checks each varying column of the *joint* sum
+/// modulo the consumer width; neither projected operand need be constant.
+#[cfg(feature = "mba")]
+pub(super) fn projected_pair(cx: &Context, i: u32, left: &mut u64) -> Option<BitVec> {
+    let n = cx.node(i);
+    if !matches!(n.op, OpCode::Add | OpCode::Sub) || n.width > 64 {
+        return None;
+    }
+    let term = |id| {
+        let t = cx.node(id);
+        let projection = match t.op {
+            OpCode::Mul | OpCode::Shl => t.a,
+            OpCode::Extract => id,
+            _ => return None,
+        };
+        let p = cx.node(projection);
+        if p.op != OpCode::Extract || p.b != 0 || cx.wid(p.a) > 64 {
+            return None;
+        }
+        let k = match t.op {
+            OpCode::Mul => cx.const_val(t.b)?,
+            OpCode::Shl => {
+                let s = cx.const_val(t.b)?.to_u64()?;
+                if s >= u64::from(n.width) {
+                    return None;
+                }
+                BitVec::wrapping_from_u64(cx.width_of(i), 1 << s)
+            }
+            _ => BitVec::one(cx.width_of(i)),
+        };
+        Some((projection, k))
+    };
+    let a = term(n.a)?;
+    let mut b = term(n.b)?;
+    if a.0 == b.0 {
+        return None;
+    }
+    if n.op == OpCode::Sub {
+        b.1 = BitVec::un_unchecked(UnOp::Neg, &b.1);
+    }
+    super::mba::truncated_constant_within(cx, &[a, b], &BitVec::zero(cx.width_of(i)), left)
+}
+
 /// A cheap exact reading for the large-expression sweep. A linear MBA that agrees
 /// with `k + c*x` on every corner *is* `k + c*x` for arbitrary word inputs. Only
 /// that one-word form (or a constant) is interesting here: no basis search, no
@@ -2452,14 +2498,39 @@ fn masked_linear_form(
 
     // Partition covering bit 0 has `rep_bits[p0] == 0` (exact mod 2^W).
     let p0 = rep_bits.iter().position(|&b| b == 0).unwrap_or(0);
+    let mut const_part = bias;
     let mut affine_terms: Vec<(u32, BitVec)> = Vec::new();
     for (j, &var) in vars.iter().enumerate() {
         let s = 1usize << j;
         let k_j = acc[p0 * corners + s];
+        let mut fixed = None;
         for (p, &tz) in rep_bits.iter().enumerate() {
             let diff = BitVec::bin_unchecked(BinOp::Sub, &acc[p * corners + s], &k_j);
             if !vanishes(&diff, tz) {
-                return Ok(None);
+                // A one-word sum can still be constant: the partitions with nonzero
+                // coefficients may only see fixed bits of that word. A free bit at b
+                // contributes coeff * 2^b; it must vanish modulo the demanded 2^k.
+                if vars.len() != 1 || !k_j.is_zero() {
+                    return Ok(None);
+                }
+                if fixed.is_none() {
+                    let (Some(bits), fin) = super::known(r, cx, var)? else {
+                        return Ok(None);
+                    };
+                    // masked_linear_form also serves unconditional prefix rewrites.
+                    if !fin.rel.is_none() {
+                        return Ok(None);
+                    }
+                    fixed = Some((bits.unknown_mask(), bits.known_one()));
+                }
+                let (unknown, one) = fixed.as_ref().unwrap();
+                let free = BitVec::bin_unchecked(BinOp::And, unknown, &parts[p]);
+                if !vanishes(&diff, crate::facts::known::trailing_zeros(&free) as u16) {
+                    return Ok(None);
+                }
+                let on = BitVec::bin_unchecked(BinOp::And, one, &parts[p]);
+                let term = BitVec::bin_unchecked(BinOp::Mul, &diff, &on);
+                const_part = BitVec::bin_unchecked(BinOp::Add, &const_part, &term);
             }
         }
         if !k_j.is_zero() {
@@ -2467,7 +2538,6 @@ fn masked_linear_form(
         }
     }
 
-    let mut const_part = bias;
     for (p, mask) in parts.iter().enumerate() {
         let c0 = &acc[p * corners];
         if !c0.is_zero() {
@@ -3092,6 +3162,28 @@ pub(super) fn simplify_prefix(
 mod extra_tests {
     use crate::engine::{Budget, Engine, Run, Strategy};
     use crate::{Context, ParseOptions, View, Width};
+
+    #[test]
+    fn masked_coefficient_only_counts_free_bits() {
+        let mut cx = Context::new();
+        let engine = Engine::standard();
+        for (mask, expected) in [(3, Some(128)), (11, None)] {
+            // t + 2*(t & 63) - 3*(t | 192) = (t & 192) - 3*192.
+            // With mask 3, both high bits are one. With mask 11, x=0 and x=8
+            // yield different high bits; a constant would be unsound.
+            let src = format!(
+                "let %0 = rotl((x:8 & {mask}) + 11, 3) ^ 147; \
+                 %0 + 2*(%0 & 63) - 3*(%0 | 192)"
+            );
+            let e = cx.parse(&src, &ParseOptions::width(Width::W8)).unwrap();
+            let out = engine.run(&mut cx, &[e], Run::default()).unwrap();
+            let value = cx
+                .as_const(out.roots[0].expr)
+                .unwrap()
+                .and_then(|v| v.to_u64());
+            assert_eq!(value, expected, "mask {mask}");
+        }
+    }
 
     #[test]
     fn proves_complement_atom_and_disjoint_shift_scale_equal() {

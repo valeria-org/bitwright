@@ -55,9 +55,10 @@ pub struct Config {
     /// subset sum, compared with a constant) that selects between two values is the condition
     /// those values are the cases of.
     pub max_guard_nodes: u32,
-    /// The conditions tried at each split, smallest first. 32 by default.
+    /// Small conditions tried at each split, smallest first after the nearest selector. 32 by default.
     pub candidates: usize,
-    /// Everything one call may spend, the first simplification included.
+    /// Everything one call may spend, the first simplification included. The splitter's DAG
+    /// walks share `pass_work` with the engine; a substitution reserves the size of its root.
     /// [`Budget::fuel`]`(1 << 18)` by default.
     pub budget: Budget,
     /// The most one simplification of a side may spend. [`Budget::fuel`]`(1 << 13)` by
@@ -180,8 +181,8 @@ pub struct Decomposition {
 /// With `assumptions`, every leaf holds where they do and its path's conditions hold.
 ///
 /// A split is kept when a side folds to a constant, or when both sides are at most half the
-/// size of what they split; of the conditions tried (the smallest first), one that makes both
-/// sides constants is taken at once, and otherwise the smallest with the most constant sides.
+/// size of what they split. The nearest selector is tried first. A condition that makes both
+/// sides constants wins immediately; equal constants collapse to one leaf.
 pub fn decompose(
     cx: &mut Context,
     engine: &Engine,
@@ -284,6 +285,35 @@ impl Splitter<'_> {
             || self.deadline.is_some_and(|d| d.clock.now_ticks() >= d.at)
     }
 
+    /// Charge by DAG size even on a size-cache hit so the split decision doesn't depend
+    /// on which sizes other questions have cached.
+    fn charge_walk(&mut self, nodes: u32) {
+        debug_assert!(u64::from(nodes) <= self.allowance.remaining().pass_work);
+        self.allowance
+            .spend(&Budget::ZERO.with_pass_work(u64::from(nodes)));
+    }
+
+    fn size_within(&mut self, cx: &mut Context, e: Expr, cap: u32) -> Result<Option<u32>, Error> {
+        let remaining = self.allowance.remaining().pass_work;
+        // A deepest path alone has height + 1 distinct nodes. Don't walk its first `cap`
+        // nodes over and over for a chain of guards that are all too tall.
+        if remaining == 0 || cx.height(e)? >= cap {
+            return Ok(None);
+        }
+        // dag_size visits at most cap + 1 nodes, including its oversize witness.
+        let cap = cap.min(u32::try_from(remaining - 1).unwrap_or(u32::MAX));
+        match cx.dag_size(&[e], cap)? {
+            Bounded::Exact(n) => {
+                self.charge_walk(n);
+                Ok(Some(n))
+            }
+            Bounded::AtLeast(n) => {
+                self.charge_walk(n);
+                Ok(None)
+            }
+        }
+    }
+
     fn split(&mut self, cx: &mut Context, node: Expr, depth: u8) -> Result<Case, Error> {
         if cx.as_const(node)?.is_some()
             || depth >= self.cfg.max_depth
@@ -295,6 +325,9 @@ impl Splitter<'_> {
         let Some(cut) = self.best_cut(cx, node)? else {
             return Ok(Case::Leaf(node));
         };
+        if cut.then == cut.els {
+            return Ok(Case::Leaf(cut.then));
+        }
         self.leaves += 1;
         let then = self.split(cx, cut.then, depth + 1)?;
         let els = self.split(cx, cut.els, depth + 1)?;
@@ -306,36 +339,49 @@ impl Splitter<'_> {
     }
 
     /// The 1-bit subterms of `node` small enough to split it on, smallest first.
-    fn guards(&self, cx: &mut Context, node: Expr) -> Result<(u32, Vec<Expr>), Error> {
-        let size = match cx.dag_size(&[node], 1 << 20)? {
-            Bounded::Exact(n) | Bounded::AtLeast(n) => n,
+    fn guards(&mut self, cx: &mut Context, node: Expr) -> Result<(u32, Vec<Expr>), Error> {
+        let Some(size) = self.size_within(cx, node, u32::MAX)? else {
+            return Ok((0, Vec::new()));
         };
         let cap = self.cfg.max_guard_nodes.min(size / 2);
         let mut out: Vec<(u32, Expr)> = Vec::new();
         if cap == 0 {
             return Ok((size, Vec::new()));
         }
-        for g in cx.post_order(&[node])? {
-            if g == node || cx.width(g)?.bits() != 1 || cx.as_const(g)?.is_some() {
-                continue;
-            }
-            if let Bounded::Exact(n) = cx.dag_size(&[g], cap)?
-                && n <= cap
-            {
-                out.push((n, g));
+        if self.cfg.candidates != 0 && u64::from(size) <= self.allowance.remaining().pass_work {
+            self.charge_walk(size);
+            let root = cx.id(node)?;
+            for i in cx.post_order_ids(&[root]) {
+                if i == root || cx.wid(i) != 1 || cx.const_val(i).is_some() {
+                    continue;
+                }
+                let g = cx.handle(i);
+                if let Some(n) = self.size_within(cx, g, cap)? {
+                    out.push((n, g));
+                }
             }
         }
         // Stable: among equal sizes, the order of the post-order walk (deterministic).
         out.sort_by_key(|&(n, _)| n);
         out.truncate(self.cfg.candidates);
         let mut guards: Vec<Expr> = out.into_iter().map(|(_, g)| g).collect();
-        // Then the conditions of the selects nearest the value, breadth first through the
-        // values it reads (not into a select's condition).
-        let mut queue = std::collections::VecDeque::from([cx.id(node)?]);
+        let root = cx.id(node)?;
+        if cx.meta[root as usize].ops & (1 << crate::expr::OpCode::Select as u8) == 0 {
+            return Ok((size, guards));
+        }
+        // Try the nearest selector before its individual comparison bits: fixing a
+        // bit need not fix the selector. Search through values, not into conditions.
+        let mut queue = std::collections::VecDeque::from([root]);
         let mut seen: crate::hash::IdMap<u32, ()> = crate::hash::IdMap::default();
         let mut selectors = 0;
+        let mut first = None;
+        let walk_limit = self
+            .allowance
+            .remaining()
+            .pass_work
+            .min(SELECTOR_WALK as u64) as usize;
         while let Some(i) = queue.pop_front() {
-            if selectors == SELECTORS || seen.len() >= SELECTOR_WALK {
+            if selectors == SELECTORS || seen.len() >= walk_limit {
                 break;
             }
             if seen.insert(i, ()).is_some() {
@@ -344,14 +390,21 @@ impl Splitter<'_> {
             let n = cx.node(i);
             if n.op == crate::expr::OpCode::Select {
                 let g = cx.handle(n.a);
-                if cx.const_val(n.a).is_none() && !guards.contains(&g) {
-                    guards.push(g);
-                    selectors += 1;
+                if cx.const_val(n.a).is_none() {
+                    first.get_or_insert(g);
+                    if !guards.contains(&g) {
+                        guards.push(g);
+                        selectors += 1;
+                    }
                 }
                 queue.extend([n.b, n.c]);
             } else {
                 queue.extend(n.children());
             }
+        }
+        self.charge_walk(seen.len() as u32);
+        if let Some(i) = first.and_then(|g| guards.iter().position(|&x| x == g)) {
+            guards[..=i].rotate_right(1);
         }
         Ok((size, guards))
     }
@@ -361,35 +414,39 @@ impl Splitter<'_> {
         &mut self,
         cx: &mut Context,
         node: Expr,
+        size: u32,
         guard: Expr,
         value: bool,
-    ) -> Result<Expr, Error> {
+    ) -> Result<Option<Expr>, Error> {
+        if self.spent_out() || u64::from(size) > self.allowance.remaining().pass_work {
+            return Ok(None);
+        }
+        self.charge_walk(size);
         let k = cx.bool(value)?;
         let s = cx.substitute(&[node], &[(guard, k)])?[0];
-        self.simplify(cx, s, self.cfg.per_side)
+        self.simplify(cx, s, self.cfg.per_side).map(Some)
     }
 
     fn best_cut(&mut self, cx: &mut Context, node: Expr) -> Result<Option<Cut>, Error> {
         let (size, guards) = self.guards(cx, node)?;
         let mut best: Option<Cut> = None;
         for guard in guards {
-            if self.spent_out() {
+            let Some(then) = self.side(cx, node, size, guard, true)? else {
                 break;
-            }
-            let then = self.side(cx, node, guard, true)?;
-            let els = self.side(cx, node, guard, false)?;
-            if then == els {
+            };
+            let Some(els) = self.side(cx, node, size, guard, false)? else {
+                break;
+            };
+            if then == els && cx.as_const(then)?.is_none() {
                 continue;
             }
             let constants =
                 u8::from(cx.as_const(then)?.is_some()) + u8::from(cx.as_const(els)?.is_some());
-            if constants == 0 {
-                let small = |cx: &mut Context, e: Expr| -> Result<bool, Error> {
-                    Ok(matches!(cx.dag_size(&[e], size / 2)?, Bounded::Exact(n) if n <= size / 2))
-                };
-                if !small(cx, then)? || !small(cx, els)? {
-                    continue;
-                }
+            if constants == 0
+                && (self.size_within(cx, then, size / 2)?.is_none()
+                    || self.size_within(cx, els, size / 2)?.is_none())
+            {
+                continue;
             }
             let cut = Cut {
                 guard,
@@ -451,6 +508,15 @@ mod tests {
     }
 
     #[test]
+    fn identical_constants_on_both_sides_need_no_guard() {
+        let mut cx = Context::new();
+        let e = parse(&mut cx, "select(x == 3, y, 5) - select(x == 3, y - 2, 3)");
+        let d = decompose_simplified(&mut cx, &Engine::standard(), e, None, &Config::default())
+            .unwrap();
+        assert_eq!(d.cases, Case::Leaf(cx.constant_u64(Width::W64, 2).unwrap()));
+        exact(&mut cx, e, &d.cases, &[0, 3, 4, u64::MAX]);
+    }
+    #[test]
     fn a_chain_of_labels_is_a_tree_of_constants() {
         let mut cx = Context::new();
         let e = parse(
@@ -496,6 +562,24 @@ mod tests {
             h = format!("(({h}) ^ zext<32>(extract<{lo}, 8>(x:32))) * 0x1000193");
         }
         h
+    }
+
+    #[test]
+    fn guard_discovery_stops_at_its_walk_budget() {
+        let mut cx = Context::new();
+        let e = parse(&mut cx, &format!("select({} == 1, 0x20:64, 0x10)", fnv(16)));
+        let engine = Engine::standard();
+        let cfg = Config::default().with_budget(Budget::UNLIMITED.with_pass_work(8));
+        // A guard that immediately yields two constants, but finding it costs more than
+        // eight visits. A previously cached exact size must not change the decision.
+        for cached in [false, true] {
+            if cached {
+                assert!(matches!(cx.dag_size(&[e], u32::MAX), Ok(Bounded::Exact(n)) if n > 8));
+            }
+            let d = decompose_simplified(&mut cx, &engine, e, None, &cfg).unwrap();
+            assert_eq!(d.cases, Case::Leaf(e));
+            assert_eq!(d.spent, Budget::ZERO.with_pass_work(8));
+        }
     }
 
     #[test]

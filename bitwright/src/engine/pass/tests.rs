@@ -1353,6 +1353,38 @@ fn compares_fixtures() {
     same("(x + 1 == 0) | (x + 1 == 1)", "x - 255 <=u 1", 8);
 }
 
+#[test]
+fn compares_cancels_translated_equalities() {
+    let eng = engine(vec![Phase::Compares]);
+    let mut cx = Context::new();
+    let opt = ParseOptions::width(Width::W64);
+    // rotl(q, 1) is 2*q plus its wrapped bit. No property of q's
+    // multiply-high producer (or relationship with v) is required.
+    let e = cx
+        .parse(
+            "let q = smulhi(v, 37) >>s 2; let a = rotl(q, 1); \
+             ~((a * 3 + (a & 1) * 3 == v) & (q * -6 + v != (q >>u 63) * 6))",
+            &opt,
+        )
+        .unwrap();
+    let truth = cx.parse("true", &opt).unwrap();
+    assert_eq!(eng.simplify(&mut cx, e).unwrap().expr, truth);
+
+    let mut cx = Context::new();
+    let opt = ParseOptions::width(Width::new(4).unwrap());
+    for (text, tautology) in [
+        ("(x == a) | (a - x != a - a)", true),
+        ("(x == a) | (x - a != a - a + 1)", false),
+        // Multiplication by two is not cancellative.
+        ("(x == a) | (2 * x != 2 * a)", false),
+    ] {
+        let e = cx.parse(text, &opt).unwrap();
+        let out = eng.simplify(&mut cx, e).unwrap().expr;
+        assert!(equivalent(&mut cx, e, out, &mut Rng(0)), "{text}");
+        assert_eq!(out == cx.parse("true", &opt).unwrap(), tautology, "{text}");
+    }
+}
+
 /// A term for the order reading: a symbol, a constant, an operation bounded by or monotone in
 /// its operands, or a select between terms on a comparison (a minimum or maximum).
 fn order_term(g: &mut Gen, cx: &mut Context, w: u16, depth: u32, signed: bool) -> Expr {
@@ -4567,6 +4599,49 @@ fn check_to(eng: &Engine, src: &str, want: &str, w: u16) {
         .parse(want, &ParseOptions::width(cx.width(e).unwrap()))
         .unwrap();
     assert_eq!(out.expr, want, "{src} gave {}", cx.display(out.expr));
+}
+
+#[test]
+fn invert_signed_product_fit() {
+    let eng = engine(vec![Phase::Invert]);
+    let mut rng = Rng(543);
+    // Include MIN, -1 (also the only nonzero 1-bit value), zero and both signs.
+    // The low half of the sign extension need not already be the low product.
+    for w in 1..=4 {
+        let mut cx = Context::new();
+        let width = Width::new(w).unwrap();
+        let opts = ParseOptions::width(width);
+        let sign = 1i32 << (w - 1);
+        for k in -sign..sign {
+            for cmp in ["==", "!="] {
+                let expr = format!("sext<{}>(y) {cmp} concat(smulhi(x, {k}), x * {k})", 2 * w);
+                let e = cx.parse(&expr, &opts).unwrap();
+                let out = eng.simplify(&mut cx, e).unwrap().expr;
+                assert!(equivalent(&mut cx, e, out, &mut rng), "{expr}");
+            }
+        }
+    }
+    for (w, k) in [(8, 91), (9, -97), (65, -3), (256, 7)] {
+        let mut cx = Context::new();
+        let opts = ParseOptions::width(Width::new(w).unwrap());
+        let expr = format!(
+            "concat(smulhi(x, {k}), x * {k}) == sext<{}>(x * {k})",
+            2 * w
+        );
+        let e = cx.parse(&expr, &opts).unwrap();
+        let out = eng.simplify(&mut cx, e).unwrap().expr;
+        assert!(!cx.display(out).to_string().contains("smulhi"), "{expr}");
+        assert!(equivalent(&mut cx, e, out, &mut rng), "{expr}");
+    }
+    // Reassociated constants must multiply to the low coefficient, not merely share x.
+    for low in [15, 13] {
+        let mut cx = Context::new();
+        let expr = format!("sext<8>(y) != concat(smulhi(x * 3, 5), x * {low})");
+        let opts = ParseOptions::width(Width::new(4).unwrap());
+        let e = cx.parse(&expr, &opts).unwrap();
+        let out = eng.simplify(&mut cx, e).unwrap().expr;
+        assert!(equivalent(&mut cx, e, out, &mut rng), "{expr}");
+    }
 }
 
 #[test]
@@ -9559,6 +9634,58 @@ mod opaque_constants {
     }
 
     #[test]
+    fn paired_low_projections_cancel_at_the_consumer_width() {
+        // The 0x80 column need not cancel at full width: its contribution
+        // is a multiple of 256. Neither 8-bit projection is constant alone.
+        let query = |second: &str, result: &str| {
+            format!(
+                "let y = a * b + c * d; \
+                 let p = trunc<8>((y & 0x13) * 22 + (y & 0x24) * 22 + (y & 0x80) * 2); \
+                 let q = trunc<8>(~(({second}) & 0x37) * 11); \
+                 let projected = zext<64>(p * 3 + q * 6); {result}"
+            )
+        };
+        let (cx, out) = simplified(&query("y", "projected == 190"), 1 << 12);
+        assert_eq!(
+            cx.as_const(out.roots[0].expr).unwrap(),
+            Some(BitVec::from_bool(true))
+        );
+        assert!(out.stats.mba.opaque_proved > 0);
+
+        // The narrow relation is a local rewrite. Finish the same sweep on the
+        // other cone: its carry identity is independent of the projection.
+        let (cx, out) = simplified(
+            &query("y", "projected + ((a ^ b) + 2 * (a & b) - a - b)"),
+            1 << 12,
+        );
+        assert_eq!(
+            cx.as_const(out.roots[0].expr).unwrap().unwrap().to_u64(),
+            Some(190),
+        );
+        assert!(out.stats.mba.opaque_proved >= 2);
+
+        // Dropping a narrower cast would manufacture the same cancellation.
+        // Both answers occur: y = 0 satisfies the equality; y = 16 does not.
+        for narrow in ["zext<64>(trunc<4>(y))", "sext<64>(trunc<4>(y))"] {
+            let (mut cx, out) = simplified(&query(narrow, "projected == 190"), 1 << 12);
+            for x in [0, 16] {
+                let env = FnEnv(|key: &crate::SymbolKey, w| {
+                    let v = match key.to_string().as_str() {
+                        "a" => x,
+                        "b" => 1,
+                        _ => 0,
+                    };
+                    Some(BitVec::wrapping_from_u64(w, v))
+                });
+                assert_eq!(
+                    cx.eval(&[out.roots[0].expr], &env).unwrap()[0],
+                    BitVec::from_bool(x == 0)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn selected_word_bounds_use_only_closed_guard_domains() {
         for (guard, bias, counterexample) in [
             ("(a == 4) | (a == 12)", "0xffffffffffffffe0", None),
@@ -9825,6 +9952,28 @@ fn multi_atom_and_wide_gf2_homomorphisms_canonicalize() {
         let expr = cx.bin(BinOp::Xor, lo32, x_shl).unwrap();
         let simp = eng.simplify(&mut cx, expr).unwrap().expr;
         assert_eq!(simp, y_shl);
+    }
+}
+
+#[test]
+fn affine_equality_on_one_input_keeps_only_the_required_low_bits() {
+    let eng = engine(vec![Phase::Invert]);
+    for bits in [7u16, 64, 257] {
+        // 12·x == 36: divide by four *before* inverting three. There are four
+        // solutions, not just x == 3, even when the input crosses a limb boundary.
+        for op in ["==", "!="] {
+            check_to(
+                &eng,
+                &format!("x * 15 + 2 {op} x * 3 + 38"),
+                &format!("extract<0, {}>(x) {op} 3:{}", bits - 2, bits - 2),
+                bits,
+            );
+        }
+        check_to(&eng, "x * 15 + 2 == x * 3 + 37", "false", bits);
+        check_to(&eng, "x * 15 + 2 != x * 3 + 37", "true", bits);
+        // Same slope, differently spelled offsets: either every input or none.
+        check_to(&eng, "(x + 1) * 3 == x * 3 + 3", "true", bits);
+        check_to(&eng, "(x + 1) * 3 == x * 3 + 5", "false", bits);
     }
 }
 

@@ -29,7 +29,9 @@ impl Target {
         loop {
             match p.ops[slot].op {
                 Op::Binary(BinOp::Mul, a, b) => {
-                    let t = Self::literal(p, a, b)?;
+                    let Some(t) = Self::literal(p, a, b) else {
+                        break;
+                    };
                     factor = factor.wrapping_mul(t.value);
                     slot = t.slot;
                 }
@@ -38,12 +40,20 @@ impl Target {
             }
             *fuel = fuel.checked_sub(1)?;
         }
-        factor &= mask;
+        (slot != self.slot).then_some(())?;
+        Some(Self {
+            slot,
+            value: Self::quotient(self.value, factor, mask, values[slot])?,
+        })
+    }
+
+    fn quotient(value: u64, factor: u64, mask: u64, old: u64) -> Option<u64> {
+        let factor = factor & mask;
         if factor == 0 {
             return None;
         }
         let shift = factor.trailing_zeros();
-        if self.value >> shift << shift != self.value {
+        if value >> shift << shift != value {
             return None;
         }
         let odd = factor >> shift;
@@ -56,11 +66,8 @@ impl Target {
             inverse = inverse.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(inverse)));
             bits *= 2;
         }
-        let low = (self.value >> shift).wrapping_mul(inverse) & fixed;
-        Some(Self {
-            slot,
-            value: (values[slot] & !fixed) | low,
-        })
+        let low = (value >> shift).wrapping_mul(inverse) & fixed;
+        Some((old & !fixed) | low)
     }
 
     pub(super) fn invert(self, p: &Program, values: &[u64], fuel: &mut u8) -> Option<(usize, u64)> {
@@ -114,7 +121,25 @@ impl Target {
                 slot: a,
                 value: crate::prove::mixer::eval_round(value, key),
             },
-            Op::Binary(BinOp::Mul, ..) => self.product(p, values, fuel)?,
+            Op::Binary(BinOp::Mul, a, b) => {
+                if let Some(t) = self.product(p, values, fuel) {
+                    t
+                } else {
+                    // On this assignment the other factor is a known word. A
+                    // shared input can invalidate the proposal, never a verdict.
+                    for (child, factor) in [(a, b), (b, a)] {
+                        if !matches!(p.ops[child].op, Op::Constant(_))
+                            && let Some(value) =
+                                Self::quotient(value, values[factor], ins.mask, values[child])
+                            && let Some(patch) =
+                                (Self { slot: child, value }).invert(p, values, fuel)
+                        {
+                            return Some(patch);
+                        }
+                    }
+                    return None;
+                }
+            }
             Op::Binary(op @ (BinOp::Xor | BinOp::Add | BinOp::Sub), orig_a, orig_b) => {
                 let (a, b) = if matches!(p.ops[orig_b].op, Op::Symbol(_)) {
                     (orig_b, orig_a)
@@ -291,6 +316,10 @@ fn ceil_masked(bound: u64, lane: u64, free: u64) -> Option<u64> {
 }
 
 impl Interval {
+    pub(super) fn two_sided(&self, p: &Program) -> bool {
+        self.low != 0 && self.high != p.ops[self.slot].mask
+    }
+
     // If the word hides an addend with unit coefficient, moving that one
     // input by this distance can put the original word inside its interval.
     pub(super) fn offset(&self, values: &[u64]) -> Option<u64> {
@@ -346,6 +375,131 @@ impl Requirement {
     }
 }
 
+/// Two correlated points for a required relation between nonliteral words. An
+/// ordering can keep a useful small seed from being legal; distinct inputs can
+/// have equal images under a conditional remapping.
+pub(super) enum BoundaryPair {
+    Ordered {
+        lo: usize,
+        hi: usize,
+        gap: u64,
+        sign: u64,
+    },
+    Remap {
+        edge: Target,
+        image: usize,
+        peer: usize,
+    },
+}
+
+impl BoundaryPair {
+    pub(super) fn find(p: &Program, terms: &[(usize, bool)]) -> Option<Self> {
+        let projection = |i: usize| match p.ops[i].op {
+            Op::Symbol(_) => true,
+            Op::Extract(a, _) => matches!(p.ops[a].op, Op::Symbol(_)),
+            _ => false,
+        };
+        let (op, a, b, width, want) = terms.iter().find_map(|&(i, want)| {
+            let Op::Compare(op, a, b, width) = p.ops[i].op else {
+                return None;
+            };
+            if matches!(p.ops[a].op, Op::Constant(_)) || matches!(p.ops[b].op, Op::Constant(_)) {
+                return None;
+            }
+            let usable = match op {
+                CmpOp::Eq | CmpOp::Ne => {
+                    (op == CmpOp::Ne) == want && projection(a) && projection(b)
+                }
+                _ => projection(a) || projection(b),
+            };
+            usable.then_some((op, a, b, width, want))
+        })?;
+        if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+            let (lo, hi) = if want { (a, b) } else { (b, a) };
+            let gap = u64::from(matches!(op, CmpOp::Ult | CmpOp::Slt) == want);
+            let sign = if matches!(op, CmpOp::Slt | CmpOp::Sle) {
+                1 << (width - 1)
+            } else {
+                0
+            };
+            return Some(Self::Ordered { lo, hi, gap, sign });
+        }
+        // For x != y, look for select(x < k, x, f(x)) (either polarity).
+        // At the first boundary value taking the other arm, try y = f(x).
+        p.ops.iter().enumerate().find_map(|(image, i)| {
+            let Op::Select(c, t, e) = i.op else {
+                return None;
+            };
+            let Op::Compare(op @ (CmpOp::Ult | CmpOp::Ule), l, r, _) = p.ops[c].op else {
+                return None;
+            };
+            let mut edge = Target::literal(p, l, r)?;
+            let raw = edge.slot;
+            if (raw != t && raw != e) || (raw != a && raw != b) {
+                return None;
+            }
+            // At equality Ule takes the true arm; Ult takes the false one.
+            // If that's the identity arm, step across the boundary.
+            if (op == CmpOp::Ule) == (raw == t) {
+                edge.value = if (raw == l) == (raw == t) {
+                    edge.value
+                        .checked_add(1)
+                        .filter(|v| *v <= p.ops[raw].mask)?
+                } else {
+                    edge.value.checked_sub(1)?
+                };
+            }
+            Some(Self::Remap {
+                edge,
+                image,
+                peer: if raw == a { b } else { a },
+            })
+        })
+    }
+
+    pub(super) fn point(
+        &self,
+        p: &Program,
+        values: &[u64],
+        assignment: &mut [u64],
+        first: bool,
+    ) -> Option<(usize, u64)> {
+        match *self {
+            Self::Ordered { .. } if first => {
+                for (v, s) in assignment.iter_mut().zip(&p.symbols) {
+                    *v = s.ones | (1 & s.free);
+                }
+                None
+            }
+            Self::Ordered { lo, hi, gap, sign } => {
+                let (low, high) = (values[lo] ^ sign, values[hi] ^ sign);
+                low.checked_add(gap)
+                    .filter(|&v| v <= p.ops[hi].mask)
+                    .and_then(|v| {
+                        Target {
+                            slot: hi,
+                            value: v ^ sign,
+                        }
+                        .invert(p, values, &mut 16)
+                    })
+                    .or_else(|| {
+                        Target {
+                            slot: lo,
+                            value: high.checked_sub(gap)? ^ sign,
+                        }
+                        .invert(p, values, &mut 16)
+                    })
+            }
+            Self::Remap { edge, .. } if first => edge.invert(p, values, &mut 16),
+            Self::Remap { image, peer, .. } => Target {
+                slot: peer,
+                value: values[image],
+            }
+            .invert(p, values, &mut 16),
+        }
+    }
+}
+
 pub(super) fn propose(
     p: &Program,
     values: &[u64],
@@ -395,5 +549,40 @@ mod tests {
         }
         assert_eq!(ceil_masked(u64::MAX, 0, !1), None);
         assert_eq!(ceil_masked(1 << 63, u64::MAX, 0), Some(u64::MAX));
+    }
+
+    #[test]
+    fn boundary_pairs_reach_legal_correlated_words() {
+        use super::{BoundaryPair, Program};
+        use crate::{Context, ParseOptions};
+
+        for (relation, goal) in [
+            ("x:64 + 11 <u y:64", "flag:8 == 1"),
+            (
+                "trunc<16>(x:32) != y:16",
+                "let a = trunc<16>(x:32); let b = y:16; \
+                 select(a <u 500, a, a - 27) == select(b <u 500, b, b - 27)",
+            ),
+            (
+                "x:16 != y:16",
+                "select(500:16 <=u x:16, x, x + 23) == select(500:16 <=u y:16, y, y + 23)",
+            ),
+        ] {
+            let mut cx = Context::new();
+            let q = cx.parse(goal, &ParseOptions::default()).unwrap();
+            let r = cx.parse(relation, &ParseOptions::default()).unwrap();
+            let (p, _) = Program::lower(&mut cx, q.index(), &[r.index()], 128).unwrap();
+            let pair = BoundaryPair::find(&p, &[(p.constraints[0], true)]).unwrap();
+            let mut words = vec![0; p.symbols.len()];
+            let mut values = vec![0; p.ops.len()];
+            p.evaluate_with(|s| words[s], &mut values);
+            for first in [true, false] {
+                if let Some((s, v)) = pair.point(&p, &values, &mut words, first) {
+                    words[s] = v;
+                }
+                p.evaluate_with(|s| words[s], &mut values);
+            }
+            assert_eq!((values[p.goal], values[p.constraints[0]]), (1, 1));
+        }
     }
 }

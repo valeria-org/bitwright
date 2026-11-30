@@ -965,6 +965,56 @@ fn solves_text(src: &str, w: Width, want: usize) -> MbaExpr {
     expr
 }
 
+/// A narrow sum is both a full bitwise operand and an explicitly projected one. The
+/// projections must not become independent atoms, even when moving a register slice back
+/// to its original bit positions. A nonmatching shift must not cancel.
+#[test]
+fn shared_word_projections_in_weighted_sums() {
+    use crate::mba::{MbaLimits, lift, lower};
+    use crate::{Context, ParseOptions};
+
+    let mut cx = Context::new();
+    let o = ParseOptions::width(Width::W64);
+    for back in [2, 1] {
+        let src = format!(
+            "let %0 = zext<32>(#2:8) + 4;
+             let %1 = %0 & trunc<32>(#1:64);
+             zext<64>(%1 & 3) * 5 - (zext<64>(trunc<2>(%0)) & #1) * 5
+             + zext<64>(%0 & (extract<2, 32>(#1) << {back})) * 7
+             - zext<64>(%1 & -4) * 7 + zext<64>(%0 & -4)"
+        );
+        let original = cx.parse(&src, &o).unwrap();
+        let (m, bindings) = lower(&cx, original, &MbaLimits::default()).unwrap();
+        let budget = MbaBudget::default().with_steps(1 << 14).with_evidence(false);
+        let answer = NormalFormSolver::default().solve(&m, &budget);
+        if back == 2 {
+            let MbaAnswer::Simplified { expr, .. } = answer else {
+                panic!("aligned projections did not simplify: {answer:?}");
+            };
+            let reduced = lift(&mut cx, &expr, &bindings).unwrap();
+            assert_eq!(cx.symbols_in(&[reduced]).unwrap().len(), 1);
+            // The evidence gate compares against the actual question, not free projections.
+            let proof = certify::prove(&m, &expr, &mut Steps::new(1 << 18)).unwrap();
+            assert_eq!(proof.verdict, Verdict::Proved);
+        } else {
+            // At byte 0, %0 is 4. Register 4 then yields 4 - 7*4, not 4.
+            let values: Vec<_> = m
+                .vars()
+                .iter()
+                .map(|&w| BitVec::wrapping_from_u64(w, if w == Width::W64 { 4 } else { 0 }))
+                .collect();
+            let expected = Some(BitVec::wrapping_from_u64(
+                Width::W64,
+                4u64.wrapping_sub(28),
+            ));
+            assert_eq!(m.eval(&values), expected);
+            if let MbaAnswer::Simplified { expr, .. } = answer {
+                assert_eq!(expr.eval(&values), expected);
+            }
+        }
+    }
+}
+
 /// Renderings and normal forms that take more than one decomposition or normal form: each
 /// question is one the engine's passes leave to the solver.
 #[test]

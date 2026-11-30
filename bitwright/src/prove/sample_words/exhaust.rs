@@ -20,6 +20,8 @@ pub(in crate::prove) enum Exhausted {
     /// The first assignment, in enumeration order, where the constraints hold and the goal
     /// does not: each symbol with its value.
     Fails(Vec<u64>),
+    /// The caller stopped the enumeration before it covered the domain.
+    Deadline,
 }
 
 #[derive(Clone, Copy)]
@@ -229,6 +231,29 @@ impl Plan {
         }
         failing
     }
+
+    /// First failure in a range, or the first untested index if the caller stops.
+    fn first_failure(
+        &self,
+        start: u64,
+        end: u64,
+        stop: impl Fn(u64) -> bool,
+    ) -> Result<Option<u64>, u64> {
+        let mut values = vec![[0u64; LANES]; self.steps.len()];
+        let mut base = start;
+        while base < end {
+            if stop(base) {
+                return Err(base);
+            }
+            let valid = (end - base).min(LANES as u64) as usize;
+            let failing = self.block(base, valid, &mut values);
+            if failing != 0 {
+                return Ok(Some(base + u64::from(failing.trailing_zeros())));
+            }
+            base += valid as u64;
+        }
+        Ok(None)
+    }
 }
 
 #[inline(always)]
@@ -285,16 +310,16 @@ fn binary2(
 }
 
 /// Runs `work` on claimed stripes of `0..total` across the available threads, or on this
-/// thread alone where threads cannot be spawned.
-pub(in crate::prove) fn stripes(total: u64, stripe: u64, work: impl Fn(u64, u64) + Sync) {
+/// thread alone where threads cannot be spawned. A worker that returns false needs no
+/// later stripe; lower stripes already claimed by other workers still finish.
+pub(in crate::prove) fn stripes(total: u64, stripe: u64, work: impl Fn(u64, u64) -> bool + Sync) {
     let next = AtomicU64::new(0);
     let worker = || {
         loop {
             let base = next.fetch_add(stripe, Ordering::Relaxed);
-            if base >= total {
+            if base >= total || !work(base, (base + stripe).min(total)) {
                 break;
             }
-            work(base, (base + stripe).min(total));
         }
     };
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -316,34 +341,40 @@ pub(in crate::prove) fn stripes(total: u64, stripe: u64, work: impl Fn(u64, u64)
 impl Program {
     /// Every legal assignment of the program's unknown input bits, in index order; `None` when
     /// it has more than `limit` of them.
-    pub(in crate::prove) fn exhaust(&self, limit: u8) -> Option<(Exhausted, u64)> {
+    pub(in crate::prove) fn exhaust(
+        &self,
+        limit: u8,
+        deadline: Option<crate::engine::Deadline<'_>>,
+    ) -> Option<(Exhausted, u64)> {
         if self.inputs > u32::from(limit.min(63)) {
             return None;
         }
         let plan = Plan::new(self);
         let total = 1u64 << self.inputs;
-        // The smallest failing index found so far; stripes past it are skipped.
-        let first = AtomicU64::new(u64::MAX);
-        stripes(total, STRIPE, |start, end| {
-            if start >= first.load(Ordering::Relaxed) {
-                return;
+        let index = if let Some(d) = deadline {
+            // The caller's clock need not be Sync. Poll it on its own thread between blocks.
+            match plan.first_failure(0, total, |_| d.clock.now_ticks() >= d.at) {
+                Ok(first) => first.unwrap_or(u64::MAX),
+                Err(evaluated) => return Some((Exhausted::Deadline, evaluated)),
             }
-            let mut values = vec![[0u64; LANES]; plan.steps.len()];
-            let mut base = start;
-            while base < end {
-                let valid = (end - base).min(LANES as u64) as usize;
-                let failing = plan.block(base, valid, &mut values);
-                if failing != 0 {
-                    first.fetch_min(
-                        base + u64::from(failing.trailing_zeros()),
-                        Ordering::Relaxed,
-                    );
-                    return;
+        } else {
+            let first = AtomicU64::new(u64::MAX);
+            stripes(total, STRIPE, |start, end| {
+                let done = |i| i >= first.load(Ordering::Relaxed);
+                if done(start) {
+                    return false;
                 }
-                base += LANES as u64;
-            }
-        });
-        let index = first.into_inner();
+                match plan.first_failure(start, end, done) {
+                    Ok(Some(i)) => {
+                        first.fetch_min(i, Ordering::Relaxed);
+                        false
+                    }
+                    Ok(None) => true,
+                    Err(_) => false,
+                }
+            });
+            first.into_inner()
+        };
         if index == u64::MAX {
             return Some((Exhausted::Holds, total));
         }

@@ -983,6 +983,49 @@ impl Context {
             .then(x.cmp(&y))
     }
 
+    /// If `difference` is spelled `total - part`, return `total`. A constant
+    /// product may carry its minus sign in the coefficient instead of the sum.
+    fn difference_total(&self, difference: u32, part: u32) -> Option<u32> {
+        let n = self.node(difference);
+        if n.op == OpCode::Sub && n.b == part {
+            return Some(n.a);
+        }
+        if n.op != OpCode::Add {
+            return None;
+        }
+        let p = self.node(part);
+        for (term, total) in [(n.b, n.a), (n.a, n.b)] {
+            let t = self.node(term);
+            if (t.op == OpCode::Neg && t.a == part) || (p.op == OpCode::Neg && p.a == term) {
+                return Some(total);
+            }
+            if t.op == OpCode::Mul
+                && p.op == OpCode::Mul
+                && t.a == p.a
+                && let (Some(k), Some(m)) = (self.const_val(t.b), self.const_val(p.b))
+                && BitVec::bin_unchecked(BinOp::Add, &k, &m).is_zero()
+            {
+                return Some(total);
+            }
+        }
+        None
+    }
+
+    /// `total - a == b` and `total - b != a` assert and deny the same
+    /// modular equality. Neither the terms nor their coefficients are divided.
+    fn transposed_differences(&self, p: Node, q: Node) -> bool {
+        for (left, b) in [(p.a, p.b), (p.b, p.a)] {
+            for (right, a) in [(q.a, q.b), (q.b, q.a)] {
+                if let Some(total) = self.difference_total(left, a)
+                    && self.difference_total(right, b) == Some(total)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Whether arena nodes `a` and `b` are syntactic bitwise complements (`a == ~b`) at their
     /// shared width, including complements absorbed by canonicalization (`x ^ c` vs `x ^ ~c`,
     /// `c1 - x` vs `x + c2` with `c1 + c2 == -1`, and 1-bit complementary comparisons).
@@ -1041,7 +1084,9 @@ impl Context {
             return matches!(
                 (na.op, nb.op),
                 (OpCode::Eq, OpCode::Ne) | (OpCode::Ne, OpCode::Eq)
-            ) && ((na.a == nb.a && na.b == nb.b) || (na.a == nb.b && na.b == nb.a))
+            ) && ((na.a == nb.a && na.b == nb.b)
+                || (na.a == nb.b && na.b == nb.a)
+                || self.transposed_differences(na, nb))
                 || (na.op == OpCode::Ult && nb.op == OpCode::Ule && na.a == nb.b && na.b == nb.a)
                 || (na.op == OpCode::Ule && nb.op == OpCode::Ult && na.a == nb.b && na.b == nb.a)
                 || (na.op == OpCode::Slt && nb.op == OpCode::Sle && na.a == nb.b && na.b == nb.a)

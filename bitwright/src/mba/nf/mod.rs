@@ -278,7 +278,7 @@ impl NormalFormSolver {
     /// A solver with these options.
     pub fn new(opts: NfOptions) -> NormalFormSolver {
         let id = format!(
-            "bitwright.nf.v4;atoms={};classes={};terms={};degree={};basis={};synth={}",
+            "bitwright.nf.v5;atoms={};classes={};terms={};degree={};basis={};synth={}",
             opts.max_atoms,
             opts.max_classes,
             opts.max_terms,
@@ -598,6 +598,9 @@ struct Pass<'p> {
     cst: Vec<Option<BitVec>>,
     /// Per input node: its structural representative (equal subterms share one).
     canon: Vec<u32>,
+    /// Canonical operands that a bitwise operator reads as whole words. A low projection
+    /// of the same operand uses that word's bits, not a fresh independent low-read atom.
+    whole_bits: &'p [bool],
     forms: Vec<Option<Form>>,
     atoms: Vec<Def>,
     /// Per atom: the normal form it is rendered from (for `Def::Form`, `Def::Complement` and
@@ -814,6 +817,7 @@ impl Pass<'_> {
         // `(a & ~x) | (x & y)`).
         for v in 0..self.p.vars().len() as u32 {
             if leaves.len() < 4
+                && self.p.vars()[v as usize] == self.w
                 && !leaves.contains(&v)
                 && matches!(self.atoms.get(v as usize), Some(Def::Var(_)))
             {
@@ -1403,6 +1407,13 @@ impl Pass<'_> {
             (Some(k), None) => (b, a, k),
             _ => return Ok(None),
         };
+        // If another bitwise term reads this word whole, the mask already projects
+        // that term's atom onto exactly these classes. Reducing the definition here
+        // instead loses that relation: e.g. low bits of (byte + 4) become a different
+        // atom from the same bits inside ((byte + 4) ^ register).
+        if self.whole_bits[self.canon[x as usize] as usize] {
+            return Ok(None);
+        }
         let Some(Form::Poly(p)) = &self.forms[x as usize] else {
             return Ok(None);
         };
@@ -2074,6 +2085,21 @@ fn normalize(
     }
     let mut consts = class_constants(p, &live, &cst, w);
     let (canon, cost) = canonical(p, &live);
+    let mut whole_bits = vec![false; nodes.len()];
+    for (n, &used) in nodes.iter().zip(&live) {
+        if !used || n.width != w || !matches!(n.op, MOp::And | MOp::Or | MOp::Xor) {
+            continue;
+        }
+        let [a, b] = n.args;
+        for (x, other) in [(a, b), (b, a)] {
+            if cst[x as usize].is_none()
+                && (n.op != MOp::And
+                    || cst[other as usize].is_none_or(|c| c.bit(w.bits() - 1) == Some(true)))
+            {
+                whole_bits[canon[x as usize] as usize] = true;
+            }
+        }
+    }
     // Answers are measured against the question as asked.
     let input_cost = match lowered {
         Some(_) => canonical(input, &self::live(input)).1,
@@ -2096,6 +2122,7 @@ fn normalize(
             work: step_work,
             cst: cst.clone(),
             canon: canon.clone(),
+            whole_bits: &whole_bits,
             forms: vec![None; nodes.len()],
             atoms: (0..p.vars().len() as u32).map(Def::Var).collect(),
             atom_nf: vec![None; p.vars().len()],

@@ -1,0 +1,34 @@
+#SEQ 142 thread=vulture inline=false ms=15.0725
+#Q ms=15.072 out=refuted thread=vulture walk_simplifiers=true preds=0 cfg=204e9ddeb7e2fce0 detail=- nodes=Exact(209)
+#H 24f6f95005795dea:Exact(209)
+#CFG Config { max_conflicts: 2000, max_propagations: 20000, max_nodes: 200000, certificate: false, simplify: true, strict: false, proved_words: false, simplify_budget: Budget { node_visits: 16384, candidates: 16384, match_steps: 262144, rewrites: 16384, new_nodes: 16384, fact_work: 262144, pass_work: 262144, mba_calls: 16, mba_steps: 65536, eqsat_nodes: 16384, eqsat_work: 262144 }, samples: 256, sample_mode: Random, relational_lemmas: false, selector_branching: false, input_cancellation: false, join_factoring: false, xor3_encoding: false, carry_save_multiplication: false, word_sampling: false, exhaustive_inputs: 0, shared_sums: false, divisions: false, sweeping: false, case_splits: 3, case_budget: Budget { node_visits: 262144, candidates: 262144, match_steps: 4194304, rewrites: 262144, new_nodes: 262144, fact_work: 4194304, pass_work: 4194304, mba_calls: 256, mba_steps: 1048576, eqsat_nodes: 262144, eqsat_work: 4194304 }, enumeration_work: 67108864, escalation: true, opaque_checks: true }
+#ROOT let %0 = ~#14257:64 & #5:64;
+let %1 = zext<64>(#15284:8) << 8 | zext<64>(#15281:8) | zext<64>(#15287:8) << 16 | zext<64>(#15290:8) << 24 | zext<64>(#15293:8) << 32 | zext<64>(#15296:8) << 40 | zext<64>(#15299:8) << 48 | zext<64>(#15302:8) << 56;
+let %2 = ~%0 & %1;
+let %3 = ~(~%1 & %0);
+let %4 = ~(%3 & ~%2);
+let %5 = %2 * 0x100000001b3 + %3 * 0xfffffefffffffe4d + %4 * 0xfffffefffffffe4d;
+let %6 = (zext<64>(trunc<8>(#15656:64 & 180 | 0x14020c842)) | 0x14020c800) + zext<64>(trunc<32>(%3 * 0xe8fc7d9b7dc680e9 + %2 * 0x1703826482397f17 + %4 * 0xe8fc7d9b7dc680e9) * 0xfe01a8a7) + 0xfffffffebfffffff;
+let %7 = extract<8, 8>(%6);
+let %8 = zext<32>(%7);
+let %9 = extract<16, 8>(%6);
+let %10 = zext<32>(%9);
+let %11 = trunc<8>(%6);
+let %12 = zext<32>(%11);
+let %13 = zext<64>(trunc<8>(~zext<64>(trunc<32>(%6) >>u 24))) | -256;
+let %14 = zext<32>(extract<24, 8>(%6));
+let %15 = %5 * (~(~#17137:64 & %13) & ~zext<64>(%14 & trunc<32>(#17137)));
+let %16 = zext<64>(trunc<8>(~zext<64>(%9))) | -256;
+let %17 = %5 * (~(~%15 & %16) & ~zext<64>(%10 & trunc<32>(%15)));
+let %18 = zext<64>(trunc<8>(~zext<64>(%7))) | -256;
+let %19 = %5 * (~(~%17 & %18) & ~zext<64>(%8 & trunc<32>(%17)));
+let %20 = zext<64>(trunc<8>(~zext<64>(%11))) | -256;
+let %21 = %5 * (~zext<64>(%12 & trunc<32>(%19)) & ~(~%19 & %20));
+let %22 = %5 * (~(~%21 & %13) & ~zext<64>(%14 & trunc<32>(%21)));
+let %23 = zext<64>(%10 & trunc<32>(%22)) * 0xfffffefffffffe4d + ~(~%22 & %16) * %5;
+let %24 = ~%23;
+let %25 = zext<64>(%8 & trunc<32>(%24));
+let %26 = ~zext<64>(%8 & trunc<32>(%23)) * %5 + %25 * 0xfffffefffffffe4d + ~%25 * 0xfffffefffffffe4d + ~(%24 & %18) * %5;
+let %27 = %26 & %20;
+select((%5 * %27 + ~%27 * %5 + ~(~zext<64>(%12 & trunc<32>(%26)) & ~(~%26 & %20)) * 0xfffffefffffffe4d | 189) >>u 32 == 0, 0x1459967f0:64, 0x1459967e9) == 0x1459967e9
+#END

@@ -226,15 +226,14 @@ impl Field {
         if self.base != test.base {
             return None;
         }
-        // The low k bits agree for every base if offsets agree modulo 2^k.
-        let delta = self.bias ^ test.bias;
-        let same = if delta == 0 {
-            u64::MAX
-        } else {
-            delta.isolate_lowest_one() - 1
-        };
-        let known = self.mask & same & test.mask;
-        if (self.bits ^ test.bits) & known != 0 {
+        // Let y = base + self.bias. For each fixed bit of y, the corresponding
+        // bit of y + delta is fixed iff the carry into it is fixed. That carry
+        // is monotone in the lower bits of y, so its two endpoints suffice.
+        let delta = test.bias.wrapping_sub(self.bias);
+        let lo = self.bits.wrapping_add(delta);
+        let hi = (self.bits | !self.mask).wrapping_add(delta);
+        let known = self.mask & !(lo ^ hi) & test.mask;
+        if (lo ^ test.bits) & known != 0 {
             Some(false)
         } else if known == test.mask {
             Some(true)
