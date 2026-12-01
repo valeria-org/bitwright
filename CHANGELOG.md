@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.32.36
+
+- Relicensed Bitwright from PolyForm Noncommercial 1.0.0 to the MIT License (`Copyright (c) 2026 Valeria Labs`).
+- `cases::split` in the linear pass again inspects shifted and multiplied sign-extension and arithmetic-shift condition masks (`sext(c) << k`, `sext(c) * k`, `(x >>s (W - 1)) * k`), restoring constant folds through `demanded` on sums of shifted condition masks.
+- Moved scaled sub-word slice alignment (`zext<W>(extract<lo, len>(x)) * C` with `ctz(C) >= lo`) from a standalone node rewrite into `linear::merge_fields`, so aligned slices still cancel against peer masked terms `(x & mask)` in a sum without respelling lone slices inside comparisons.
+
 ## 0.32.35
 
 - `cases::split` in the linear pass now folds zero-extended 1-bit product muxes (`zext<W>(c) * x`), multi-`select` and non-constant zero-armed `select` muxes, nested two-level condition muxes, and constant-armed `select` cones within a bounded 64-node topological cone. Guard specialization in `context` and `compares` propagates `select` conditions, inequality complements (`a <u b` versus `b <=u a`, `a <s b` versus `b <=s a`), and flattened `And`/`Or` chains up to 8 terms, gated by DAG size rather than tree size.

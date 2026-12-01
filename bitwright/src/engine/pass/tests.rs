@@ -10741,3 +10741,65 @@ fn symbolic_rotations_and_shifted_rotation_extracts() {
         assert!(equivalent(&mut cx, e, out.expr, &mut rng));
     }
 }
+
+#[test]
+fn shifted_sext_masks_fold_and_lone_scaled_slices_preserve_spelling() {
+    let eng = Engine::builder()
+        .builtin()
+        .strategy(Strategy::deobfuscate())
+        .build()
+        .unwrap();
+    let mut rng = Rng(0x7706);
+    let o64 = ParseOptions::width(Width::W64);
+
+    // Shifted sign-extended condition masks inside a 32-bit sum split into `select`s so demanded
+    // bits fold the outer expression to its constant value.
+    {
+        let mut cx = Context::new();
+        let src = "\
+            let %0 = 0xfffffffebff80afa \
+                - select(trunc<32>(s0) <=u select(0 <=s trunc<32>(s1), trunc<32>(s2), 4), 18:64, 11) \
+                & 0xc27d6252792d90aa; \
+            0x9db0be9bfab32b1b \
+                - (((%0 + 0xf3578ea40a \
+                    | zext<64>((sext<32>(trunc<48>(s3) == 0xcffe00000f90) << 29) \
+                        + (extract<8, 32>(s4) << 31) \
+                        - (sext<32>(trunc<1>(popcnt((s3 ^ 144) & 255))) << 25) \
+                        + 0x2fddcdb ^ 0x9a926c98)) \
+                    & (%0 ^ 0x1e5801eedb8)) << 22) \
+                & 0x44141d01882700c0 ^ 0x892b007476480f3d";
+        let e = cx.parse(src, &o64).unwrap();
+        let out = eng.simplify(&mut cx, e).unwrap();
+        let want = cx.constant_u64(Width::W64, 0xcd2b_1074_f66b_0f3d).unwrap();
+        assert_eq!(out.expr, want, "got {}", cx.display(out.expr));
+        assert!(equivalent(&mut cx, e, out.expr, &mut rng));
+    }
+
+    // A lone scaled slice inside a comparison is not respelled into a masked bitwise form when no
+    // peer masked term cancels with it.
+    #[cfg(feature = "mba")]
+    {
+        let solver = std::sync::Arc::new(crate::mba::NormalFormSolver::default());
+        let cfg = crate::mba::MbaConfig::default()
+            .with_opaque_sweep(true)
+            .with_known_atoms(true)
+            .with_noise_forms(true);
+        let forms_eng = Engine::builder()
+            .builtin()
+            .strategy(Strategy::deobfuscate().with_mba(cfg))
+            .mba_solver(solver)
+            .build()
+            .unwrap();
+        let mut cx = Context::new();
+        let src =
+            "select(a <u zext<64>(extract<1, 7>(b)) * -2 - 2, 232:64, 376) + 0xffffcffe00000da8";
+        let e = cx.parse(src, &o64).unwrap();
+        let out = forms_eng.simplify(&mut cx, e).unwrap();
+        assert_eq!(
+            cx.display(out.expr).to_string(),
+            src,
+            "unexpected respelling: {}",
+            cx.display(out.expr)
+        );
+    }
+}

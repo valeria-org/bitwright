@@ -20,7 +20,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
-      # The published crate ships the license and its Required Notice: keep the copy identical.
+      # The published crate ships a copy of LICENSE: keep the copy identical.
       - run: cmp LICENSE bitwright/LICENSE
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy -p bitwright --no-default-features --all-targets -- -D warnings

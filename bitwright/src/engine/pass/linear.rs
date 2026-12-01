@@ -839,8 +839,32 @@ fn merge_assumed_offsets(r: &Runner<'_, '_>, form: Form) -> Form {
 fn merge_fields(cx: &Context, form: Form) -> Form {
     let w = form.konst.width();
     let mut moves = Vec::new();
+    let mut slice_moves = Vec::new();
     for &(a, k) in &form.terms {
         let n = cx.node(a);
+        if n.op == OpCode::Zext {
+            let en = cx.node(n.a);
+            let lo = en.b;
+            let len = u32::from(en.width);
+            if en.op == OpCode::Extract
+                && lo > 0
+                && cx.wid(en.a) == w.bits()
+                && crate::facts::known::trailing_zeros(&k) >= lo
+            {
+                let q = crate::facts::known::bv_lshr(&k, lo);
+                let mask = crate::facts::known::bv_shl(&crate::facts::known::low_mask(w, len), lo);
+                let masked = form.terms.iter().map(|t| t.0).find(|&t| {
+                    let m = cx.node(t);
+                    m.op == OpCode::And
+                        && ((m.a == en.a && cx.const_val(m.b) == Some(mask))
+                            || (m.b == en.a && cx.const_val(m.a) == Some(mask)))
+                });
+                if let Some(masked) = masked {
+                    slice_moves.push((a, k, masked, q));
+                }
+            }
+            continue;
+        }
         if n.op != OpCode::LShr {
             continue;
         }
@@ -864,17 +888,20 @@ fn merge_fields(cx: &Context, form: Form) -> Form {
             moves.push((a, k, n.a, low, q));
         }
     }
-    if moves.is_empty() {
+    if moves.is_empty() && slice_moves.is_empty() {
         return form;
     }
     let fin = form.fin;
+    let neg = |v: &BitVec| BitVec::un_unchecked(UnOp::Neg, v);
     let mut f = form;
     for (a, k, x, low, q) in moves {
-        let neg = |v: &BitVec| BitVec::un_unchecked(UnOp::Neg, v);
         f = f.add(&Form::of(
             BitVec::zero(w),
             &[(a, neg(&k)), (x, q), (low, neg(&q))],
         ));
+    }
+    for (a, k, masked, q) in slice_moves {
+        f = f.add(&Form::of(BitVec::zero(w), &[(a, neg(&k)), (masked, q)]));
     }
     f.fin = fin;
     f
@@ -2568,75 +2595,6 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         match super::sort_chain(r, cx, PassKind::Linear, n)? {
             Step::Normal(f) => declined = declined.and(f),
             step => return Ok(step),
-        }
-    }
-    // Rewrite `zext<W>(extract<lo, k>(x)) * C` (with `tz(C) >= lo`) and
-    // `zext<W>(extract<lo, k>(x)) << s` (with `s >= lo`) where `x : W` to
-    // `(x & (((1 << k) - 1) << lo)) * (C >>u lo)` so scaled sub-word slices cancel with
-    // whole-word masked linear terms.
-    if matches!(op, OpCode::Mul | OpCode::Shl) && node.width >= 2 {
-        let w_n = cx.width_of(n);
-        let scaled_slice = match op {
-            OpCode::Mul => match (cx.const_val(node.a), cx.const_val(node.b)) {
-                (None, Some(c)) => Some((node.a, c)),
-                (Some(c), None) => Some((node.b, c)),
-                _ => None,
-            },
-            OpCode::Shl => cx.const_val(node.b).map(|s| {
-                (
-                    node.a,
-                    BitVec::bin_unchecked(BinOp::Shl, &BitVec::one(w_n), &s),
-                )
-            }),
-            _ => None,
-        };
-        if let Some((z_id, scale_bv)) = scaled_slice
-            && !scale_bv.is_zero()
-        {
-            let zn = cx.node(z_id);
-            if zn.op == OpCode::Zext {
-                let en = cx.node(zn.a);
-                let lo = en.b;
-                let k = u32::from(en.width);
-                if en.op == OpCode::Extract
-                    && lo > 0
-                    && cx.wid(en.a) == node.width
-                    && crate::facts::known::trailing_zeros(&scale_bv) >= lo
-                {
-                    let mask_bv =
-                        crate::facts::known::bv_shl(&crate::facts::known::low_mask(w_n, k), lo);
-                    let shifted_c = crate::facts::known::bv_lshr(&scale_bv, lo);
-                    let before = cx.len() as u32;
-                    let e = r.build(cx, |cx| {
-                        let m = cx.mk_const(&mask_bv)?;
-                        let masked_x = cx.c_bin(BinOp::And, en.a, m)?;
-                        if shifted_c == BitVec::one(w_n) {
-                            Ok(masked_x)
-                        } else if count_ones(&shifted_c) == 1 {
-                            let sh = crate::facts::known::trailing_zeros(&shifted_c);
-                            let sh_k = cx.mk_const_u64(node.width, u64::from(sh))?;
-                            cx.c_bin(BinOp::Shl, masked_x, sh_k)
-                        } else {
-                            let ck = cx.mk_const(&shifted_c)?;
-                            cx.c_bin(BinOp::Mul, masked_x, ck)
-                        }
-                    })?;
-                    match super::finish_with(
-                        r,
-                        cx,
-                        PassKind::Linear,
-                        n,
-                        e,
-                        before,
-                        &[en.a],
-                        Fin::FINAL,
-                        true,
-                    )? {
-                        Step::Normal(f) => declined = declined.and(f),
-                        step => return Ok(step),
-                    }
-                }
-            }
         }
     }
     let form = form_of(r, cx, n)?;

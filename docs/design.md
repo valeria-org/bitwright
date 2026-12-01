@@ -112,7 +112,7 @@ bit-field and predicate reasoning could share proved facts about differently spe
 ## 2. Workspace, features, dependencies
 
 ```text
-bitwright/                       workspace; edition 2024; rust-version 1.100; PolyForm-Noncommercial-1.0.0
+bitwright/                       workspace; edition 2024; rust-version 1.100; MIT
 ├─ bitwright/                    the library (published)
 │  ├─ src/value/                 Width, BitVec, u64/u128/wide kernels
 │  ├─ src/ops.rs                 operator kinds, typing, semantics metadata

@@ -156,11 +156,20 @@ fn masks_in(cx: &Context, n: u32) -> Vec<SplitKey> {
                     OpCode::Mul => {
                         for (za, other) in [(node.a, node.b), (node.b, node.a)] {
                             let z = cx.node(za);
-                            if z.op == OpCode::Zext
+                            if (z.op == OpCode::Sext
+                                || (z.op == OpCode::Zext
+                                    && (allow_const_mul || !cx.is_const(other))))
                                 && cx.wid(z.a) == 1
-                                && (allow_const_mul || !cx.is_const(other))
                             {
                                 push_cond(&mut out, z.a);
+                            } else if z.op == OpCode::AShr
+                                && cx.const_val(z.b).and_then(|v| v.to_u64())
+                                    == Some(u64::from(z.width) - 1)
+                                && !out
+                                    .iter()
+                                    .any(|k| matches!(k, SplitKey::SignMask(x) if *x == za))
+                            {
+                                out.push(SplitKey::SignMask(za));
                             }
                         }
                     }
@@ -202,6 +211,11 @@ fn masks_in(cx: &Context, n: u32) -> Vec<SplitKey> {
                             if queue.len() < 24 && seen.insert(ch, ()).is_none() {
                                 queue.push(ch);
                             }
+                        }
+                    }
+                    OpCode::Shl => {
+                        if seen.insert(node.a, ()).is_none() {
+                            queue.push(node.a);
                         }
                     }
                     OpCode::Select => {

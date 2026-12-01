@@ -4,7 +4,7 @@ description = "Compares bitwright's simplification with other tools on public MB
 version = "0.0.0"
 edition = "2024"
 publish = false
-license = "PolyForm-Noncommercial-1.0.0"
+license = "MIT"
 
 # Its own workspace: it depends on other engines (egg, CoBRA's Rust port, and with
 # `native-smt` z3 and Bitwuzla) that the main workspace should not build, and it is run by

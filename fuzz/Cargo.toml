@@ -3,7 +3,7 @@ name = "bitwright-fuzz"
 version = "0.0.0"
 edition = "2024"
 publish = false
-license = "PolyForm-Noncommercial-1.0.0"
+license = "MIT"
 
 [package.metadata]
 cargo-fuzz = true

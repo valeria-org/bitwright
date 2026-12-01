@@ -7,7 +7,7 @@ name = "bitwright"
 description = "Hash-consed fixed-width bit-vector expressions: exact evaluation, bit-level facts, and verified simplification."
 readme = "README.md"
 requires-python = ">=3.10"
-license = "PolyForm-Noncommercial-1.0.0"
+license = "MIT"
 authors = [{ name = "binsnake" }]
 keywords = ["bitvector", "smt", "simplification", "deobfuscation", "symbolic"]
 classifiers = [

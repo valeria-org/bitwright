@@ -352,9 +352,4 @@ pip install ./bitwright-py pytest && pytest bitwright-py/tests          # the Py
 
 ## License
 
-[PolyForm Noncommercial 1.0.0](LICENSE): free for any noncommercial purpose, including personal
-use, research, education, and use by charitable and public organizations. Commercial use needs a
-separate license from Emergentesombra Lda. (<https://emergentelabs.com/>).
-
-Required Notice: Copyright 2026 Emergentesombra Lda., Porto, Portugal, PT 517806843
-(https://emergentelabs.com/)
+[MIT](LICENSE). Copyright (c) 2026 Valeria Labs.

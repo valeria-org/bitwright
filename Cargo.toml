@@ -5,10 +5,10 @@ members = ["bitwright", "bitwright-bench", "bitwright-cadical", "bitwright-cli",
 default-members = ["bitwright", "bitwright-bench", "bitwright-cli", "bitwright-ffi", "bitwright-ref", "bitwright-wasm"]
 
 [workspace.package]
-version = "0.32.35"
+version = "0.32.36"
 edition = "2024"
 rust-version = "1.100"
-license = "PolyForm-Noncommercial-1.0.0"
+license = "MIT"
 repository = "https://github.com/valeria-org/bitwright"
 authors = ["binsnake"]
 
