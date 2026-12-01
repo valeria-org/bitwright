@@ -132,7 +132,9 @@ pub struct Config {
     /// circuit, and after the prover it searches what the prover's simplifier left of a
     /// slice, with the rest of the prover's budget. With one, the prover's own search stops
     /// at [`backend_after`](Self::backend_after) conflicts: the simplifier and the cheap
-    /// refutations run as ever, and the long searches go to the other solver.
+    /// refutations run as ever, and the long searches go to the other solver. A slice the
+    /// prover left open because it turns on a check no search decides
+    /// ([`Unknown::Opaque`], [`prove::Config::opaque_checks`]) is not searched again.
     pub backend: Option<Backend>,
     /// The conflicts the prover's own search gets before [`backend`](Self::backend) takes
     /// over.
@@ -990,6 +992,14 @@ impl Solver {
         )
         .chain(attempts.into_iter().map(|(cfg, by)| (cfg, by, None)));
         for (cfg, by, ready) in attempts {
+            // A check no search decides is one under any budget and any search.
+            if by == DecidedBy::Backend
+                && unknown
+                    .as_ref()
+                    .is_some_and(|u: &Unknown| matches!(u.reason(), Unknown::Opaque))
+            {
+                continue;
+            }
             // (The kept circuit answered of the slice as given: its model is whole.)
             let ready_is_none = ready.is_none();
             let outcome = match (ready, cfg) {
@@ -6296,5 +6306,90 @@ mod tests {
         let got = s.value(&mut cx, x).unwrap().unwrap();
         let at = FnEnv(|_: &crate::SymbolKey, _: Width| Some(got));
         assert_eq!(cx.eval(&[t], &at).unwrap()[0], c);
+    }
+
+    /// A fold by a rotation other than half the width gives the difference of the halves by
+    /// being undone (`D` preimages per carry, `D = gcd(1 ∓ 2^r, 2^64 - 1)`), under a full
+    /// 64-bit multiplier; the sum of the halves comes from the other equation.
+    #[test]
+    fn halves_undo_folds_by_any_rotation() {
+        let o = ParseOptions::width(Width::W64);
+        // The sum: a swap fold whose inner term is no product of `x - rotl(x, 32)`.
+        let sum = "let v = x + rotl(x, 32); let p = (x - (x >>u 32)) * 0x9e3779b97f4a7c15; \
+                   let q = v * 0x2545f491; (p - rotl(p, 32)) ^ (q + (q >>u 32))";
+        for fold in [
+            // D = 2^16 - 1, 2^8 - 1, 257 and 1.
+            "a - rotl(a, 16)",
+            "a - rotr(a, 24)",
+            "rotl(a, 40) + a",
+            "a - rotl(a, 13)",
+        ] {
+            let diff = format!(
+                "let v = x + rotl(x, 32); let a = (x - rotl(x, 32)) * 0xd6e8feb86659fd93; \
+                 let q = v * 0x5851f42d; ({fold}) ^ (q ^ rotl(q, 32))"
+            );
+            for x0 in [
+                0x0123_4567_89ab_cdefu64,
+                0xffff_ffff_0000_0001,
+                0x8000_0000_7fff_ffff,
+            ] {
+                let mut cx = Context::new();
+                let x = cx.parse("x", &o).unwrap();
+                let ts: Vec<Expr> = [sum, diff.as_str()]
+                    .iter()
+                    .map(|t| cx.parse(t, &o).unwrap())
+                    .collect();
+                let at =
+                    FnEnv(|_: &crate::SymbolKey, w: Width| Some(BitVec::wrapping_from_u64(w, x0)));
+                let cs = cx.eval(&ts, &at).unwrap();
+                let mut s = Solver::default();
+                for (&t, c) in ts.iter().zip(&cs) {
+                    let c = cx.constant(c).unwrap();
+                    let e = cx.cmp(CmpOp::Eq, t, c).unwrap();
+                    s.assert(&cx, e).unwrap();
+                }
+                assert_eq!(s.check(&mut cx).unwrap(), Status::Sat, "{fold} {x0:#x}");
+                assert_eq!(s.decided_by(), Some(DecidedBy::Halves), "{fold} {x0:#x}");
+                let got = s.value(&mut cx, x).unwrap().unwrap();
+                let at = FnEnv(|_: &crate::SymbolKey, _: Width| Some(got));
+                assert_eq!(cx.eval(&ts, &at).unwrap(), cs, "{fold} {x0:#x}");
+            }
+        }
+    }
+
+    /// A question that turns on a 64-bit mixer of `x` compared with a constant (every
+    /// rotation odd or weak, full multipliers) is left open by the prover's reading of the
+    /// check, and the backend does not search it again.
+    #[test]
+    fn an_opaque_check_is_not_searched_again_by_the_backend() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let o = ParseOptions::width(Width::W64);
+        let src = "let a = (x - rotr(x, 49)) * 0xeaaa1969d84e5ff3; \
+            let b = (x + rotr(x, 12)) * 0x1c8b2c5960a015cb; \
+            let c = (x - rotl(x, 15)) * 0x56a4be4ba5d6e09f; \
+            let d = (x + rotl(x, 27)) * 0x140018a0a4f3d39b; \
+            let p = (a - rotl(a, 40)) ^ (b + rotr(b, 45)); \
+            let q = (c - rotr(c, 50)) ^ (d + (d >>u 31)); \
+            ((p - 0xdd94180ffac3bea8) | (q - 0xbf65ee5bbcb6f09d)) == 0";
+        let made = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&made);
+        let backend = Backend::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Box::new(prove::sat::Solver::new())
+        });
+        // Without the kept circuit, every search the backend makes is one of the slice.
+        let cfg = Config::default()
+            .with_incremental(false)
+            .with_backend(Some(backend));
+        let mut cx = Context::new();
+        let e = cx.parse(src, &o).unwrap();
+        let mut s = Solver::new(cfg);
+        s.assert(&cx, e).unwrap();
+        match s.check(&mut cx).unwrap() {
+            Status::Unknown(why) => assert_eq!(why.reason(), &Unknown::Opaque, "{why:?}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(made.load(Ordering::Relaxed), 0);
     }
 }

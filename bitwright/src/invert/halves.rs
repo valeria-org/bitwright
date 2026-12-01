@@ -10,7 +10,10 @@
 //!
 //! - `a - rotl(a, W)` has `hi + lo` in `{0, -1}` (mod `2^W`) for every `a`, and
 //!   `a + rotl(a, W)` has `hi - lo` in `{0, 1}`. An equation whose other side `B` reads `x`
-//!   only through `v` therefore constrains `(s, cy)` alone ([`System::filters`]).
+//!   only through `v` therefore constrains `(s, cy)` alone ([`System::filters`]). A fold by
+//!   any other rotation `r` keeps less: `a ∓ rotl(a, r)` is `a·(1 ∓ 2^r)` plus a carry modulo
+//!   `2^N - 1`, so it is the carry modulo `D = gcd(1 ∓ 2^r, 2^N - 1)`, a filter of
+//!   `log2(D)` bits (`2^gcd(r, N) - 1` for a difference).
 //! - When `B` is built from `b = K·v` by sums, differences, bitwise operations, swaps and
 //!   shifts by `W`, both of its halves are T-functions of the halves of `b` once the carries
 //!   between the halves are guessed. The low half of `b` is `K·s` modulo `2^W`, a T-function
@@ -19,8 +22,10 @@
 //!   the middle over the two parts of `s` lists every sum that meets the equation
 //!   ([`System::sums`]), in about `2^(W/2)` steps where a search costs `2^W`.
 //! - Once `(s, cy)` is known, an equation `±(a ∓ rotl(a, W)) ⊙ B(v) == C` with `a = ±K·u`
-//!   gives `K·t` modulo `2^(W+1) + 1`, or `t` up to an interval. `x` then follows from `s` and
-//!   `t`, except for the top bit of its low half ([`System::solutions`]).
+//!   gives `K·t` modulo `2^(W+1) + 1`, or `t` up to an interval. A fold by another rotation
+//!   is undone instead: it has `D` preimages for each carry, and each gives `u = a·k^-1` for
+//!   any odd `k`. `x` then follows from `s` and `t`, except for the top bit of its low half
+//!   ([`System::solutions`]).
 //!
 //! The values proposed here are only candidates; the caller evaluates the question at each
 //! one. Nothing here answers "unsatisfiable".
@@ -44,6 +49,8 @@ const MAX_GUESSES: u32 = 6;
 const MAX_STEPS: u64 = 1 << 26;
 /// The sums each equation is sampled at to order the equations by how few sums they allow.
 const SAMPLES: u64 = 256;
+/// The most preimages of a fold undone for one sum of halves.
+const MAX_PREIMAGES: u64 = 1 << 17;
 
 /// `a - rotl(a, W)` or `a + rotl(a, W)`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -60,6 +67,8 @@ struct Folded {
     fold: Fold,
     neg: bool,
     inner: Expr,
+    /// The rotation, as `rotl` by this many bits (`0 < rot < N`).
+    rot: u32,
 }
 
 /// How an equation combines its folded side `A` with the side `B` that reads `v`.
@@ -192,8 +201,17 @@ struct Equation {
     c: u64,
     /// `B` as operations on `b = K·v`.
     program: Option<Program>,
-    /// `A`'s inner term is `±K·u` with `K < 2^W`, as `(negated, K)`.
-    a_mul: Option<(bool, u64)>,
+    /// `A`'s inner term is `k·u` with `u = x - rotl(x, W)` (a negation folded into `k`).
+    a_mul: Option<u64>,
+}
+
+/// How an equation gives the difference of the halves of `x` once their sum is known.
+#[derive(Clone, Copy, Debug)]
+enum Recovery {
+    /// A swap fold of `±K·u` with `0 < K < 2^W`: a congruence modulo `2^(W+1) + 1`.
+    Congruence { neg: bool, k: u64 },
+    /// A fold with few preimages of `k·u` with `k` odd: undone, then divided by `k`.
+    Undo { k: u64 },
 }
 
 /// A question recognized as equations over the halves of one symbol.
@@ -213,36 +231,57 @@ fn const64(cx: &Context, e: Expr) -> Result<Option<u64>, Error> {
     Ok(cx.as_const(e)?.and_then(|v| v.to_u64()))
 }
 
-/// Whether `e` is `rotl(base, half)` (or the same rotation spelled `rotr`).
-fn is_swap(cx: &Context, e: Expr, base: Expr, half: u32) -> Result<bool, Error> {
+/// The rotation `e` is of `base`, as a `rotl` amount below `n`, if it is one by a constant.
+fn rotation(cx: &Context, e: Expr, base: Expr, n: u32) -> Result<Option<u32>, Error> {
     Ok(match cx.view(e)? {
-        View::Bin(BinOp::RotL | BinOp::RotR, b, k) if b == base => {
-            const64(cx, k)? == Some(u64::from(half))
+        View::Bin(op @ (BinOp::RotL | BinOp::RotR), b, k) if b == base => {
+            const64(cx, k)?.and_then(|k| {
+                let k = (k % u64::from(n)) as u32;
+                let k = if op == BinOp::RotR { (n - k) % n } else { k };
+                (k != 0).then_some(k)
+            })
         }
-        _ => false,
+        _ => None,
     })
 }
 
-/// `e` as `±(inner ∓ rotl(inner, W))`.
+/// Whether `e` is `rotl(base, half)` (or the same rotation spelled `rotr`).
+fn is_swap(cx: &Context, e: Expr, base: Expr, half: u32) -> Result<bool, Error> {
+    Ok(rotation(cx, e, base, 2 * half)? == Some(half))
+}
+
+/// `e` as `±(inner ∓ rotl(inner, r))`, for any constant `r`.
 fn folded(cx: &Context, e: Expr, half: u32) -> Result<Option<Folded>, Error> {
+    let n = 2 * half;
     let mut neg = false;
     let mut e = e;
     while let View::Un(UnOp::Neg, a) = cx.view(e)? {
         neg = !neg;
         e = a;
     }
-    let (fold, inner, flip) = match cx.view(e)? {
-        View::Bin(BinOp::Sub, p, q) if is_swap(cx, q, p, half)? => (Fold::Minus, p, false),
-        // rotl(q, W) - q = -(q - rotl(q, W))
-        View::Bin(BinOp::Sub, p, q) if is_swap(cx, p, q, half)? => (Fold::Minus, q, true),
-        View::Bin(BinOp::Add, p, q) if is_swap(cx, q, p, half)? => (Fold::Plus, p, false),
-        View::Bin(BinOp::Add, p, q) if is_swap(cx, p, q, half)? => (Fold::Plus, q, false),
+    let (fold, inner, flip, rot) = match cx.view(e)? {
+        View::Bin(op @ (BinOp::Sub | BinOp::Add), p, q) => {
+            let fold = if op == BinOp::Sub {
+                Fold::Minus
+            } else {
+                Fold::Plus
+            };
+            if let Some(r) = rotation(cx, q, p, n)? {
+                (fold, p, false, r)
+            } else if let Some(r) = rotation(cx, p, q, n)? {
+                // rotl(q, r) - q = -(q - rotl(q, r))
+                (fold, q, fold == Fold::Minus, r)
+            } else {
+                return Ok(None);
+            }
+        }
         _ => return Ok(None),
     };
     Ok(Some(Folded {
         fold,
         neg: neg ^ flip,
         inner,
+        rot,
     }))
 }
 
@@ -264,6 +303,15 @@ fn mask(bits: u32) -> u64 {
     } else {
         (1u64 << bits) - 1
     }
+}
+
+/// `k^-1` modulo `2^64` for an odd `k` (Newton's iteration doubles the correct bits).
+fn odd_inverse(k: u64) -> u64 {
+    let mut inv = k;
+    for _ in 0..6 {
+        inv = inv.wrapping_mul(2u64.wrapping_sub(k.wrapping_mul(inv)));
+    }
+    inv
 }
 
 /// The 1-bit predicates as equalities `t == c` of `N`-bit terms, constants peeled off `t`.
@@ -550,10 +598,7 @@ fn equation(
         },
         _ => u_sign(cx, a.inner, x, half)?.map(|s| (s, 1)),
     };
-    let a_mul = a_mul.and_then(|(sign, k)| {
-        let k = if sign { k.wrapping_neg() } else { k };
-        small(k, mask, half)
-    });
+    let a_mul = a_mul.map(|(sign, k)| (if sign { k.wrapping_neg() } else { k }) & mask);
     Ok(Some(Equation {
         a,
         b,
@@ -706,13 +751,37 @@ impl System {
         (if eq.a.neg { a.wrapping_neg() } else { a }) & m
     }
 
-    /// Whether `y` has the halves a `fold` of some value has.
-    fn is_fold(&self, fold: Fold, y: u64) -> bool {
+    /// The modulus `D` a fold keeps a value at a carry by: `fold(a) ≡ a·(1 ∓ 2^r) + κ`
+    /// (mod `2^N - 1`, `κ` a carry), and `D = gcd(1 ∓ 2^r, 2^N - 1)`.
+    fn modulus(&self, f: &Folded) -> u64 {
+        let m = self.mask();
+        let c = match f.fold {
+            Fold::Minus => (1u64 << f.rot) - 1,
+            Fold::Plus => (1u64 << f.rot) + 1,
+        };
+        gcd(u128::from(c % m), u128::from(m)) as u64
+    }
+
+    /// Whether `y` can be the value of the fold `f` of some value.
+    fn is_fold(&self, f: &Folded, y: u64) -> bool {
         let hm = self.hmask();
-        let (hi, lo) = (y >> self.half, y & hm);
-        match fold {
-            Fold::Minus => matches!(hi.wrapping_add(lo) & hm, z if z == 0 || z == hm),
-            Fold::Plus => hi.wrapping_sub(lo) & hm <= 1,
+        if f.rot == self.half {
+            // Exact: the halves of the fold, from those of its operand.
+            let (hi, lo) = (y >> self.half, y & hm);
+            return match f.fold {
+                Fold::Minus => matches!(hi.wrapping_add(lo) & hm, z if z == 0 || z == hm),
+                Fold::Plus => hi.wrapping_sub(lo) & hm <= 1,
+            };
+        }
+        let d = self.modulus(f);
+        if d <= 2 {
+            return true;
+        }
+        // fold(a) - κ ≡ 0 (mod D): κ is 0 or 1 for a difference, 0 or -1 for a sum.
+        let r = y % d;
+        match f.fold {
+            Fold::Minus => r <= 1,
+            Fold::Plus => r == 0 || r == d - 1,
         }
     }
 
@@ -724,7 +793,7 @@ impl System {
         }
         let b = p.k.wrapping_mul(self.v_of(s, cy)) & self.mask();
         let b = p.exact(b, self.half, self.mask(), vals);
-        self.is_fold(eq.a.fold, self.fold_value(eq, b))
+        self.is_fold(&eq.a, self.fold_value(eq, b))
     }
 
     /// Whether every equation's folded side can be a fold where the halves of `x` sum to
@@ -737,7 +806,7 @@ impl System {
             .eqs
             .iter()
             .zip(bs)
-            .all(|(e, b)| self.is_fold(e.a.fold, self.fold_value(e, b))))
+            .all(|(e, b)| self.is_fold(&e.a, self.fold_value(e, b))))
     }
 
     /// Every `(s, cy)` the halves of a solution can sum to, by a meet in the middle on the
@@ -764,6 +833,10 @@ impl System {
         }
         order.sort_by_key(|&(allowed, ..)| allowed);
         for (_, eq, p) in order {
+            // The meet in the middle lifts the relation between the halves of a swap.
+            if eq.a.rot != self.half {
+                continue;
+            }
             let Some(found) = self.meet(eq, p) else {
                 continue;
             };
@@ -935,68 +1008,68 @@ impl System {
                 Join::Rsub => cx.bin(BinOp::Sub, b, c)?,
             };
             let y = if eq.a.neg { cx.un(UnOp::Neg, a)? } else { a };
-            let yh = cx.extract(y, self.half as u16, hw)?;
-            let yl = cx.extract(y, 0, hw)?;
-            let (z, other) = match eq.a.fold {
-                Fold::Minus => (cx.bin(BinOp::Add, yh, yl)?, ones),
-                Fold::Plus => (cx.bin(BinOp::Sub, yh, yl)?, one),
+            let ok = if eq.a.rot == self.half {
+                let yh = cx.extract(y, self.half as u16, hw)?;
+                let yl = cx.extract(y, 0, hw)?;
+                let (z, other) = match eq.a.fold {
+                    Fold::Minus => (cx.bin(BinOp::Add, yh, yl)?, ones),
+                    Fold::Plus => (cx.bin(BinOp::Sub, yh, yl)?, one),
+                };
+                let is0 = cx.cmp(CmpOp::Eq, z, zero)?;
+                let is1 = cx.cmp(CmpOp::Eq, z, other)?;
+                cx.bin(BinOp::Or, is0, is1)?
+            } else {
+                let d = self.modulus(&eq.a);
+                if d <= 2 {
+                    continue;
+                }
+                let dk = cx.constant(&BitVec::wrapping_from_u64(self.width, d))?;
+                let r = cx.bin(BinOp::URem, y, dk)?;
+                let other = match eq.a.fold {
+                    Fold::Minus => 1,
+                    Fold::Plus => d - 1,
+                };
+                let zero = cx.constant(&BitVec::zero(self.width))?;
+                let other = cx.constant(&BitVec::wrapping_from_u64(self.width, other))?;
+                let is0 = cx.cmp(CmpOp::Eq, r, zero)?;
+                let is1 = cx.cmp(CmpOp::Eq, r, other)?;
+                cx.bin(BinOp::Or, is0, is1)?
             };
-            let is0 = cx.cmp(CmpOp::Eq, z, zero)?;
-            let is1 = cx.cmp(CmpOp::Eq, z, other)?;
-            let ok = cx.bin(BinOp::Or, is0, is1)?;
             all = cx.bin(BinOp::And, all, ok)?;
         }
         Ok((all, s, cy))
     }
 
+    /// How the equation `eq` gives the difference of the halves of `x`, if it does: by the
+    /// congruence a swap of `K·u` with `K < 2^W` gives, or by undoing the fold (one of its
+    /// `2·D` preimages) and the product by an odd `K`.
+    fn recovery(&self, eq: &Equation) -> Option<Recovery> {
+        let k = eq.a_mul?;
+        if eq.a.rot == self.half
+            && let Some((neg, k)) = small(k, self.mask(), self.half)
+        {
+            return Some(Recovery::Congruence { neg, k });
+        }
+        (k & 1 == 1 && 2 * self.modulus(&eq.a) <= MAX_PREIMAGES).then_some(Recovery::Undo { k })
+    }
+
     /// The values of `x` whose halves sum to `(s, cy)` that the first equation with a side
-    /// `±fold(K·u)` allows.
+    /// `±fold(K·u)` it can undo allows.
     pub(crate) fn solutions(&self, cx: &mut Context, s: u64, cy: bool) -> Result<Vec<u64>, Error> {
         let (w, hm) = (self.half, self.hmask());
         let Some(bs) = self.b_values(cx, s, cy)? else {
             return Ok(Vec::new());
         };
-        let Some((eq, b, (uneg, k))) =
-            (self.eqs.iter().zip(bs)).find_map(|(e, b)| e.a_mul.map(|m| (e, b, m)))
+        let Some((eq, b, how)) =
+            (self.eqs.iter().zip(bs)).find_map(|(e, b)| self.recovery(e).map(|r| (e, b, r)))
         else {
             return Ok(Vec::new());
         };
-        // fold(K·u), u = (-t - br)·2^W + t; with n = K·t = nh·2^W + nl,
-        // lo(K·u) = nl and hi(K·u) = nh - nl - K·br.
         let y = self.fold_value(eq, b);
-        let y = if uneg {
-            y.wrapping_neg() & self.mask()
-        } else {
-            y
-        };
-        let lo = y & hm;
-        let md = Modular::new(k, (1u64 << (w + 1)) + 1, w);
         let mut ts = Vec::new();
-        let mut found = Vec::new();
-        for br in [0u64, 1] {
-            let kb = k.wrapping_mul(br);
-            found.clear();
-            match eq.a.fold {
-                // lo = 2·nl - nh + K·br: nh = 2·nl - l' + j·2^W with j in -1..=1, so
-                // K·t ≡ (j·2^W - l')·2^W (mod 2^(W+1) + 1).
-                Fold::Minus => {
-                    let Some(md) = &md else {
-                        return Ok(Vec::new());
-                    };
-                    let l2 = i128::from(lo.wrapping_sub(kb) & hm);
-                    for j in -1..=1i128 {
-                        md.solve(((j << w) - l2) << w, &mut found);
-                    }
-                }
-                // lo = nh - K·br: K·t lies in [nh·2^W, (nh + 1)·2^W).
-                Fold::Plus => {
-                    let nh = lo.wrapping_add(kb) & hm;
-                    if !interval(k, u128::from(nh) << w, w, &mut found) {
-                        return Ok(Vec::new());
-                    }
-                }
-            }
-            ts.extend(found.iter().map(|&t| (t, br)));
+        match how {
+            Recovery::Congruence { neg, k } => self.by_congruence(eq, y, neg, k, &mut ts),
+            Recovery::Undo { k } => self.by_undoing(eq, y, k, &mut ts),
         }
         // l + h = s, l - h = t (mod 2^W): 2·l = s + t, two values of l.
         let mut out = Vec::new();
@@ -1015,6 +1088,101 @@ impl System {
         out.sort_unstable();
         out.dedup();
         Ok(out)
+    }
+
+    /// The `(t, br)` a swap fold `y` of `±K·u` (`K < 2^W`) allows.
+    ///
+    /// `u = (-t - br)·2^W + t`; with `n = K·t = nh·2^W + nl`, `lo(K·u) = nl` and
+    /// `hi(K·u) = nh - nl - K·br`.
+    fn by_congruence(&self, eq: &Equation, y: u64, neg: bool, k: u64, ts: &mut Vec<(u64, u64)>) {
+        let (w, hm) = (self.half, self.hmask());
+        let y = if neg {
+            y.wrapping_neg() & self.mask()
+        } else {
+            y
+        };
+        let lo = y & hm;
+        let md = Modular::new(k, (1u64 << (w + 1)) + 1, w);
+        let mut found = Vec::new();
+        for br in [0u64, 1] {
+            let kb = k.wrapping_mul(br);
+            found.clear();
+            match eq.a.fold {
+                // lo = 2·nl - nh + K·br: nh = 2·nl - l' + j·2^W with j in -1..=1, so
+                // K·t ≡ (j·2^W - l')·2^W (mod 2^(W+1) + 1).
+                Fold::Minus => {
+                    let Some(md) = &md else {
+                        return;
+                    };
+                    let l2 = i128::from(lo.wrapping_sub(kb) & hm);
+                    for j in -1..=1i128 {
+                        md.solve(((j << w) - l2) << w, &mut found);
+                    }
+                }
+                // lo = nh - K·br: K·t lies in [nh·2^W, (nh + 1)·2^W).
+                Fold::Plus => {
+                    let nh = lo.wrapping_add(kb) & hm;
+                    if !interval(k, u128::from(nh) << w, w, &mut found) {
+                        return;
+                    }
+                }
+            }
+            ts.extend(found.iter().map(|&t| (t, br)));
+        }
+    }
+
+    /// The `(t, br)` a fold `y` of `k·u` (`k` odd) allows: each `a` the fold takes to `y`
+    /// (`a·(1 ∓ 2^r) ≡ y ∓ κ` modulo `2^N - 1`, `D` solutions for each carry `κ`), then
+    /// `u = a·k^-1`, which is `u = (-t - br)·2^W + t` for some `t` and borrow `br`.
+    fn by_undoing(&self, eq: &Equation, y: u64, k: u64, ts: &mut Vec<(u64, u64)>) {
+        let (w, hm, m) = (self.half, self.hmask(), self.mask());
+        let f = &eq.a;
+        // 1 ∓ 2^r modulo 2^N - 1.
+        let c = match f.fold {
+            Fold::Minus => (m - (1u64 << f.rot) + 1) % m,
+            Fold::Plus => ((1u64 << f.rot) + 1) % m,
+        };
+        let (mm, c) = (u128::from(m), u128::from(c));
+        let d = gcd(c, mm);
+        let step = mm / d;
+        let Some(inv) = inverse((c / d) % step, step) else {
+            return;
+        };
+        let kinv = odd_inverse(k) & m;
+        let fold_of = |a: u64| {
+            let r = ((a << f.rot) | (a >> (2 * w - f.rot))) & m;
+            match f.fold {
+                Fold::Minus => a.wrapping_sub(r) & m,
+                Fold::Plus => a.wrapping_add(r) & m,
+            }
+        };
+        let target = u128::from(y) % mm;
+        for kappa in [0u128, 1] {
+            let rhs = match f.fold {
+                Fold::Minus => (target + mm - kappa) % mm,
+                Fold::Plus => (target + kappa) % mm,
+            };
+            if rhs % d != 0 {
+                continue;
+            }
+            let a0 = (rhs / d) % step * inv % step;
+            for j in 0..d {
+                let a = (a0 + j * step) as u64;
+                // The residue 0 is the words 0 and 2^N - 1.
+                let words: &[u64] = if a == 0 { &[0, m] } else { &[a] };
+                for &a in words {
+                    if fold_of(a) != y {
+                        continue;
+                    }
+                    let u = a.wrapping_mul(kinv) & m;
+                    let (t, hi) = (u & hm, u >> w);
+                    let br = t.wrapping_neg().wrapping_sub(hi) & hm;
+                    if br <= 1 {
+                        ts.push((t, br));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1043,14 +1211,18 @@ pub(crate) fn recognize(cx: &mut Context, predicates: &[Expr]) -> Result<Option<
             eqs.push(e);
         }
     }
-    if v.is_none() || !eqs.iter().any(|e| e.a_mul.is_some()) {
+    if v.is_none() {
         return Ok(None);
     }
-    Ok(Some(System {
+    let sys = System {
         key,
         width,
         half,
         v,
         eqs,
-    }))
+    };
+    if !sys.eqs.iter().any(|e| sys.recovery(e).is_some()) {
+        return Ok(None);
+    }
+    Ok(Some(sys))
 }
