@@ -2294,7 +2294,7 @@ fn masked_linear_form(
     k: u16,
 ) -> Result<Option<MaskedForm>, Stop> {
     const MAX_MASKED_VARS: usize = 4;
-    const MAX_MASKED_PARTS: usize = 16;
+    const MAX_MASKED_PARTS: usize = 64;
     const MAX_MASKED_NODES: usize = 256;
 
     if !matches!(cx.node(n).op, OpCode::Add | OpCode::Sub) || k == 0 || k > cx.wid(n) {
@@ -2446,7 +2446,7 @@ fn masked_linear_form(
     for &(t_id, coeff) in &terms {
         let t_base = slot_of[&t_id] * corners;
         for (p, &rep_bit) in rep_bits.iter().enumerate() {
-            let mut mu = [0i32; 16];
+            let mut mu = [0i32; 1 << MAX_MASKED_VARS];
             for c in 0..corners {
                 mu[c] = i32::from(vals[t_base + c].bit(rep_bit) == Some(true));
             }

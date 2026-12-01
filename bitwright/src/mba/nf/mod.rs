@@ -79,11 +79,11 @@ pub struct NfOptions {
 }
 
 impl Default for NfOptions {
-    /// 16 atoms, 32 classes, 1024 monomials, degree 32; 1024 answers remembered; synthesis on.
+    /// 16 atoms, 64 classes, 1024 monomials, degree 32; 1024 answers remembered; synthesis on.
     fn default() -> Self {
         NfOptions {
             max_atoms: 16,
-            max_classes: 32,
+            max_classes: 64,
             max_terms: 1024,
             max_degree: 32,
             memo: 1024,

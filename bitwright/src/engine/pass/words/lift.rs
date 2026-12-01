@@ -173,6 +173,7 @@ impl Lift {
             OpCode::Add
             | OpCode::Sub
             | OpCode::Mul
+            | OpCode::UMulHi
             | OpCode::Ult
             | OpCode::Ule
             | OpCode::Slt
@@ -244,7 +245,7 @@ impl Lift {
                 let a = self.value(cx, node.a)?;
                 self.alg.add(&Form::konst(full), &a, Int::from(-1))
             }
-            OpCode::Mul => {
+            OpCode::Mul | OpCode::UMulHi => {
                 let (x, c) = match (konst(node.a), konst(node.b)) {
                     (_, Some(c)) => (node.a, c),
                     (Some(c), None) => (node.b, c),
@@ -258,7 +259,11 @@ impl Lift {
                         k.hi.checked_mul(Int::from(c))?,
                     ))
                 });
-                self.alg.wrap(&d, w, hint)
+                if node.op == OpCode::UMulHi {
+                    self.alg.floor(&d, w, hint)
+                } else {
+                    self.alg.wrap(&d, w, hint)
+                }
             }
             OpCode::Shl | OpCode::LShr | OpCode::AShr => {
                 let Some(k) = konst(node.b) else {

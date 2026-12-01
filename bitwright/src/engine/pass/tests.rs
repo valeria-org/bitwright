@@ -2397,7 +2397,7 @@ fn opaque_predicate_fixtures() {
             ),
             ("select(x * x != 7 * y * y - 1, z + 1, z * 3)", "z + 1"),
             // Not constant: 2 is a difference of these modulo every power of two.
-            ("x * x != 7 * y * y + 2", "y * 7 * y + 2 != x * x"),
+            ("x * x != 7 * y * y + 2", "y * y * 7 + 2 != x * x"),
         ] {
             assert_eq!(simplify(&eng, src, w), want, "{src} at {w} bits");
         }
@@ -10506,4 +10506,238 @@ fn carries_collapses_cascaded_wallace_trees_and_six_atom_mixed_regions() {
         checked.certified() && checked.unproved.is_empty(),
         "{checked:?}"
     );
+}
+
+#[test]
+fn boolean_product_mux_and_const_select_cones() {
+    let eng = Engine::builder()
+        .builtin()
+        .strategy(Strategy::deobfuscate())
+        .build()
+        .unwrap();
+    let mut rng = Rng(0x7701);
+    let o64 = ParseOptions::width(Width::W64);
+
+    // Nested 2-level boolean-product XOR mux folds to `select(a, p, select(b, s2, s1))`.
+    {
+        let mut cx = Context::new();
+        let src = "\
+            let a = x == 0; \
+            let b = y == 0; \
+            s1 ^ (s1 * zext<64>(b)) ^ (s2 * zext<64>(b)) \
+               ^ (zext<64>(a) * select(b, s2, s1)) ^ (zext<64>(a) * p)";
+        let e = cx.parse(src, &o64).unwrap();
+        let out = eng.simplify(&mut cx, e).unwrap();
+        let want = cx
+            .parse("select(x == 0, p, select(y == 0, s2, s1))", &o64)
+            .unwrap();
+        let want = eng.simplify(&mut cx, want).unwrap().expr;
+        assert_eq!(out.expr, want, "got {}", cx.display(out.expr));
+        assert!(equivalent(&mut cx, e, out.expr, &mut rng));
+    }
+
+    // Constant-armed `select` cones: a single-select cone whose arms agree after rotation/masking
+    // collapses to a constant (`0xaa:8`), and a two-select cone on complementary guards folds too.
+    {
+        let mut cx = Context::new();
+        let src = "(rotl(select(x == 0, 0xaa123400:32, 0xaa567800:32) + 5, 8) & 255)";
+        let e = cx.parse(src, &o64).unwrap();
+        let out = eng.simplify(&mut cx, e).unwrap();
+        let want = cx.constant_u64(Width::W32, 0xaa).unwrap();
+        assert_eq!(out.expr, want, "got {}", cx.display(out.expr));
+        assert!(equivalent(&mut cx, e, out.expr, &mut rng));
+
+        let src2 = "\
+            rotl(select(x == 0, 0x1111:32, 0x2222:32), 4) \
+            ^ select(x != 0, 0x22220:32, 0x11110:32)";
+        let e2 = cx.parse(src2, &o64).unwrap();
+        let out2 = eng.simplify(&mut cx, e2).unwrap();
+        let zero32 = cx.constant_u64(Width::W32, 0).unwrap();
+        assert_eq!(out2.expr, zero32, "got {}", cx.display(out2.expr));
+        assert!(equivalent(&mut cx, e2, out2.expr, &mut rng));
+    }
+
+    // Inequality-complement specialization across 4-way `And` and `Select` arms (`y <=u x` fixes
+    // `(x <u y) = false`).
+    {
+        let mut cx = Context::new();
+        let src = "\
+            let lt = x <u y; \
+            select((a == 1) & (b == 2) & (y <=u x) & ((a + b == 3) ^ lt), \
+                   select(lt, z * 0x9e3779b97f4a7c15 + (z ^ 0xdeadbeef), w), \
+                   w)";
+        let e = cx.parse(src, &o64).unwrap();
+        let out = eng.simplify(&mut cx, e).unwrap();
+        let w_sym = cx.parse("w", &o64).unwrap();
+        assert_eq!(out.expr, w_sym, "got {}", cx.display(out.expr));
+        assert!(equivalent(&mut cx, e, out.expr, &mut rng));
+    }
+}
+
+#[test]
+fn umulhi_two_limb_modular_inverse_merges() {
+    let eng = Engine::builder()
+        .builtin()
+        .strategy(Strategy::deobfuscate())
+        .build()
+        .unwrap();
+    let mut rng = Rng(0x7702);
+    let o64 = ParseOptions::width(Width::W64);
+
+    // Choose odd `A` and its 64-bit modular inverse `B` (`A * B == 1 mod 2^64`).
+    let a: u64 = 0xd6e8_feb8_6659_fd93;
+    let mut b: u64 = 1;
+    for _ in 0..6 {
+        b = b.wrapping_mul(2u64.wrapping_sub(a.wrapping_mul(b)));
+    }
+    assert_eq!(a.wrapping_mul(b), 1);
+    let hi_ab = ((u128::from(a) * u128::from(b)) >> 64) as u64;
+
+    let mut cx = Context::new();
+    let src = format!("umulhi(x, {a}) * {b} + umulhi(x * {a}, {b}) - x * {hi_ab}");
+    let e = cx.parse(&src, &o64).unwrap();
+    let out = eng.simplify(&mut cx, e).unwrap();
+    let zero = cx.constant_u64(Width::W64, 0).unwrap();
+    assert_eq!(out.expr, zero, "got {}", cx.display(out.expr));
+    assert!(equivalent(&mut cx, e, out.expr, &mut rng));
+}
+
+#[test]
+fn nested_scalar_products_slices_and_undistributed_cofactors() {
+    let mut rng = Rng(0x7703);
+    let o64 = ParseOptions::width(Width::W64);
+
+    let eng = Engine::builder()
+        .builtin()
+        .strategy(Strategy::deobfuscate())
+        .build()
+        .unwrap();
+
+    // Nested scalar products flatten, and scaled sub-word slices turn into masked multiples.
+    {
+        let mut cx = Context::new();
+        let src = "\
+            x * (y * 0x13) + x * (y * 0x2d) \
+            + zext<64>(extract<16, 16>(z)) * 0x55aa0000 - (z & 0xffff0000) * 0x55aa";
+        let e = cx.parse(src, &o64).unwrap();
+        let out = eng.simplify(&mut cx, e).unwrap();
+        let want_raw = cx.parse("x * y * 0x40", &o64).unwrap();
+        let want = eng.simplify(&mut cx, want_raw).unwrap().expr;
+        assert_eq!(out.expr, want, "got {}", cx.display(out.expr));
+        assert!(equivalent(&mut cx, e, out.expr, &mut rng));
+    }
+
+    // Multi-term complementary products: `c * (a * b * x) + c * (a * b * ~x) == -c * (a * b)`.
+    {
+        let mut cx = Context::new();
+        let src = "7 * (a * b * x) + 7 * (a * b * ~x) + 7 * (a * b) + d";
+        let e = cx.parse(src, &o64).unwrap();
+        let out = eng.simplify(&mut cx, e).unwrap();
+        let d = cx.parse("d", &o64).unwrap();
+        assert_eq!(out.expr, d, "got {}", cx.display(out.expr));
+        assert!(equivalent(&mut cx, e, out.expr, &mut rng));
+    }
+
+    // Distributed affine-product recombination + root MBA cofactor sweep.
+    #[cfg(feature = "mba")]
+    {
+        let solver = std::sync::Arc::new(crate::mba::NormalFormSolver::default());
+        let cfg = crate::mba::MbaConfig::default().with_opaque_sweep(true);
+        let mba_eng = Engine::builder()
+            .builtin()
+            .strategy(Strategy::deobfuscate().with_mba(cfg))
+            .mba_solver(solver)
+            .build()
+            .unwrap();
+        let mut cx = Context::new();
+        let src = "\
+            let %0 = (u * 3 + v * 5) * p; \
+            3 * (u * p * (%0 & q)) + 5 * (v * p * (%0 & q)) \
+            + 3 * (u * p * (%0 ^ q)) + 5 * (v * p * (%0 ^ q)) \
+            - (%0 | q) * %0";
+        let e = cx.parse(src, &o64).unwrap();
+        let out = mba_eng.simplify(&mut cx, e).unwrap();
+        let zero = cx.constant_u64(Width::W64, 0).unwrap();
+        assert_eq!(out.expr, zero, "got {}", cx.display(out.expr));
+        assert!(equivalent(&mut cx, e, out.expr, &mut rng));
+    }
+}
+
+#[test]
+fn masked_linear_mba_above_thirty_two_bit_classes() {
+    let eng = Engine::builder()
+        .builtin()
+        .strategy(Strategy::new("t", vec![Phase::LinearMba, Phase::Linear]))
+        .build()
+        .unwrap();
+    let mut rng = Rng(0x7704);
+    let o64 = ParseOptions::width(Width::W64);
+
+    // Partition all 64 bits into 40 non-empty classes (`39` single-bit masks + their complement)
+    // and write `x + y` differently on odd vs even classes so all 40 classes remain distinct.
+    let mut terms = Vec::new();
+    let mut covered = 0u64;
+    for bit in 0..39u32 {
+        let m = 1u64 << bit;
+        covered |= m;
+        if bit % 2 == 0 {
+            terms.push(format!("((x & {m}) ^ (y & {m})) + 2 * (x & y & {m})"));
+        } else {
+            terms.push(format!("((x & {m}) | (y & {m})) + (x & y & {m})"));
+        }
+    }
+    let rest = !covered;
+    terms.push(format!(
+        "((x & {rest:#x}) ^ (y & {rest:#x})) + 2 * (x & y & {rest:#x})"
+    ));
+    let src = format!("{} - x - y", terms.join(" + "));
+
+    let mut cx = Context::new();
+    let e = cx.parse(&src, &o64).unwrap();
+    let out = eng.simplify(&mut cx, e).unwrap();
+    let zero = cx.constant_u64(Width::W64, 0).unwrap();
+    assert_eq!(out.expr, zero, "got {}", cx.display(out.expr));
+    assert!(equivalent(&mut cx, e, out.expr, &mut rng));
+}
+
+#[test]
+fn symbolic_rotations_and_shifted_rotation_extracts() {
+    let eng = Engine::builder()
+        .builtin()
+        .strategy(Strategy::deobfuscate())
+        .build()
+        .unwrap();
+    let mut rng = Rng(0x7705);
+    let o64 = ParseOptions::width(Width::W64);
+
+    // Variable rotation with an even-multiple mask (`& 62` on `s * 26`) and truncated complement.
+    {
+        let mut cx = Context::new();
+        let src = "\
+            let s32 = trunc<32>(s); \
+            let s1 = zext<64>(s32 * 26) & 62; \
+            let s2 = zext<64>(trunc<6>(s32 * 0xffffffe6)); \
+            (x << s1) | (x >>u s2)";
+        let e = cx.parse(src, &o64).unwrap();
+        let out = eng.simplify(&mut cx, e).unwrap();
+        let shown = cx.display(out.expr).to_string();
+        assert!(
+            shown.contains("rotl") || shown.contains("rotr"),
+            "expected rotate, got {shown}"
+        );
+        assert!(equivalent(&mut cx, e, out.expr, &mut rng));
+    }
+
+    // Extracted bit of a negated rotation shifted right by a related symbolic count:
+    // `extract<0, 1>(~rotl(x, k - 32) >>u (k & 63)) == ~extract<32, 1>(x)`.
+    {
+        let mut cx = Context::new();
+        let src = "extract<0, 1>(~rotl(x, (k - 32) & 63) >>u (k & 63))";
+        let e = cx.parse(src, &o64).unwrap();
+        let out = eng.simplify(&mut cx, e).unwrap();
+        let want_raw = cx.parse("~extract<32, 1>(x)", &o64).unwrap();
+        let want = eng.simplify(&mut cx, want_raw).unwrap().expr;
+        assert_eq!(out.expr, want, "got {}", cx.display(out.expr));
+        assert!(equivalent(&mut cx, e, out.expr, &mut rng));
+    }
 }

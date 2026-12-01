@@ -408,12 +408,42 @@ fn fixes(cx: &Context, c: u32, want: bool, out: &mut GuardFacts, depth: u32) {
     match n.op {
         OpCode::Not => fixes(cx, n.a, !want, out, depth + 1),
         OpCode::And if want => {
+            out.bits.push(Fact {
+                x: c,
+                mask: BitVec::one(Width::W1),
+                value: BitVec::from_bool(want),
+            });
             fixes(cx, n.a, true, out, depth + 1);
             fixes(cx, n.b, true, out, depth + 1);
         }
         OpCode::Or if !want => {
+            out.bits.push(Fact {
+                x: c,
+                mask: BitVec::one(Width::W1),
+                value: BitVec::from_bool(want),
+            });
             fixes(cx, n.a, false, out, depth + 1);
             fixes(cx, n.b, false, out, depth + 1);
+        }
+        OpCode::Select => {
+            out.bits.push(Fact {
+                x: c,
+                mask: BitVec::one(Width::W1),
+                value: BitVec::from_bool(want),
+            });
+            if cx
+                .const_val(n.c)
+                .is_some_and(|v| v.to_u64() == Some(u64::from(!want)))
+            {
+                fixes(cx, n.a, true, out, depth + 1);
+                fixes(cx, n.b, want, out, depth + 1);
+            } else if cx
+                .const_val(n.b)
+                .is_some_and(|v| v.to_u64() == Some(u64::from(!want)))
+            {
+                fixes(cx, n.a, false, out, depth + 1);
+                fixes(cx, n.c, want, out, depth + 1);
+            }
         }
         OpCode::Extract => {
             out.bits.push(Fact {
@@ -956,19 +986,26 @@ fn put_with(
     let mut more = Vec::new();
     for f in &merged {
         let n = cx.node(f.x);
-        if n.width == 1 && f.mask.is_ones() && matches!(n.op, OpCode::Eq | OpCode::Ne) {
-            let other = if n.op == OpCode::Eq {
-                CmpOp::Ne
-            } else {
-                CmpOp::Eq
+        if n.width == 1 && f.mask.is_ones() {
+            let flipped = match n.op {
+                OpCode::Eq => Some((CmpOp::Ne, n.a, n.b)),
+                OpCode::Ne => Some((CmpOp::Eq, n.a, n.b)),
+                OpCode::Ult => Some((CmpOp::Ule, n.b, n.a)),
+                OpCode::Ule => Some((CmpOp::Ult, n.b, n.a)),
+                OpCode::Slt => Some((CmpOp::Sle, n.b, n.a)),
+                OpCode::Sle => Some((CmpOp::Slt, n.b, n.a)),
+                _ => None,
             };
-            let c = cx.c_cmp(other, n.a, n.b)?;
-            if c != f.x && !merged.iter().any(|m| m.x == c) && cx.wid(c) == 1 && !cx.is_const(c) {
-                more.push(Fact {
-                    x: c,
-                    mask: BitVec::one(Width::W1),
-                    value: BitVec::from_bool(f.value.is_zero()),
-                });
+            if let Some((other, oa, ob)) = flipped {
+                let c = cx.c_cmp(other, oa, ob)?;
+                if c != f.x && !merged.iter().any(|m| m.x == c) && cx.wid(c) == 1 && !cx.is_const(c)
+                {
+                    more.push(Fact {
+                        x: c,
+                        mask: BitVec::one(Width::W1),
+                        value: BitVec::from_bool(f.value.is_zero()),
+                    });
+                }
             }
         }
     }
@@ -1167,45 +1204,71 @@ pub(super) fn specialize_bool_bin(cx: &mut Context, n: u32) -> Result<Option<u32
         OpCode::Or if nd.width == 1 => false,
         _ => return Ok(None),
     };
-    let (mut fa, mut fb) = (GuardFacts::default(), GuardFacts::default());
-    fixes(cx, nd.a, want, &mut fa, 0);
-    fixes(cx, nd.b, want, &mut fb, 0);
-    if fa.is_empty() && fb.is_empty() {
+    let mut terms: Vec<u32> = Vec::with_capacity(4);
+    let mut stack = vec![nd.b, nd.a];
+    while let Some(i) = stack.pop() {
+        let m = cx.node(i);
+        if m.op == nd.op && terms.len() + stack.len() < 8 {
+            stack.push(m.b);
+            stack.push(m.a);
+        } else if !terms.contains(&i) {
+            terms.push(i);
+        }
+    }
+    if terms.len() < 2 {
         return Ok(None);
     }
-    if fa.conflict || fb.conflict {
-        return cx.mk_const_u64(1, u64::from(!want)).map(Some);
+    let mut per_term: Vec<GuardFacts> = Vec::with_capacity(terms.len());
+    let mut all = GuardFacts::default();
+    for &t in &terms {
+        let mut gf = GuardFacts::default();
+        fixes(cx, t, want, &mut gf, 0);
+        if gf.conflict {
+            return cx.mk_const_u64(1, u64::from(!want)).map(Some);
+        }
+        all.extend_from(&gf);
+        per_term.push(gf);
     }
-    let mut both = fa.clone();
-    both.extend_from(&fb);
-    if merge_bit_facts(&both.bits).is_err() {
+    if all.is_empty() {
+        return Ok(None);
+    }
+    if merge_bit_facts(&all.bits).is_err() {
         return cx.mk_const_u64(1, u64::from(!want)).map(Some);
     }
     let op = if want { BinOp::And } else { BinOp::Or };
-    // Try propagating the smaller/simpler guard side into the heavier side first.
-    let a_into_b = cx.meta[nd.a as usize].tree <= cx.meta[nd.b as usize].tree;
-    let first = if a_into_b {
-        let b2 = put(cx, nd.b, &fa)?;
-        (b2 != nd.b).then_some((nd.a, b2))
-    } else {
-        let a2 = put(cx, nd.a, &fb)?;
-        (a2 != nd.a).then_some((a2, nd.b))
-    };
-    let pair = match first {
-        Some(p) => Some(p),
-        None if a_into_b => {
-            let a2 = put(cx, nd.a, &fb)?;
-            (a2 != nd.a).then_some((a2, nd.b))
+    // Specialize heavier terms first under the combined facts of all remaining terms.
+    let mut order: Vec<usize> = (0..terms.len()).collect();
+    order.sort_by_key(|&idx| core::cmp::Reverse(cx.meta[terms[idx] as usize].tree));
+    let mut changed = false;
+    for &idx in &order {
+        let mut others = GuardFacts::default();
+        for (j, gf) in per_term.iter().enumerate() {
+            if j != idx {
+                others.extend_from(gf);
+            }
         }
-        None => {
-            let b2 = put(cx, nd.b, &fa)?;
-            (b2 != nd.b).then_some((nd.a, b2))
+        if others.is_empty() {
+            continue;
         }
-    };
-    let Some((na, nb)) = pair else {
+        let t2 = put(cx, terms[idx], &others)?;
+        if t2 != terms[idx] {
+            terms[idx] = t2;
+            let mut updated = GuardFacts::default();
+            fixes(cx, t2, want, &mut updated, 0);
+            if updated.conflict {
+                return cx.mk_const_u64(1, u64::from(!want)).map(Some);
+            }
+            per_term[idx] = updated;
+            changed = true;
+        }
+    }
+    if !changed {
         return Ok(None);
-    };
-    let out = cx.c_bin(op, na, nb)?;
+    }
+    let mut out = terms[0];
+    for &t in &terms[1..] {
+        out = cx.c_bin(op, out, t)?;
+    }
     Ok((out != n).then_some(out))
 }
 

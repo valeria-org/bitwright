@@ -176,6 +176,7 @@ pub(in crate::engine::pass) fn prove_equal(
         | crate::engine::dispatch::bit(OpCode::Concat)
         | crate::engine::dispatch::bit(OpCode::LShr)
         | crate::engine::dispatch::bit(OpCode::AShr)
+        | crate::engine::dispatch::bit(OpCode::UMulHi)
         | crate::engine::dispatch::bit(OpCode::Ult)
         | crate::engine::dispatch::bit(OpCode::Ule)
         | crate::engine::dispatch::bit(OpCode::Slt)
@@ -275,7 +276,11 @@ pub(in crate::engine::pass) fn prove_equal(
             return Ok(None);
         }
     }
-    let _wide = form::Wide::set(nodes.iter().any(|&i| cx.wid(i) > 64));
+    let _wide = form::Wide::set(
+        nodes
+            .iter()
+            .any(|&i| cx.wid(i) > 64 || matches!(cx.node(i).op, OpCode::UMulHi | OpCode::SMulHi)),
+    );
 
     let run_lift = |r: &mut Runner<'_, '_>,
                     cx: &mut Context,
@@ -922,7 +927,10 @@ fn ask(
 ) -> Result<(Step, bool), Stop> {
     let before = cx.len() as u32;
     // A question with a node of more than 64 bits is read within the wider bounds.
-    let wide = nodes.iter().any(|&i| cx.node(i).width > 64);
+    let wide = nodes.iter().any(|&i| {
+        let n = cx.node(i);
+        n.width > 64 || matches!(n.op, OpCode::UMulHi | OpCode::SMulHi)
+    });
     let _bounds = form::Wide::set(wide);
     // The forms are read anew for each root: what is found depends on the nodes under it
     // and nothing else. The smallest answer is taken, the sums' of two as small, and the

@@ -1165,16 +1165,113 @@ fn emit(
     Ok((acc, Fin::FINAL))
 }
 
-/// Strip a redundant `& (w - 1)` mask from a rotation count at a power-of-two width `w`.
-fn strip_rot_mask(cx: &Context, s: u32, w: u16) -> u32 {
-    let n = cx.node(s);
-    if n.op == OpCode::And && w.is_power_of_two() {
-        let want = u64::from(w - 1);
-        if cx.const_val(n.b).and_then(|v| v.to_u64()) == Some(want) {
-            return n.a;
+/// Cheap structural lower bound on trailing zero bits (`<= 64`) of `x`.
+fn low_zero_mask(cx: &Context, x: u32, depth: u8) -> u64 {
+    fn tz(cx: &Context, x: u32, depth: u8) -> u32 {
+        if depth == 0 {
+            return 0;
         }
-        if cx.const_val(n.a).and_then(|v| v.to_u64()) == Some(want) {
-            return n.b;
+        if let Some(v) = cx.const_val(x) {
+            return v.limbs()[0].trailing_zeros();
+        }
+        let n = cx.node(x);
+        match n.op {
+            OpCode::Mul => tz(cx, n.a, depth - 1)
+                .saturating_add(tz(cx, n.b, depth - 1))
+                .min(64),
+            OpCode::Shl => cx
+                .const_val(n.b)
+                .and_then(|v| v.to_u64())
+                .map(|k| {
+                    tz(cx, n.a, depth - 1)
+                        .saturating_add(k.min(64) as u32)
+                        .min(64)
+                })
+                .unwrap_or(0),
+            OpCode::Add | OpCode::Sub | OpCode::Or | OpCode::Xor => {
+                tz(cx, n.a, depth - 1).min(tz(cx, n.b, depth - 1))
+            }
+            OpCode::And => tz(cx, n.a, depth - 1).max(tz(cx, n.b, depth - 1)),
+            OpCode::Neg | OpCode::Zext | OpCode::Sext => tz(cx, n.a, depth - 1),
+            OpCode::Extract if n.b == 0 => tz(cx, n.a, depth - 1).min(u32::from(n.width)),
+            _ => 0,
+        }
+    }
+    let k = tz(cx, x, depth);
+    if k >= 64 { u64::MAX } else { (1u64 << k) - 1 }
+}
+
+/// Strip a redundant low mask or slice/extension wrapper from a rotation count at a power-of-two
+/// width `w`.
+pub(super) fn strip_rot_mask(cx: &Context, mut s: u32, w: u16) -> u32 {
+    if !w.is_power_of_two() || w < 2 {
+        return s;
+    }
+    let logw = w.trailing_zeros() as u16;
+    let want = u64::from(w - 1);
+    loop {
+        let n = cx.node(s);
+        if n.op == OpCode::And {
+            if cx
+                .const_val(n.b)
+                .and_then(|v| v.to_u64())
+                .is_some_and(|m| (m | low_zero_mask(cx, n.a, 4)) & want == want)
+            {
+                s = n.a;
+                continue;
+            }
+            if cx
+                .const_val(n.a)
+                .and_then(|v| v.to_u64())
+                .is_some_and(|m| (m | low_zero_mask(cx, n.b, 4)) & want == want)
+            {
+                s = n.b;
+                continue;
+            }
+        }
+        if matches!(n.op, OpCode::Zext | OpCode::Sext) {
+            let e = cx.node(n.a);
+            if e.op == OpCode::Extract && e.b == 0 && e.width >= logw && cx.wid(e.a) == w {
+                s = e.a;
+                continue;
+            }
+        }
+        break;
+    }
+    s
+}
+
+/// Peel wrappers (`And` preserving low `logw` bits, `Zext`/`Sext`, and low `Extract`s of width
+/// `>= logw`) so congruences modulo `2^logw` can be tested on the underlying arithmetic width.
+pub(super) fn peel_mod_pow2(cx: &Context, mut s: u32, logw: u16) -> u32 {
+    let want = if logw >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << logw) - 1
+    };
+    for _ in 0..8 {
+        let n = cx.node(s);
+        match n.op {
+            OpCode::And => {
+                if cx
+                    .const_val(n.b)
+                    .map(|v| v.limbs()[0])
+                    .is_some_and(|m| (m | low_zero_mask(cx, n.a, 4)) & want == want)
+                {
+                    s = n.a;
+                } else if cx
+                    .const_val(n.a)
+                    .map(|v| v.limbs()[0])
+                    .is_some_and(|m| (m | low_zero_mask(cx, n.b, 4)) & want == want)
+                {
+                    s = n.b;
+                } else {
+                    break;
+                }
+            }
+            OpCode::Zext | OpCode::Sext if cx.wid(n.a) >= logw => s = n.a,
+            OpCode::Extract if n.b == 0 && n.width >= logw => s = n.a,
+            _ => break,
         }
     }
     s
@@ -1287,14 +1384,32 @@ fn var_rotate(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Option
     if !(bounded(k1) && bounded(k2)) {
         return Ok(None);
     }
-    let fin = f1.and(f2);
+    let mut fin = f1.and(f2);
     let before = cx.len() as u32;
-    let neg_s2 = r.build(cx, |cx| cx.c_un(UnOp::Neg, s2))?;
-    #[cfg_attr(not(feature = "mba"), allow(unused_mut))]
-    let mut complementary = super::poly::equal_mod(r, cx, s1, neg_s2, logw)?;
-    #[cfg(feature = "mba")]
-    if !complementary {
-        complementary = super::mba::equal_lanes(r, cx, s1, neg_s2, logw)?;
+    let p1 = peel_mod_pow2(cx, s1, logw);
+    let p2 = peel_mod_pow2(cx, s2, logw);
+    let (u1, u2) = if cx.wid(p1) == cx.wid(p2) {
+        (p1, p2)
+    } else {
+        (s1, s2)
+    };
+    let sum_u = r.build(cx, |cx| cx.c_bin(BinOp::Add, u1, u2))?;
+    let sum_form = super::linear::form_of(r, cx, sum_u)?;
+    let low_m = crate::facts::known::low_mask(cx.width_of(u1), u32::from(logw));
+    let (konst_u, terms_u) = sum_form.konst_terms();
+    let mut complementary = crate::facts::known::bv_and(konst_u, &low_m).is_zero()
+        && terms_u
+            .iter()
+            .all(|(_, k)| crate::facts::known::bv_and(k, &low_m).is_zero());
+    if complementary {
+        fin = fin.and(sum_form.fin);
+    } else {
+        let neg_u2 = r.build(cx, |cx| cx.c_un(UnOp::Neg, u2))?;
+        complementary = super::poly::equal_mod(r, cx, u1, neg_u2, logw)?;
+        #[cfg(feature = "mba")]
+        if !complementary {
+            complementary = super::mba::equal_lanes(r, cx, u1, neg_u2, logw)?;
+        }
     }
     if !complementary {
         super::discard(r, cx, before);

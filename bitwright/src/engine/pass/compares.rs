@@ -2808,7 +2808,10 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             let mut spec_fin = Fin::FINAL;
             if matches!(node.op, OpCode::And | OpCode::Or)
                 && cx.wid(n) == 1
-                && cx.meta[n as usize].tree <= 192
+                && matches!(
+                    cx.dag_size(&[cx.handle(n)], 256).map_err(Stop::Error)?,
+                    crate::expr::Bounded::Exact(_)
+                )
                 && r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(n)))
             {
                 let before = cx.len() as u32;
@@ -3531,21 +3534,27 @@ fn arms_read(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Option<
     // and `c` / `!c` occurrences), collapsing `select(c, t, f)` unconditionally to `f` when `t`
     // and `f` agree on `c = true` (or to `t` when they agree on `c = false`), and otherwise
     // keeping the specialized `select` when it strictly shrinks the DAG.
-    if r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(n)))
-        && (cx.meta[t as usize].tree <= 128 || cx.meta[f as usize].tree <= 128)
-    {
+    let small_t = matches!(
+        cx.dag_size(&[cx.handle(t)], 256).map_err(Stop::Error)?,
+        crate::expr::Bounded::Exact(_)
+    );
+    let small_f = matches!(
+        cx.dag_size(&[cx.handle(f)], 256).map_err(Stop::Error)?,
+        crate::expr::Bounded::Exact(_)
+    );
+    if r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(n))) && (small_t || small_f) {
         let before = cx.len() as u32;
-        let t2 = if cx.meta[t as usize].tree <= 128 {
+        let t2 = if small_t {
             r.build(cx, |cx| super::context::specialize_arm(cx, t, c, true))?
         } else {
             t
         };
-        let f2 = if cx.meta[f as usize].tree <= 128 {
+        let f2 = if small_f {
             r.build(cx, |cx| super::context::specialize_arm(cx, f, c, false))?
         } else {
             f
         };
-        if cx.meta[t as usize].tree <= 128 && cx.meta[f as usize].tree <= 128 {
+        if small_t && small_f {
             let probe_before = cx.len() as u32;
             let agree_true = if let Some((tc, fc)) = r.build(cx, |cx| {
                 super::context::specialize_pair_under(cx, t, f, c, true)

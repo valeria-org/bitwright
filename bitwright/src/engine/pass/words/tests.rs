@@ -1167,3 +1167,17 @@ fn words_kept_questions_answer_as_asked() {
         assert!(found > 20, "{found}");
     }
 }
+
+#[test]
+fn words_lifts_umulhi_with_constant_multiplier() {
+    let eng = engine(vec![Phase::Words, Phase::Linear]);
+    let mut rng = Rng(0x5157_9901);
+    let mut cx = Context::new();
+    // `umulhi(x:16, 0x8000) == x >>u 1` via exact floor `floor((x * 2^15) / 2^16) = floor(x / 2)`.
+    let src = "umulhi(x:16, 0x8000) - (x >>u 1)";
+    let e = cx.parse(src, &ParseOptions::width(Width::W16)).unwrap();
+    let out = eng.simplify(&mut cx, e).unwrap();
+    let zero = cx.constant_u64(Width::W16, 0).unwrap();
+    assert_eq!(out.expr, zero, "got {}", cx.display(out.expr));
+    assert!(equivalent(&mut cx, e, out.expr, &mut rng));
+}

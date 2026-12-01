@@ -128,7 +128,8 @@ fn a_root_that_folds_on_one_side_of_a_condition_is_split_there() {
     assert!(out.matches("select(").count() < 4, "{out}");
     // Without the noise forms the root is not read on either side.
     let plain = noise_forms(text, false).0;
-    assert!(plain.contains("0x3137485047f16073"), "{plain}");
+    assert!(!plain.contains("0xdbae57ffb7fdf6ff"), "{plain}");
+    assert_eq!(plain.matches("select(").count(), 4, "{plain}");
 }
 
 #[test]

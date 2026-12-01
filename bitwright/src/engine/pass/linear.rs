@@ -685,7 +685,95 @@ fn sum_of(r: &mut Runner<'_, '_>, cx: &Context, a: &Form, b: &Form) -> Result<(F
 
 /// `form` with the terms that read one value two ways moved to one reading, so they cancel.
 fn merge(cx: &Context, form: Form) -> Form {
-    merge_fields(cx, merge_complements(cx, merge_signs(cx, form)))
+    merge_umulhi(
+        cx,
+        merge_fields(cx, merge_complements(cx, merge_signs(cx, form))),
+    )
+}
+
+/// Two-limb unsigned multiply carry-associativity on linear forms:
+/// `k·B·umulhi(x, A) + k·umulhi(x·A, B) ≡ k·umulhi(A, B)·x + k·umulhi(x, (A·B) mod 2^W) (mod 2^W)`.
+/// When `(A·B) mod 2^W` is `0` or `1` (notably modular-inverse pairs `A·B ≡ 1`), `umulhi(x, L) = 0`,
+/// so both `umulhi` terms collapse directly into `(x, k·umulhi(A, B))` with no arena allocation.
+fn merge_umulhi(cx: &Context, form: Form) -> Form {
+    if form.terms.len() < 2 {
+        return form;
+    }
+    let w = form.konst.width();
+    let one = BitVec::one(w);
+    let mul_const = |id: u32| -> Option<(u32, BitVec)> {
+        let n = cx.node(id);
+        match n.op {
+            OpCode::Mul => match (cx.const_val(n.a), cx.const_val(n.b)) {
+                (None, Some(c)) => Some((n.a, c)),
+                (Some(c), None) => Some((n.b, c)),
+                _ => None,
+            },
+            OpCode::Shl => {
+                let s = cx.const_val(n.b)?;
+                Some((n.a, BitVec::bin_unchecked(BinOp::Shl, &one, &s)))
+            }
+            _ => None,
+        }
+    };
+    let umulhi_const = |id: u32| -> Option<(u32, BitVec)> {
+        let n = cx.node(id);
+        if n.op != OpCode::UMulHi {
+            return None;
+        }
+        match (cx.const_val(n.a), cx.const_val(n.b)) {
+            (None, Some(c)) => Some((n.a, c)),
+            (Some(c), None) => Some((n.b, c)),
+            _ => None,
+        }
+    };
+    let mut terms = form.terms;
+    let mut extra: Vec<(u32, BitVec)> = Vec::new();
+    let mut changed = false;
+    for i in 0..terms.len() {
+        let (u2_id, k2) = terms[i];
+        if k2.is_zero() {
+            continue;
+        }
+        let Some((prod_id, b_bv)) = umulhi_const(u2_id) else {
+            continue;
+        };
+        let Some((x_id, a_bv)) = mul_const(prod_id) else {
+            continue;
+        };
+        let ab_lo = BitVec::bin_unchecked(BinOp::Mul, &a_bv, &b_bv);
+        if !(ab_lo.is_zero() || ab_lo == one) {
+            continue;
+        }
+        let want_k1 = BitVec::bin_unchecked(BinOp::Mul, &k2, &b_bv);
+        let Some(j) = (0..terms.len()).find(|&j| {
+            j != i
+                && terms[j].1 == want_k1
+                && umulhi_const(terms[j].0).is_some_and(|(ux, ua)| ux == x_id && ua == a_bv)
+        }) else {
+            continue;
+        };
+        let ab_hi = BitVec::bin_unchecked(BinOp::UMulHi, &a_bv, &b_bv);
+        let x_coeff = BitVec::bin_unchecked(BinOp::Mul, &k2, &ab_hi);
+        terms[i].1 = BitVec::zero(w);
+        terms[j].1 = BitVec::zero(w);
+        if !x_coeff.is_zero() {
+            extra.push((x_id, x_coeff));
+        }
+        changed = true;
+    }
+    if !changed {
+        return Form { terms, ..form };
+    }
+    for (atom, c) in extra {
+        match terms.iter_mut().find(|t| t.0 == atom) {
+            Some(slot) => slot.1 = BitVec::bin_unchecked(BinOp::Add, &slot.1, &c),
+            None => terms.push((atom, c)),
+        }
+    }
+    terms.retain(|(_, c)| !c.is_zero());
+    terms.sort_unstable_by_key(|t| t.0);
+    Form { terms, ..form }
 }
 
 /// Under path `Assumptions`, merges linear terms `(atom, coef)` where `atom == base + offset`
@@ -2331,12 +2419,10 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         None => pre_declined,
     };
     // A case split on a condition mask the node reads, first (see `cases`).
-    let before = cx.len() as u32;
-    if let Some((e, f)) = super::cases::split(r, cx, n)? {
-        match finish(r, cx, PassKind::Linear, n, e, before, &[], f)? {
-            Step::Normal(f) => declined = declined.and(f),
-            step => return Ok(step),
-        }
+    match super::cases::split(r, cx, n)? {
+        Some(Step::Normal(f)) => declined = declined.and(f),
+        Some(step) => return Ok(step),
+        None => {}
     }
     if !linear_op(op) || op == OpCode::Const {
         return Ok(Step::Normal(declined));
@@ -2484,6 +2570,75 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             step => return Ok(step),
         }
     }
+    // Rewrite `zext<W>(extract<lo, k>(x)) * C` (with `tz(C) >= lo`) and
+    // `zext<W>(extract<lo, k>(x)) << s` (with `s >= lo`) where `x : W` to
+    // `(x & (((1 << k) - 1) << lo)) * (C >>u lo)` so scaled sub-word slices cancel with
+    // whole-word masked linear terms.
+    if matches!(op, OpCode::Mul | OpCode::Shl) && node.width >= 2 {
+        let w_n = cx.width_of(n);
+        let scaled_slice = match op {
+            OpCode::Mul => match (cx.const_val(node.a), cx.const_val(node.b)) {
+                (None, Some(c)) => Some((node.a, c)),
+                (Some(c), None) => Some((node.b, c)),
+                _ => None,
+            },
+            OpCode::Shl => cx.const_val(node.b).map(|s| {
+                (
+                    node.a,
+                    BitVec::bin_unchecked(BinOp::Shl, &BitVec::one(w_n), &s),
+                )
+            }),
+            _ => None,
+        };
+        if let Some((z_id, scale_bv)) = scaled_slice
+            && !scale_bv.is_zero()
+        {
+            let zn = cx.node(z_id);
+            if zn.op == OpCode::Zext {
+                let en = cx.node(zn.a);
+                let lo = en.b;
+                let k = u32::from(en.width);
+                if en.op == OpCode::Extract
+                    && lo > 0
+                    && cx.wid(en.a) == node.width
+                    && crate::facts::known::trailing_zeros(&scale_bv) >= lo
+                {
+                    let mask_bv =
+                        crate::facts::known::bv_shl(&crate::facts::known::low_mask(w_n, k), lo);
+                    let shifted_c = crate::facts::known::bv_lshr(&scale_bv, lo);
+                    let before = cx.len() as u32;
+                    let e = r.build(cx, |cx| {
+                        let m = cx.mk_const(&mask_bv)?;
+                        let masked_x = cx.c_bin(BinOp::And, en.a, m)?;
+                        if shifted_c == BitVec::one(w_n) {
+                            Ok(masked_x)
+                        } else if count_ones(&shifted_c) == 1 {
+                            let sh = crate::facts::known::trailing_zeros(&shifted_c);
+                            let sh_k = cx.mk_const_u64(node.width, u64::from(sh))?;
+                            cx.c_bin(BinOp::Shl, masked_x, sh_k)
+                        } else {
+                            let ck = cx.mk_const(&shifted_c)?;
+                            cx.c_bin(BinOp::Mul, masked_x, ck)
+                        }
+                    })?;
+                    match super::finish_with(
+                        r,
+                        cx,
+                        PassKind::Linear,
+                        n,
+                        e,
+                        before,
+                        &[en.a],
+                        Fin::FINAL,
+                        true,
+                    )? {
+                        Step::Normal(f) => declined = declined.and(f),
+                        step => return Ok(step),
+                    }
+                }
+            }
+        }
+    }
     let form = form_of(r, cx, n)?;
     #[cfg(feature = "mba")]
     if matches!(op, OpCode::Add | OpCode::Sub)
@@ -2592,6 +2747,18 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                     }
                 }
                 if let Some(step) = merge_not_masks(r, cx, n, &form)? {
+                    match step {
+                        Step::To(x, fin) => return Ok(Step::To(x, fin)),
+                        Step::Normal(fin) => declined = declined.and(fin),
+                    }
+                }
+                if let Some(step) = merge_complementary_products(r, cx, n, &form)? {
+                    match step {
+                        Step::To(x, fin) => return Ok(Step::To(x, fin)),
+                        Step::Normal(fin) => declined = declined.and(fin),
+                    }
+                }
+                if let Some(step) = undistribute_products(r, cx, n, &form)? {
                     match step {
                         Step::To(x, fin) => return Ok(Step::To(x, fin)),
                         Step::Normal(fin) => declined = declined.and(fin),
@@ -3583,6 +3750,396 @@ fn merge_not_masks(
     finish(r, cx, PassKind::Linear, n, e, before, &stops, f.fin).map(Some)
 }
 
+/// Folds `c·(F·x) + c·(F·~x) -> -c·F` across multi-term linear forms, even when the products
+/// have multiple factors or other live uses in the DAG.
+fn merge_complementary_products(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+    form: &Form,
+) -> Result<Option<Step>, Stop> {
+    if form.terms.len() < 2 {
+        return Ok(None);
+    }
+    let mul_count = form
+        .terms
+        .iter()
+        .filter(|&&(t, _)| cx.node(t).op == OpCode::Mul)
+        .take(2)
+        .count();
+    if mul_count < 2 {
+        return Ok(None);
+    }
+    r.meter.charge(Counter::PassWork, form.terms.len() as u64)?;
+    let decomposed: Vec<Option<(BitVec, Vec<u32>)>> = form
+        .terms
+        .iter()
+        .map(|&(tid, ref k)| {
+            if cx.node(tid).op != OpCode::Mul {
+                return None;
+            }
+            let (sc, factors) = scaled_factors(cx, tid)?;
+            (factors.len() >= 2).then(|| (BitVec::bin_unchecked(BinOp::Mul, k, &sc), factors))
+        })
+        .collect();
+
+    let diff_complement = |fa: &[u32], fb: &[u32]| -> Option<Vec<u32>> {
+        if fa.len() != fb.len() {
+            return None;
+        }
+        let mut common = Vec::with_capacity(fa.len() - 1);
+        let mut only_a: Option<u32> = None;
+        let mut only_b: Option<u32> = None;
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < fa.len() || j < fb.len() {
+            match (fa.get(i), fb.get(j)) {
+                (Some(&a), Some(&b)) if a == b => {
+                    common.push(a);
+                    i += 1;
+                    j += 1;
+                }
+                (Some(&a), Some(&b)) if a < b => {
+                    if only_a.replace(a).is_some() {
+                        return None;
+                    }
+                    i += 1;
+                }
+                (Some(&a), None) => {
+                    if only_a.replace(a).is_some() {
+                        return None;
+                    }
+                    i += 1;
+                }
+                (_, Some(&b)) => {
+                    if only_b.replace(b).is_some() {
+                        return None;
+                    }
+                    j += 1;
+                }
+                (None, None) => break,
+            }
+        }
+        let (a, b) = only_a.zip(only_b)?;
+        cx.are_bitwise_complements(a, b).then_some(common)
+    };
+
+    let mut used = vec![false; form.terms.len()];
+    let mut pairs: Vec<(usize, usize, BitVec, Vec<u32>)> = Vec::new();
+    for i in 0..form.terms.len() {
+        if used[i] {
+            continue;
+        }
+        let Some((ref eff_i, ref fi)) = decomposed[i] else {
+            continue;
+        };
+        if eff_i.is_zero() {
+            continue;
+        }
+        for j in (i + 1)..form.terms.len() {
+            if used[j] {
+                continue;
+            }
+            let Some((ref eff_j, ref fj)) = decomposed[j] else {
+                continue;
+            };
+            if eff_i != eff_j {
+                continue;
+            }
+            if let Some(common) = diff_complement(fi, fj) {
+                used[i] = true;
+                used[j] = true;
+                pairs.push((i, j, *eff_i, common));
+                break;
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return Ok(None);
+    }
+    let before = cx.len() as u32;
+    let mut new_konst = form.konst;
+    let mut new_terms: Vec<(u32, BitVec)> = Vec::with_capacity(form.terms.len() - pairs.len());
+    let mut stops: Vec<u32> = Vec::new();
+    for (idx, &(tid, ref k)) in form.terms.iter().enumerate() {
+        if !used[idx] {
+            new_terms.push((tid, *k));
+            stops.push(tid);
+        }
+    }
+    for (i, j, eff, common) in pairs {
+        if let Some((_, ref fi)) = decomposed[i] {
+            stops.extend_from_slice(fi);
+        }
+        if let Some((_, ref fj)) = decomposed[j] {
+            stops.extend_from_slice(fj);
+        }
+        let neg_eff = BitVec::un_unchecked(UnOp::Neg, &eff);
+        if let Some((&first, rest)) = common.split_first() {
+            let mut prod = first;
+            for &f in rest {
+                prod = r.build(cx, |cx| cx.c_bin(BinOp::Mul, prod, f))?;
+            }
+            new_terms.push((prod, neg_eff));
+        } else {
+            new_konst = BitVec::bin_unchecked(BinOp::Add, &new_konst, &neg_eff);
+        }
+    }
+    let mut f = merge(cx, Form::of(new_konst, &new_terms));
+    f.fin = form.fin;
+    let e = emit(r, cx, &f)?;
+    stops.sort_unstable();
+    stops.dedup();
+    finish(r, cx, PassKind::Linear, n, e, before, &stops, f.fin).map(Some)
+}
+
+/// Recombines distributed terms `Σ_m (c·scale_A·k_m)·(P·Q·t_m) + (c·scale_A·k_0)·(P·Q)` back
+/// into `c·(A·Q)` whenever `A = scale_A · (k_0 + Σ_m k_m·t_m) · P` is already a node in `n`'s
+/// cone (for instance when an affine product atom `A` used inside bitwise gates was multiplied
+/// out in the surrounding arithmetic sum).
+fn undistribute_products(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+    form: &Form,
+) -> Result<Option<Step>, Stop> {
+    if form.terms.len() < 2 {
+        return Ok(None);
+    }
+    if form
+        .terms
+        .iter()
+        .filter(|&&(t, _)| cx.node(t).op == OpCode::Mul)
+        .take(2)
+        .count()
+        < 2
+    {
+        return Ok(None);
+    }
+    let w = form.konst.width();
+    // Collect existing `Mul` nodes `A` in `n`'s bounded cone that have exactly one `Add`/`Sub`
+    // factor alongside one or more other factors `P`.
+    let mut cands: Vec<(u32, BitVec, u32, Vec<u32>)> = Vec::new();
+    {
+        let mut seen = crate::hash::IdMap::<u32, ()>::default();
+        let mut stack: Vec<u32> = cx.node(n).children().collect();
+        while let Some(i) = stack.pop() {
+            if seen.insert(i, ()).is_some() {
+                continue;
+            }
+            if seen.len() > 384 {
+                break;
+            }
+            let nd = cx.node(i);
+            if nd.op == OpCode::Mul
+                && cx.width_of(i) == w
+                && let Some((sc_a, fa)) = scaled_factors(cx, i)
+                && fa.len() >= 2
+                && sc_a.bit(0) == Some(true)
+            {
+                let mut sum_idx: Option<usize> = None;
+                let mut multi_sum = false;
+                for (pos, &f) in fa.iter().enumerate() {
+                    if matches!(cx.node(f).op, OpCode::Add | OpCode::Sub)
+                        && sum_idx.replace(pos).is_some()
+                    {
+                        multi_sum = true;
+                        break;
+                    }
+                }
+                if !multi_sum && let Some(pos) = sum_idx {
+                    let s_id = fa[pos];
+                    let mut p = fa;
+                    p.remove(pos);
+                    cands.push((i, sc_a, s_id, p));
+                }
+            }
+            stack.extend(nd.children());
+        }
+    }
+    if cands.is_empty() {
+        return Ok(None);
+    }
+    let decomposed: Vec<Option<(BitVec, Vec<u32>)>> = form
+        .terms
+        .iter()
+        .map(|&(tid, ref k)| {
+            let (sc, factors) = scaled_factors(cx, tid)?;
+            Some((BitVec::bin_unchecked(BinOp::Mul, k, &sc), factors))
+        })
+        .collect();
+
+    let multiset_sub = |sup: &[u32], sub: &[u32]| -> Option<Vec<u32>> {
+        if sub.len() > sup.len() {
+            return None;
+        }
+        let mut rem = Vec::with_capacity(sup.len() - sub.len());
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < sup.len() && j < sub.len() {
+            match sup[i].cmp(&sub[j]) {
+                core::cmp::Ordering::Less => {
+                    rem.push(sup[i]);
+                    i += 1;
+                }
+                core::cmp::Ordering::Equal => {
+                    i += 1;
+                    j += 1;
+                }
+                core::cmp::Ordering::Greater => return None,
+            }
+        }
+        if j < sub.len() {
+            return None;
+        }
+        rem.extend_from_slice(&sup[i..]);
+        Some(rem)
+    };
+
+    cands.retain(|(_, _, _, p_factors)| {
+        decomposed
+            .iter()
+            .filter_map(|d| d.as_ref())
+            .filter(|(_, tf)| multiset_sub(tf, p_factors).is_some())
+            .take(2)
+            .count()
+            >= 2
+    });
+    if cands.is_empty() {
+        return Ok(None);
+    }
+    r.meter.charge(Counter::PassWork, form.terms.len() as u64)?;
+
+    let mut used = vec![false; form.terms.len()];
+    let mut replacements: Vec<(u32, Vec<u32>, BitVec)> = Vec::new();
+    let mut fin = form.fin;
+
+    for (a_id, sc_a, s_id, p_factors) in cands {
+        let fs = form_of(r, cx, s_id)?;
+        let parts_len = fs.terms.len() + usize::from(!fs.konst.is_zero());
+        if !(2..=8).contains(&parts_len) || fs.terms.is_empty() {
+            continue;
+        }
+        // Decompose each term of `fs` into `(effective_coeff_with_sc_a, leaf_factors)`.
+        let mut fs_parts: Vec<(BitVec, Vec<u32>)> = Vec::with_capacity(parts_len);
+        let mut ok_parts = true;
+        for &(tm, ref km) in &fs.terms {
+            let Some((sc_m, fm)) = scaled_factors(cx, tm) else {
+                ok_parts = false;
+                break;
+            };
+            let c_part = BitVec::bin_unchecked(
+                BinOp::Mul,
+                &sc_a,
+                &BitVec::bin_unchecked(BinOp::Mul, km, &sc_m),
+            );
+            if !c_part.is_zero() {
+                let mut p_and_fm = p_factors.clone();
+                p_and_fm.extend_from_slice(&fm);
+                p_and_fm.sort_unstable();
+                fs_parts.push((c_part, p_and_fm));
+            }
+        }
+        if !ok_parts {
+            continue;
+        }
+        if !fs.konst.is_zero() {
+            let c_k = BitVec::bin_unchecked(BinOp::Mul, &sc_a, &fs.konst);
+            if !c_k.is_zero() {
+                fs_parts.push((c_k, p_factors.clone()));
+            }
+        }
+        if fs_parts.len() < 2 {
+            continue;
+        }
+        // Pick an anchor component with an odd coefficient so `c` is uniquely determined mod 2^W.
+        let Some((anchor_idx, (anchor_k, anchor_base))) = fs_parts
+            .iter()
+            .enumerate()
+            .find(|(_, (k, _))| k.bit(0) == Some(true))
+        else {
+            continue;
+        };
+        let Some(inv_anchor) = crate::invert::mul_inverse(anchor_k) else {
+            continue;
+        };
+
+        for idx0 in 0..form.terms.len() {
+            if used[idx0] {
+                continue;
+            }
+            let Some((ref eff0, ref f0)) = decomposed[idx0] else {
+                continue;
+            };
+            if eff0.is_zero() {
+                continue;
+            }
+            let Some(q_factors) = multiset_sub(f0, anchor_base) else {
+                continue;
+            };
+            // Avoid trivially matching `A` against itself (`s_id` is not in `anchor_base`).
+            let c = BitVec::bin_unchecked(BinOp::Mul, eff0, &inv_anchor);
+            if c.is_zero() {
+                continue;
+            }
+            let mut matched = Vec::with_capacity(fs_parts.len());
+            matched.push(idx0);
+            let mut all_found = true;
+            for (pi, (pk, pbase)) in fs_parts.iter().enumerate() {
+                if pi == anchor_idx {
+                    continue;
+                }
+                let want_eff = BitVec::bin_unchecked(BinOp::Mul, &c, pk);
+                if want_eff.is_zero() {
+                    continue;
+                }
+                let mut want_f = pbase.clone();
+                want_f.extend_from_slice(&q_factors);
+                want_f.sort_unstable();
+                if let Some(m_idx) = (0..form.terms.len()).find(|&mi| {
+                    !used[mi]
+                        && !matched.contains(&mi)
+                        && decomposed[mi]
+                            .as_ref()
+                            .is_some_and(|(ek, ef)| *ek == want_eff && *ef == want_f)
+                }) {
+                    matched.push(m_idx);
+                } else {
+                    all_found = false;
+                    break;
+                }
+            }
+            if all_found {
+                for &mi in &matched {
+                    used[mi] = true;
+                }
+                fin = fin.and(fs.fin);
+                replacements.push((a_id, q_factors, c));
+            }
+        }
+    }
+
+    if replacements.is_empty() {
+        return Ok(None);
+    }
+    let before = cx.len() as u32;
+    let mut new_terms: Vec<(u32, BitVec)> = Vec::with_capacity(form.terms.len());
+    for (idx, &(tid, ref k)) in form.terms.iter().enumerate() {
+        if !used[idx] {
+            new_terms.push((tid, *k));
+        }
+    }
+    for (a_id, q_factors, c) in replacements {
+        let mut prod = a_id;
+        for q in q_factors {
+            prod = r.build(cx, |cx| cx.c_bin(BinOp::Mul, prod, q))?;
+        }
+        new_terms.push((prod, c));
+    }
+    let mut f = merge(cx, Form::of(form.konst, &new_terms));
+    f.fin = fin;
+    let e = emit(r, cx, &f)?;
+    finish(r, cx, PassKind::Linear, n, e, before, &[], f.fin).map(Some)
+}
+
 /// Fuses telescoping binary-partition carry trees `Σ_{v} c * zext<W'>(S_{L(v) ⊎ R(v)} <u S_{R(v)})`
 /// (`m - 1 >= 3` internal nodes over `m` leaves `T_0, ..., T_{m-1}` of width `W`) into a single
 /// widened high-slice `c * zext<W'>(extract<W, b>(Σ_{i=0}^{m-1} zext<W+b>(T_i)))` where
@@ -4010,14 +4567,12 @@ pub(super) fn by_groups(
 
 /// The most terms of a sum [`common_factors`] reads, and the most factors of one of them.
 #[cfg(feature = "mba")]
-const FACTOR_TERMS: usize = 48;
-#[cfg(feature = "mba")]
+const FACTOR_TERMS: usize = 64;
 const FACTOR_LEAVES: usize = 8;
 
 /// The product `t` as a constant times its non-constant factors (sorted), read through
 /// products, negations and left shifts by a constant, shared or not; `None` past
 /// [`FACTOR_LEAVES`] factors.
-#[cfg(feature = "mba")]
 pub(super) fn scaled_factors(cx: &Context, t: u32) -> Option<(BitVec, Vec<u32>)> {
     let w = cx.width_of(t);
     let mut k = BitVec::one(w);

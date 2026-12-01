@@ -1945,10 +1945,16 @@ pub(super) fn sort_chain(
         return Ok(Step::Normal(Fin::FINAL));
     }
     let mut operands = Vec::new();
+    let mut konst: Option<crate::BitVec> = None;
+    let mut const_count = 0usize;
     let mut stack = vec![n];
     while let Some(i) = stack.pop() {
         let node = cx.node(i);
-        let inner = node.op == op && !cx.is_const(node.a) && !cx.is_const(node.b);
+        let inner = if op == OpCode::Mul {
+            node.op == OpCode::Mul
+        } else {
+            node.op == op && !cx.is_const(node.a) && !cx.is_const(node.b)
+        };
         if inner && r.chains.get(&i) != Some(&Chain::Long) {
             stack.push(node.b);
             stack.push(node.a);
@@ -1956,11 +1962,22 @@ pub(super) fn sort_chain(
             r.chains.insert(n, Chain::Long);
             r.meter.charge(Counter::PassWork, operands.len() as u64)?;
             return Ok(Step::Normal(Fin::FINAL));
+        } else if op == OpCode::Mul
+            && let Some(c) = cx.const_val(i)
+        {
+            const_count += 1;
+            konst = Some(match konst {
+                None => c,
+                Some(prev) => crate::BitVec::bin_unchecked(crate::ops::BinOp::Mul, &prev, &c),
+            });
         } else {
             operands.push(i);
         }
     }
-    if operands.len() < 3 {
+    if operands.is_empty()
+        || (operands.len() == 1 && const_count < 2)
+        || (operands.len() == 2 && konst.is_none())
+    {
         return Ok(Step::Normal(Fin::FINAL));
     }
     r.meter.charge(Counter::PassWork, operands.len() as u64)?;
@@ -1988,15 +2005,36 @@ pub(super) fn sort_chain(
             e = cx.c_bin(bin, e, f)?;
             links.push(e);
         }
+        if let Some(c) = &konst {
+            let ck = cx.mk_const(c)?;
+            e = cx.c_bin(bin, e, ck)?;
+            links.push(e);
+        }
         Ok(e)
     })?;
-    for l in links {
-        r.chains.insert(l, Chain::Sorted);
-    }
     if e == n {
+        for l in links {
+            r.chains.insert(l, Chain::Sorted);
+        }
         return Ok(Step::Normal(Fin::FINAL));
     }
-    finish_with(r, cx, kind, n, e, before, &atoms, Fin::FINAL, true)
+    let step = finish_with(
+        r,
+        cx,
+        kind,
+        n,
+        e,
+        before,
+        &atoms,
+        Fin::FINAL,
+        const_count <= 1,
+    )?;
+    if !matches!(step, Step::Normal(_)) {
+        for l in links {
+            r.chains.insert(l, Chain::Sorted);
+        }
+    }
+    Ok(step)
 }
 
 /// What is live in a call: the use counts of the live DAG and how far they are counted, the

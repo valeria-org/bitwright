@@ -2289,6 +2289,11 @@ fn rewrite_nodes(
     mut decode: impl FnMut(&mut Runner<'_, '_>, &mut Context, u32, bool) -> Result<Option<u32>, Stop>,
 ) -> Result<super::super::Lease, Stop> {
     let mut tops = super::super::Lease::new(cx.len());
+    if let Some(&last) = order.last()
+        && is_sum(cx, last)
+    {
+        tops.insert(last, 0);
+    }
     for &i in order {
         if !is_sum(cx, i) {
             for c in cx.node(i).children() {

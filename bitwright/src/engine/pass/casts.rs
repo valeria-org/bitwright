@@ -432,6 +432,104 @@ fn narrow(
                     stop(r, cx, st)?
                 }
             }
+            OpCode::LShr
+                if w.is_power_of_two()
+                    && (8..=64).contains(&w)
+                    && (matches!(cx.node(node.a).op, OpCode::RotL | OpCode::RotR)
+                        || (cx.node(node.a).op == OpCode::Not
+                            && matches!(
+                                cx.node(cx.node(node.a).a).op,
+                                OpCode::RotL | OpCode::RotR
+                            ))) =>
+            {
+                let (kbs, fs) = super::known(r, cx, node.b)?;
+                let max_s = kbs.map(|kb| {
+                    let full = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+                    (!kb.known_zero().limbs()[0]) & full
+                });
+                if let Some(ms) = max_s
+                    && u64::from(lo)
+                        .saturating_add(ms)
+                        .saturating_add(u64::from(n))
+                        <= u64::from(w)
+                {
+                    let (rot_id, inv) = if cx.node(node.a).op == OpCode::Not {
+                        (cx.node(node.a).a, true)
+                    } else {
+                        (node.a, false)
+                    };
+                    let rot = cx.node(rot_id);
+                    let logw = w.trailing_zeros() as u16;
+                    let ps = super::shuffle::peel_mod_pow2(cx, node.b, logw);
+                    let pr = super::shuffle::peel_mod_pow2(cx, rot.b, logw);
+                    let (u_s, u_r) = if cx.wid(ps) == cx.wid(pr) {
+                        (ps, pr)
+                    } else {
+                        (
+                            super::shuffle::strip_rot_mask(cx, node.b, w),
+                            super::shuffle::strip_rot_mask(cx, rot.b, w),
+                        )
+                    };
+                    let comb_op = if rot.op == OpCode::RotL {
+                        BinOp::Sub
+                    } else {
+                        BinOp::Add
+                    };
+                    let diff = r.build(cx, |cx| cx.c_bin(comb_op, u_s, u_r))?;
+                    let df = super::linear::form_of(r, cx, diff)?;
+                    let low_m = crate::facts::known::low_mask(cx.width_of(u_s), u32::from(logw));
+                    let (dk, dt) = df.konst_terms();
+                    let mut delta_fin = fs;
+                    let mut const_off: Option<u16> = dt
+                        .iter()
+                        .all(|(_, c)| crate::facts::known::bv_and(c, &low_m).is_zero())
+                        .then(|| {
+                            delta_fin = delta_fin.and(df.fin);
+                            crate::facts::known::bv_and(dk, &low_m).limbs()[0] as u16
+                        });
+                    if const_off.is_none() {
+                        r.sample(cx, diff)?;
+                        let samp = &r.samples[&diff];
+                        let cand = samp[0].limbs()[0] & u64::from(w - 1);
+                        if samp
+                            .iter()
+                            .all(|v| (v.limbs()[0] & u64::from(w - 1)) == cand)
+                        {
+                            let c_node = r.build(cx, |cx| cx.mk_const_u64(cx.wid(u_s), cand))?;
+                            #[cfg_attr(not(feature = "mba"), allow(unused_mut))]
+                            let mut proved = super::poly::equal_mod(r, cx, diff, c_node, logw)?;
+                            #[cfg(feature = "mba")]
+                            if !proved {
+                                proved = super::mba::equal_lanes(r, cx, diff, c_node, logw)?;
+                            }
+                            if proved {
+                                const_off = Some(cand as u16);
+                            }
+                        }
+                    }
+                    if let Some(off) = const_off {
+                        let src_lo = (off + lo) & (w - 1);
+                        if src_lo + n <= w {
+                            st.fin = st.fin.and(delta_fin);
+                            let sl = narrow(r, cx, st, rot.a, src_lo, n)?;
+                            if inv {
+                                r.build(cx, |cx| cx.c_un(UnOp::Not, sl))?
+                            } else {
+                                sl
+                            }
+                        } else {
+                            st.fin = st.fin.and(fs.unchanged());
+                            stop(r, cx, st)?
+                        }
+                    } else {
+                        st.fin = st.fin.and(fs.unchanged());
+                        stop(r, cx, st)?
+                    }
+                } else {
+                    st.fin = st.fin.and(fs.unchanged());
+                    stop(r, cx, st)?
+                }
+            }
             OpCode::Shl if lo == 0 => {
                 // Narrowing the value preserves the low bits. Narrowing the count
                 // also has to preserve its unsigned value, including overshifts.

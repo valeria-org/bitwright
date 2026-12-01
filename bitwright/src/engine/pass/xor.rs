@@ -25,7 +25,7 @@ pub(crate) const MAX_TERMS: usize = 64;
 pub(crate) struct Form {
     konst: BitVec,
     terms: Vec<(u32, BitVec)>,
-    fin: Fin,
+    pub(super) fin: Fin,
 }
 
 impl Form {
@@ -64,7 +64,7 @@ impl Form {
         }
     }
 
-    fn is_atom_of(&self, n: u32) -> bool {
+    pub(super) fn is_atom_of(&self, n: u32) -> bool {
         self.konst.is_zero()
             && self.terms.len() == 1
             && self.terms[0].0 == n
@@ -326,7 +326,7 @@ fn or_form(form: &Form) -> bool {
             .any(|(_, m)| crate::facts::known::bv_or(m, k).is_ones())
 }
 
-fn emit(r: &mut Runner<'_, '_>, cx: &mut Context, form: &Form) -> Result<u32, Stop> {
+pub(super) fn emit(r: &mut Runner<'_, '_>, cx: &mut Context, form: &Form) -> Result<u32, Stop> {
     let or = or_form(form);
     let mut terms = form.terms.clone();
     if or {
