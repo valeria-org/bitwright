@@ -113,6 +113,14 @@ pub struct Config {
     /// Whether causal 2-adic T-function equations are solved by Hensel root-lifting before
     /// bit-blasting.
     pub hensel: bool,
+    /// Whether a question over one symbol `x` of an even width up to 64 bits, made of
+    /// equations that read `x` through `x + rotl(x, W)` and `x - rotl(x, W)` (`W` half the
+    /// width), is solved half by half before any circuit. The sum of the halves comes first,
+    /// from what `a - rotl(a, W)` and `a + rotl(a, W)` keep of any value: by a meet in the
+    /// middle over the sum's two parts, or a search over the sum alone. The difference then
+    /// follows in closed form. A value it finds is checked by evaluation; it never answers
+    /// "unsatisfiable".
+    pub halves: bool,
     /// A simplifier of the host's, if any, run on what is left of a slice before the prover
     /// is asked: an engine linked with the host's rules (its own, or theorems imported from
     /// Lean with [`rules::lean_import`](crate::rules::lean_import)) makes them take part in
@@ -166,6 +174,7 @@ impl Default for Config {
             incremental_nodes: 1 << 21,
             solve_equations: true,
             hensel: true,
+            halves: true,
             simplifier: None,
             backend: None,
             backend_after: 2_000,
@@ -189,6 +198,7 @@ setters!(Config {
     with_incremental_nodes: incremental_nodes: usize,
     with_solve_equations: solve_equations: bool,
     with_hensel: hensel: bool,
+    with_halves: halves: bool,
     with_simplifier: simplifier: Option<crate::engine::Engine>,
     with_backend: backend: Option<Backend>,
     with_backend_after: backend_after: u64,
@@ -303,6 +313,8 @@ pub enum DecidedBy {
     Abstraction,
     /// 2-adic Hensel root-lifting on causal T-function equations.
     Hensel,
+    /// [`Config::halves`]: a word solved through the sum and the difference of its halves.
+    Halves,
     /// [`Config::quick`].
     Quick,
     /// [`Config::prove`].
@@ -818,6 +830,21 @@ impl Solver {
             }
             return Ok((Ok(answer), DecidedBy::Probe, None));
         }
+        if self.cfg.halves
+            && let Some(m) = self.halves(cx, es, deadline)?
+        {
+            let answer = Some(m);
+            if caching {
+                if self.cache.exact.len() >= self.cfg.cache_entries {
+                    self.cache = Cache::default();
+                }
+                self.cache.exact.insert(key, answer.clone());
+            }
+            if let (Some(answers), Some(name)) = (&mut self.answers, named) {
+                answers.learn(name, &answer, DecidedBy::Halves, None);
+            }
+            return Ok((Ok(answer), DecidedBy::Halves, None));
+        }
         let mut unknown = None;
         let mut conflicting = None;
         // The quick attempt on the kept circuit stands in for the one on a new circuit.
@@ -1021,6 +1048,70 @@ impl Solver {
         Ok((Err(why), DecidedBy::Prover, None))
     }
 
+    /// [`Config::halves`]: a model of `es` found half by half, if `es` is such a question and
+    /// one is found. The sums of the halves come from a meet in the middle where an equation
+    /// allows one, else from a search over the sums alone (when searching is configured),
+    /// each sum tried until one gives a model.
+    fn halves(
+        &self,
+        cx: &mut Context,
+        es: &[Expr],
+        deadline: Option<Deadline<'_>>,
+    ) -> Result<Option<Model>, Error> {
+        use crate::invert::halves;
+        let Some(sys) = halves::recognize(cx, es)? else {
+            return Ok(None);
+        };
+        let (key, width) = sys.symbol();
+        let key = key.clone();
+        let found = |cx: &mut Context, s: u64, cy: bool| -> Result<Option<Model>, Error> {
+            for x in sys.solutions(cx, s, cy)? {
+                let m = vec![(key.clone(), BitVec::wrapping_from_u64(width, x))];
+                let m = complete(cx, es, &m)?;
+                if holds(cx, es, &m)? {
+                    return Ok(Some(m));
+                }
+            }
+            Ok(None)
+        };
+        if let Some(sums) = sys.sums(cx)? {
+            for (s, cy) in sums {
+                if let Some(m) = found(cx, s, cy)? {
+                    return Ok(Some(m));
+                }
+            }
+            return Ok(None);
+        }
+        if self.cfg.quick.is_none() && self.cfg.prove.max_conflicts == 0 {
+            return Ok(None);
+        }
+        // A search over the sums alone, each sum it finds tried and then excluded.
+        let (filters, s, cy) = sys.filters(cx)?;
+        let mut sums = Solver::new(self.cfg.clone().with_halves(false));
+        sums.assert(cx, filters)?;
+        for _ in 0..HALVES_SUMS {
+            if sums.check_within(cx, &[], deadline)? != Status::Sat {
+                break;
+            }
+            let (Some(sv), Some(cv)) = (sums.value(cx, s)?, sums.value(cx, cy)?) else {
+                break;
+            };
+            let (Some(sv), cv) = (sv.to_u64(), !cv.is_zero()) else {
+                break;
+            };
+            if let Some(m) = found(cx, sv, cv)? {
+                return Ok(Some(m));
+            }
+            let sk = cx.constant(&BitVec::wrapping_from_u64(cx.width(s)?, sv))?;
+            let same_s = cx.cmp(CmpOp::Eq, s, sk)?;
+            let same_cy = if cv { cy } else { cx.un(UnOp::Not, cy)? };
+            let same = cx.bin(BinOp::And, same_s, same_cy)?;
+            let other = cx.un(UnOp::Not, same)?;
+            sums.assert(cx, other)?;
+        }
+        Ok(None)
+    }
+
     /// [`Config::backend`] on what the prover's simplifier left of `all`, within the
     /// prover's budget. (Its search is not interrupted: a deadline is read before it.)
     fn backend_attempt(
@@ -1113,7 +1204,8 @@ impl Solver {
                 DecidedBy::Incremental
                 | DecidedBy::Quick
                 | DecidedBy::Abstraction
-                | DecidedBy::Hensel,
+                | DecidedBy::Hensel
+                | DecidedBy::Halves,
             ) => Tier::Search,
             (_, DecidedBy::Prover | DecidedBy::Backend) => Tier::Simplifier,
         })
@@ -3382,6 +3474,8 @@ fn satisfy_within(
 /// The search between two readings of a deadline's clock: a few milliseconds.
 const SLICE_CONFLICTS: u64 = 2_000;
 const SLICE_PROPAGATIONS: u64 = 2_000_000;
+/// The most sums of halves a search proposes to [`Config::halves`] before it gives up.
+const HALVES_SUMS: usize = 16;
 
 /// The conjunction of 1-bit expressions (true of none).
 fn conjunction(cx: &mut Context, ps: &[Expr]) -> Result<Expr, Error> {
@@ -6090,5 +6184,117 @@ mod tests {
         }
         let ne = cx.cmp(crate::CmpOpExt::Ne, y, def).unwrap();
         assert_eq!(s.check_assuming(&mut cx, &[ne]).unwrap(), Status::Unsat);
+    }
+
+    /// `x` solved from five equations over the halves of a 64-bit word (an obfuscator's
+    /// predicate, as one `== 0` of differences).
+    #[test]
+    fn halves_solve_five_equations() {
+        let o = ParseOptions::width(Width::W64);
+        let src = "let r = rotl(x, 32); let u = x - r; let v = x + r; let w = x - (x >>u 32); \
+            let a1 = u * 0xef9e3da7; let b1 = v * 0x2f361cf5; \
+            let a2 = (x - rotr(x, 32)) * 0xbade2b91; let b2 = v * 0x47635de7; \
+            let a3 = w * 0x174d232b; let b3 = v * 0x71886449; \
+            let a4 = (x - rotr(x, 32)) * 0xc5e58ef5; let b4 = v * 0xe2711c9b; \
+            let a5 = u * 0x5944c56f; let b5 = v * 0xb54f5d; \
+            ((((a1 - rotr(a1, 32)) ^ (b1 + rotl(b1, 32))) - 0x8ce5c357731a3ca9) \
+            | (((a2 - rotr(a2, 32)) ^ (b2 + rotl(b2, 32))) - 0x33400631ccbff9cc) \
+            | (((a3 - rotr(a3, 32)) ^ (b3 + (b3 >>u 32))) - 0x17263bcdaf674b1e) \
+            | (((a4 - rotl(a4, 32)) ^ (b4 + (b4 >>u 32))) - 0x9a1ed513f4fc7119) \
+            | (((a5 - rotr(a5, 32)) ^ (b5 + (b5 >>u 32))) - 0x4019cea25cade2f)) == 0";
+        let mut cx = Context::new();
+        let e = cx.parse(src, &o).unwrap();
+        let x = cx.parse("x", &o).unwrap();
+        let mut s = Solver::default();
+        s.assert(&cx, e).unwrap();
+        assert_eq!(s.check(&mut cx).unwrap(), Status::Sat);
+        assert_eq!(s.decided_by(), Some(DecidedBy::Halves));
+        assert_eq!(
+            s.value(&mut cx, x).unwrap().unwrap().to_u64(),
+            Some(0x0018_0b2a_89b1_295f)
+        );
+    }
+
+    /// Of two equations only one is over halves (`c - (c >>u 32)` is no fold): the sums come
+    /// from it alone, and each value is checked against both.
+    #[test]
+    fn halves_solve_where_one_equation_is_not_over_halves() {
+        let o = ParseOptions::width(Width::W64);
+        let src = "let r = rotl(x, 32); let u = x - r; let v = x + r; \
+            let a = u * 0xac6f6651; let b = v * 0x264e97a7; \
+            let c = u * 0x83167eb; let d = v * 0x167c3009; \
+            ((((a - rotl(a, 32)) ^ (b + (b >>u 32))) - 0xe6a7bcfc5a21100b) \
+            | (((c - (c >>u 32)) ^ (d + (d >>u 32))) - 0x4fefee8661dc618a)) == 0";
+        let mut cx = Context::new();
+        let e = cx.parse(src, &o).unwrap();
+        let x = cx.parse("x", &o).unwrap();
+        let mut s = Solver::default();
+        s.assert(&cx, e).unwrap();
+        assert_eq!(s.check(&mut cx).unwrap(), Status::Sat);
+        assert_eq!(s.decided_by(), Some(DecidedBy::Halves));
+        assert_eq!(
+            s.value(&mut cx, x).unwrap().unwrap().to_u64(),
+            Some(0x0408_aa5f)
+        );
+    }
+
+    /// The other spellings: `a + rotl(a, W)`, `rotl(a, W) - a`, `rotl(x, W) - x`, a sum and
+    /// a difference joining the sides, a side `b - rotl(b, W)`, at 32 bits.
+    #[test]
+    fn halves_read_every_fold_and_join() {
+        let o = ParseOptions::width(Width::W32);
+        let terms = [
+            // A = -(p - rotl(p, 16)) with p = -K·u, B = q - rotl(q, 16): A - B.
+            "let r = rotl(x, 16); let p = (r - x) * 0x9e37; let q = (x + r) * 0x7f4b; \
+             (rotl(p, 16) - p) - (q - rotl(q, 16))",
+            // A = p + rotl(p, 16) with p = K·u, B read through v: B - A.
+            "let r = rotl(x, 16); let p = (x - r) * 0x3c6f; let q = (x + r) * 0x51ed; \
+             (q + (q >>u 16)) - (p + rotl(p, 16))",
+            // A + B.
+            "let r = rotl(x, 16); let p = (x - r) * 0x2b1d; let q = (x + r) * 0x6a09; \
+             (p - rotl(p, 16)) + (q ^ (q >>u 16))",
+        ];
+        for x0 in [0xdead_beefu64, 0x0001_8000, 0xffff_0001] {
+            let mut cx = Context::new();
+            let x = cx.parse("x", &o).unwrap();
+            let ts: Vec<Expr> = terms.iter().map(|t| cx.parse(t, &o).unwrap()).collect();
+            let at = FnEnv(|_: &crate::SymbolKey, w: Width| Some(BitVec::wrapping_from_u64(w, x0)));
+            let cs = cx.eval(&ts, &at).unwrap();
+            let mut s = Solver::default();
+            for (&t, c) in ts.iter().zip(&cs) {
+                let c = cx.constant(c).unwrap();
+                let e = cx.cmp(CmpOp::Eq, t, c).unwrap();
+                s.assert(&cx, e).unwrap();
+            }
+            assert_eq!(s.check(&mut cx).unwrap(), Status::Sat, "{x0:#x}");
+            assert_eq!(s.decided_by(), Some(DecidedBy::Halves), "{x0:#x}");
+            let got = s.value(&mut cx, x).unwrap().unwrap();
+            let at = FnEnv(|_: &crate::SymbolKey, _: Width| Some(got));
+            assert_eq!(cx.eval(&ts, &at).unwrap(), cs, "{x0:#x}");
+        }
+    }
+
+    /// A side under two multipliers of `v` is no program for the meet in the middle: a search
+    /// over the sum of the halves proposes the sums.
+    #[test]
+    fn halves_search_the_sums_where_no_meet_in_the_middle() {
+        let o = ParseOptions::width(Width::W32);
+        let term = "let r = rotl(x, 16); let p = (x - r) * 0x3c6f; let v = x + r; \
+            (p - rotl(p, 16)) ^ ((v * 0x51ed) ^ (v * 0x2b1d))";
+        let mut cx = Context::new();
+        let x = cx.parse("x", &o).unwrap();
+        let t = cx.parse(term, &o).unwrap();
+        let at =
+            FnEnv(|_: &crate::SymbolKey, w: Width| Some(BitVec::wrapping_from_u64(w, 0x1234_5678)));
+        let c = cx.eval(&[t], &at).unwrap().remove(0);
+        let k = cx.constant(&c).unwrap();
+        let e = cx.cmp(CmpOp::Eq, t, k).unwrap();
+        let mut s = Solver::default();
+        s.assert(&cx, e).unwrap();
+        assert_eq!(s.check(&mut cx).unwrap(), Status::Sat);
+        assert_eq!(s.decided_by(), Some(DecidedBy::Halves));
+        let got = s.value(&mut cx, x).unwrap().unwrap();
+        let at = FnEnv(|_: &crate::SymbolKey, _: Width| Some(got));
+        assert_eq!(cx.eval(&[t], &at).unwrap()[0], c);
     }
 }

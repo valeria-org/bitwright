@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `Solver` solves a word through the sum and the difference of its halves before building a circuit (`Config::halves`, on by default; `DecidedBy::Halves`). This applies to equations over one symbol `x` of an even width up to 64 bits that read `x` through `x + rotl(x, W)` and `x - rotl(x, W)`, where `W` is half the width. Obfuscators write such checks as `(a - rotl(a, W)) ^ B(x + rotl(x, W)) == C` with `a` a product of `x - rotl(x, W)`. Every value of `a - rotl(a, W)` has halves that sum to 0 or -1, and every value of `a + rotl(a, W)` has halves that differ by 0 or 1. So an equation of that form constrains the sum of `x`'s halves alone. A meet in the middle over the two parts of that sum lists every sum such an equation allows, in about `2^(W/2)` steps. When an equation's `B` is not one the meet in the middle reads, a search over the sum alone proposes sums instead. The difference of the halves then follows in closed form, from a congruence modulo `2^(W+1) + 1`. Each value is checked by evaluation, and the stage never answers "unsatisfiable". On the command line, a five-equation 64-bit predicate of this kind went from no answer within 5 minutes (with CaDiCaL) to 0.13 s. A two-equation one went from `unknown` after 3 minutes to 0.12 s.
+
 ## 0.32.33
 
 - Complementary modular comparisons such as `x - a == b` and `x - b != a` now cancel before SAT, including when a product carries the minus sign in its coefficient.
