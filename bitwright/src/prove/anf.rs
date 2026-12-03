@@ -86,7 +86,7 @@ pub(super) enum Verdict {
     Unknown,
 }
 
-/// What [`decide`] did.
+/// Statistics from the prover's algebraic normal form check.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Algebra {
