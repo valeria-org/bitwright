@@ -89,6 +89,20 @@ conditions in its simplified goal (`case_splits`, 3 deep by default; see
 solver's front end: the cases that fail are found by a search of their few path conditions,
 and the question holds when every case does (`Stats::cases`).
 
+Before its search, a circuit is read as polynomials over GF(2) (`algebra_work`, 2^14 products of
+monomials by default and never fewer than the circuit has nodes): each node's algebraic normal
+form in the circuit's inputs, a conjunction
+the product of two and an exclusive or their sum. The form is unique, so the question holds
+exactly when the polynomial of "the constraints hold and the goal does not" is zero, and one
+that is not zero names a counterexample (the inputs of one of its monomials of least degree, and
+no others). What holds by the linearity of xor over conjunctions is decided here with no search:
+carry-less products, the arithmetic of GF(2ⁿ), CRCs, masks split into xor shares. Clause
+learning needs conflicts exponential in the width for these
+(`clmul(a, b) ^ clmul(a, c) ^ clmul(a, b ^ c ^ 1) == a` is undecided at 16 bits after a million
+conflicts, and proved here at 64 bits with none). A circuit whose polynomials are large, as the
+carries of an addition are, is left to the search once the allowance is spent
+(`Stats::algebra`).
+
 A check never runs longer than its budgets, and with a deadline
 ([`check_within`](https://docs.rs/bitwright/latest/bitwright/solve/struct.Solver.html#method.check_within))
 not much longer than that.

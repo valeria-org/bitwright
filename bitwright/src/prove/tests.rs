@@ -7,6 +7,7 @@ use super::*;
 use crate::testutil::{Gen, Rng};
 use crate::{BinOp, CmpOpExt, ParseOptions, UnOp};
 
+mod algebra;
 mod bitvectors;
 mod carry_save;
 mod cases;

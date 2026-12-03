@@ -32,6 +32,7 @@
 //! ```
 
 pub mod aig;
+mod anf;
 pub mod blast;
 mod cuts;
 pub mod domain;
@@ -60,6 +61,7 @@ use crate::facts::Assumptions;
 use crate::hash::IdMap;
 use crate::{BitVec, SymbolKey, Width};
 
+pub use anf::Algebra;
 pub use exhaustion::Exhaustion;
 /// What an [`Incremental`] answers.
 pub use incremental::Answer as IncrementalAnswer;
@@ -279,6 +281,18 @@ pub struct Config {
     /// Needs [`simplify`](Self::simplify); not for a [`certificate`](Self::certificate). On
     /// by default.
     pub opaque_checks: bool,
+    /// Decide the circuit by its algebraic normal form before any search: each node as a
+    /// polynomial over GF(2) in the circuit's inputs, which is unique, so the question holds
+    /// exactly when the polynomial of "the constraints hold and the goal does not" is zero,
+    /// and one that is not names a counterexample (replayed on the question as asked). This
+    /// decides what holds by the linearity of xor over conjunctions (carry-less products,
+    /// the arithmetic of GF(2ⁿ), CRCs, masks split into xor shares), where clause learning
+    /// needs conflicts exponential in the width. The allowance is in products of two
+    /// monomials, and never less than one a node of the circuit; a circuit whose polynomials
+    /// need more, or one of more than 1024 monomials (the carries of an addition do, from a
+    /// few bits on), is left to the search at that cost and no more. Not for a
+    /// [`certificate`](Self::certificate). 2^14 by default; 0: never. See [`Stats::algebra`].
+    pub algebra_work: u64,
 }
 
 impl Default for Config {
@@ -310,6 +324,7 @@ impl Default for Config {
             enumeration_work: 1 << 26,
             escalation: true,
             opaque_checks: true,
+            algebra_work: 1 << 14,
         }
     }
 }
@@ -341,6 +356,7 @@ setters!(Config {
     with_enumeration_work: enumeration_work: u64,
     with_escalation: escalation: bool,
     with_opaque_checks: opaque_checks: bool,
+    with_algebra_work: algebra_work: u64,
 });
 
 impl Config {
@@ -841,6 +857,8 @@ pub struct Stats {
     /// What sweeping the circuit did ([`Config::sweeping`]); its conflicts, decisions,
     /// propagations and lemmas are also counted in the totals below.
     pub sweeping: Sweeping,
+    /// What reading the circuit as polynomials over GF(2) did ([`Config::algebra_work`]).
+    pub algebra: Algebra,
     /// What splitting the question into cases did ([`Config::case_splits`]); its searches
     /// are not counted in the totals below.
     pub cases: CaseSplits,
@@ -3292,6 +3310,33 @@ impl Question {
                     let o = q.refuted(b.cx, ce)?;
                     return decided(q, o);
                 }
+            }
+        }
+        // Decided as polynomials over GF(2), where those stay small: no search.
+        if cfg.algebra_work != 0 && !cfg.certificate {
+            // (A product a node at least: a circuit whose polynomials are no larger than it
+            // is is decided at any size, for less than writing its clauses takes.)
+            let allowance = cfg.algebra_work.max(b.g.len() as u64);
+            let (verdict, algebra) = anf::decide(&b.g, goal, &extra, allowance);
+            q.stats.algebra = algebra;
+            let decided_here = match verdict {
+                anf::Verdict::Valid => Some(Outcome::Proved(None)),
+                // (The outputs of uninterpreted calls are inputs of the circuit, tied by
+                // clauses only the search adds: an assignment of them is not a model.)
+                anf::Verdict::Fails(ones) if !has_uf => {
+                    let inputs: Vec<u32> = (0..b.g.len() as u32)
+                        .filter(|&n| b.g.is_input(n as usize))
+                        .collect();
+                    let vals =
+                        b.g.eval_all(|k| ones.binary_search(&inputs[k as usize]).is_ok());
+                    let ce = Question::counterexample(&q.symbols, |l| Aig::value(&vals, l));
+                    q.try_refuted(b.cx, ce)?
+                }
+                _ => None,
+            };
+            match decided_here {
+                Some(o) => return decided(q, o),
+                None => q.stats.algebra.decided = false,
             }
         }
         let mut solver = Solver::new();
