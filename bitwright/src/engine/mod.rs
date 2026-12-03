@@ -1581,6 +1581,7 @@ impl<'r, 'a> Runner<'r, 'a> {
             explain: None,
             linear: Default::default(),
             xor: Default::default(),
+            gated: Default::default(),
             bitwise: Default::default(),
             gf2: Default::default(),
             demanded: core::mem::take(&mut scratch.demanded),
@@ -1828,6 +1829,9 @@ struct Runner<'r, 'a> {
     linear: pass::forms::Forms<pass::linear::Form>,
     /// The xor pass's forms.
     xor: pass::forms::Forms<pass::xor::Form>,
+    /// Per node an xor form reads through: whether a select is among its terms, however many
+    /// it has (see `pass::gated`).
+    gated: crate::hash::IdMap<u32, bool>,
     /// The bitwise pass's descriptions.
     bitwise: pass::bitwise::State,
     /// The GF(2) pass's scratch.

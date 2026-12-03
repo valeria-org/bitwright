@@ -240,6 +240,15 @@ impl<F: Sum> Whole<F> {
         (out.len() <= MAX_WHOLE_TERMS).then(|| (F::from_parts(konst, out, fin), met))
     }
 
+    /// `form` with every sum over the cap among its atoms taken apart, whether or not terms
+    /// meet in it; `None` when it has none (or taken apart is over [`MAX_WHOLE_TERMS`] terms).
+    pub(super) fn apart(&self, form: &F, read: &mut u64) -> Option<F> {
+        if self.over(form).is_empty() {
+            return None;
+        }
+        self.expand(form, read).map(|(whole, _)| whole)
+    }
+
     /// `sum`, the sum of the forms `a` and `b`, taken apart where terms meet in it out of
     /// sight: a term of one operand is inside a sum over the cap that is an atom of the other,
     /// or two such sums, one of each operand, have a term of one atom. `None` when none does

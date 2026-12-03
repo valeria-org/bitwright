@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `xor` reads the selects among an xor's terms as products of one bit and one value (`select(c, t, e)` is `e ⊕ c·(t ⊕ e)`, the condition an xor of bits read through slices and xor forms), so they meet across selects: `select(p, x, 0) ^ select(q, x, 0)` is `select(p ^ q, x, 0)`, `select(p, x, 0) ^ select(p, y, 0)` is `select(p, x ^ y, 0)`, and carry-less products of one multiplicand add up by their multipliers (`clmul(a, b) ^ clmul(a, c) ^ clmul(a, b ^ c ^ 1)`, each a select per bit, is `a` at any width up to 128, where it was left as written past 8 bits and no search proved it past 12). **Behavior changes:** xors of selects that share a value or a condition simplify further.
+
 ## 0.32.36
 
 - Relicensed Bitwright from PolyForm Noncommercial 1.0.0 to the MIT License (`Copyright (c) 2026 Valeria Labs`).
