@@ -21,70 +21,98 @@ expression at every input, or it does not happen.
 
 Add the library with `cargo add bitwright` (or install the [CLI](#command-line) for shell use).
 
-### Simplify (Rust)
+### Deobfuscate lifted LLVM IR (Rust)
 
-Parse or build an expression, run an engine, and inspect the result:
+Lift an obfuscated LLVM IR function—here an OLLVM-style opaque predicate (`x * (x + 1)` is always
+even, hiding a decoy path) guarding a nonlinear MBA—and prove it down to its real expression:
 
 ```rust
-use bitwright::engine::Engine;
-use bitwright::{Context, ParseOptions, Width};
+use bitwright::engine::{Engine, Strategy};
+use bitwright::lift::llvm;
+use bitwright::Context;
 
-fn main() -> Result<(), bitwright::Error> {
-    let engine = Engine::standard();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Lifted VM handler: an opaque predicate guards a nonlinear MBA for `x * y`.
+    let ir = r#"
+        define i64 @handler(i64 %x, i64 %y) {
+          %x1 = add i64 %x, 1
+          %even = mul i64 %x, %x1
+          %bit = and i64 %even, 1
+          %opaque = icmp eq i64 %bit, 0
+
+          %and = and i64 %x, %y
+          %or = or i64 %x, %y
+          %p1 = mul i64 %and, %or
+          %nx = xor i64 %x, -1
+          %ny = xor i64 %y, -1
+          %a2 = and i64 %x, %ny
+          %a3 = and i64 %nx, %y
+          %p2 = mul i64 %a2, %a3
+          %mba = add i64 %p1, %p2
+
+          %decoy = xor i64 %x, %y
+          %res = select i1 %opaque, i64 %mba, i64 %decoy
+          ret i64 %res
+        }
+    "#;
+
     let mut cx = Context::new();
-    let o = ParseOptions::width(Width::W64);
-    for (input, simplified) in [
-        // Arithmetic and boolean masking cancel.
-        ("(x & y) + (x | y)", "x + y"),
-        ("((x ^ 0x5a) + 3 - 3) ^ 0x5a", "x"),
-        // Multiplying by an odd constant is a bijection: equal products, equal inputs.
-        ("x * 0x87c37b91114253d5 == y * 0x87c37b91114253d5", "x == y"),
-        // A comparison through a keyed hash mixer becomes a comparison of its input.
-        (
-            "let m = (x ^ 0xd3220fb78e33751f) * 0xd3220fb78e33751f; \
-             (m ^ ((m >>u 32) >>u (m >>u 60))) * 0xd3220fb78e33751f == 0",
-            "x == 0xd3220fb78e33751f",
-        ),
-    ] {
-        let e = cx.parse(input, &o)?;
-        let out = engine.simplify(&mut cx, e)?;
-        assert_eq!(cx.display(out.expr).to_string(), simplified);
-    }
+    let block = llvm(&mut cx, ir, None)?;
+    let engine = Engine::builder()
+        .builtin()
+        .strategy(Strategy::deobfuscate().with_mba(Default::default()))
+        .build()?;
+
+    let out = engine.simplify(&mut cx, block.register("ret").unwrap())?;
+    assert_eq!(cx.display(out.expr).to_string(), "x * y");
     Ok(())
 }
 ```
 
-### Solve (Rust)
+### Simplify and solve SMT-LIB 2 (Rust)
 
-`bitwright::solve::Solver` maintains an incremental assertion stack with models, scoped
-`push`/`pop`, assumptions, and unsatisfiable cores ([guide](https://valeria-org.github.io/bitwright/solving.html)):
+Import `QF_BV` terms directly from SMT-LIB 2 to simplify obfuscated branch checks, or run a full
+incremental solver script with models and unsatisfiable cores
+([solving](https://valeria-org.github.io/bitwright/solving.html),
+[SMT-LIB](https://valeria-org.github.io/bitwright/smtlib.html)):
 
 ```rust
-use bitwright::solve::{CoreItem, Solver, Status};
-use bitwright::{Context, ParseOptions, Width};
+use bitwright::engine::Engine;
+use bitwright::solve::Config;
+use bitwright::{Context, smtlib};
 
 fn main() -> Result<(), bitwright::Error> {
     let mut cx = Context::new();
-    let o = ParseOptions::width(Width::W32);
-    let mut solver = Solver::default();
 
-    let path = cx.parse("(input ^ 0x5bd1e995) * 0x9e3779b1 == 0xdeadbeef", &o)?;
-    solver.assert(&cx, path)?;
-    assert_eq!(solver.check(&mut cx)?, Status::Sat);
+    // 1. Import an SMT-LIB 2 comparison through a keyed hash mixer and invert it.
+    let imported = smtlib::import(
+        &mut cx,
+        "(declare-const x (_ BitVec 64))
+         (define-fun guard () Bool
+           (let ((m (bvmul (bvxor x #xd3220fb78e33751f) #xd3220fb78e33751f)))
+             (= (bvmul (bvxor m (bvlshr (bvlshr m #x0000000000000020)
+                                        (bvlshr m #x000000000000003c)))
+                       #xd3220fb78e33751f)
+                #x0000000000000000)))",
+    )?;
+    let simplified = Engine::standard().simplify(&mut cx, imported.definition("guard").unwrap())?;
+    assert_eq!(cx.display(simplified.expr).to_string(), "x == 0xd3220fb78e33751f");
 
-    let input = cx.parse("input", &o)?;
-    let model_val = solver.value(&mut cx, input)?.unwrap();
-    assert_eq!(model_val.to_u64(), Some(0x431da30a));
-
-    solver.push();
-    let small = cx.parse("input <u 0x1000", &o)?;
-    solver.assert(&cx, small)?;
-    assert_eq!(solver.check(&mut cx)?, Status::Unsat);
-    assert_eq!(
-        solver.unsat_core(&mut cx)?.unwrap(),
-        [CoreItem::Assertion(0), CoreItem::Assertion(1)]
-    );
-    solver.pop(1)?;
+    // 2. Run an incremental SMT-LIB 2 script: recover a keyed input, then prove a range unsat.
+    let mut out = String::new();
+    let script = "
+        (declare-const input (_ BitVec 32))
+        (assert (= (bvmul (bvxor input #x5bd1e995) #x9e3779b1) #xdeadbeef))
+        (check-sat)
+        (get-value (input))
+        (push)
+        (assert (! (bvult input #x00001000) :named small_input))
+        (check-sat)
+        (get-unsat-core)
+        (pop)";
+    let summary = smtlib::run(&mut cx, script, &Config::default(), &mut out)?;
+    assert_eq!((summary.sat, summary.unsat), (1, 1));
+    assert_eq!(out, "sat\n((input #x431da30a))\nunsat\n(small_input)\n");
     Ok(())
 }
 ```
