@@ -1225,6 +1225,184 @@ fn xor_cancels_boolean_masking() {
     same("(x & 0xf0) ^ 1", "(x & 0xf0) ^ 1");
 }
 
+/// The low half of the carry-less product of `a` and `b`, a row per bit of `b`.
+fn clmul(cx: &mut Context, a: Expr, b: Expr) -> Expr {
+    let w = cx.width(a).unwrap();
+    let zero = cx.constant_u64(w, 0).unwrap();
+    let mut acc = zero;
+    for i in 0..w.bits() {
+        let bit = cx.extract(b, i, Width::W1).unwrap();
+        let k = cx.constant_u64(w, u64::from(i)).unwrap();
+        let row = cx.bin(BinOp::Shl, a, k).unwrap();
+        let term = cx.select(bit, row, zero).unwrap();
+        acc = cx.bin(BinOp::Xor, acc, term).unwrap();
+    }
+    acc
+}
+
+/// Selects among an xor's terms meet as products of a bit and a value: one value under the
+/// xor of its gates, and the values of one gate under one select.
+#[test]
+fn xor_merges_gated_terms() {
+    let eng = engine(vec![Phase::Xor]);
+    let same = |src: &str, want: &str| {
+        let mut cx = Context::new();
+        let o = ParseOptions::width(Width::W8);
+        let e = cx.parse(src, &o).unwrap();
+        let w = cx.parse(want, &o).unwrap();
+        let out = eng.simplify(&mut cx, e).unwrap();
+        assert_eq!(out.expr, w, "{src}: got {}", cx.display(out.expr));
+    };
+    same(
+        "select(p:1, x, 0) ^ select(q:1, x, 0)",
+        "select(p:1 ^ q:1, x, 0)",
+    );
+    same(
+        "select(p:1, x, 0) ^ select(p:1, y, 0)",
+        "select(p:1, x ^ y, 0)",
+    );
+    same(
+        "select(p:1, x, 0) ^ select(q:1, x, 0) ^ select(~(p:1 ^ q:1), x, 0)",
+        "x",
+    );
+    // A gate written as a slice of an xor is the xor of the slices.
+    same(
+        "select(extract<3, 1>(b), x, 0) ^ select(extract<3, 1>(c), x, 0) \
+         ^ select(extract<3, 1>(b ^ c), x, 0)",
+        "0",
+    );
+    // A select between two values is its else arm and a gated difference.
+    same(
+        "select(p:1, x ^ y, y) ^ select(q:1, x, 0)",
+        "select(p:1 ^ q:1, x, 0) ^ y",
+    );
+    // Masks add per product.
+    same(
+        "(select(p:1, x, 0) & 0xf0) ^ (select(p:1, x, 0) & 0x3c)",
+        "select(p:1, x, 0) & 0xcc",
+    );
+    // Nothing meets: as written.
+    same(
+        "select(p:1, x, 0) ^ select(q:1, y, 0)",
+        "select(p:1, x, 0) ^ select(q:1, y, 0)",
+    );
+}
+
+/// Carry-less products of one multiplicand add up by their multipliers, whichever way the
+/// xor of the rows is associated, at a width where the rows are over the xor form's cap:
+/// `clmul(a, b) ^ clmul(a, c) ^ clmul(a, b ^ c ^ 1)` is `a`.
+#[test]
+fn xor_adds_carry_less_products() {
+    for strategy in [
+        Strategy::new("t", vec![Phase::Xor]),
+        Strategy::deobfuscate(),
+    ] {
+        let eng = Engine::builder()
+            .builtin()
+            .strategy(strategy)
+            .build()
+            .unwrap();
+        for w in [8, 64, 128] {
+            let mut cx = Context::new();
+            let w = Width::new(w).unwrap();
+            let [a, b, c] = ["a", "b", "c"].map(|s| cx.symbol(s, w).unwrap());
+            let one = cx.constant_u64(w, 1).unwrap();
+            let d = cx.bin(BinOp::Xor, b, c).unwrap();
+            let d = cx.bin(BinOp::Xor, d, one).unwrap();
+            let (pb, pc, pd) = (
+                clmul(&mut cx, a, b),
+                clmul(&mut cx, a, c),
+                clmul(&mut cx, a, d),
+            );
+            let e = cx.bin(BinOp::Xor, pb, pc).unwrap();
+            let e = cx.bin(BinOp::Xor, e, pd).unwrap();
+            let out = eng.simplify(&mut cx, e).unwrap();
+            assert_eq!(out.expr, a, "width {w:?}: got {}", cx.display(out.expr));
+        }
+    }
+}
+
+/// Random xors of selects over a few gates and values: the result is equivalent and a fixed
+/// point, and the step fires.
+#[test]
+fn gated_terms_are_sound_and_idempotent() {
+    let eng = engine(vec![Phase::Xor]);
+    let mut rng = Rng(0x6a7e);
+    let mut check = Rng(77);
+    let mut changed = 0;
+    for i in 0..600 {
+        let mut cx = Context::new();
+        let w = Width::new([4, 5, 8, 64][i % 4]).unwrap();
+        let values = ["x", "y", "z"].map(|s| cx.symbol(s, w).unwrap());
+        let s = cx.symbol("s", w).unwrap();
+        let gates = ["p", "q"].map(|g| cx.symbol(g, Width::W1).unwrap());
+        let konst = |cx: &mut Context, rng: &mut Rng| {
+            cx.constant(&BitVec::wrapping_from_u64(w, rng.next()))
+                .unwrap()
+        };
+        // A value: a symbol, an xor of two, one under a mask or complemented, or a constant.
+        let value = |cx: &mut Context, rng: &mut Rng| {
+            let v = values[rng.below(3) as usize];
+            match rng.below(5) {
+                0 => {
+                    let u = values[rng.below(3) as usize];
+                    cx.bin(BinOp::Xor, v, u).unwrap()
+                }
+                1 => {
+                    let m = konst(cx, rng);
+                    cx.bin(BinOp::And, v, m).unwrap()
+                }
+                2 => cx.un(UnOp::Not, v).unwrap(),
+                3 => konst(cx, rng),
+                _ => v,
+            }
+        };
+        // A gate: a symbol, a bit of `s`, or an xor or complement of those.
+        let gate = |cx: &mut Context, rng: &mut Rng| {
+            let pick = |cx: &mut Context, rng: &mut Rng| match rng.below(3) {
+                0 => {
+                    let lo = rng.below(u64::from(w.bits())) as u16;
+                    cx.extract(s, lo, Width::W1).unwrap()
+                }
+                _ => gates[rng.below(2) as usize],
+            };
+            let g = pick(cx, rng);
+            match rng.below(4) {
+                0 => {
+                    let h = pick(cx, rng);
+                    cx.bin(BinOp::Xor, g, h).unwrap()
+                }
+                1 => cx.un(UnOp::Not, g).unwrap(),
+                _ => g,
+            }
+        };
+        let mut e = value(&mut cx, &mut rng);
+        for _ in 0..2 + rng.below(5) {
+            let g = gate(&mut cx, &mut rng);
+            let (t, f) = (value(&mut cx, &mut rng), value(&mut cx, &mut rng));
+            let mut term = cx.select(g, t, f).unwrap();
+            if rng.chance(1, 4) {
+                let m = konst(&mut cx, &mut rng);
+                term = cx.bin(BinOp::And, term, m).unwrap();
+            }
+            e = cx.bin(BinOp::Xor, e, term).unwrap();
+        }
+        let out = eng.run(&mut cx, &[e], Run::default()).unwrap();
+        let r = out.roots[0];
+        assert_eq!(out.stats.rejected, 0);
+        assert!(
+            equivalent(&mut cx, e, r.expr, &mut check),
+            "{} vs {}",
+            cx.display(e),
+            cx.display(r.expr)
+        );
+        changed += u64::from(r.changed);
+        let again = eng.simplify(&mut cx, r.expr).unwrap();
+        assert_eq!(again.expr, r.expr, "{}", cx.display(r.expr));
+    }
+    assert!(changed > 100, "{changed}");
+}
+
 // ----- compares -----------------------------------------------------------------------------------
 
 /// A random boolean combination of comparisons: of one operand pair, of one operand against

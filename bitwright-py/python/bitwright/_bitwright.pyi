@@ -12,6 +12,7 @@ __all__ = [
     "F256",
     "X87",
     "Assumptions",
+    "Solver",
     "BitwrightError",
     "Budget",
     "Context",

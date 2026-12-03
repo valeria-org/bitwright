@@ -8,7 +8,9 @@
 //! inside it is taken apart ([`sum_of`]), so terms cancel through xors of that length. The
 //! form is re-emitted canonically (atoms in the context's order, a full mask as the bare atom,
 //! the constant last, an all-ones constant as `~`) and replaces the node only when the region
-//! above the atoms gets strictly smaller. Cancels boolean (xor) masking.
+//! above the atoms gets strictly smaller. Cancels boolean (xor) masking. Selects among the
+//! terms are read as products of a bit and a value, which meet across selects (see
+//! [`gated`](super::gated)).
 
 use super::{Fin, PassKind, Runner, Step, Stop, disjoint, finish, worth_building};
 use crate::BitVec;
@@ -84,7 +86,7 @@ impl Form {
         }
     }
 
-    fn xor(&self, o: &Form) -> Form {
+    pub(super) fn xor(&self, o: &Form) -> Form {
         let mut terms = Vec::with_capacity(self.terms.len() + o.terms.len());
         let (mut i, mut j) = (0, 0);
         while i < self.terms.len() || j < o.terms.len() {
@@ -388,6 +390,12 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
     }
     let form = form_of(r, cx, n)?;
     match merge_extract_pair(r, cx, n, &form)? {
+        Some(Step::Normal(f)) => declined = declined.and(f),
+        Some(step) => return Ok(step),
+        None => {}
+    }
+    // Selects of one value, or under one condition, meet as products (see `gated`).
+    match super::gated::step(r, cx, n)? {
         Some(Step::Normal(f)) => declined = declined.and(f),
         Some(step) => return Ok(step),
         None => {}

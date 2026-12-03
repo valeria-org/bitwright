@@ -18,6 +18,7 @@ pub(crate) mod cse;
 pub(super) mod demanded;
 mod division;
 pub(super) mod forms;
+mod gated;
 pub(crate) mod gf2;
 pub(super) mod invert;
 mod limbs;
