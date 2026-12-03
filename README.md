@@ -64,9 +64,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
 
     let out = engine.simplify(&mut cx, block.register("ret").unwrap())?;
-    assert_eq!(cx.display(out.expr).to_string(), "x * y");
+    let result = cx.display(out.expr).to_string();
+    println!("{result}");
+    assert_eq!(result, "x * y");
     Ok(())
 }
+```
+
+Output:
+
+```text
+x * y
 ```
 
 ### Simplify and solve SMT-LIB 2 (Rust)
@@ -96,6 +104,7 @@ fn main() -> Result<(), bitwright::Error> {
                 #x0000000000000000)))",
     )?;
     let simplified = Engine::standard().simplify(&mut cx, imported.definition("guard").unwrap())?;
+    println!("{}", cx.display(simplified.expr));
     assert_eq!(cx.display(simplified.expr).to_string(), "x == 0xd3220fb78e33751f");
 
     // 2. Run an incremental SMT-LIB 2 script: recover a keyed input, then prove a range unsat.
@@ -111,10 +120,21 @@ fn main() -> Result<(), bitwright::Error> {
         (get-unsat-core)
         (pop)";
     let summary = smtlib::run(&mut cx, script, &Config::default(), &mut out)?;
+    print!("{out}");
     assert_eq!((summary.sat, summary.unsat), (1, 1));
     assert_eq!(out, "sat\n((input #x431da30a))\nunsat\n(small_input)\n");
     Ok(())
 }
+```
+
+Output:
+
+```text
+x == 0xd3220fb78e33751f
+sat
+((input #x431da30a))
+unsat
+(small_input)
 ```
 
 ### Deobfuscate and solve (CLI)
@@ -129,7 +149,14 @@ x * y
 $ bitwright simplify 'x * k == y * k' --assume '(k & 1) == 1'
 x == y    # relies on 0
 
-$ bitwright solve check.smt2
+$ bitwright solve - <<'EOF'
+(declare-const input (_ BitVec 32))
+(assert (= (bvmul (bvxor input #x5bd1e995) #x9e3779b1) #xdeadbeef))
+(check-sat)
+(get-value (input))
+(assert (bvult input #x00001000))
+(check-sat)
+EOF
 sat
 ((input #x431da30a))
 unsat

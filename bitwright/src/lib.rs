@@ -124,6 +124,7 @@ pub mod transform;
 /// The README's and the book's examples (`book/src`), compiled and run as doctests.
 #[cfg(doctest)]
 mod book {
+    #[cfg(all(feature = "prove", feature = "mba", feature = "smtlib"))]
     #[doc = include_str!("../../README.md")]
     struct Readme;
     #[doc = include_str!("../../book/src/getting-started.md")]
