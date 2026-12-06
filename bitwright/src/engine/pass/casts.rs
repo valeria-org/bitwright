@@ -2119,6 +2119,9 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                 }
             }
         }
+        if let Some(step) = super::bitwise::packed_lane_add(r, cx, n)? {
+            return Ok(step);
+        }
         return rejoined(r, cx, n);
     }
     if node.op == OpCode::Select {

@@ -2232,16 +2232,232 @@ fn solve_split_orthogonal(
     Ok(Some(step))
 }
 
+enum SelectArmPlan {
+    Masked(BitVec, Vec<(u32, BitVec)>, Vec<MaskedResidual>, Vec<u32>),
+    Plain(Vec<u32>, Vec<u32>, Candidate),
+    Linear(linear::Form),
+}
+
+/// Solve an additive sum of products where `>= 2` constant-armed `select(c, K_t, K_f)` factors
+/// share the same 1-bit condition `c` (up to complement) by solving each arm's pure-constant MBA
+/// and emitting `select(c, arm_true, arm_false)` when strictly smaller.
+fn solve_select_coeff_mba(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+    max_sig_work: Option<u64>,
+) -> Result<Option<Step>, Stop> {
+    const SELECT_MUL_MASK: u128 =
+        (1u128 << (OpCode::Select as u8)) | (1u128 << (OpCode::Mul as u8));
+    if (cx.meta[n as usize].ops & SELECT_MUL_MASK) != SELECT_MUL_MASK {
+        return Ok(None);
+    }
+    if r.chain_parent
+        .get(&n)
+        .is_some_and(|&p| matches!(cx.node(p).op, OpCode::Add | OpCode::Sub | OpCode::Neg))
+    {
+        return Ok(None);
+    }
+    let mut spine: Vec<u32> = Vec::new();
+    let mut selects: Vec<u32> = Vec::new();
+    let mut seen: IdMap<u32, ()> = IdMap::default();
+    let mut stack = vec![n];
+    while let Some(id) = stack.pop() {
+        if seen.insert(id, ()).is_some() {
+            continue;
+        }
+        if seen.len() > 64 {
+            return Ok(None);
+        }
+        let nd = cx.node(id);
+        match nd.op {
+            OpCode::Select if cx.is_const(nd.b) && cx.is_const(nd.c) => {
+                selects.push(id);
+            }
+            OpCode::Add | OpCode::Sub | OpCode::Neg | OpCode::Mul => {
+                spine.push(id);
+                stack.extend(nd.children());
+            }
+            _ => {}
+        }
+    }
+    if selects.len() < 2 {
+        return Ok(None);
+    }
+    let mut target_cond = None;
+    'find: for (i, &s1) in selects.iter().enumerate() {
+        let c1 = cx.node(s1).a;
+        for &s2 in &selects[i + 1..] {
+            let c2 = cx.node(s2).a;
+            if c1 == c2 || super::bitwise::complementary_conds(cx, c1, c2) {
+                target_cond = Some(c1);
+                break 'find;
+            }
+        }
+    }
+    let Some(cond) = target_cond else {
+        return Ok(None);
+    };
+    spine.sort_unstable();
+
+    let w = cx.wid(n);
+    let before_probe = cx.len() as u32;
+    let plan_arm = |r: &mut Runner<'_, '_>,
+                    cx: &mut Context,
+                    want_true: bool|
+     -> Result<Option<SelectArmPlan>, Stop> {
+        let mut repl: IdMap<u32, u32> = IdMap::default();
+        for &s in &selects {
+            let sn = cx.node(s);
+            let flip = if sn.a == cond {
+                false
+            } else if super::bitwise::complementary_conds(cx, sn.a, cond) {
+                true
+            } else {
+                continue;
+            };
+            repl.insert(s, if want_true ^ flip { sn.b } else { sn.c });
+        }
+        let mut mapped: IdMap<u32, u32> = IdMap::default();
+        for &u in &spine {
+            let nd = cx.node(u);
+            let mut kids = [nd.a, nd.b, nd.c];
+            let mut changed = false;
+            for (idx, ch) in nd.children().enumerate() {
+                let nc = repl
+                    .get(&ch)
+                    .copied()
+                    .or_else(|| mapped.get(&ch).copied())
+                    .unwrap_or(ch);
+                changed |= nc != ch;
+                kids[idx] = nc;
+            }
+            let rebuilt = if changed {
+                r.build(cx, |cx| cx.rebuild(u, kids))?
+            } else {
+                u
+            };
+            mapped.insert(u, rebuilt);
+        }
+        let mut arm_root = mapped.get(&n).copied().unwrap_or(n);
+        let lf = linear::form_of(r, cx, arm_root)?;
+        if lf.fin.rel.is_none() && !lf.is_atom_of(arm_root) {
+            arm_root = linear::emit(r, cx, &lf)?;
+        }
+        if let Some(cv) = cx.const_val(arm_root) {
+            return Ok(Some(SelectArmPlan::Linear(linear::Form::of(cv, &[]))));
+        }
+        if matches!(cx.node(arm_root).op, OpCode::Add | OpCode::Sub) {
+            if let Some((konst, aff, msk, st, orig)) = masked_linear_form(r, cx, arm_root, w)?
+                && (aff.len() + msk.len() < orig || aff.is_empty())
+            {
+                let safe = aff.iter().all(|&(v, _)| v < before_probe)
+                    && msk.iter().all(|&(v, _, _, _)| v < before_probe)
+                    && st.iter().all(|&v| v < before_probe);
+                if safe {
+                    return Ok(Some(SelectArmPlan::Masked(konst, aff, msk, st)));
+                }
+            }
+            if let Some((atoms, bounds, cand)) =
+                best_candidate_plain(r, cx, arm_root, max_sig_work)?
+                && atoms.iter().all(|&v| v < before_probe)
+                && bounds.iter().all(|&v| v < before_probe)
+            {
+                return Ok(Some(SelectArmPlan::Plain(atoms, bounds, cand)));
+            }
+        }
+        let lf = linear::form_of(r, cx, arm_root)?;
+        if lf.fin.rel.is_none()
+            && !lf.is_atom_of(arm_root)
+            && lf.konst_terms().1.iter().all(|&(v, _)| v < before_probe)
+        {
+            return Ok(Some(SelectArmPlan::Linear(lf)));
+        }
+        Ok(None)
+    };
+
+    let t_plan = plan_arm(r, cx, true);
+    let f_plan = match &t_plan {
+        Ok(Some(_)) => plan_arm(r, cx, false),
+        _ => Ok(None),
+    };
+    super::discard(r, cx, before_probe);
+    let (Some(tp), Some(fp)) = (t_plan?, f_plan?) else {
+        return Ok(None);
+    };
+
+    let before = cx.len() as u32;
+    let mut stops: Vec<u32> = Vec::new();
+    if cond < before && !cx.is_const(cond) {
+        stops.push(cond);
+    }
+    let mut emit_plan =
+        |r: &mut Runner<'_, '_>, cx: &mut Context, plan: SelectArmPlan| -> Result<u32, Stop> {
+            match plan {
+                SelectArmPlan::Masked(konst, mut aff, msk, st) => {
+                    for v in st {
+                        if v < before && !cx.is_const(v) && !stops.contains(&v) {
+                            stops.push(v);
+                        }
+                    }
+                    for (var, mask, coeff, is_xor) in msk {
+                        let term = r.build(cx, |cx| {
+                            let mk = cx.mk_const(&mask)?;
+                            cx.c_bin(if is_xor { BinOp::Xor } else { BinOp::And }, var, mk)
+                        })?;
+                        aff.push((term, coeff));
+                    }
+                    linear::emit(r, cx, &linear::Form::of(konst, &aff))
+                }
+                SelectArmPlan::Plain(atoms, bounds, cand) => {
+                    for v in bounds {
+                        if v < before && !cx.is_const(v) && !stops.contains(&v) {
+                            stops.push(v);
+                        }
+                    }
+                    emit_candidate(r, cx, &atoms, cand)
+                }
+                SelectArmPlan::Linear(lf) => {
+                    for &(v, _) in lf.konst_terms().1 {
+                        if v < before && !cx.is_const(v) && !stops.contains(&v) {
+                            stops.push(v);
+                        }
+                    }
+                    linear::emit(r, cx, &lf)
+                }
+            }
+        };
+    let et = emit_plan(r, cx, tp)?;
+    let ef = emit_plan(r, cx, fp)?;
+    let e = r.build(cx, |cx| cx.c_select(cond, et, ef))?;
+    if e == n {
+        super::discard(r, cx, before);
+        return Ok(None);
+    }
+    finish_with(
+        r,
+        cx,
+        PassKind::LinearMba,
+        n,
+        e,
+        before,
+        &stops,
+        Fin::FINAL,
+        false,
+    )
+    .map(Some)
+}
+
 /// Exact partition-masked linear MBA solver over `1..=512`-bit words.
 ///
 /// For a top-level linear combination `bias + Σ a_j · f_j(x_1, …, x_t; m_1, …, m_r)` where
-/// `1 <= t <= 4` non-constant atoms and arbitrary constant masks `m_k` appear inside bitwise
-/// terms `f_j`, refine the bit positions into pairwise disjoint partition masks `P_1, …, P_q`
-/// (`q <= 16`) on which every `m_k` is uniform. On each `P_p`, every `f_j & P_p` has an exact
-/// Möbius expansion `Σ_S β_{j,p,S} · (AND_S(x) & P_p)`. When all degree `>= 2` coefficients
-/// vanish modulo `2^(W - tz(P_p))` and each variable's degree-1 coefficient agrees across every
-/// partition modulo `2^(W - tz(P_p))`, the entire sum collapses exactly to a constant or affine
-/// form without calling the heavier `Phase::Mba` solver.
+/// `1 <= t <= 4` non-constant atoms (unifying equal or bitwise-complementary affine atoms) and
+/// arbitrary constant masks `m_k` appear inside bitwise terms `f_j`, refine the bit positions
+/// into pairwise disjoint partition masks `P_1, …, P_q` (`q <= 64`) on which every `m_k` is
+/// uniform. On each `P_p`, every `f_j & P_p` has an exact Möbius expansion
+/// `Σ_S β_{j,p,S} · (AND_S(x) & P_p)`. When all degree `>= 2` coefficients vanish modulo
+/// `2^(W - tz(P_p))`, the sum collapses to a constant, affine, or compact masked-linear / XOR
+/// form without calling `Phase::Mba`.
 fn solve_masked_linear_mba(
     r: &mut Runner<'_, '_>,
     cx: &mut Context,
@@ -2256,10 +2472,22 @@ fn solve_masked_linear_mba(
     {
         return Ok(None);
     }
-    let Some((const_part, affine_terms, vars, _)) = masked_linear_form(r, cx, n, cx.wid(n))? else {
+    let Some((const_part, mut affine_terms, masked_terms, stops, original)) =
+        masked_linear_form(r, cx, n, cx.wid(n))?
+    else {
         return Ok(None);
     };
+    if affine_terms.len() + masked_terms.len() >= original && !affine_terms.is_empty() {
+        return Ok(None);
+    }
     let before = cx.len() as u32;
+    for (var, mask, coeff, is_xor) in masked_terms {
+        let term = r.build(cx, |cx| {
+            let mk = cx.mk_const(&mask)?;
+            cx.c_bin(if is_xor { BinOp::Xor } else { BinOp::And }, var, mk)
+        })?;
+        affine_terms.push((term, coeff));
+    }
     let e = linear::emit(r, cx, &linear::Form::of(const_part, &affine_terms))?;
     if e == n {
         super::discard(r, cx, before);
@@ -2272,19 +2500,27 @@ fn solve_masked_linear_mba(
         n,
         e,
         before,
-        &vars,
+        &stops,
         Fin::FINAL,
         false,
     )?;
     Ok(Some(step))
 }
 
-/// [`masked_linear_form`]'s answer: the constant, the affine terms, the atoms, and how many
-/// terms the sum had.
-type MaskedForm = (BitVec, Vec<(u32, BitVec)>, Vec<u32>, usize);
+/// `(var, mask, coeff, is_xor)` residual term from [`masked_linear_form`].
+type MaskedResidual = (u32, BitVec, BitVec, bool);
 
-/// The constant-or-affine form [`solve_masked_linear_mba`] reads off the sum `n`, valid on its
-/// low `k` bits (`k == width` for exact equality): `(constant, [(atom, coefficient)], atoms)`.
+/// [`masked_linear_form`]'s answer: `(constant, affine_terms, masked_terms, stop_atoms, orig_terms)`.
+type MaskedForm = (
+    BitVec,
+    Vec<(u32, BitVec)>,
+    Vec<MaskedResidual>,
+    Vec<u32>,
+    usize,
+);
+
+/// The constant, affine, or masked-linear form [`solve_masked_linear_mba`] reads off the sum `n`,
+/// valid on its low `k` bits (`k == width` for exact equality).
 /// Constant masks are read on their low `k` bits only, so a sum whose constants the demanded
 /// pass narrowed to a prefix still partitions into a few uniform classes there.
 fn masked_linear_form(
@@ -2295,7 +2531,8 @@ fn masked_linear_form(
 ) -> Result<Option<MaskedForm>, Stop> {
     const MAX_MASKED_VARS: usize = 4;
     const MAX_MASKED_PARTS: usize = 64;
-    const MAX_MASKED_NODES: usize = 256;
+    const MAX_MASKED_NODES: usize = 1024;
+    const MAX_MASKED_RESIDUALS: usize = 4;
 
     if !matches!(cx.node(n).op, OpCode::Add | OpCode::Sub) || k == 0 || k > cx.wid(n) {
         return Ok(None);
@@ -2318,6 +2555,10 @@ fn masked_linear_form(
     let mut order: Vec<u32> = Vec::new();
     let mut slot_of: IdMap<u32, usize> = IdMap::default();
     let mut vars: Vec<u32> = Vec::new();
+    let mut var_forms: Vec<Option<AffineForm>> = Vec::new();
+    let mut stops: Vec<u32> = Vec::new();
+    let mut var_map: IdMap<u32, (usize, bool)> = IdMap::default();
+    let eff_mask = if k <= 64 { u64::MAX >> (64 - k) } else { 0 };
     let mut masks: Vec<BitVec> = Vec::new();
     let mut stack: Vec<(u32, bool)> = Vec::new();
     for &(t_id, _) in &terms {
@@ -2358,11 +2599,47 @@ fn masked_linear_form(
                 stack.push((c, false));
             }
         } else {
-            if !vars.contains(&id) {
-                if vars.len() >= MAX_MASKED_VARS {
-                    return Ok(None);
+            if let std::collections::hash_map::Entry::Vacant(slot) = var_map.entry(id) {
+                let form = (wb <= 64 && k <= 64 && cx.wid(id) == wb)
+                    .then(|| flatten_affine(cx, id, k))
+                    .flatten();
+                let mut matched = None;
+                if let Some((pi, bi)) = &form {
+                    for (vi, existing) in var_forms.iter().enumerate() {
+                        let Some((pv, bv)) = existing else { continue };
+                        if pi.len() != pv.len() {
+                            continue;
+                        }
+                        if *bi == *bv && pi == pv {
+                            matched = Some((vi, false));
+                            break;
+                        }
+                        let comp = bi.wrapping_add(*bv) & eff_mask == eff_mask
+                            && pi.iter().zip(pv).all(|(&(ta, ca), &(tb, cb))| {
+                                ta == tb && ca.wrapping_add(cb) & eff_mask == 0
+                            });
+                        if comp {
+                            matched = Some((vi, true));
+                            break;
+                        }
+                    }
                 }
-                vars.push(id);
+                let mapped = match matched {
+                    Some(m) => m,
+                    None => {
+                        if vars.len() >= MAX_MASKED_VARS {
+                            return Ok(None);
+                        }
+                        let vi = vars.len();
+                        vars.push(id);
+                        var_forms.push(form);
+                        (vi, false)
+                    }
+                };
+                slot.insert(mapped);
+                if !stops.contains(&id) {
+                    stops.push(id);
+                }
             }
             let idx = order.len();
             slot_of.insert(id, idx);
@@ -2435,9 +2712,10 @@ fn masked_linear_form(
                 _ => unreachable!(),
             }
         } else {
-            let j = vars.iter().position(|&v| v == id).unwrap();
+            let (j, comp) = var_map[&id];
             for c in 0..corners {
-                vals[base + c] = if (c >> j) & 1 == 1 { ones } else { zero };
+                let bit_on = ((c >> j) & 1 == 1) ^ comp;
+                vals[base + c] = if bit_on { ones } else { zero };
             }
         }
     }
@@ -2500,41 +2778,110 @@ fn masked_linear_form(
     let p0 = rep_bits.iter().position(|&b| b == 0).unwrap_or(0);
     let mut const_part = bias;
     let mut affine_terms: Vec<(u32, BitVec)> = Vec::new();
+    let mut masked_terms: Vec<MaskedResidual> = Vec::new();
     for (j, &var) in vars.iter().enumerate() {
         let s = 1usize << j;
         let k_j = acc[p0 * corners + s];
-        let mut fixed = None;
+        let mut all_match = true;
         for (p, &tz) in rep_bits.iter().enumerate() {
             let diff = BitVec::bin_unchecked(BinOp::Sub, &acc[p * corners + s], &k_j);
             if !vanishes(&diff, tz) {
-                // A one-word sum can still be constant: the partitions with nonzero
-                // coefficients may only see fixed bits of that word. A free bit at b
-                // contributes coeff * 2^b; it must vanish modulo the demanded 2^k.
-                if vars.len() != 1 || !k_j.is_zero() {
-                    return Ok(None);
-                }
-                if fixed.is_none() {
-                    let (Some(bits), fin) = super::known(r, cx, var)? else {
-                        return Ok(None);
-                    };
-                    // masked_linear_form also serves unconditional prefix rewrites.
-                    if !fin.rel.is_none() {
-                        return Ok(None);
+                all_match = false;
+                break;
+            }
+        }
+        if all_match {
+            if !k_j.is_zero() {
+                affine_terms.push((var, k_j));
+            }
+            continue;
+        }
+        // Try folding single-variable fixed bits into `const_part` first.
+        let mut folded_by_known = false;
+        if vars.len() == 1
+            && k_j.is_zero()
+            && let (Some(bits), fin) = super::known(r, cx, var)?
+            && fin.rel.is_none()
+        {
+            let unknown = bits.unknown_mask();
+            let one = bits.known_one();
+            let mut extra = zero;
+            let mut ok = true;
+            for (p, &tz) in rep_bits.iter().enumerate() {
+                let diff = &acc[p * corners + s];
+                if !vanishes(diff, tz) {
+                    let free = BitVec::bin_unchecked(BinOp::And, &unknown, &parts[p]);
+                    if !vanishes(diff, crate::facts::known::trailing_zeros(&free) as u16) {
+                        ok = false;
+                        break;
                     }
-                    fixed = Some((bits.unknown_mask(), bits.known_one()));
+                    let on = BitVec::bin_unchecked(BinOp::And, &one, &parts[p]);
+                    let term = BitVec::bin_unchecked(BinOp::Mul, diff, &on);
+                    extra = BitVec::bin_unchecked(BinOp::Add, &extra, &term);
                 }
-                let (unknown, one) = fixed.as_ref().unwrap();
-                let free = BitVec::bin_unchecked(BinOp::And, unknown, &parts[p]);
-                if !vanishes(&diff, crate::facts::known::trailing_zeros(&free) as u16) {
+            }
+            if ok {
+                const_part = BitVec::bin_unchecked(BinOp::Add, &const_part, &extra);
+                folded_by_known = true;
+            }
+        }
+        if folded_by_known {
+            continue;
+        }
+        if k < wb {
+            return Ok(None);
+        }
+        // Group partitions with non-vanishing residual `diff_p = acc[p, s] - k_j` into minimal
+        // `(mask, coeff, min_tz)` classes.
+        let mut classes: Vec<(BitVec, BitVec, u16)> = Vec::new();
+        for (p, &tz) in rep_bits.iter().enumerate() {
+            let diff = BitVec::bin_unchecked(BinOp::Sub, &acc[p * corners + s], &k_j);
+            if vanishes(&diff, tz) {
+                continue;
+            }
+            if let Some(found) = classes.iter_mut().find(|(_, dc, min_tz)| {
+                let cmp_tz = (*min_tz).min(tz);
+                let delta = BitVec::bin_unchecked(BinOp::Sub, &diff, dc);
+                vanishes(&delta, cmp_tz)
+            }) {
+                found.0 = BitVec::bin_unchecked(BinOp::Or, &found.0, &parts[p]);
+                if tz < found.2 {
+                    found.1 = diff;
+                    found.2 = tz;
+                }
+            } else {
+                if masked_terms.len() + classes.len() >= MAX_MASKED_RESIDUALS {
                     return Ok(None);
                 }
-                let on = BitVec::bin_unchecked(BinOp::And, one, &parts[p]);
-                let term = BitVec::bin_unchecked(BinOp::Mul, &diff, &on);
-                const_part = BitVec::bin_unchecked(BinOp::Add, &const_part, &term);
+                classes.push((parts[p], diff, tz));
+            }
+        }
+        // Single-class XOR identity: `k_j * var + (-2 * k_j) * (var & M) == k_j * (var ^ M) - k_j * M`.
+        if classes.len() == 1 && !k_j.is_zero() {
+            let (mask_m, diff_m, tz_m) = classes[0];
+            let two_k = BitVec::bin_unchecked(BinOp::Add, &k_j, &k_j);
+            let sum_check = BitVec::bin_unchecked(BinOp::Add, &diff_m, &two_k);
+            if vanishes(&sum_check, tz_m) {
+                let neg_k = BitVec::un_unchecked(UnOp::Neg, &k_j);
+                if neg_k < k_j {
+                    let inv_m = BitVec::un_unchecked(UnOp::Not, &mask_m);
+                    let m_plus_1 = BitVec::bin_unchecked(BinOp::Add, &mask_m, &BitVec::one(w));
+                    let adj = BitVec::bin_unchecked(BinOp::Mul, &neg_k, &m_plus_1);
+                    const_part = BitVec::bin_unchecked(BinOp::Add, &const_part, &adj);
+                    masked_terms.push((var, inv_m, neg_k, true));
+                } else {
+                    let km = BitVec::bin_unchecked(BinOp::Mul, &k_j, &mask_m);
+                    const_part = BitVec::bin_unchecked(BinOp::Sub, &const_part, &km);
+                    masked_terms.push((var, mask_m, k_j, true));
+                }
+                continue;
             }
         }
         if !k_j.is_zero() {
             affine_terms.push((var, k_j));
+        }
+        for (mask_m, diff_m, _) in classes {
+            masked_terms.push((var, mask_m, diff_m, false));
         }
     }
 
@@ -2546,7 +2893,17 @@ fn masked_linear_form(
         }
     }
 
-    Ok(Some((const_part, affine_terms, vars, terms.len())))
+    if !masked_terms.is_empty() && masks.len() < 2 {
+        return Ok(None);
+    }
+
+    Ok(Some((
+        const_part,
+        affine_terms,
+        masked_terms,
+        stops,
+        terms.len(),
+    )))
 }
 
 /// [`step`] when `commit`; else the form alone ([`normal`]).
@@ -2559,6 +2916,12 @@ fn solve(
     max_sig_work: Option<u64>,
 ) -> Result<(Step, Option<u32>), Stop> {
     let op = cx.node(n).op;
+    if commit
+        && matches!(op, OpCode::Add | OpCode::Sub)
+        && let Some(step @ Step::To(..)) = solve_select_coeff_mba(r, cx, n, max_sig_work)?
+    {
+        return Ok((step, None));
+    }
     if !(is_linear(op) || is_bitwise(op)) || !interior(cx, n, Mode::Linear) {
         return Ok((Step::Normal(Fin::FINAL), None));
     }
@@ -2569,22 +2932,21 @@ fn solve(
         }
         r.linear_mba.declined.remove(&n);
     }
+    if commit
+        && matches!(op, OpCode::Add | OpCode::Sub)
+        && let Some(step @ Step::To(..)) = solve_masked_linear_mba(r, cx, n)?
+    {
+        return Ok((step, None));
+    }
     let Some(mut reg) = region(cx, n, &mut r.linear_mba) else {
-        if commit && let Some(step @ Step::To(..)) = solve_masked_linear_mba(r, cx, n)? {
-            return Ok((step, None));
-        }
         if commit && let Some(step) = solve_split_orthogonal(r, cx, n, max_sig_work, MAX_ATOMS)? {
             return Ok((step, None));
         }
         count(r).atomized += 1;
         return Ok((Step::Normal(Fin::FINAL), None));
     };
-    // Pure linear or pure bitwise regions belong to those passes (unless a top-level sum hides
-    // constant-masked bitwise terms that `region` stopped at).
+    // Pure linear or pure bitwise regions belong to those passes.
     if !reg.mixed || reg.bounds.is_empty() {
-        if commit && let Some(step @ Step::To(..)) = solve_masked_linear_mba(r, cx, n)? {
-            return Ok((step, None));
-        }
         return Ok((Step::Normal(Fin::FINAL), None));
     }
     let w = cx.width_of(n);
@@ -2919,7 +3281,8 @@ pub(super) fn simplify_prefix(
         // Too many atoms for a signature: constant masks the demanded pass narrowed to the
         // prefix may still split the bits into a few uniform classes (see
         // [`masked_linear_form`]), where the sum is a constant or affine form on the prefix.
-        if let Some((konst, terms, _, original)) = masked_linear_form(r, cx, n, k)?
+        if let Some((konst, terms, masked, _, original)) = masked_linear_form(r, cx, n, k)?
+            && masked.is_empty()
             && terms.len() < original
         {
             let e = linear::emit(r, cx, &linear::Form::of(konst, &terms))?;
@@ -3471,6 +3834,174 @@ let %19 = %11 + (%8 | %10) - %9 - %0 * 0x223dab214e6d6bba - 3988;
         assert!(
             !matches!(cx.view(out_nc.roots[0].expr).unwrap(), View::Const(_)),
             "must not mis-fold non-constant masked expression"
+        );
+    }
+
+    #[test]
+    fn masked_xor_residual_complement_atoms_select_coeffs_and_packed_lanes() {
+        use crate::engine::{Budget, Engine, Run, Strategy};
+        use crate::{Bounded, ParseOptions, Width};
+
+        let engine = Engine::builder()
+            .builtin()
+            .strategy(Strategy::deobfuscate())
+            .build()
+            .unwrap();
+        let o64 = ParseOptions::width(Width::W64);
+        let o32 = ParseOptions::width(Width::W32);
+
+        // 1. Partition-masked linear MBA collapsing to `(x ^ M) + K` (distinct partition
+        //    coefficients `+1` and `-1`, with `<= 8` masked atoms where uncorrelated signature
+        //    evaluation previously missed `M | ~M == -1`).
+        let mut cx = Context::new();
+        let src_xor = "(x & 0xd45e8a06a619d390) - (~x & 0x2ba175f959e62c6f) * 0x764a54eb3b553b4a \
+                       - (x & 0x2ba175f959e62c6f) * 0x764a54eb3b553b4b + 0x4e1724930687e7a6";
+        let e_xor = cx.parse(src_xor, &o64).unwrap();
+        let (out_xor, deriv_xor) = engine
+            .derive(
+                &mut cx,
+                e_xor,
+                Run::default().with_per_call(Budget::fuel(1 << 14)),
+            )
+            .unwrap();
+        let Bounded::Exact(sz_xor) = cx.dag_size(&[out_xor.expr], 64).unwrap() else {
+            panic!("expected compact DAG");
+        };
+        assert!(
+            sz_xor <= 6,
+            "expected <= 6 nodes, got {sz_xor}: {}",
+            cx.display(out_xor.expr)
+        );
+        #[cfg(feature = "prove")]
+        {
+            let rep = deriv_xor.check(&crate::prove::Config::default()).unwrap();
+            assert!(rep.certified() && rep.unproved.is_empty(), "{rep:?}");
+        }
+
+        // 2. Complementary affine atoms (`a = u * -16 + 0xffffffffffd44700` and
+        //    `b = u * 16 + 0x2bb8ff` satisfy `a + b == -1`, i.e. `b == ~a`) inside a
+        //    partition-masked sum.
+        let mut cx = Context::new();
+        let src_comp = "\
+            let a = u * -16 + 0xffffffffffd44700; \
+            let b = u * 16 + 0x2bb8ff; \
+            (a & 0xf0f0f0f0f0f0f0f0) + (b & 0xf0f0f0f0f0f0f0f0) \
+            + (a & 0x0f0f0f0f0f0f0f0f) + (b & 0x0f0f0f0f0f0f0f0f) + 1";
+        let e_comp = cx.parse(src_comp, &o64).unwrap();
+        let (out_comp, deriv_comp) = engine
+            .derive(
+                &mut cx,
+                e_comp,
+                Run::default().with_per_call(Budget::fuel(1 << 14)),
+            )
+            .unwrap();
+        assert!(cx.as_const(out_comp.expr).unwrap().unwrap().is_zero());
+        #[cfg(feature = "prove")]
+        {
+            let rep = deriv_comp.check(&crate::prove::Config::default()).unwrap();
+            assert!(rep.certified() && rep.unproved.is_empty(), "{rep:?}");
+        }
+
+        // 3. Constant-armed `select` folded through `~`, `&`, `|`, `*`, `+` and solved across
+        //    selector-parameterized MBA products (where the `false` arm collapses to a constant).
+        let mut cx = Context::new();
+        let src_sel = "\
+            let c = k == 7; \
+            let s0 = ~select(c, 0xee415c7b:32, 0x4e527510) & 0x20000019; \
+            let c1 = (s0 | 0xfbc70b46) & select(c, -1:32, 0xdfffffff); \
+            let c2 = select(c, 0x6871e96b:32, 0x4871e962); \
+            let c3 = (s0 | 0x978e1697) & select(c, -1:32, -2); \
+            let c4 = (s0 | 0x0438f4b8) & select(c, -1:32, -9); \
+            let p = x + 0x4031bd; \
+            let q = -x + 0x3aef8; \
+            let r = x + 0xfffc5107; \
+            ~((x + 0xfffc5106) * c1 + ((p & q) + (p ^ q)) * c2 \
+              + ~(r & (-x + 0xffbfce42)) * c3 + r * c4)";
+        let e_sel = cx.parse(src_sel, &o32).unwrap();
+        let (out_sel, deriv_sel) = engine
+            .derive(
+                &mut cx,
+                e_sel,
+                Run::default().with_per_call(Budget::fuel(1 << 15)),
+            )
+            .unwrap();
+        let Bounded::Exact(sz_sel) = cx.dag_size(&[out_sel.expr], 64).unwrap() else {
+            panic!("expected compact DAG");
+        };
+        assert!(
+            sz_sel <= 22,
+            "expected <= 22 nodes, got {sz_sel}: {}",
+            cx.display(out_sel.expr)
+        );
+        #[cfg(feature = "prove")]
+        {
+            let rep = deriv_sel.check(&crate::prove::Config::default()).unwrap();
+            assert!(rep.certified() && rep.unproved.is_empty(), "{rep:?}");
+        }
+
+        // 4. Disjoint-lane packed constant addition (`((x + C_i) & M_i) | ...` and `concat` form)
+        //    folded to SWAR carry-barrier form in <= 10 nodes.
+        let mut cx = Context::new();
+        let src_lanes = "\
+            ((x + 0x2352c046) & 0xff) | ((x + 0x100) & 0xff00) \
+            | ((x + 0xda0000) & 0xff0000) | ((x + 0x24000000) & 0xff000000)";
+        let e_lanes = cx.parse(src_lanes, &o32).unwrap();
+        let (out_lanes, deriv_lanes) = engine
+            .derive(
+                &mut cx,
+                e_lanes,
+                Run::default().with_per_call(Budget::fuel(1 << 14)),
+            )
+            .unwrap();
+        let Bounded::Exact(sz_lanes) = cx.dag_size(&[out_lanes.expr], 64).unwrap() else {
+            panic!("expected compact DAG");
+        };
+        assert!(
+            sz_lanes <= 11,
+            "expected <= 11 nodes, got {sz_lanes}: {}",
+            cx.display(out_lanes.expr)
+        );
+        #[cfg(feature = "prove")]
+        {
+            let rep = deriv_lanes.check(&crate::prove::Config::default()).unwrap();
+            assert!(rep.certified() && rep.unproved.is_empty(), "{rep:?}");
+        }
+
+        // 5. Slice `concat` of per-byte constant additions folded to SWAR carry-barrier form.
+        let mut cx = Context::new();
+        let src_concat = "\
+            concat(extract<24, 8>(x + 0x24000000:32), \
+              concat(extract<16, 8>(x + 0xda0000), \
+                concat(extract<8, 8>(x + 0x100), extract<0, 8>(x + 0x2352c046))))";
+        let e_concat = cx.parse(src_concat, &o32).unwrap();
+        let (out_concat, deriv_concat) = engine
+            .derive(
+                &mut cx,
+                e_concat,
+                Run::default().with_per_call(Budget::fuel(1 << 14)),
+            )
+            .unwrap();
+        let Bounded::Exact(sz_concat) = cx.dag_size(&[out_concat.expr], 64).unwrap() else {
+            panic!("expected compact DAG");
+        };
+        assert!(
+            sz_concat <= 11,
+            "expected <= 11 nodes, got {sz_concat}: {}",
+            cx.display(out_concat.expr)
+        );
+        #[cfg(feature = "prove")]
+        {
+            let rep = deriv_concat
+                .check(&crate::prove::Config::default())
+                .unwrap();
+            assert!(rep.certified() && rep.unproved.is_empty(), "{rep:?}");
+        }
+        let _ = (
+            &deriv_xor,
+            &deriv_comp,
+            &deriv_sel,
+            &deriv_lanes,
+            &deriv_concat,
         );
     }
 }

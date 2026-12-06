@@ -496,7 +496,7 @@ pub(super) fn split(
 
 /// The most nodes of an operation [`by_cases`] looks through for selects.
 #[cfg(feature = "mba")]
-const CASE_NODES: usize = 48;
+const CASE_NODES: usize = 96;
 
 /// How far below a select's side [`related`] looks for a value another side reads.
 #[cfg(feature = "mba")]
@@ -562,6 +562,7 @@ pub(super) fn by_cases(
     }
     // The selects below `n`, through the operators of a fragment and casts.
     let mut selects: Vec<u32> = Vec::new();
+    let mut seen_mul = false;
     let mut seen: IdMap<u32, ()> = IdMap::default();
     let mut stack: Vec<u32> = node.children().collect();
     while let Some(i) = stack.pop() {
@@ -585,7 +586,10 @@ pub(super) fn by_cases(
             | OpCode::Shl
             | OpCode::Zext
             | OpCode::Sext
-            | OpCode::Extract => stack.extend(m.children()),
+            | OpCode::Extract => {
+                seen_mul |= m.op == OpCode::Mul;
+                stack.extend(m.children());
+            }
             _ => {}
         }
     }
@@ -600,7 +604,7 @@ pub(super) fn by_cases(
             let (bt, be) = if flipped { (b.c, b.b) } else { (b.b, b.c) };
             let fixed_then = cx.node(a.b).op == OpCode::Const && cx.node(bt).op == OpCode::Const;
             let fixed_else = cx.node(a.c).op == OpCode::Const && cx.node(be).op == OpCode::Const;
-            if !(fixed_then && fixed_else)
+            if (seen_mul || !(fixed_then && fixed_else))
                 && (fixed_then || related(cx, a.b, bt))
                 && (fixed_else || related(cx, a.c, be))
             {
