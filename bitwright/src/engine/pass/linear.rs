@@ -2440,6 +2440,64 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             }
         }
     }
+    // Fold constant-armed `select(c, K1, K2)` through `*` with a constant `K3` (preserving
+    // `select(c, off1, off2) + base` spellings).
+    if op == OpCode::Mul {
+        let (na, nb) = (cx.node(node.a), cx.node(node.b));
+        let sel_const = if na.op == OpCode::Select
+            && cx.is_const(na.b)
+            && cx.is_const(na.c)
+            && cx.is_const(node.b)
+        {
+            Some((na, node.b, false))
+        } else if nb.op == OpCode::Select
+            && cx.is_const(nb.b)
+            && cx.is_const(nb.c)
+            && cx.is_const(node.a)
+        {
+            Some((nb, node.a, true))
+        } else {
+            None
+        };
+        if let Some((sn, k, const_on_left)) = sel_const
+            && let (Some(c1), Some(c0), Some(ck)) =
+                (cx.const_val(sn.b), cx.const_val(sn.c), cx.const_val(k))
+        {
+            let bin = op.as_bin().unwrap_or(BinOp::Add);
+            let eval = |arm: &BitVec| {
+                if const_on_left {
+                    BitVec::bin_unchecked(bin, &ck, arm)
+                } else {
+                    BitVec::bin_unchecked(bin, arm, &ck)
+                }
+            };
+            let before = cx.len() as u32;
+            let e = r.build(cx, |cx| {
+                let t = cx.mk_const(&eval(&c1))?;
+                let f = cx.mk_const(&eval(&c0))?;
+                cx.c_select(sn.a, t, f)
+            })?;
+            let stops = if sn.a < before && !cx.is_const(sn.a) {
+                vec![sn.a]
+            } else {
+                Vec::new()
+            };
+            match super::finish_with(
+                r,
+                cx,
+                PassKind::Linear,
+                n,
+                e,
+                before,
+                &stops,
+                Fin::FINAL,
+                true,
+            )? {
+                Step::Normal(f) => pre_declined = pre_declined.and(f),
+                step => return Ok(step),
+            }
+        }
+    }
     let mut declined = match factor_sum(r, cx, n)? {
         Some(Step::Normal(f)) => pre_declined.and(f),
         Some(step) => return Ok(step),

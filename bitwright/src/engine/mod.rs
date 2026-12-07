@@ -2399,13 +2399,17 @@ impl Runner<'_, '_> {
                         }
                         continue;
                     }
-                    let linear_mba = matches!(
+                    let track_parent = matches!(
                         self.inner.phases[phase],
-                        PhaseImpl::Pass(pass::PassKind::LinearMba)
+                        PhaseImpl::Pass(
+                            pass::PassKind::LinearMba
+                                | pass::PassKind::Bitwise
+                                | pass::PassKind::Casts
+                        )
                     );
                     let mut waiting = false;
                     for c in node.children() {
-                        if mba || linear_mba {
+                        if mba || track_parent {
                             self.chain_parent.entry(c).or_insert(n);
                         }
                         if self.lookup(cx, phase, c).is_none() {

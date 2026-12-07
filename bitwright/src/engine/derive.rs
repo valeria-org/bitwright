@@ -615,6 +615,146 @@ pub(crate) fn corners_equal_given(
     Ok(true)
 }
 
+#[cfg(feature = "prove")]
+fn flatten_linear_expr(cx: &mut Context, root: Expr) -> Result<Expr, Error> {
+    use crate::View;
+    use crate::ops::{BinOp, UnOp};
+    let w = cx.width(root)?;
+    if w.bits() > 64 {
+        return Ok(root);
+    }
+    let mask = u64::MAX >> (64 - u32::from(w.bits()));
+    let mut bias = 0u64;
+    let mut terms: Vec<(Expr, u64)> = Vec::new();
+    let mut stack: Vec<(Expr, u64)> = vec![(root, 1)];
+    let mut steps = 0usize;
+    while let Some((e, scale)) = stack.pop() {
+        let scale = scale & mask;
+        if scale == 0 {
+            continue;
+        }
+        steps += 1;
+        if steps > 128 {
+            return Ok(root);
+        }
+        match cx.view(e)? {
+            View::Const(c) => {
+                if let Some(v) = c.to_u64() {
+                    bias = bias.wrapping_add(v.wrapping_mul(scale)) & mask;
+                    continue;
+                }
+            }
+            View::Un(UnOp::Neg, x) => {
+                stack.push((x, scale.wrapping_neg() & mask));
+                continue;
+            }
+            View::Un(UnOp::Not, x) => {
+                // `~x == -1 - x`
+                bias = bias.wrapping_sub(scale) & mask;
+                stack.push((x, scale.wrapping_neg() & mask));
+                continue;
+            }
+            View::Bin(BinOp::Add, x, y) => {
+                stack.push((y, scale));
+                stack.push((x, scale));
+                continue;
+            }
+            View::Bin(BinOp::Sub, x, y) => {
+                stack.push((y, scale.wrapping_neg() & mask));
+                stack.push((x, scale));
+                continue;
+            }
+            View::Bin(BinOp::Mul, x, y) => {
+                if let Some(k) = cx.as_const(y)?.and_then(|v| v.to_u64()) {
+                    stack.push((x, scale.wrapping_mul(k) & mask));
+                    continue;
+                }
+                if let Some(k) = cx.as_const(x)?.and_then(|v| v.to_u64()) {
+                    stack.push((y, scale.wrapping_mul(k) & mask));
+                    continue;
+                }
+            }
+            View::Bin(BinOp::Shl, x, y) => {
+                if let Some(s) = cx.as_const(y)?.and_then(|v| v.to_u64()) {
+                    if s < u64::from(w.bits()) {
+                        stack.push((x, scale.wrapping_mul(1u64 << s) & mask));
+                    }
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        if let Some(found) = terms.iter_mut().find(|(t, _)| *t == e) {
+            found.1 = found.1.wrapping_add(scale) & mask;
+        } else {
+            terms.push((e, scale));
+        }
+    }
+    let mut acc = cx.constant_u64(w, bias)?;
+    for (t, c) in terms {
+        let c = c & mask;
+        if c == 0 {
+            continue;
+        }
+        let prod = if c == 1 {
+            t
+        } else {
+            let kv = cx.constant_u64(w, c)?;
+            cx.bin(BinOp::Mul, t, kv)?
+        };
+        acc = cx.bin(BinOp::Add, acc, prod)?;
+    }
+    Ok(acc)
+}
+
+/// `true` when `a` and `b` share a 1-bit `select` condition `c` and agree by [`ring_equal`] or
+/// [`corners_equal`] under both `c = 0` and `c = 1`.
+#[cfg(feature = "prove")]
+fn select_equal(cx: &mut Context, a: Expr, b: Expr) -> Result<bool, Error> {
+    use crate::View;
+    let mut cond = None;
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![a, b];
+    while let Some(e) = stack.pop() {
+        if !seen.insert(e) || seen.len() > 96 {
+            continue;
+        }
+        if let View::Select { cond: c, .. } = cx.view(e)? {
+            cond = Some(c);
+            break;
+        }
+        stack.extend(cx.children(e)?);
+    }
+    let Some(c) = cond else {
+        return Ok(false);
+    };
+    if cx.width(c)? != Width::W1 {
+        return Ok(false);
+    }
+    let neg_c = match cx.view(c)? {
+        View::Cmp(crate::ops::CmpOp::Eq, x, y) => Some(cx.cmp(crate::ops::CmpOp::Ne, x, y)?),
+        View::Cmp(crate::ops::CmpOp::Ne, x, y) => Some(cx.cmp(crate::ops::CmpOp::Eq, x, y)?),
+        _ => None,
+    };
+    for bit in [0u64, 1u64] {
+        let kv = cx.constant_u64(Width::W1, bit)?;
+        let mut map = vec![(c, kv)];
+        if let Some(nc) = neg_c {
+            map.push((nc, cx.constant_u64(Width::W1, bit ^ 1)?));
+        }
+        let sub = cx.substitute(&[a, b], &map)?;
+        let (sa, sb) = (sub[0], sub[1]);
+        if sa == sb || ring_equal(cx, sa, sb)? || corners_equal(cx, sa, sb)? {
+            continue;
+        }
+        let (fa, fb) = (flatten_linear_expr(cx, sa)?, flatten_linear_expr(cx, sb)?);
+        if fa != fb && !ring_equal(cx, fa, fb)? && !corners_equal(cx, fa, fb)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// `a` and `b` with every product, quotient and remainder that both contain replaced by a
 /// symbol of its own (the outermost ones: what is under one goes with it). Equal after that
 /// is equal before it.
@@ -749,6 +889,7 @@ impl Derivation {
                 None => {
                     let h = if ring_equal(&cx, pair.0, pair.1)?
                         || corners_equal(&cx, pair.0, pair.1)?
+                        || select_equal(&mut cx, pair.0, pair.1)?
                     {
                         Some(true)
                     } else {
@@ -808,7 +949,11 @@ impl Derivation {
             if normal(&mut cx, from, &rewrites)? == normal(&mut cx, to, &rewrites)? {
                 report.explained += 1;
                 report.sound += usize::from(mine.iter().all(|&(_, _, proved)| proved));
-            } else if matches!(equal(&mut cx, from, to, &cfg)?, Outcome::Proved(_)) {
+            } else if ring_equal(&cx, from, to)?
+                || corners_equal(&cx, from, to)?
+                || select_equal(&mut cx, from, to)?
+                || matches!(equal(&mut cx, from, to, &cfg)?, Outcome::Proved(_))
+            {
                 report.whole += 1;
             } else {
                 report.open.push(k);
