@@ -10981,3 +10981,87 @@ fn shifted_sext_masks_fold_and_lone_scaled_slices_preserve_spelling() {
         );
     }
 }
+
+#[cfg(feature = "prove")]
+#[test]
+fn truncated_complements_affine_atom_syzygies_and_component_splits() {
+    let eng = deobfuscator();
+    let mut rng = Rng(0x7707);
+    let o64 = ParseOptions::width(Width::W64);
+    let o32 = ParseOptions::width(Width::W32);
+
+    // 1. Truncated ring homomorphism + affine-shifted linear atoms:
+    //    `trunc<32>((u + v) * -32 + (((u + v << 4) + c1) & ((u + v << 4) + c2))) + (-c1 - c2 - 1)`
+    //    collapses to `~(trunc<32>(A) | trunc<32>(B))`, annihilating `& trunc<32>(B)` to 0.
+    {
+        let mut cx = Context::new();
+        let src = "\
+            let %1 = u + v; \
+            let %2 = %1 << 4; \
+            let %3 = %2 + 0x4904a0; \
+            let %4 = %2 + 0x5666bb; \
+            ~trunc<32>(%3) & (trunc<32>(%1 * -32 + (%3 & %4)) + 0xff6094a4) & trunc<32>(%4)";
+        let e = cx.parse(src, &o64).unwrap();
+        let out = checked(&eng, &mut cx, e);
+        let zero = cx.constant_u64(Width::W32, 0).unwrap();
+        assert_eq!(out.expr, zero, "got {}", cx.display(out.expr));
+        assert!(equivalent(&mut cx, e, out.expr, &mut rng));
+    }
+
+    // 2. Pairwise opposite-slope affine atom syzygy (`A + B == -209`):
+    //    `2 * (A & B) + 208 == ~(A ^ B)`.
+    {
+        let mut cx = Context::new();
+        let src = "\
+            let a = (u << 4) - 768; \
+            let b = u * -16 + 559; \
+            ((a & b) << 1) + 208";
+        let e = cx.parse(src, &o64).unwrap();
+        let out = checked(&eng, &mut cx, e);
+        let want_raw = cx
+            .parse("~(((u << 4) - 768) ^ (u * -16 + 559))", &o64)
+            .unwrap();
+        let want = checked(&eng, &mut cx, want_raw).expr;
+        assert_eq!(out.expr, want, "got {}", cx.display(out.expr));
+        assert!(equivalent(&mut cx, e, out.expr, &mut rng));
+    }
+
+    // 3. Truncated complementary affine atoms across `trunc<32>(a & ~b)`:
+    {
+        let mut cx = Context::new();
+        let src = "\
+            let p = (u << 4) + 552; \
+            let q = (u << 4) + 0x4c6d49; \
+            let nq = u * -16 + 0xffb392b6; \
+            let x = trunc<32>(v); \
+            let t1 = x & trunc<32>(p) & trunc<32>(q); \
+            let t2 = (~trunc<32>(q) ^ x) & trunc<32>(p); \
+            let t3 = ~trunc<32>(p & nq) | x; \
+            t1 * 255 + t2 * -255 + t3 * -255";
+        let e = cx.parse(src, &o64).unwrap();
+        let out = checked(&eng, &mut cx, e);
+        let want = cx.constant_u64(Width::W32, 255).unwrap();
+        assert_eq!(out.expr, want, "got {}", cx.display(out.expr));
+        assert!(equivalent(&mut cx, e, out.expr, &mut rng));
+    }
+
+    // 4. Wide sum (> MAX_ATOMS) with disjoint variable components where an opaque MBA over `u`
+    //    vanishes identically alongside an independent expression over `(a, b, c, d)`:
+    {
+        let mut cx = Context::new();
+        let src = "\
+            let p = (u << 4) + 552; \
+            let q = (u << 4) + 0x4c6d49; \
+            let nq = u * -16 + 0xffb392b6; \
+            ((a & b) + (a | b) + (c ^ d) + ((c & d) << 1)) \
+                + (~(q ^ w) & p) * 0x79ad8cd0 \
+                - (w & (p & q)) * 0x79ad8cd0 \
+                - (nq & (~w & p)) * 0x79ad8cd0";
+        let e = cx.parse(src, &o32).unwrap();
+        let out = checked(&eng, &mut cx, e);
+        let want_raw = cx.parse("a + b + c + d", &o32).unwrap();
+        let want = checked(&eng, &mut cx, want_raw).expr;
+        assert_eq!(out.expr, want, "got {}", cx.display(out.expr));
+        assert!(equivalent(&mut cx, e, out.expr, &mut rng));
+    }
+}
