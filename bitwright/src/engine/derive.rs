@@ -585,13 +585,70 @@ pub(crate) fn corners_equal_given(
     let order = shape.order(&roots)?;
     let mut at = std::collections::HashMap::with_capacity(order.len());
     let corners = 1usize << shape.atoms.len();
-    if !shape.masked {
-        for corner in 0..corners {
-            shape.values(&order, corner, mask, mask, &mut at)?;
-            if facts.iter().any(|z| at.get(z).is_some_and(|&v| v != 0)) {
+    let affine_syzygy_holds = |c0: u64, coeffs: &[u64]| -> bool {
+        if c0 == 0 && coeffs.iter().all(|&c| c == 0) {
+            return true;
+        }
+        let mut rel = Poly::new();
+        if (c0 & mask) != 0 {
+            rel.insert(Vec::new(), c0 & mask);
+        }
+        for (i, &ci) in coeffs.iter().enumerate() {
+            let ci = ci & mask;
+            if ci == 0 {
                 continue;
             }
-            if at.get(&a) != at.get(&b) {
+            let Some(pi) = &shape.atoms[i].1 else {
+                return false;
+            };
+            poly_add(&mut rel, pi, ci, mask);
+        }
+        rel.is_empty()
+    };
+    if !shape.masked {
+        if !facts.is_empty() {
+            for corner in 0..corners {
+                shape.values(&order, corner, mask, mask, &mut at)?;
+                if facts.iter().any(|z| at.get(z).is_some_and(|&v| v != 0)) {
+                    continue;
+                }
+                if at.get(&a) != at.get(&b) {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        let diff_at = |at: &std::collections::HashMap<Expr, u64>| -> u64 {
+            at.get(&a)
+                .copied()
+                .unwrap_or(0)
+                .wrapping_sub(at.get(&b).copied().unwrap_or(0))
+                & mask
+        };
+        shape.values(&order, 0, mask, mask, &mut at)?;
+        let c0 = diff_at(&at);
+        let mut coeffs = vec![0u64; shape.atoms.len()];
+        for (i, slot) in coeffs.iter_mut().enumerate() {
+            shape.values(&order, 1usize << i, mask, mask, &mut at)?;
+            // At `ones = mask` (`-1 mod 2^w`), `c0 + c_i * (-1) == diff(1 << i)`.
+            *slot = c0.wrapping_sub(diff_at(&at)) & mask;
+        }
+        if !affine_syzygy_holds(c0, &coeffs) {
+            return Ok(false);
+        }
+        for corner in 1..corners {
+            if corner.is_power_of_two() {
+                continue;
+            }
+            shape.values(&order, corner, mask, mask, &mut at)?;
+            let mut expected = c0;
+            let mut bits = corner;
+            while bits != 0 {
+                let i = bits.trailing_zeros() as usize;
+                expected = expected.wrapping_sub(coeffs[i]) & mask;
+                bits &= bits - 1;
+            }
+            if diff_at(&at) != expected {
                 return Ok(false);
             }
         }
@@ -600,14 +657,39 @@ pub(crate) fn corners_equal_given(
     if usize::from(w) * corners * order.len() > CORNER_WORK {
         return Ok(false);
     }
+    let diff_at = |at: &std::collections::HashMap<Expr, u64>| -> u64 {
+        at.get(&a)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_sub(at.get(&b).copied().unwrap_or(0))
+            & mask
+    };
     shape.values(&order, 0, 0, mask, &mut at)?;
-    if at.get(&a) != at.get(&b) {
+    let c0 = diff_at(&at);
+    let mut coeffs = vec![0u64; shape.atoms.len()];
+    for (i, slot) in coeffs.iter_mut().enumerate() {
+        shape.values(&order, 1usize << i, 1, mask, &mut at)?;
+        *slot = diff_at(&at).wrapping_sub(c0) & mask;
+    }
+    if !affine_syzygy_holds(c0, &coeffs) {
         return Ok(false);
     }
     for bit in 0..u32::from(w) {
+        let one_bit = 1u64 << bit;
         for corner in 1..corners {
-            shape.values(&order, corner, 1 << bit, mask, &mut at)?;
-            if at.get(&a) != at.get(&b) {
+            if bit == 0 && corner.is_power_of_two() {
+                continue;
+            }
+            shape.values(&order, corner, one_bit, mask, &mut at)?;
+            let mut sum_c = 0u64;
+            let mut bits = corner;
+            while bits != 0 {
+                let i = bits.trailing_zeros() as usize;
+                sum_c = sum_c.wrapping_add(coeffs[i]);
+                bits &= bits - 1;
+            }
+            let expected = c0.wrapping_add(sum_c.wrapping_mul(one_bit)) & mask;
+            if diff_at(&at) != expected {
                 return Ok(false);
             }
         }

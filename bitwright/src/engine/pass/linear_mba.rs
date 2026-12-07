@@ -126,6 +126,10 @@ fn interior_ext(
     match n.op {
         OpCode::Sext => true,
         OpCode::Zext => mode == Mode::Linear || !at_zero(cx, n.a),
+        OpCode::Extract if n.b == 0 => {
+            (is_bitwise(cx.node(n.a).op) || is_linear(cx.node(n.a).op))
+                && interior_ext(cx, n.a, mode, forced, false)
+        }
         // Linear operators are terms, never operands of a bitwise function.
         OpCode::Mul => mode == Mode::Linear && (unforced_const(n.a) || unforced_const(n.b)),
         OpCode::Shl => mode == Mode::Linear && unforced_const(n.b),
@@ -167,8 +171,9 @@ fn at_zero(cx: &Context, i: u32) -> bool {
 fn operand_mode(cx: &Context, i: u32, mode: Mode) -> Mode {
     match cx.node(i).op {
         OpCode::And | OpCode::Or | OpCode::Xor | OpCode::Zext | OpCode::Sext => Mode::Bitwise,
-        // `~x` is `−x − 1` among terms and a bitwise function among bitwise operands.
-        OpCode::Not => mode,
+        // `~x` is `−x − 1` among terms and a bitwise function among bitwise operands;
+        // `trunc<w>(x)` (`extract<0, w>`) is a homomorphism in both modes.
+        OpCode::Not | OpCode::Extract => mode,
         _ => Mode::Linear,
     }
 }
@@ -244,7 +249,7 @@ fn walk<const QUICK: bool>(
         let op = cx.node(i).op;
         // Under a cast: bitwise operators over uniform constants, nothing else (a cast there
         // is an atom too, lifted by the outer one).
-        let inner = (!QUICK || !matches!(op, OpCode::Sext | OpCode::Zext))
+        let inner = (!QUICK || !matches!(op, OpCode::Sext | OpCode::Zext | OpCode::Extract))
             && !s.forced.contains(i)
             && interior_ext(
                 cx,
@@ -253,7 +258,20 @@ fn walk<const QUICK: bool>(
                 Some(&s.forced),
                 allow_const_atoms && lift.is_none(),
             )
-            && (lift.is_none() || is_bitwise(op) || cx.const_val(i).is_some());
+            && match lift {
+                None => true,
+                Some((OpCode::Extract, cast)) => {
+                    is_bitwise(op)
+                        || cx.const_val(i).is_some()
+                        || matches!(op, OpCode::Add | OpCode::Sub | OpCode::Neg | OpCode::Mul)
+                        || (op == OpCode::Shl
+                            && cx
+                                .const_val(cx.node(i).b)
+                                .and_then(|v| v.to_u64())
+                                .is_some_and(|s| s < u64::from(cx.wid(cast))))
+                }
+                Some(_) => is_bitwise(op) || cx.const_val(i).is_some(),
+            };
         if let Some((kind, cast)) = lift {
             match s.under.get(&i) {
                 Some(&(k, _)) if k != kind => return Err(Walk::Conflict(cast)),
@@ -306,7 +324,7 @@ fn walk<const QUICK: bool>(
             || (op == OpCode::Not && lift.is_some());
         let m = operand_mode(cx, i, mode);
         let under = match op {
-            OpCode::Zext | OpCode::Sext => Some((op, i)),
+            OpCode::Zext | OpCode::Sext | OpCode::Extract => Some((op, i)),
             _ => lift,
         };
         for c in cx.node(i).children() {
@@ -346,8 +364,16 @@ fn walk<const QUICK: bool>(
 }
 
 /// Canonical leaf key `(node, low_mask)` for `flatten_affine`, unifying `x & m` with
-/// `zext<w>(extract<0, k>(x))` (`m = 2^k - 1`).
-fn affine_leaf(cx: &Context, i: u32, w: u16, full: u64) -> (u32, u64) {
+/// `zext<w>(extract<0, k>(x))` (`m = 2^k - 1`) and unwrapping truncations/low-extracts `>= w`.
+fn affine_leaf(cx: &Context, mut i: u32, w: u16, full: u64) -> (u32, u64) {
+    for _ in 0..4 {
+        let n = cx.node(i);
+        match n.op {
+            OpCode::Extract if n.b == 0 && n.width >= w && cx.wid(n.a) <= 64 => i = n.a,
+            OpCode::Zext if n.width >= w && cx.wid(n.a) >= w && cx.wid(n.a) <= 64 => i = n.a,
+            _ => break,
+        }
+    }
     let n = cx.node(i);
     match n.op {
         OpCode::Zext if n.width == w => {
@@ -375,7 +401,8 @@ fn affine_leaf(cx: &Context, i: u32, w: u16, full: u64) -> (u32, u64) {
 }
 
 /// Flatten a small additive node (`<= 64` bits) into `(sorted_terms, bias)` mod `2^w`,
-/// expanding disjoint `Or` (`a | b == a + b`) and subset `Xor` with a constant (`c ^ x == c - x`).
+/// expanding disjoint `Or` (`a | b == a + b`), subset `Xor` with a constant (`c ^ x == c - x`),
+/// and width-reducing ring homomorphisms (`trunc`, low `extract`).
 fn flatten_affine(cx: &Context, root: u32, w: u16) -> Option<AffineForm> {
     let mask = u64::MAX >> (64 - w);
     let mut bias = 0u64;
@@ -387,6 +414,9 @@ fn flatten_affine(cx: &Context, root: u32, w: u16) -> Option<AffineForm> {
         if steps > 64 || parts.len() > 24 {
             return None;
         }
+        if k & mask == 0 {
+            continue;
+        }
         let n = cx.node(i);
         if depth == 0 {
             parts.push((affine_leaf(cx, i, w, mask), k));
@@ -395,6 +425,12 @@ fn flatten_affine(cx: &Context, root: u32, w: u16) -> Option<AffineForm> {
         match n.op {
             OpCode::Const => {
                 bias = bias.wrapping_add(k.wrapping_mul(cx.const_val(i)?.to_u64()?));
+            }
+            OpCode::Extract if n.b == 0 && n.width >= w && cx.wid(n.a) <= 64 => {
+                stack.push((n.a, k, depth - 1));
+            }
+            OpCode::Zext if n.width >= w && cx.wid(n.a) >= w && cx.wid(n.a) <= 64 => {
+                stack.push((n.a, k, depth - 1));
             }
             OpCode::Add => {
                 stack.push((n.a, k, depth - 1));
@@ -423,10 +459,12 @@ fn flatten_affine(cx: &Context, root: u32, w: u16) -> Option<AffineForm> {
                 if cx
                     .const_val(n.b)
                     .and_then(|v| v.to_u64())
-                    .is_some_and(|s| s < u64::from(w)) =>
+                    .is_some_and(|s| s < u64::from(cx.wid(i))) =>
             {
                 let s = cx.const_val(n.b)?.to_u64()?;
-                stack.push((n.a, k << s, depth - 1));
+                if s < u64::from(w) {
+                    stack.push((n.a, k << s, depth - 1));
+                }
             }
             OpCode::Or if (atom_may_one(cx, n.a, 8) & atom_may_one(cx, n.b, 8) & mask) == 0 => {
                 stack.push((n.a, k, depth - 1));
@@ -556,7 +594,14 @@ fn merge_complement_atoms_at(cx: &Context, reg: &mut Region, eff_w: u16) {
     if !reg.atoms.iter().any(|&a| {
         matches!(
             cx.node(a).op,
-            OpCode::Add | OpCode::Sub | OpCode::Neg | OpCode::Const
+            OpCode::Add
+                | OpCode::Sub
+                | OpCode::Neg
+                | OpCode::Not
+                | OpCode::Mul
+                | OpCode::Shl
+                | OpCode::Extract
+                | OpCode::Const
         )
     }) {
         return;
@@ -688,10 +733,14 @@ fn merge_rot_union_atoms(cx: &Context, reg: &mut Region, allow_slice_rot: bool) 
 /// joins the atoms in the canonical order.
 fn lift(r: &mut Runner<'_, '_>, cx: &mut Context, reg: &mut Region, w: u16) -> Result<(), Stop> {
     let kinds = core::mem::take(&mut reg.lifts);
+    let had_lifts = !kinds.is_empty();
     for (a, kind) in kinds {
         let sext = kind == OpCode::Sext as u32;
+        let trunc = kind == OpCode::Extract as u32;
         let l = r.build(cx, |cx| {
-            if sext {
+            if trunc {
+                cx.c_extract(a, 0, w)
+            } else if sext {
                 cx.c_sext(a, w)
             } else {
                 cx.c_zext(a, w)
@@ -703,6 +752,9 @@ fn lift(r: &mut Runner<'_, '_>, cx: &mut Context, reg: &mut Region, w: u16) -> R
         }
     }
     reg.atoms.sort_by(|a, b| cx.order(*a, *b));
+    if had_lifts {
+        merge_complement_atoms(cx, reg);
+    }
     Ok(())
 }
 
@@ -811,7 +863,11 @@ fn signature_words<'a>(
         let out = &mut rest[..corners];
         if let Some(c) = cx.const_val(i) {
             // A uniform constant under a cast at the root's width.
-            out.fill(if c.is_ones() { mask } else { c.limbs()[0] });
+            out.fill(if c.is_ones() {
+                mask
+            } else {
+                c.limbs()[0] & mask
+            });
             continue;
         }
         let n = cx.node(i);
@@ -822,7 +878,7 @@ fn signature_words<'a>(
         };
         let a = operand(n.a)?;
         match n.op {
-            OpCode::Sext => out.copy_from_slice(a),
+            OpCode::Sext | OpCode::Extract => out.copy_from_slice(a),
             // The function of the lifted atoms, plus `2^W` where it is all ones at 0 (above
             // the operand's width, where the lifted atoms are 0).
             OpCode::Zext => {
@@ -1075,6 +1131,8 @@ fn signature_wide(cx: &Context, reg: &Region, root: u32) -> Vec<BitVec> {
         let v: Vec<BitVec> = if let Some(c) = cx.const_val(i) {
             let c = if c.is_ones() {
                 BitVec::ones(w)
+            } else if c.width().bits() > w.bits() {
+                c.trunc(w).unwrap_or_else(|_| BitVec::zero(w))
             } else {
                 c.zext(w).unwrap_or(c)
             };
@@ -1087,7 +1145,7 @@ fn signature_wide(cx: &Context, reg: &Region, root: u32) -> Vec<BitVec> {
                 .map(|p| {
                     let get = |j: u32| vals[&j][p];
                     match n.op {
-                        OpCode::Sext => get(n.a),
+                        OpCode::Sext | OpCode::Extract => get(n.a),
                         OpCode::Zext => match &above {
                             Some(k) => BitVec::bin_unchecked(BinOp::Add, &get(n.a), k),
                             None => get(n.a),
@@ -1130,12 +1188,71 @@ fn mobius(sig: &[BitVec]) -> Vec<BitVec> {
 enum Candidate {
     /// `konst + Σ k·atom` (atoms by position).
     Affine(BitVec, Vec<(usize, BitVec)>),
-    /// `u0 + Σ (u0 − uk)·gk`: the base value, and per other value its coefficient and table.
-    Indicators(BitVec, Vec<(BitVec, u8)>),
+    /// `u0 + Σ (u0 − uk)·gk` over the `1..=3` active atoms in canonical order.
+    Indicators(Vec<u32>, BitVec, Vec<(BitVec, u8)>),
     /// CoBRA change-of-basis decomposition `konst + Σ k·B` over compact Boolean basis ops.
     Cobra(BitVec, Vec<(crate::cobra::BasisOp, BitVec)>),
     /// `konst + Σ k·AND_S`: per nonempty atom set (a bit mask over positions), its coefficient.
     Conjunctions(BitVec, Vec<(usize, BitVec)>),
+}
+
+/// Reconstructs the corner table of `d` over the `1..=3` active atoms in `atoms` (which is
+/// already in canonical order) and appends all [`Candidate::Indicators`] decompositions.
+fn push_indicator_candidates(atoms: &[u32], d: &[BitVec], cands: &mut Vec<(u32, Candidate)>) {
+    let t = atoms.len();
+    let active_idx: Vec<usize> = (0..t)
+        .filter(|&j| (1..d.len()).any(|s| (s >> j) & 1 == 1 && !d[s].is_zero()))
+        .collect();
+    if active_idx.is_empty() || active_idx.len() > 3 {
+        return;
+    }
+    let k = active_idx.len();
+    let ind_atoms: Vec<u32> = active_idx.iter().map(|&j| atoms[j]).collect();
+    let mut act_sig = Vec::with_capacity(1 << k);
+    for corner in 0..(1usize << k) {
+        let mut p = 0usize;
+        for (bit, &j) in active_idx.iter().enumerate() {
+            if (corner >> bit) & 1 == 1 {
+                p |= 1 << j;
+            }
+        }
+        let mut sum = d[0];
+        let mut sub = p;
+        while sub != 0 {
+            sum = BitVec::bin_unchecked(BinOp::Add, &sum, &d[sub]);
+            sub = (sub - 1) & p;
+        }
+        act_sig.push(BitVec::un_unchecked(UnOp::Neg, &sum));
+    }
+    let mut distinct: Vec<BitVec> = Vec::new();
+    for v in &act_sig {
+        if !distinct.contains(v) {
+            distinct.push(*v);
+        }
+    }
+    for &u0 in &distinct {
+        let mut ind: Vec<(BitVec, u8)> = Vec::new();
+        let mut funcs = 0u32;
+        let mut placeholder: Vec<(u32, BitVec)> = Vec::new();
+        for &uk in distinct.iter().filter(|&&u| u != u0) {
+            let mut tt = 0u8;
+            for i in 0..8usize {
+                if act_sig[i & ((1 << k) - 1)] == uk {
+                    tt |= 1 << i;
+                }
+            }
+            funcs += bitwise::min_forms().forms[tt as usize]
+                .0
+                .iter()
+                .filter(|tok| !matches!(tok, bitwise::T::Var(_)))
+                .count() as u32;
+            let coeff = BitVec::bin_unchecked(BinOp::Sub, &u0, &uk);
+            placeholder.push((u32::MAX - placeholder.len() as u32, coeff));
+            ind.push((coeff, tt));
+        }
+        let est = funcs + linear::estimate(&linear::Form::of(u0, &placeholder));
+        cands.push((est, Candidate::Indicators(ind_atoms.clone(), u0, ind)));
+    }
 }
 
 /// A basis function over the region's atoms, as the pass's nodes (see `BasisOp::lower`).
@@ -1567,7 +1684,365 @@ fn transfer_shifted_linear_atoms(cx: &Context, atoms: &[u32], d: &mut [BitVec]) 
             }
         }
     }
+
+    // 3. Exploit exact modulo-`2^w` affine dependencies among `atoms` (`w <= 64`):
+    //    (a) eliminate purely linear atoms whose scaled affine form is proportional to an
+    //        already-active atom (`Q * atom_i == q * atom_j + c0`), and
+    //    (b) shift degree-0/degree-1 coefficients along pairwise affine syzygies
+    //        (`atom_{j1} ± atom_{j2} + b == 0`, e.g. `2*(A & B) + 208` with `A + B == -209` ->
+    //        `~(A ^ B)`, or `(A & B) - 2*A + (c1 - c2 - 1)` with `A - B == c1 - c2` -> `~(A | B)`).
+    if use_masks && t >= 2 {
+        moved |= reduce_affine_atom_relations(cx, atoms, d, w);
+    }
     moved
+}
+
+fn inv_odd_u64(odd: u64) -> u64 {
+    let mut inv = 1u64;
+    for _ in 0..5 {
+        inv = inv.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(inv)));
+    }
+    inv
+}
+
+fn solve_mod_2w(coeff: u64, rhs: u64, wb: u16, mask: u64) -> Option<u64> {
+    if rhs & mask == 0 {
+        return Some(0);
+    }
+    let c = coeff & mask;
+    if c == 0 {
+        return None;
+    }
+    let tz = c.trailing_zeros();
+    if (rhs & mask).trailing_zeros() < tz || tz >= u32::from(wb) {
+        return None;
+    }
+    let low_bits = u32::from(wb) - tz;
+    let low_mask = mask >> tz;
+    let mut q = ((rhs & mask) >> tz).wrapping_mul(inv_odd_u64(c >> tz)) & low_mask;
+    if low_bits > 0 && (q >> (low_bits - 1)) & 1 == 1 {
+        q |= mask & !low_mask;
+    }
+    Some(q)
+}
+
+fn score_mobius_words(dw: &[u64], t: usize, mask: u64) -> (u8, usize, usize, u8, usize) {
+    let mut active_idx = [0usize; MAX_ATOMS];
+    let mut k = 0usize;
+    for j in 0..t {
+        if (1..dw.len()).any(|s| (s >> j) & 1 == 1 && (dw[s] & mask) != 0) {
+            active_idx[k] = j;
+            k += 1;
+        }
+    }
+    let corners = 1usize << k;
+    let mut sig = [0u64; 1 << MAX_ATOMS];
+    let mut pure_bool = true;
+    let mut has_zero_or_ones = false;
+    let mut distinct = [0u64; 1 << MAX_ATOMS];
+    let mut n_distinct = 0usize;
+    for (corner, slot) in sig.iter_mut().enumerate().take(corners) {
+        let mut p = 0usize;
+        for (bit, &j) in active_idx.iter().enumerate().take(k) {
+            if (corner >> bit) & 1 == 1 {
+                p |= 1 << j;
+            }
+        }
+        let mut sum = dw[0];
+        let mut sub = p;
+        while sub != 0 {
+            sum = sum.wrapping_add(dw[sub]);
+            sub = (sub - 1) & p;
+        }
+        let v = sum.wrapping_neg() & mask;
+        *slot = v;
+        if v != 0 && v != mask {
+            pure_bool = false;
+        } else {
+            has_zero_or_ones = true;
+        }
+        if !distinct[..n_distinct].contains(&v) {
+            distinct[n_distinct] = v;
+            n_distinct += 1;
+        }
+    }
+    let nonzero_d = dw.iter().filter(|&&v| (v & mask) != 0).count();
+    (
+        u8::from(!pure_bool),
+        k,
+        n_distinct,
+        u8::from(!has_zero_or_ones),
+        nonzero_d,
+    )
+}
+
+fn reduce_affine_atom_relations(
+    cx: &Context,
+    atoms: &[u32],
+    d: &mut [BitVec],
+    w: crate::Width,
+) -> bool {
+    let t = atoms.len();
+    let wb = w.bits();
+    let mask = u64::MAX >> (64 - wb);
+    let forms: Vec<Option<AffineForm>> = atoms.iter().map(|&a| flatten_affine(cx, a, wb)).collect();
+    if forms.iter().filter(|f| f.is_some()).count() < 2 {
+        return false;
+    }
+    let mut dw: Vec<u64> = d.iter().map(|v| v.to_u64().unwrap_or(0) & mask).collect();
+    let mut changed = false;
+
+    // 3(a): Eliminate linear-only atoms whose scaled homogeneous part is a multiple of another
+    //       active atom's homogeneous part (`Q * atom_i == q * atom_j + c0`).
+    for i in 0..t {
+        let bit_i = 1usize << i;
+        let qi = dw[bit_i] & mask;
+        if qi == 0 || (0..dw.len()).any(|s| s != bit_i && (s & bit_i) != 0 && dw[s] != 0) {
+            continue;
+        }
+        let Some((pi, bi)) = &forms[i] else { continue };
+        if pi.is_empty() {
+            continue;
+        }
+        let mut target: Vec<((u32, u64), u64)> = pi
+            .iter()
+            .filter_map(|&(key, c)| {
+                let tc = qi.wrapping_mul(c) & mask;
+                (tc != 0).then_some((key, tc))
+            })
+            .collect();
+        target.sort_unstable_by_key(|&(key, _)| key);
+        if target.is_empty() {
+            let c0 = qi.wrapping_mul(*bi) & mask;
+            dw[0] = dw[0].wrapping_sub(c0) & mask;
+            dw[bit_i] = 0;
+            changed = true;
+            continue;
+        }
+        for j in 0..t {
+            if j == i || !(1..dw.len()).any(|s| (s >> j) & 1 == 1 && dw[s] != 0) {
+                continue;
+            }
+            let Some((pj, bj)) = &forms[j] else { continue };
+            if pj.len() != target.len() {
+                continue;
+            }
+            let Some((&(_, c_piv), &(_, t_piv))) = pj
+                .iter()
+                .zip(&target)
+                .min_by_key(|&(&(_, ca), _)| ca.trailing_zeros())
+            else {
+                continue;
+            };
+            let Some(q) = solve_mod_2w(c_piv, t_piv, wb, mask) else {
+                continue;
+            };
+            if pj
+                .iter()
+                .zip(&target)
+                .all(|(&(ka, ca), &(kb, tb))| ka == kb && (q.wrapping_mul(ca) & mask) == tb)
+            {
+                let c0 = qi.wrapping_mul(*bi).wrapping_sub(q.wrapping_mul(*bj)) & mask;
+                dw[0] = dw[0].wrapping_sub(c0) & mask;
+                dw[1 << j] = dw[1 << j].wrapping_add(q) & mask;
+                dw[bit_i] = 0;
+                changed = true;
+                break;
+            }
+        }
+    }
+
+    // 3(a'): Also try the combined sum of all remaining linear-only atoms `Σ_{i ∈ S} Q_i * atom_i`,
+    //        handling split sums such as `-32 * a + (-32) * b` beside `((a + b) << 4) + c`.
+    let lin_only: Vec<usize> = (0..t)
+        .filter(|&i| {
+            let bit_i = 1usize << i;
+            dw[bit_i] != 0
+                && forms[i].as_ref().is_some_and(|(p, _)| !p.is_empty())
+                && !(0..dw.len()).any(|s| s != bit_i && (s & bit_i) != 0 && dw[s] != 0)
+        })
+        .collect();
+    if lin_only.len() >= 2 {
+        let mut combined: Vec<((u32, u64), u64)> = Vec::new();
+        let mut bias_all = 0u64;
+        for &i in &lin_only {
+            let qi = dw[1 << i] & mask;
+            let (pi, bi) = forms[i].as_ref().unwrap();
+            bias_all = bias_all.wrapping_add(qi.wrapping_mul(*bi)) & mask;
+            for &(key, c) in pi {
+                let tc = qi.wrapping_mul(c) & mask;
+                if tc != 0 {
+                    combined.push((key, tc));
+                }
+            }
+        }
+        combined.sort_unstable_by_key(|&(key, _)| key);
+        combined.dedup_by(|next, prev| {
+            if next.0 != prev.0 {
+                return false;
+            }
+            prev.1 = prev.1.wrapping_add(next.1) & mask;
+            true
+        });
+        combined.retain(|(_, c)| *c & mask != 0);
+        if combined.is_empty() {
+            dw[0] = dw[0].wrapping_sub(bias_all) & mask;
+            for &i in &lin_only {
+                dw[1 << i] = 0;
+            }
+            changed = true;
+        } else {
+            for j in 0..t {
+                if lin_only.contains(&j) || !(1..dw.len()).any(|s| (s >> j) & 1 == 1 && dw[s] != 0)
+                {
+                    continue;
+                }
+                let Some((pj, bj)) = &forms[j] else { continue };
+                if pj.len() != combined.len() {
+                    continue;
+                }
+                let Some((&(_, c_piv), &(_, t_piv))) = pj
+                    .iter()
+                    .zip(&combined)
+                    .min_by_key(|&(&(_, ca), _)| ca.trailing_zeros())
+                else {
+                    continue;
+                };
+                let Some(q) = solve_mod_2w(c_piv, t_piv, wb, mask) else {
+                    continue;
+                };
+                if pj
+                    .iter()
+                    .zip(&combined)
+                    .all(|(&(ka, ca), &(kb, tb))| ka == kb && (q.wrapping_mul(ca) & mask) == tb)
+                {
+                    let c0 = bias_all.wrapping_sub(q.wrapping_mul(*bj)) & mask;
+                    dw[0] = dw[0].wrapping_sub(c0) & mask;
+                    dw[1 << j] = dw[1 << j].wrapping_add(q) & mask;
+                    for &i in &lin_only {
+                        dw[1 << i] = 0;
+                    }
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3(b): Shift along pairwise affine syzygies (`atom_{j1} ± atom_{j2} + b == 0` or constant
+    //       atom `atom_{j1} - M == 0`) when doing so strictly simplifies the active signature.
+    if (0..dw.len()).any(|s| (s as u32).count_ones() >= 2 && dw[s] != 0) {
+        type AtomSyzygy = (usize, Option<(usize, bool)>, u64);
+        let mut syzygies: Vec<AtomSyzygy> = Vec::new();
+        for j1 in 0..t {
+            if !(1..dw.len()).any(|s| (s >> j1) & 1 == 1 && dw[s] != 0) {
+                continue;
+            }
+            if let Some(cv) = cx.const_val(atoms[j1]).and_then(|v| v.to_u64()) {
+                syzygies.push((j1, None, cv.wrapping_neg() & mask));
+                continue;
+            }
+            let Some((p1, b1)) = &forms[j1] else { continue };
+            if p1.is_empty() {
+                continue;
+            }
+            for (j2, form2) in forms.iter().enumerate().take(t).skip(j1 + 1) {
+                if !(1..dw.len()).any(|s| (s >> j2) & 1 == 1 && dw[s] != 0) {
+                    continue;
+                }
+                let Some((p2, b2)) = form2 else { continue };
+                if p1.len() != p2.len() {
+                    continue;
+                }
+                if p1 == p2 {
+                    // `atom_{j1} - atom_{j2} + (b2 - b1) == 0` (`plus = false`).
+                    syzygies.push((j1, Some((j2, false)), b2.wrapping_sub(*b1) & mask));
+                } else if p1
+                    .iter()
+                    .zip(p2)
+                    .all(|(&(ka, ca), &(kb, cb))| ka == kb && (ca.wrapping_add(cb) & mask) == 0)
+                {
+                    // `atom_{j1} + atom_{j2} - (b1 + b2) == 0` (`plus = true`).
+                    syzygies.push((
+                        j1,
+                        Some((j2, true)),
+                        b1.wrapping_add(*b2).wrapping_neg() & mask,
+                    ));
+                }
+            }
+        }
+        for (j1, j2_opt, b) in syzygies {
+            let d1 = dw[1 << j1];
+            let konst = dw[0].wrapping_neg() & mask;
+            let mut lambdas = Vec::with_capacity(8);
+            let mut push_lam = |lam: u64| {
+                let l = lam & mask;
+                if l != 0 && !lambdas.contains(&l) {
+                    lambdas.push(l);
+                }
+            };
+            push_lam(d1.wrapping_neg());
+            if let Some((j2, plus)) = j2_opt {
+                let d2 = dw[1 << j2];
+                push_lam(if plus { d2.wrapping_neg() } else { d2 });
+                let dp = dw[(1 << j1) | (1 << j2)];
+                if dp != 0 {
+                    push_lam(dp.wrapping_neg().wrapping_sub(d1));
+                    if dp & 1 == 0 {
+                        let h0 = dp >> 1;
+                        let h1 = h0 | (1u64 << (wb - 1));
+                        push_lam(h0.wrapping_neg().wrapping_sub(d1));
+                        push_lam(h1.wrapping_neg().wrapping_sub(d1));
+                    }
+                }
+            }
+            if let Some(l0) = solve_mod_2w(b, konst.wrapping_neg() & mask, wb, mask) {
+                push_lam(l0);
+            }
+            if let Some(l1) = solve_mod_2w(b, mask.wrapping_sub(konst), wb, mask) {
+                push_lam(l1);
+            }
+            let mut best_score = score_mobius_words(&dw, t, mask);
+            let mut best_lam = None;
+            let mut trial = dw.clone();
+            for lam in lambdas {
+                trial.copy_from_slice(&dw);
+                trial[0] = trial[0].wrapping_sub(lam.wrapping_mul(b)) & mask;
+                trial[1 << j1] = trial[1 << j1].wrapping_add(lam) & mask;
+                if let Some((j2, plus)) = j2_opt {
+                    trial[1 << j2] = if plus {
+                        trial[1 << j2].wrapping_add(lam) & mask
+                    } else {
+                        trial[1 << j2].wrapping_sub(lam) & mask
+                    };
+                }
+                let sc = score_mobius_words(&trial, t, mask);
+                if sc < best_score {
+                    best_score = sc;
+                    best_lam = Some(lam);
+                }
+            }
+            if let Some(lam) = best_lam {
+                dw[0] = dw[0].wrapping_sub(lam.wrapping_mul(b)) & mask;
+                dw[1 << j1] = dw[1 << j1].wrapping_add(lam) & mask;
+                if let Some((j2, plus)) = j2_opt {
+                    dw[1 << j2] = if plus {
+                        dw[1 << j2].wrapping_add(lam) & mask
+                    } else {
+                        dw[1 << j2].wrapping_sub(lam) & mask
+                    };
+                }
+                changed = true;
+            }
+        }
+    }
+
+    if changed {
+        for (slot, &val) in d.iter_mut().zip(&dw) {
+            *slot = BitVec::wrapping_from_u64(w, val);
+        }
+    }
+    changed
 }
 
 /// When `n = a - b` exceeds `max_atoms` because orthogonal linear terms are mixed with a
@@ -1928,10 +2403,10 @@ fn emit_candidate(
             let terms: Vec<(u32, BitVec)> = terms.iter().map(|(j, k)| (atoms[*j], *k)).collect();
             linear::Form::of(konst, &terms)
         }
-        Candidate::Indicators(u0, ind) => {
+        Candidate::Indicators(ind_atoms, u0, ind) => {
             let mut terms = Vec::new();
             for (k, tt) in ind {
-                let g = bitwise::emit(r, cx, tt, atoms)?;
+                let g = bitwise::emit(r, cx, tt, &ind_atoms)?;
                 terms.push((g, k));
             }
             linear::Form::of(u0, &terms)
@@ -1968,7 +2443,7 @@ fn emit_candidate(
 
 /// Evaluate `n`'s linear-MBA signature (assuming no narrow casts to lift) and pick the cheapest
 /// [`Candidate`] purely as data without committing or leaving nodes alive.
-type PlainCandidate = (Vec<u32>, Vec<u32>, Candidate);
+type PlainCandidate = (u32, Vec<u32>, Vec<u32>, Candidate);
 
 fn best_candidate_plain(
     r: &mut Runner<'_, '_>,
@@ -2044,42 +2519,13 @@ fn best_candidate_plain(
             }
         }
     }
-    if t <= 3 && !shifted_atoms {
-        let mut distinct: Vec<BitVec> = Vec::new();
-        for v in &sig {
-            if !distinct.contains(v) {
-                distinct.push(*v);
-            }
-        }
-        for &u0 in &distinct {
-            let mut ind: Vec<(BitVec, u8)> = Vec::new();
-            let mut funcs = 0u32;
-            let mut placeholder: Vec<(u32, BitVec)> = Vec::new();
-            for &uk in distinct.iter().filter(|&&u| u != u0) {
-                let mut tt = 0u8;
-                for i in 0..8usize {
-                    if sig[i & ((1 << t) - 1)] == uk {
-                        tt |= 1 << i;
-                    }
-                }
-                funcs += bitwise::min_forms().forms[tt as usize]
-                    .0
-                    .iter()
-                    .filter(|t| !matches!(t, bitwise::T::Var(_)))
-                    .count() as u32;
-                let k = BitVec::bin_unchecked(BinOp::Sub, &u0, &uk);
-                placeholder.push((u32::MAX - placeholder.len() as u32, k));
-                ind.push((k, tt));
-            }
-            let est = funcs + linear::estimate(&linear::Form::of(u0, &placeholder));
-            cands.push((est, Candidate::Indicators(u0, ind)));
-        }
-    }
+    let _ = shifted_atoms;
+    push_indicator_candidates(&reg.atoms, &d, &mut cands);
     cands.sort_by_key(|c| c.0);
-    let Some((_, cand)) = cands.into_iter().next() else {
+    let Some((est, cand)) = cands.into_iter().next() else {
         return Ok(None);
     };
-    Ok(Some((reg.atoms, reg.bounds, cand)))
+    Ok(Some((est, reg.atoms, reg.bounds, cand)))
 }
 
 /// When an additive sum exceeds [`MAX_ATOMS`] because purely linear terms are added alongside a
@@ -2204,9 +2650,12 @@ fn solve_split_orthogonal(
     let m_full = linear::emit(r, cx, &linear::Form::of(bias, &mixed))?;
     let solved = best_candidate_plain(r, cx, m_full, max_sig_work);
     super::discard(r, cx, before_m);
-    let Some((atoms, mut stops, cand)) = solved? else {
+    let Some((_, atoms, mut stops, cand)) = solved? else {
         return Ok(None);
     };
+    if !atoms.iter().all(|&v| v < before_m) || !stops.iter().all(|&v| v < before_m) {
+        return Ok(None);
+    }
     let before = cx.len() as u32;
     let m_simp = emit_candidate(r, cx, &atoms, cand)?;
     let mut combined = Vec::with_capacity(ortho.len() + 1);
@@ -2230,6 +2679,282 @@ fn solve_split_orthogonal(
         false,
     )?;
     Ok(Some(step))
+}
+
+fn collect_term_leaves(cx: &Context, root: u32) -> Option<Vec<u32>> {
+    let mut leaves = Vec::new();
+    let mut stack = vec![root];
+    let mut steps = 0usize;
+    while let Some(i) = stack.pop() {
+        steps += 1;
+        if steps > 64 {
+            return None;
+        }
+        let n = cx.node(i);
+        match n.op {
+            OpCode::Const => {}
+            OpCode::Add
+            | OpCode::Sub
+            | OpCode::Neg
+            | OpCode::Mul
+            | OpCode::Shl
+            | OpCode::LShr
+            | OpCode::AShr
+            | OpCode::RotL
+            | OpCode::RotR
+            | OpCode::And
+            | OpCode::Or
+            | OpCode::Xor
+            | OpCode::Not
+            | OpCode::Zext
+            | OpCode::Sext
+            | OpCode::Extract
+            | OpCode::Concat => {
+                stack.extend(n.children());
+            }
+            _ => leaves.push(i),
+        }
+    }
+    leaves.sort_unstable();
+    leaves.dedup();
+    (!leaves.is_empty()).then_some(leaves)
+}
+
+/// Partition a wide additive MBA sum (`> MAX_ATOMS` total atoms) either into disjoint leaf-variable
+/// connected components (e.g. `F(y) + Z(x)` where `Z(x)` is an independent MBA over disjoint
+/// variables) or into equal-multiplier sub-groups `±C * (M_1 ± M_2 ± ...)`, solving each smaller
+/// sub-sum with [`best_candidate_plain`].
+fn solve_split_components(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+    max_sig_work: Option<u64>,
+) -> Result<Option<Step>, Stop> {
+    if !matches!(cx.node(n).op, OpCode::Add | OpCode::Sub) {
+        return Ok(None);
+    }
+    if r.chain_parent
+        .get(&n)
+        .is_some_and(|&p| matches!(cx.node(p).op, OpCode::Add | OpCode::Sub | OpCode::Neg))
+    {
+        return Ok(None);
+    }
+    let Some((bias, terms)) = flatten_top_linear(cx, n) else {
+        return Ok(None);
+    };
+    if terms.len() < 4 {
+        return Ok(None);
+    }
+    let w = cx.width_of(n);
+
+    // 1. Disjoint leaf-variable connected components.
+    let term_leaves: Option<Vec<Vec<u32>>> = terms
+        .iter()
+        .map(|&(t, _)| collect_term_leaves(cx, t))
+        .collect();
+    if let Some(leaves) = term_leaves {
+        let len = terms.len();
+        let mut parent: Vec<usize> = (0..len).collect();
+        let find = |parent: &mut [usize], mut x: usize| -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        };
+        for i in 0..len {
+            for j in (i + 1)..len {
+                if leaves[i].iter().any(|v| leaves[j].binary_search(v).is_ok()) {
+                    let ri = find(&mut parent, i);
+                    let rj = find(&mut parent, j);
+                    if ri != rj {
+                        parent[rj] = ri;
+                    }
+                }
+            }
+        }
+        let mut groups: Vec<(usize, Vec<(u32, BitVec)>)> = Vec::new();
+        for (idx, &(t, k)) in terms.iter().enumerate() {
+            let root = find(&mut parent, idx);
+            if let Some((_, g)) = groups.iter_mut().find(|(r0, _)| *r0 == root) {
+                g.push((t, k));
+            } else {
+                groups.push((root, vec![(t, k)]));
+            }
+        }
+        if groups.len() >= 2 {
+            enum CompPlan {
+                Keep(Vec<(u32, BitVec)>),
+                Solved(Vec<u32>, Vec<u32>, Box<Candidate>),
+            }
+            let mut plans = Vec::with_capacity(groups.len());
+            let mut any_solved = false;
+            for (_, grp) in groups {
+                if grp.len() >= 2 {
+                    let cur_est = linear::estimate(&linear::Form::of(BitVec::zero(w), &grp))
+                        + grp
+                            .iter()
+                            .filter(|&&(t, _)| is_bitwise(cx.node(t).op))
+                            .count() as u32;
+                    let before_m = cx.len() as u32;
+                    let sub = linear::emit(r, cx, &linear::Form::of(BitVec::zero(w), &grp))?;
+                    let solved = best_candidate_plain(r, cx, sub, max_sig_work);
+                    super::discard(r, cx, before_m);
+                    if let Some((est, atoms, stops_c, cand)) = solved?
+                        && est < cur_est
+                        && atoms.iter().all(|&v| v < before_m)
+                        && stops_c.iter().all(|&v| v < before_m)
+                    {
+                        any_solved = true;
+                        plans.push(CompPlan::Solved(atoms, stops_c, Box::new(cand)));
+                        continue;
+                    }
+                }
+                plans.push(CompPlan::Keep(grp));
+            }
+            if any_solved {
+                let before = cx.len() as u32;
+                let mut combined: Vec<(u32, BitVec)> = Vec::new();
+                let mut stops: Vec<u32> = Vec::new();
+                for plan in plans {
+                    match plan {
+                        CompPlan::Keep(grp) => {
+                            for (a, k) in grp {
+                                combined.push((a, k));
+                                if !stops.contains(&a) {
+                                    stops.push(a);
+                                }
+                            }
+                        }
+                        CompPlan::Solved(atoms, stops_c, cand) => {
+                            let simp = emit_candidate(r, cx, &atoms, *cand)?;
+                            combined.push((simp, BitVec::one(w)));
+                            for s in stops_c {
+                                if !stops.contains(&s) {
+                                    stops.push(s);
+                                }
+                            }
+                        }
+                    }
+                }
+                let e = linear::emit(r, cx, &linear::Form::of(bias, &combined))?;
+                let step = finish_with(
+                    r,
+                    cx,
+                    PassKind::LinearMba,
+                    n,
+                    e,
+                    before,
+                    &stops,
+                    Fin::FINAL,
+                    false,
+                )?;
+                if matches!(step, Step::To(..)) {
+                    return Ok(Some(step));
+                }
+            }
+        }
+    }
+
+    // 2. Equal non-unit multiplier sub-groups `±C * (t_1 ± t_2 ± ...)`.
+    type CoeffBucket = (BitVec, Vec<(u32, BitVec, bool)>);
+    let one = BitVec::one(w);
+    let neg_one = BitVec::ones(w);
+    let mut buckets: Vec<CoeffBucket> = Vec::new();
+    let mut unbucketed: Vec<(u32, BitVec)> = Vec::new();
+    for &(t, k) in &terms {
+        if k == one || k == neg_one {
+            unbucketed.push((t, k));
+            continue;
+        }
+        let nk = BitVec::un_unchecked(UnOp::Neg, &k);
+        let (canon_k, neg) = if nk < k { (nk, true) } else { (k, false) };
+        if let Some((_, b)) = buckets.iter_mut().find(|(ck, _)| *ck == canon_k) {
+            b.push((t, k, neg));
+        } else {
+            buckets.push((canon_k, vec![(t, k, neg)]));
+        }
+    }
+    if buckets.iter().any(|(_, b)| b.len() >= 2) {
+        enum BucketPlan {
+            Keep(Vec<(u32, BitVec)>),
+            Factored(BitVec, Vec<u32>, Vec<u32>, Box<Candidate>),
+        }
+        let mut plans = Vec::new();
+        let mut any_factored = false;
+        for (ck, b) in buckets {
+            if b.len() >= 2 {
+                let orig: Vec<(u32, BitVec)> = b.iter().map(|&(t, k, _)| (t, k)).collect();
+                let inner: Vec<(u32, BitVec)> = b
+                    .iter()
+                    .map(|&(t, _, neg)| (t, if neg { neg_one } else { one }))
+                    .collect();
+                let cur_est = linear::estimate(&linear::Form::of(BitVec::zero(w), &orig))
+                    + orig
+                        .iter()
+                        .filter(|&&(t, _)| is_bitwise(cx.node(t).op))
+                        .count() as u32;
+                let before_m = cx.len() as u32;
+                let sub = linear::emit(r, cx, &linear::Form::of(BitVec::zero(w), &inner))?;
+                let solved = best_candidate_plain(r, cx, sub, max_sig_work);
+                super::discard(r, cx, before_m);
+                if let Some((est, atoms, stops_c, cand)) = solved?
+                    && est.saturating_add(2) < cur_est
+                    && atoms.iter().all(|&v| v < before_m)
+                    && stops_c.iter().all(|&v| v < before_m)
+                {
+                    any_factored = true;
+                    plans.push(BucketPlan::Factored(ck, atoms, stops_c, Box::new(cand)));
+                    continue;
+                }
+                plans.push(BucketPlan::Keep(orig));
+            } else {
+                unbucketed.extend(b.into_iter().map(|(t, k, _)| (t, k)));
+            }
+        }
+        if any_factored {
+            let before = cx.len() as u32;
+            let mut combined = unbucketed;
+            let mut stops: Vec<u32> = combined.iter().map(|&(a, _)| a).collect();
+            for plan in plans {
+                match plan {
+                    BucketPlan::Keep(orig) => {
+                        for (a, k) in orig {
+                            combined.push((a, k));
+                            if !stops.contains(&a) {
+                                stops.push(a);
+                            }
+                        }
+                    }
+                    BucketPlan::Factored(ck, atoms, stops_c, cand) => {
+                        let simp = emit_candidate(r, cx, &atoms, *cand)?;
+                        combined.push((simp, ck));
+                        for s in stops_c {
+                            if !stops.contains(&s) {
+                                stops.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+            let e = linear::emit(r, cx, &linear::Form::of(bias, &combined))?;
+            let step = finish_with(
+                r,
+                cx,
+                PassKind::LinearMba,
+                n,
+                e,
+                before,
+                &stops,
+                Fin::FINAL,
+                false,
+            )?;
+            if matches!(step, Step::To(..)) {
+                return Ok(Some(step));
+            }
+        }
+    }
+    Ok(None)
 }
 
 enum SelectArmPlan {
@@ -2358,7 +3083,7 @@ fn solve_select_coeff_mba(
                     return Ok(Some(SelectArmPlan::Masked(konst, aff, msk, st)));
                 }
             }
-            if let Some((atoms, bounds, cand)) =
+            if let Some((_, atoms, bounds, cand)) =
                 best_candidate_plain(r, cx, arm_root, max_sig_work)?
                 && atoms.iter().all(|&v| v < before_probe)
                 && bounds.iter().all(|&v| v < before_probe)
@@ -2519,6 +3244,27 @@ type MaskedForm = (
     usize,
 );
 
+fn narrow_to_wide(cx: &Context, id: u32, wb: u16) -> Option<u32> {
+    let n = cx.node(id);
+    if n.op == OpCode::Extract && n.b == 0 && cx.wid(n.a) == wb {
+        return Some(n.a);
+    }
+    cx.find(&crate::expr::Node::new(OpCode::Zext, wb, id, 0, 0))
+}
+
+fn can_widen_zext_bitwise(cx: &Context, id: u32, wb: u16, depth: u8) -> bool {
+    if cx.const_val(id).is_some() {
+        return true;
+    }
+    let n = cx.node(id);
+    if is_bitwise(n.op) && depth > 0 {
+        return n
+            .children()
+            .all(|c| can_widen_zext_bitwise(cx, c, wb, depth - 1));
+    }
+    narrow_to_wide(cx, id, wb).is_some()
+}
+
 /// The constant, affine, or masked-linear form [`solve_masked_linear_mba`] reads off the sum `n`,
 /// valid on its low `k` bits (`k == width` for exact equality).
 /// Constant masks are read on their low `k` bits only, so a sum whose constants the demanded
@@ -2556,12 +3302,50 @@ fn masked_linear_form(
     let mut slot_of: IdMap<u32, usize> = IdMap::default();
     let mut vars: Vec<u32> = Vec::new();
     let mut var_forms: Vec<Option<AffineForm>> = Vec::new();
+    let mut var_runs: Vec<Option<Vec<super::shuffle::BitRun>>> = Vec::new();
     let mut stops: Vec<u32> = Vec::new();
     let mut var_map: IdMap<u32, (usize, bool)> = IdMap::default();
+    let mut zext_masks: IdMap<u32, BitVec> = IdMap::default();
     let eff_mask = if k <= 64 { u64::MAX >> (64 - k) } else { 0 };
     let mut masks: Vec<BitVec> = Vec::new();
+    // Unpack `(zext<wb>(extract<lo, len>(x)), coeff)` where `2^lo | coeff` into
+    // `(x, Some(mask(lo, len)), coeff >>u lo)`, since `(zext(extract<lo, len>(x)) << lo)` is
+    // `x & (((1 << len) - 1) << lo)`.
+    let mut norm_terms: Vec<(u32, Option<BitVec>, BitVec)> = Vec::with_capacity(terms.len());
+    for &(t_id, coeff) in &terms {
+        let tn = cx.node(t_id);
+        if tn.op == OpCode::Zext && cx.wid(t_id) == wb {
+            let en = cx.node(tn.a);
+            let lo_bit = en.b as u16;
+            let len = en.width;
+            if en.op == OpCode::Extract
+                && lo_bit > 0
+                && lo_bit.saturating_add(len) <= wb
+                && cx.wid(en.a) == wb
+            {
+                let rem_sh = BitVec::wrapping_from_u64(w, u64::from(wb - lo_bit));
+                if BitVec::bin_unchecked(BinOp::Shl, &coeff, &rem_sh).is_zero() {
+                    let lo_sh = BitVec::wrapping_from_u64(w, u64::from(lo_bit));
+                    let shifted_coeff = BitVec::bin_unchecked(BinOp::LShr, &coeff, &lo_sh);
+                    let hi_sh = BitVec::wrapping_from_u64(w, u64::from(wb - len));
+                    let base_m = BitVec::bin_unchecked(BinOp::LShr, &BitVec::ones(w), &hi_sh);
+                    let slice_m = BitVec::bin_unchecked(BinOp::Shl, &base_m, &lo_sh);
+                    let vm = BitVec::bin_unchecked(BinOp::And, &slice_m, &low);
+                    if !vm.is_zero() && vm != low && !masks.contains(&vm) {
+                        if masks.len() >= MAX_MASKED_PARTS {
+                            return Ok(None);
+                        }
+                        masks.push(vm);
+                    }
+                    norm_terms.push((en.a, Some(slice_m), shifted_coeff));
+                    continue;
+                }
+            }
+        }
+        norm_terms.push((t_id, None, coeff));
+    }
     let mut stack: Vec<(u32, bool)> = Vec::new();
-    for &(t_id, _) in &terms {
+    for &(t_id, _, _) in &norm_terms {
         stack.push((t_id, false));
     }
     while let Some((id, expanded)) = stack.pop() {
@@ -2580,12 +3364,17 @@ fn masked_linear_form(
             return Ok(None);
         }
         if let Some(v) = cx.const_val(id) {
-            let v = BitVec::bin_unchecked(BinOp::And, &v, &low);
-            if !v.is_zero() && v != low && !masks.contains(&v) {
+            let vw = if v.width() == w {
+                v
+            } else {
+                v.zext(w).unwrap_or_else(|_| BitVec::zero(w))
+            };
+            let vm = BitVec::bin_unchecked(BinOp::And, &vw, &low);
+            if !vm.is_zero() && vm != low && !masks.contains(&vm) {
                 if masks.len() >= MAX_MASKED_PARTS {
                     return Ok(None);
                 }
-                masks.push(v);
+                masks.push(vm);
             }
             let idx = order.len();
             slot_of.insert(id, idx);
@@ -2593,15 +3382,47 @@ fn masked_linear_form(
             continue;
         }
         let node = cx.node(id);
-        if is_bitwise(node.op) {
+        if cx.wid(id) == wb
+            && node.op == OpCode::Zext
+            && cx.wid(node.a) < wb
+            && is_bitwise(cx.node(node.a).op)
+            && can_widen_zext_bitwise(cx, node.a, wb, 8)
+        {
+            let iw = cx.wid(node.a);
+            let sh = BitVec::wrapping_from_u64(w, u64::from(wb - iw));
+            let m_iw = BitVec::bin_unchecked(BinOp::LShr, &BitVec::ones(w), &sh);
+            let vm = BitVec::bin_unchecked(BinOp::And, &m_iw, &low);
+            if !vm.is_zero() && vm != low && !masks.contains(&vm) {
+                if masks.len() >= MAX_MASKED_PARTS {
+                    return Ok(None);
+                }
+                masks.push(vm);
+            }
+            zext_masks.insert(id, m_iw);
+            stack.push((id, true));
+            stack.push((node.a, false));
+        } else if is_bitwise(node.op) {
             stack.push((id, true));
             for c in node.children() {
                 stack.push((c, false));
             }
         } else {
-            if let std::collections::hash_map::Entry::Vacant(slot) = var_map.entry(id) {
-                let form = (wb <= 64 && k <= 64 && cx.wid(id) == wb)
-                    .then(|| flatten_affine(cx, id, k))
+            let wide_id = if cx.wid(id) == wb {
+                id
+            } else {
+                let Some(wid) = narrow_to_wide(cx, id, wb) else {
+                    return Ok(None);
+                };
+                wid
+            };
+            let mapped = if let Some(&existing) = var_map.get(&wide_id) {
+                existing
+            } else {
+                let form = (wb <= 64 && k <= 64)
+                    .then(|| flatten_affine(cx, wide_id, k))
+                    .flatten();
+                let runs = (wb <= super::shuffle::MAX_WIDTH)
+                    .then(|| super::shuffle::bit_runs_of(cx, wide_id, 24))
                     .flatten();
                 let mut matched = None;
                 if let Some((pi, bi)) = &form {
@@ -2624,23 +3445,42 @@ fn masked_linear_form(
                         }
                     }
                 }
-                let mapped = match matched {
+                if matched.is_none()
+                    && let Some(ri) = &runs
+                {
+                    let inv_ri = super::shuffle::runs_invert(ri);
+                    for (vi, existing) in var_runs.iter().enumerate() {
+                        let Some(rv) = existing else { continue };
+                        if ri == rv {
+                            matched = Some((vi, false));
+                            break;
+                        }
+                        if *rv == inv_ri {
+                            matched = Some((vi, true));
+                            break;
+                        }
+                    }
+                }
+                let m = match matched {
                     Some(m) => m,
                     None => {
                         if vars.len() >= MAX_MASKED_VARS {
                             return Ok(None);
                         }
                         let vi = vars.len();
-                        vars.push(id);
+                        vars.push(wide_id);
                         var_forms.push(form);
+                        var_runs.push(runs);
                         (vi, false)
                     }
                 };
-                slot.insert(mapped);
-                if !stops.contains(&id) {
-                    stops.push(id);
+                var_map.insert(wide_id, m);
+                if !stops.contains(&wide_id) {
+                    stops.push(wide_id);
                 }
-            }
+                m
+            };
+            var_map.insert(id, mapped);
             let idx = order.len();
             slot_of.insert(id, idx);
             order.push(id);
@@ -2685,11 +3525,21 @@ fn masked_linear_form(
     for (idx, &id) in order.iter().enumerate() {
         let base = idx * corners;
         if let Some(v) = cx.const_val(id) {
-            vals[base..base + corners].fill(v);
+            let vw = if v.width() == w {
+                v
+            } else {
+                v.zext(w).unwrap_or_else(|_| BitVec::zero(w))
+            };
+            vals[base..base + corners].fill(vw);
             continue;
         }
         let node = cx.node(id);
-        if is_bitwise(node.op) {
+        if let Some(m_iw) = zext_masks.get(&id) {
+            let a_base = slot_of[&node.a] * corners;
+            for c in 0..corners {
+                vals[base + c] = BitVec::bin_unchecked(BinOp::And, &vals[a_base + c], m_iw);
+            }
+        } else if is_bitwise(node.op) {
             let a_base = slot_of[&node.a] * corners;
             match node.op {
                 OpCode::Not => {
@@ -2721,9 +3571,15 @@ fn masked_linear_form(
     }
 
     let mut acc: Vec<BitVec> = vec![zero; parts.len() * corners];
-    for &(t_id, coeff) in &terms {
+    for &(t_id, ref opt_mask, coeff) in &norm_terms {
         let t_base = slot_of[&t_id] * corners;
         for (p, &rep_bit) in rep_bits.iter().enumerate() {
+            if opt_mask
+                .as_ref()
+                .is_some_and(|m| m.bit(rep_bit) != Some(true))
+            {
+                continue;
+            }
             let mut mu = [0i32; 1 << MAX_MASKED_VARS];
             for c in 0..corners {
                 mu[c] = i32::from(vals[t_base + c].bit(rep_bit) == Some(true));
@@ -2939,8 +3795,15 @@ fn solve(
         return Ok((step, None));
     }
     let Some(mut reg) = region(cx, n, &mut r.linear_mba) else {
-        if commit && let Some(step) = solve_split_orthogonal(r, cx, n, max_sig_work, MAX_ATOMS)? {
-            return Ok((step, None));
+        if commit {
+            if let Some(step @ Step::To(..)) =
+                solve_split_orthogonal(r, cx, n, max_sig_work, MAX_ATOMS)?
+            {
+                return Ok((step, None));
+            }
+            if let Some(step @ Step::To(..)) = solve_split_components(r, cx, n, max_sig_work)? {
+                return Ok((step, None));
+            }
         }
         count(r).atomized += 1;
         return Ok((Step::Normal(Fin::FINAL), None));
@@ -2956,6 +3819,16 @@ fn solve(
     let t = reg.atoms.len();
     if t > MAX_ATOMS {
         super::discard(r, cx, before);
+        if commit {
+            if let Some(step @ Step::To(..)) =
+                solve_split_orthogonal(r, cx, n, max_sig_work, MAX_ATOMS)?
+            {
+                return Ok((step, None));
+            }
+            if let Some(step @ Step::To(..)) = solve_split_components(r, cx, n, max_sig_work)? {
+                return Ok((step, None));
+            }
+        }
         count(r).atomized += 1;
         return Ok((Step::Normal(Fin::FINAL), None));
     }
@@ -2974,13 +3847,22 @@ fn solve(
         super::discard(r, cx, before);
         return Ok((Step::Normal(Fin::FINAL), None));
     }
-    let lifted = reg.lifts.len() as u32;
     r.meter.charge(Counter::PassWork, sig_work)?;
     let sig = signature(cx, &reg, n, &mut r.linear_mba);
     let mut d = mobius(&sig);
-    let shifted_atoms = transfer_shifted_linear_atoms(cx, &reg.atoms, &mut d);
-    // (The atoms, and so the corners, are already in the canonical order.)
-    let canon = reg.atoms.clone();
+    let _shifted_atoms = transfer_shifted_linear_atoms(cx, &reg.atoms, &mut d);
+    let lifted = reg
+        .lifts
+        .iter()
+        .filter(|&&(_, l)| {
+            l >= before
+                && reg
+                    .atoms
+                    .iter()
+                    .position(|&a| a == l)
+                    .is_some_and(|j| (1..d.len()).any(|s| (s >> j) & 1 == 1 && !d[s].is_zero()))
+        })
+        .count() as u32;
     let mut cands: Vec<(u32, Candidate)> = Vec::new();
     if (0..d.len()).all(|s| (s as u32).count_ones() < 2 || d[s].is_zero()) {
         let konst = BitVec::un_unchecked(UnOp::Neg, &d[0]);
@@ -3071,50 +3953,7 @@ fn solve(
             push_cobra(&mut cands, konst, cobra_terms);
         }
     }
-    if t <= 3 && !shifted_atoms {
-        // Distinct values, in order of first appearance; each as the base in turn.
-        let mut distinct: Vec<BitVec> = Vec::new();
-        for v in &sig {
-            if !distinct.contains(v) {
-                distinct.push(*v);
-            }
-        }
-        // Corners in the canonical variable order.
-        let pos: Vec<usize> = canon
-            .iter()
-            .map(|a| reg.atoms.iter().position(|b| b == a).unwrap_or(0))
-            .collect();
-        for &u0 in &distinct {
-            let mut ind: Vec<(BitVec, u8)> = Vec::new();
-            let mut funcs = 0u32;
-            let mut placeholder: Vec<(u32, BitVec)> = Vec::new();
-            for &uk in distinct.iter().filter(|&&u| u != u0) {
-                let mut tt = 0u8;
-                for i in 0..8usize {
-                    // Canonical corner `i` → region corner.
-                    let mut p = 0usize;
-                    for (k, &j) in pos.iter().enumerate() {
-                        p |= ((i >> k) & 1) << j;
-                    }
-                    if sig[p & ((1 << t) - 1)] == uk {
-                        tt |= 1 << i;
-                    }
-                }
-                // The function's operators and constants, plus its term in the sum.
-                funcs += bitwise::min_forms().forms[tt as usize]
-                    .0
-                    .iter()
-                    .filter(|t| !matches!(t, bitwise::T::Var(_)))
-                    .count() as u32;
-                let k = BitVec::bin_unchecked(BinOp::Sub, &u0, &uk);
-                // (Distinct placeholder atoms: the estimate only needs the coefficients.)
-                placeholder.push((u32::MAX - placeholder.len() as u32, k));
-                ind.push((k, tt));
-            }
-            let est = funcs + linear::estimate(&linear::Form::of(u0, &placeholder));
-            cands.push((est, Candidate::Indicators(u0, ind)));
-        }
-    }
+    push_indicator_candidates(&reg.atoms, &d, &mut cands);
     cands.sort_by_key(|c| c.0);
     let Some((est, cand)) = cands.into_iter().next() else {
         super::discard(r, cx, before);
@@ -3143,10 +3982,10 @@ fn solve(
                 terms.iter().map(|(j, k)| (reg.atoms[*j], *k)).collect();
             linear::Form::of(konst, &terms)
         }
-        Candidate::Indicators(u0, ind) => {
+        Candidate::Indicators(ind_atoms, u0, ind) => {
             let mut terms = Vec::new();
             for (k, tt) in ind {
-                let g = bitwise::emit(r, cx, tt, &canon)?;
+                let g = bitwise::emit(r, cx, tt, &ind_atoms)?;
                 terms.push((g, k));
             }
             linear::Form::of(u0, &terms)
@@ -3231,6 +4070,7 @@ fn solve(
     if !commit {
         return Ok((Step::Normal(Fin::FINAL), Some(e)));
     }
+    super::discard_but(r, cx, before, e);
     r.explain_with(|| crate::engine::Explanation::LinearMba {
         atoms: reg.atoms.iter().map(|&a| cx.handle(a)).collect(),
         corners: sig.clone(),
@@ -3277,17 +4117,22 @@ pub(super) fn simplify_prefix(
     {
         return Ok(None);
     }
-    let Some(mut reg) = region(cx, n, &mut r.linear_mba) else {
-        // Too many atoms for a signature: constant masks the demanded pass narrowed to the
-        // prefix may still split the bits into a few uniform classes (see
-        // [`masked_linear_form`]), where the sum is a constant or affine form on the prefix.
-        if let Some((konst, terms, masked, _, original)) = masked_linear_form(r, cx, n, k)?
-            && masked.is_empty()
-            && terms.len() < original
-        {
-            let e = linear::emit(r, cx, &linear::Form::of(konst, &terms))?;
-            return Ok((e != n).then_some(e));
+    if let Some((konst, mut terms, masked, _, original)) = masked_linear_form(r, cx, n, k)?
+        && (terms.len() + masked.len() < original || terms.is_empty())
+    {
+        for (var, mask, coeff, is_xor) in masked {
+            let term = r.build(cx, |cx| {
+                let mk = cx.mk_const(&mask)?;
+                cx.c_bin(if is_xor { BinOp::Xor } else { BinOp::And }, var, mk)
+            })?;
+            terms.push((term, coeff));
         }
+        let e = linear::emit(r, cx, &linear::Form::of(konst, &terms))?;
+        if e != n {
+            return Ok(Some(e));
+        }
+    }
+    let Some(mut reg) = region(cx, n, &mut r.linear_mba) else {
         return Ok(None);
     };
     if !reg.mixed || !reg.lifts.is_empty() || reg.atoms.is_empty() || reg.order.len() < 3 {
@@ -3460,7 +4305,7 @@ pub(super) fn simplify_prefix(
                 ind.push((diff_w, tt));
             }
             let est = funcs + linear::estimate(&linear::Form::of(u0_w, &placeholder));
-            cands.push((est, Candidate::Indicators(u0_w, ind)));
+            cands.push((est, Candidate::Indicators(canon.clone(), u0_w, ind)));
         }
     }
 
@@ -3478,10 +4323,10 @@ pub(super) fn simplify_prefix(
                 terms.iter().map(|(j, c)| (reg.atoms[*j], *c)).collect();
             linear::Form::of(konst, &terms)
         }
-        Candidate::Indicators(u0, ind) => {
+        Candidate::Indicators(ind_atoms, u0, ind) => {
             let mut terms = Vec::new();
             for (c, tt) in ind {
-                let g = bitwise::emit(r, cx, tt, &canon)?;
+                let g = bitwise::emit(r, cx, tt, &ind_atoms)?;
                 terms.push((g, c));
             }
             linear::Form::of(u0, &terms)
