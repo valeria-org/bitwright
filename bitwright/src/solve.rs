@@ -324,8 +324,6 @@ pub enum DecidedBy {
     Abstraction,
     /// 2-adic Hensel root-lifting on causal T-function equations.
     Hensel,
-    /// Exact bit-affine sum preimage inversion on bit-table hash guards.
-    AffineBits,
     /// [`Config::halves`]: a word solved through the sum and the difference of its halves.
     Halves,
     /// [`Config::quick`].
@@ -334,6 +332,8 @@ pub enum DecidedBy {
     Prover,
     /// [`Config::backend`], on what the prover's simplifier left.
     Backend,
+    /// [`Config::affine_bits`]: exact bit-affine sum preimage inversion on bit-table hash guards.
+    AffineBits,
 }
 
 /// A member of an unsatisfiable core.

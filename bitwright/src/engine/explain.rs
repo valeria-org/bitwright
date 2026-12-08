@@ -63,14 +63,6 @@ pub enum Explanation {
         /// The values, as disjoint unsigned intervals `[lo, hi]`, ascending.
         set: Vec<(BitVec, BitVec)>,
     },
-    /// The compares pass minimized a multi-variable Boolean combination of interval comparisons
-    /// over their induced atomic-interval grid.
-    IntervalBool {
-        /// The distinct 1-bit flags and interval-tested expressions in the grid.
-        vars: Vec<Expr>,
-        /// Total atomic classes across `vars`.
-        classes: usize,
-    },
     /// The linear MBA pass read the node as a linear combination of bitwise functions of its
     /// atoms, determined by its values at the 2^t corners where each atom is all zeros or all
     /// ones.
@@ -149,6 +141,14 @@ pub enum Explanation {
         test: Option<&'static str>,
         /// The points the certificate evaluated.
         points: u64,
+    },
+    /// The compares pass minimized a multi-variable Boolean combination of interval comparisons
+    /// over their induced atomic-interval grid.
+    IntervalBool {
+        /// The distinct 1-bit flags and interval-tested expressions in the grid.
+        vars: Vec<Expr>,
+        /// Total atomic classes across `vars`.
+        classes: usize,
     },
 }
 
