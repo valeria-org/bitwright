@@ -32,6 +32,7 @@
 #[cfg(test)]
 mod expr_tests;
 mod frame;
+pub mod ml;
 pub(crate) mod node;
 pub use node::Kind as FpKind;
 #[cfg(test)]
@@ -118,6 +119,14 @@ impl FpFormat {
     /// The values of x87 extended precision, `(15, 64)`, 79 bits wide; see [`x87_load`] and
     /// [`x87_store`] for its 80-bit memory encoding.
     pub const X87: FpFormat = FpFormat::pack(15, 64);
+    /// OCP / IEEE FP8 E5M2: `(5, 3)`, 8 bits wide (1 sign, 5 exponent, 2 trailing significand
+    /// bits, full IEEE 754 infinities and NaNs).
+    pub const F8_E5M2: FpFormat = FpFormat::pack(5, 3);
+    /// IEEE-754 8-bit E4M3 format: `(4, 4)`, 8 bits wide (with infinities and NaNs). For the
+    /// OCP FP8 E4M3FN encoding (finite normals up to `±448.0` and no infinities), see [`ml`].
+    pub const F8_E4M3_IEEE: FpFormat = FpFormat::pack(4, 4);
+    /// TensorFloat-32 (TF32): `(8, 11)`, 19 bits wide (F32 exponent range with F16 precision).
+    pub const TF32: FpFormat = FpFormat::pack(8, 11);
 
     /// A valid `(eb, sb)`, packed.
     const fn pack(eb: u32, sb: u32) -> FpFormat {
@@ -248,6 +257,39 @@ impl FpFormat {
             out.push(n_half);
         }
         out
+    }
+
+    /// Exact unsigned ULP distance between two finite encodings `a` and `b` of this format
+    /// (`+0.0` and `-0.0` have distance 0). Returns `Ok(None)` if either operand is NaN or
+    /// infinite. Computed in `self.width()` bits with zero widening.
+    pub fn ulp_distance(self, a: &BitVec, b: &BitVec) -> Result<Option<BitVec>, WidthError> {
+        self.check(a)?;
+        self.check(b)?;
+        if self.test(FpTest::Nan, a)?
+            || self.test(FpTest::Infinite, a)?
+            || self.test(FpTest::Nan, b)?
+            || self.test(FpTest::Infinite, b)?
+        {
+            return Ok(None);
+        }
+        let w = self.width();
+        let smax = BitVec::smax(w);
+        let ord = |x: &BitVec| -> BitVec {
+            let mag = BitVec::bin_unchecked(crate::BinOp::And, x, &smax);
+            if x.msb() {
+                BitVec::un_unchecked(crate::UnOp::Neg, &mag)
+            } else {
+                mag
+            }
+        };
+        let oa = ord(a);
+        let ob = ord(b);
+        let dist = if BitVec::cmp_unchecked(crate::CmpOp::Slt, &oa, &ob) {
+            BitVec::bin_unchecked(crate::BinOp::Sub, &ob, &oa)
+        } else {
+            BitVec::bin_unchecked(crate::BinOp::Sub, &oa, &ob)
+        };
+        Ok(Some(dist))
     }
 
     /// The format's masks, when an encoding fits a machine word (the classification and

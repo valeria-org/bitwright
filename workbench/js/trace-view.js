@@ -32,7 +32,8 @@ export function renderTrace(app, el) {
     if (g !== key) {
       key = g;
       const pname = s.phase === null ? "" : phaseLabel(run.phases[s.phase]?.name);
-      const label = s.kind === "stage" ? "Before the rounds" : `Round ${s.round + 1} · ${pname}`;
+      const afterStage = s.name === "classes" || s.name === "late";
+      const label = s.kind === "stage" ? (afterStage ? "After the rounds" : "Before the rounds") : `Round ${s.round + 1} · ${pname}`;
       list.append(h("div", { class: "grp" }, (run.results.length > 1 ? `Root ${(s.root?.index ?? 0) + 1} · ` : "") + label));
     }
     const sb = run.sizes.size(s.whole.before);
@@ -92,7 +93,8 @@ function renderCenter(app, el, s, prov) {
   const n = run.steps.length;
   const sb = run.sizes.size(s.whole.before);
   const sa = run.sizes.size(s.whole.after);
-  const where = s.kind === "stage" ? "before the rounds" : `round ${s.round + 1} · phase ${s.phase + 1} of ${run.phases.length}, ${phaseLabel(run.phases[s.phase]?.name)}`;
+  const afterStage = s.name === "classes" || s.name === "late";
+  const where = s.kind === "stage" ? (afterStage ? "after the rounds" : "before the rounds") : `round ${s.round + 1} · phase ${s.phase + 1} of ${run.phases.length}, ${phaseLabel(run.phases[s.phase]?.name)}`;
   const kindWord = { rule: s.by.rule?.kind === "identity" ? "identity" : "rule", pass: "pass", solver: "MBA service", fold: "constructor fold", stage: "stage" }[s.kind] ?? s.kind;
   inner.append(
     h(

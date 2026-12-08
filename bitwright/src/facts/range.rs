@@ -255,6 +255,23 @@ impl URange {
         (self.lo == self.hi).then_some(self.lo)
     }
 
+    /// Number of values in this unsigned strided interval, if it fits in `u128`.
+    pub fn cardinality(&self) -> Option<u128> {
+        if self.lo == self.hi {
+            return Some(1);
+        }
+        let diff = BitVec::bin_unchecked(BinOp::Sub, &self.hi, &self.lo);
+        let limbs = diff.limbs();
+        if limbs.len() > 2 && limbs[2..].iter().any(|&l| l != 0) {
+            return None;
+        }
+        let lo = limbs.first().copied().unwrap_or(0);
+        let hi = limbs.get(1).copied().unwrap_or(0);
+        let span = u128::from(lo) | (u128::from(hi) << 64);
+        let step = u128::from(self.stride.max(1));
+        (span / step).checked_add(1)
+    }
+
     /// The intersection; `None` if empty or the widths differ.
     pub fn meet(&self, o: &URange) -> Option<URange> {
         if self.width() != o.width() {
@@ -385,6 +402,22 @@ impl SRange {
     /// The single value, if the interval has one.
     pub fn as_constant(&self) -> Option<BitVec> {
         (self.lo == self.hi).then_some(self.lo)
+    }
+
+    /// Number of values in this signed interval, if it fits in `u128`.
+    pub fn cardinality(&self) -> Option<u128> {
+        if self.lo == self.hi {
+            return Some(1);
+        }
+        let diff = BitVec::bin_unchecked(BinOp::Sub, &self.hi, &self.lo);
+        let limbs = diff.limbs();
+        if limbs.len() > 2 && limbs[2..].iter().any(|&l| l != 0) {
+            return None;
+        }
+        let lo = limbs.first().copied().unwrap_or(0);
+        let hi = limbs.get(1).copied().unwrap_or(0);
+        let span = u128::from(lo) | (u128::from(hi) << 64);
+        span.checked_add(1)
     }
 
     /// The intersection; `None` if empty or the widths differ.

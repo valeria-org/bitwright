@@ -57,7 +57,8 @@ assert.match(lean, /example \(x : BitVec 32\) \(y : BitVec 32\) :/);
 assert.match(lean, /\(\(x &&& y\) \+ \(x \|\|\| y\)\)\n  = \(x \+ y\) := by\n  bv_decide/);
 assert.equal(bw.toLean("rotl(x, 8)", "", 32), "(x.rotateLeft 8)");
 assert.equal(bw.toLean("bswap(x)", "", 16), "((x.extractLsb' 0 8) ++ (x.extractLsb' 8 8))");
-assert.throws(() => bw.toLean("clz(x)", "", 32), /zero count/);
+assert.ok(bw.toLean("clz(x)", "", 8).includes("extractLsb'"));
+assert.throws(() => bw.toLean("pdep(x, y)", "", 32), /pdep/);
 // Rules of your own: checked, then linked; an unsound one is refused unless trusted.
 const mine = 'bitwright 1;\ngroup mine {\n  #[allow(BW0407)]\n  rule ctz_bitrev<W>(x: W) { ctz(bitrev(x)) => clz(x) }\n}\n';
 const checked = bw.checkRules(mine);
@@ -251,4 +252,51 @@ const omtSession = bw.runSmtlib(
 );
 assert.match(omtSession, /^sat\n\(objectives\n \(x #x04\)\n\)/);
 assert.equal(bw.functionalDef(["y * 3 == x + 6"], "y", ["x"], 32), "x * 0xaaaaaaab + 2");
+
+// Track 7C WASM parity: saturate, synthesizeWith, decompose, isDeterminedBy, tightenFacts,
+// minimize/maximize, decompile preset, classes/contextPush, and site.fp*.
+assert.equal(bw.simplify("(x ^ y) + 2 * (x & y)", 32, { engine: "decompile" }), "x + y");
+assert.equal(bw.simplify("(x ^ y) + 2 * (x & y)", 32, { engine: "deobfuscate", classes: true, contextPush: false }), "x + y");
+assert.ok(bw.trace("(x ^ y) + 2 * (x & y)", 32, { engine: "decompile" }).includes('"strategy":"decompile"'));
+
+const sat = bw.saturate("a * b + a * c", 32, { mode: "dag" });
+assert.ok(sat !== null && bw.equivalent("a * b + a * c", sat, 32) === "equivalent");
+const lat = bw.saturate("((a + b) + c) + d", 32, { mode: "latency", groups: ["eqsat.assoc"] });
+assert.ok(lat !== null && bw.equivalent("((a + b) + c) + d", lat, 32) === "equivalent");
+
+const synRot = bw.synthesizeWith("(r << 5) | (r >>u 27)", 32, { maxSize: 5, rotations: true });
+assert.equal(synRot, "rotl(r, 5)");
+const synAsmp = bw.synthesizeWith("x & 15", 8, { assume: ["x <u 16"] });
+assert.equal(synAsmp, "x");
+
+const dec = bw.decompose("select(a <u 10, 1:32, 2:32)", 32);
+assert.equal(dec.depth, 1);
+assert.equal(dec.leaves.length, 2);
+
+assert.equal(bw.isDeterminedBy(["y == (x ^ 5)"], "y", ["x"], 8), true);
+assert.equal(bw.isDeterminedBy(["y <u 10"], "y", ["x"], 8), false);
+const tf = bw.tightenFacts(["x <u 4"], "x", 8);
+assert.ok(tf !== null && tf.umin === 0n && tf.umax === 3n);
+assert.equal(bw.minimize(["x <u 4"], "x", 8), 0n);
+assert.equal(bw.maximize(["x <u 4"], "x", 8), 3n);
+
+let fpSeen = false;
+bw.simplify("fp.add.rne.f32(a, b)", 32, {
+  engine: "compile",
+  rewrites: [{
+    name: "t.fp",
+    trusted: true,
+    rewrite: (s, e) => {
+      if (s.kind(e) === "fp" && s.op(e) === "add") {
+        const [a, b] = s.children(e);
+        const lt = s.fpCmp("lt", [8, 24], a, b);
+        const nan = s.fpTest("nan", [8, 24], a);
+        const add = s.fp("add", [8, 24], [a, b], { rm: "rne" });
+        if (lt !== null && nan !== null && add !== null) fpSeen = true;
+      }
+      return null;
+    },
+  }],
+});
+assert.ok(fpSeen);
 console.log("ok");

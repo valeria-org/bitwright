@@ -120,13 +120,16 @@ pub fn equivalence_query_under(
 /// equality, but `sat` may be an artefact of the uninterpreted function, not a counterexample.)
 fn logic(body: &str) -> String {
     let uf = body.contains("(declare-fun ");
+    let arr = body.contains("(Array ");
     let fp = body.contains("(_ to_fp ")
         || body.contains("(_ to_fp_unsigned ")
         || body.contains("(_ FloatingPoint ");
-    String::from(match (uf, fp) {
-        (false, false) => "(set-logic QF_BV)\n",
-        (true, false) => "(set-logic QF_UFBV)\n",
-        (false, true) => "(set-logic QF_BVFP)\n",
-        (true, true) => "(set-logic ALL)\n",
+    String::from(match (uf, arr, fp) {
+        (false, false, false) => "(set-logic QF_BV)\n",
+        (true, false, false) => "(set-logic QF_UFBV)\n",
+        (false, true, false) => "(set-logic QF_ABV)\n",
+        (true, true, false) => "(set-logic QF_AUFBV)\n",
+        (false, false, true) => "(set-logic QF_BVFP)\n",
+        _ => "(set-logic ALL)\n",
     })
 }

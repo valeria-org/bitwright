@@ -15,6 +15,7 @@ mod range;
 #[cfg(test)]
 mod tests;
 mod transfer;
+pub(crate) mod zone;
 
 use core::fmt;
 use std::sync::Arc;
@@ -33,6 +34,8 @@ use crate::ops::{CmpOp, CmpOpExt, UnOp};
 use crate::{BitVec, Width};
 pub(crate) use fp::may_be as fp_may_be;
 use range::{sle, slt, ule, ult};
+#[cfg(feature = "prove")]
+pub(crate) use transfer::add_carry_known;
 pub(crate) use transfer::decide as decide_cmp;
 use transfer::{TOp, decide, transfer};
 
@@ -126,6 +129,111 @@ impl Facts {
     /// Whether `v` is consistent with every component.
     pub fn contains(&self, v: &BitVec) -> bool {
         self.known.contains(v) && self.urange.contains(v) && self.srange.contains(v)
+    }
+
+    /// Enumerates every value consistent with all components of `self` (known bits, unsigned
+    /// strided interval, and signed interval), sorted ascending unsigned, when at most `limit`
+    /// values exist; returns `None` when more than `limit` values are possible.
+    pub fn enumerate_values(&self, limit: u32) -> Option<Vec<BitVec>> {
+        if limit == 0 {
+            return None;
+        }
+        if let Some(c) = self.as_constant() {
+            return Some(vec![c]);
+        }
+        let lim = limit as usize;
+        let scan_cap = u128::from(limit).saturating_mul(4).max(64);
+        let w = self.width();
+        let bits = w.bits();
+
+        // Path A: small unsigned strided interval.
+        if let Some(card) = self.urange.cardinality()
+            && card <= scan_cap
+        {
+            let stride = self.urange.stride().max(1);
+            let step_bv = BitVec::wrapping_from_u64(w, stride);
+            let mut out = Vec::new();
+            let mut cur = self.urange.lo();
+            for _ in 0..card {
+                if self.contains(&cur) {
+                    if out.len() >= lim {
+                        return None;
+                    }
+                    out.push(cur);
+                }
+                if cur == self.urange.hi() {
+                    break;
+                }
+                cur = BitVec::bin_unchecked(crate::ops::BinOp::Add, &cur, &step_bv);
+            }
+            out.sort();
+            return Some(out);
+        }
+
+        // Path B: sparse known-bits mask (few unknown bit positions, e.g. `x & 0x8000_0005`).
+        let mut unknown_bits = Vec::new();
+        let known_mask = self.known.known();
+        for b in 0..bits {
+            if known_mask.bit(b) != Some(true) {
+                unknown_bits.push(b);
+                if unknown_bits.len() > 10 {
+                    break;
+                }
+            }
+        }
+        if unknown_bits.len() <= 10 && (1u128 << unknown_bits.len()) <= scan_cap {
+            let base = self.known.known_one();
+            let total = 1usize << unknown_bits.len();
+            let mut out = Vec::new();
+            for mask in 0..total {
+                let mut v = base;
+                for (j, &bit_pos) in unknown_bits.iter().enumerate() {
+                    if (mask >> j) & 1 != 0 {
+                        let bit_bv = known::bv_shl(&BitVec::one(w), u32::from(bit_pos));
+                        v = known::bv_or(&v, &bit_bv);
+                    }
+                }
+                if self.contains(&v) {
+                    if out.len() >= lim {
+                        return None;
+                    }
+                    out.push(v);
+                }
+            }
+            out.sort();
+            return Some(out);
+        }
+
+        // Path C: small signed interval crossing zero (where unsigned hull is full).
+        let sdiff =
+            BitVec::bin_unchecked(crate::ops::BinOp::Sub, &self.srange.hi(), &self.srange.lo());
+        let slimbs = sdiff.limbs();
+        if (slimbs.len() <= 2 || slimbs[2..].iter().all(|&l| l == 0))
+            && let Some(span) = (u128::from(slimbs.first().copied().unwrap_or(0))
+                | (u128::from(slimbs.get(1).copied().unwrap_or(0)) << 64))
+                .checked_add(1)
+            && span <= scan_cap
+        {
+            let one = BitVec::one(w);
+            let mut out = Vec::new();
+            let mut cur = self.srange.lo();
+            for _ in 0..span {
+                if self.contains(&cur) {
+                    if out.len() >= lim {
+                        return None;
+                    }
+                    out.push(cur);
+                }
+                if cur == self.srange.hi() {
+                    break;
+                }
+                cur = BitVec::bin_unchecked(crate::ops::BinOp::Add, &cur, &one);
+            }
+            out.sort();
+            return Some(out);
+        }
+
+        None
     }
 
     /// Facts true of both (the intersection); `None` if contradictory or of different widths.
@@ -906,6 +1014,48 @@ impl Context {
                     && fmt.width() == w
                 {
                     side = Some((fmt, fp::Floats::abs_val(fmt, fl)));
+                }
+            }
+            OpCode::Or if args.len() == 2 => {
+                // `copysign(a, b)` is encoded as `(a & smax) | (b & smin)`.
+                let smax = BitVec::smax(w);
+                let smin = BitVec::smin(w);
+                let extract_masked = |id: u32, mask: &BitVec| -> Option<u32> {
+                    let cn = self.node(id);
+                    if cn.op != OpCode::And {
+                        return None;
+                    }
+                    if self.const_val(cn.a).as_ref() == Some(mask) {
+                        Some(cn.b)
+                    } else if self.const_val(cn.b).as_ref() == Some(mask) {
+                        Some(cn.a)
+                    } else {
+                        None
+                    }
+                };
+                let copysign_pair = match (extract_masked(n.a, &smax), extract_masked(n.b, &smin)) {
+                    (Some(mag), Some(_)) => Some((mag, 1usize)),
+                    _ => match (extract_masked(n.b, &smax), extract_masked(n.a, &smin)) {
+                        (Some(mag), Some(_)) => Some((mag, 0usize)),
+                        _ => None,
+                    },
+                };
+                if let Some((mag, sign_idx)) = copysign_pair
+                    && let Some((fmt, fl)) = get_fp(mag)
+                    && fmt.width() == w
+                {
+                    let abs = fp::Floats::abs_val(fmt, fl);
+                    let sign_kb = args[sign_idx].known();
+                    let sign_zero = sign_kb.known_zero().msb();
+                    let sign_one = sign_kb.known_one().msb();
+                    let res = if sign_zero {
+                        abs
+                    } else if sign_one {
+                        fp::Floats::negated(fmt, abs)
+                    } else {
+                        fp::Floats::join(fmt, abs, fp::Floats::negated(fmt, abs))
+                    };
+                    side = Some((fmt, res));
                 }
             }
             OpCode::Select if args.len() == 3 => {
@@ -1801,6 +1951,25 @@ impl Context {
         Ok(self.facts_under_cap(e, assumptions, cap)?.ok())
     }
 
+    /// Enumerates all values that `e`'s inferred [`Facts`] allow under optional `assumptions`,
+    /// sorted ascending unsigned, when at most `limit` values exist. Returns `Ok(Some(Vec::new()))`
+    /// if `assumptions` are infeasible, and `Ok(None)` when more than `limit` values are possible.
+    pub fn enumerate_values_under(
+        &mut self,
+        e: Expr,
+        assumptions: Option<&Assumptions>,
+        limit: u32,
+    ) -> Result<Option<Vec<BitVec>>, Error> {
+        let facts = match assumptions {
+            Some(a) => match self.facts_under(e, a)? {
+                Some((f, _)) => f,
+                None => return Ok(Some(Vec::new())),
+            },
+            None => self.facts(e)?,
+        };
+        Ok(facts.enumerate_values(limit))
+    }
+
     /// [`Context::facts_with`] with at most `cap` transfers per query (and at most the
     /// context's cap); a capped query answers `top`, counted in `capped`.
     pub(crate) fn facts_with_cap(
@@ -1942,6 +2111,9 @@ impl Context {
                 }
                 _ => None,
             };
+            let zone_cmp =
+                n.op.as_cmp()
+                    .and_then(|op| env.zones.decide_cmp(self, env, op, n.a, n.b));
             let mut kids = [(Facts::top(Width::W1), Reliance::NONE); 3];
             let mut kids_fp: [Option<(crate::fp::FpFormat, fp::Floats, Reliance)>; 3] = [None; 3];
             for (k, c) in n.children().enumerate() {
@@ -1971,6 +2143,7 @@ impl Context {
                 || ordering.is_some()
                 || fp_ordering.is_some()
                 || offset_cmp.is_some()
+                || zone_cmp.is_some()
                 || const_eq.is_some()
                 || kids[..n.op.arity()].iter().any(|(_, r)| !r.is_none())
                 || kids_fp[..n.op.arity()]
@@ -2012,6 +2185,7 @@ impl Context {
                     }
                     None
                 });
+            let mut decided_by_rel = false;
             if let (Some(op), Some((m, r))) = (n.op.as_cmp(), ordering)
                 && let Some(v) = constraint::worlds::decide(m, op)
             {
@@ -2022,22 +2196,41 @@ impl Context {
                 // The ordering alone decides it: what the operands' facts rely on is not needed.
                 f = Facts::constant(&v);
                 rel = r;
-            } else if let Some((fop, (m, r))) = fp_ordering
+                decided_by_rel = true;
+            }
+            if let Some((fop, (m, r))) = fp_ordering
                 && let Some(v) = constraint::fp_worlds::decide(m, fop)
             {
                 let v = BitVec::from_bool(v);
                 if !f.contains(&v) {
                     return Err(rel | r);
                 }
-                f = Facts::constant(&v);
-                rel = r;
-            } else if let Some((v, r)) = offset_cmp {
+                if !decided_by_rel {
+                    f = Facts::constant(&v);
+                    rel = r;
+                    decided_by_rel = true;
+                }
+            }
+            if let Some((v, r)) = offset_cmp {
                 let v = BitVec::from_bool(v);
                 if !f.contains(&v) {
                     return Err(rel | r);
                 }
-                f = Facts::constant(&v);
-                rel = r;
+                if !decided_by_rel {
+                    f = Facts::constant(&v);
+                    rel = r;
+                    decided_by_rel = true;
+                }
+            }
+            if let Some((v, r)) = zone_cmp {
+                let v = BitVec::from_bool(v);
+                if !f.contains(&v) {
+                    return Err(rel | r);
+                }
+                if !decided_by_rel {
+                    f = Facts::constant(&v);
+                    rel = r;
+                }
             }
             if let Some((kv, krel)) = const_eq {
                 rel |= krel;
@@ -2188,6 +2381,9 @@ impl Context {
                     let ans = if op == CmpOp::Eq { ox == oy } else { ox != oy };
                     return Ok(proof(Truth::from_opt(Some(ans)), rx | ry));
                 }
+            }
+            if let Some((v, r)) = a.store.env.zones.decide_cmp(self, &a.store.env, op, x, y) {
+                return Ok(proof(Truth::from_opt(Some(v)), r));
             }
         }
         // Facts of every involved expression (under the assumptions, if any).

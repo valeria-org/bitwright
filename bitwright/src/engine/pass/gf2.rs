@@ -55,8 +55,8 @@ fn popcnt_parity_src(cx: &Context, node: &Node) -> Option<u32> {
 }
 
 /// Whether `node` (at `id`) is a valid interior GF(2)-affine operator (masks and shift counts
-/// must be constants; disjoint `Or`/`Add` are also affine).
-fn interior_op(cx: &Context, node: &Node) -> bool {
+/// must be constants; when `allow_disjoint`, disjoint `Or`/`Add` are also affine).
+fn interior_op(cx: &Context, node: &Node, allow_disjoint: bool) -> bool {
     if node.width == 0 || node.width > gf2::MAX_BITS {
         return false;
     }
@@ -69,11 +69,15 @@ fn interior_op(cx: &Context, node: &Node) -> bool {
         | OpCode::Zext
         | OpCode::Sext
         | OpCode::Concat => true,
-        OpCode::Add => node.width == 1 || gf2::disjoint_pair(cx, node.a, node.b),
+        OpCode::Add => {
+            node.width == 1 || (allow_disjoint && gf2::disjoint_pair(cx, node.a, node.b))
+        }
         OpCode::Sub | OpCode::Neg => node.width == 1,
         OpCode::And => cx.is_const(node.a) || cx.is_const(node.b),
         OpCode::Or => {
-            cx.is_const(node.a) || cx.is_const(node.b) || gf2::disjoint_pair(cx, node.a, node.b)
+            cx.is_const(node.a)
+                || cx.is_const(node.b)
+                || (allow_disjoint && gf2::disjoint_pair(cx, node.a, node.b))
         }
         OpCode::Shl
         | OpCode::LShr
@@ -136,11 +140,10 @@ fn varying_children(cx: &Context, node: &Node) -> impl Iterator<Item = u32> {
     kids.into_iter().flatten()
 }
 
-/// Whether `n` can be the root of a worthwhile GF(2) region (called from `xor::step`).
 #[inline]
-pub(super) fn can_root(cx: &Context, n: u32) -> bool {
+fn can_root_mode(cx: &Context, n: u32, allow_disjoint: bool) -> bool {
     let node = cx.node(n);
-    if !interior_op(cx, &node) {
+    if !interior_op(cx, &node, allow_disjoint) {
         return false;
     }
     if popcnt_parity_src(cx, &node).is_some() {
@@ -158,9 +161,15 @@ pub(super) fn can_root(cx: &Context, n: u32) -> bool {
             | OpCode::Not
     ) {
         let child = cx.node(node.a);
-        return interior_op(cx, &child);
+        return interior_op(cx, &child, allow_disjoint);
     }
     true
+}
+
+/// Whether `n` can be the root of a worthwhile GF(2) region (called from `xor::step`).
+#[inline]
+pub(super) fn can_root(cx: &Context, n: u32) -> bool {
+    can_root_mode(cx, n, true)
 }
 
 fn summary_of(r: &mut Runner<'_, '_>, cx: &Context, n: u32) -> Summary {
@@ -187,7 +196,7 @@ fn summary_of(r: &mut Runner<'_, '_>, cx: &Context, n: u32) -> Summary {
             continue;
         }
         let node = cx.node(i);
-        if !interior_op(cx, &node) {
+        if !interior_op(cx, &node, true) {
             r.gf2.summaries[i as usize] = Summary {
                 bloom: atom_bit(i),
                 ops: 0,
@@ -227,14 +236,21 @@ fn summary_of(r: &mut Runner<'_, '_>, cx: &Context, n: u32) -> Summary {
     r.gf2.summaries[n as usize]
 }
 
-/// Collects the leaf `atoms` (sorted in canonical `cx.order`) and topological interior `nodes`
-/// below `roots` when within `[1..=MAX_ATOMS]` atoms and `[min_nodes..=MAX_NODES]` interior nodes.
-fn collect_roots(cx: &Context, roots: &[u32], min_nodes: usize) -> Option<(Vec<u32>, Vec<u32>)> {
+/// Collects the leaf `atoms` (sorted in canonical `cx.order`), topological interior `nodes`,
+/// and whether any disjoint `Or`/`Add` interior node was crossed, when within `[1..=MAX_ATOMS]`
+/// atoms and `[min_nodes..=MAX_NODES]` interior nodes.
+fn collect_roots(
+    cx: &Context,
+    roots: &[u32],
+    min_nodes: usize,
+    allow_disjoint: bool,
+) -> Option<(Vec<u32>, Vec<u32>, bool)> {
     let mut atoms: Vec<u32> = Vec::new();
     let mut nodes: Vec<u32> = Vec::new();
     let mut seen: crate::hash::IdMap<u32, u8> = crate::hash::IdMap::default();
     let mut stack: Vec<(u32, bool)> = roots.iter().rev().map(|&r| (r, false)).collect();
     let mut moves = false;
+    let mut has_disjoint = false;
     while let Some((i, expanded)) = stack.pop() {
         if expanded {
             if seen.get(&i) == Some(&1) {
@@ -247,7 +263,7 @@ fn collect_roots(cx: &Context, roots: &[u32], min_nodes: usize) -> Option<(Vec<u
             continue;
         }
         let node = cx.node(i);
-        if !interior_op(cx, &node) {
+        if !interior_op(cx, &node, allow_disjoint) {
             if node.width == 0 || node.width > gf2::MAX_BITS {
                 return None;
             }
@@ -263,9 +279,11 @@ fn collect_roots(cx: &Context, roots: &[u32], min_nodes: usize) -> Option<(Vec<u
         if nodes.len() >= MAX_NODES {
             return None;
         }
-        moves |= moves_bits(node.op)
-            || (matches!(node.op, OpCode::Add | OpCode::Or)
-                && gf2::disjoint_pair(cx, node.a, node.b));
+        let is_disj = allow_disjoint
+            && ((node.op == OpCode::Add && node.width > 1)
+                || (node.op == OpCode::Or && !cx.is_const(node.a) && !cx.is_const(node.b)));
+        has_disjoint |= is_disj;
+        moves |= moves_bits(node.op) || is_disj;
         seen.insert(i, 1);
         stack.push((i, true));
         for c in varying_children(cx, &node) {
@@ -278,11 +296,7 @@ fn collect_roots(cx: &Context, roots: &[u32], min_nodes: usize) -> Option<(Vec<u
         return None;
     }
     atoms.sort_by(|a, b| cx.order(*a, *b));
-    Some((atoms, nodes))
-}
-
-fn collect_region(cx: &Context, n: u32) -> Option<(Vec<u32>, Vec<u32>)> {
-    collect_roots(cx, &[n], 2)
+    Some((atoms, nodes, has_disjoint))
 }
 
 /// Decides `a == b` (`Some(true)`) or `a != b` (`Some(false)`) when `a` and `b` share a
@@ -305,7 +319,7 @@ pub(super) fn equal(
     {
         return Ok(None);
     }
-    let Some((atoms, nodes)) = collect_roots(cx, &[a, b], 1) else {
+    let Some((atoms, nodes, _)) = collect_roots(cx, &[a, b], 1, true) else {
         return Ok(None);
     };
     r.meter.charge(
@@ -557,7 +571,10 @@ fn plan_square(rows: &[Row], w: Width, valid_bits: usize) -> SquarePlan {
     if valid_bits == wb && best.cost() > 1 {
         if wb >= 16 && wb.is_multiple_of(8) {
             let bs_terms = build_diags(rows, w, wb, |j| (wb / 8 - 1 - j / 8) * 8 + j % 8);
-            if bs_terms.len() < plain_len || (wb > 16 && bs_terms.len() == 1) {
+            // Only adopt a `bswap` basis when it collapses to a single diagonal; multi-diagonal
+            // `rotl(bswap(x), k)` splits indicate either non-byte-aligned rotations or accidental
+            // fixed points of odd-byte-rotated `bswap`.
+            if bs_terms.len() == 1 && (plain_len > 1 || wb > 16) {
                 let bs = SquarePlan::Diags {
                     pre: Some(UnOp::Bswap),
                     terms: bs_terms,
@@ -569,7 +586,7 @@ fn plan_square(rows: &[Row], w: Width, valid_bits: usize) -> SquarePlan {
         }
         if best.cost() > 1 && wb >= 2 {
             let br_terms = build_diags(rows, w, wb, |j| wb - 1 - j);
-            if br_terms.len() < plain_len || br_terms.len() == 1 {
+            if br_terms.len() == 1 {
                 let br = SquarePlan::Diags {
                     pre: Some(UnOp::BitRev),
                     terms: br_terms,
@@ -786,19 +803,89 @@ fn plan_atom(x: u32, wx: usize, rows: &[Row], w: Width) -> Option<AtomPlan> {
     (!chunks.is_empty()).then_some(AtomPlan::Slices(chunks))
 }
 
-/// The xor pass's GF(2)-affine canonicalizer at `n`, if it applies.
-pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Option<Step>, Stop> {
-    let w = cx.width_of(n);
-    if w.bits() == 0 || w.bits() > gf2::MAX_BITS || !can_root(cx, n) {
-        return Ok(None);
-    }
-    let sum = summary_of(r, cx, n);
-    if !sum.moves || sum.ops < 2 || sum.bloom.count_ones() as usize > MAX_ATOMS {
-        return Ok(None);
-    }
-    let Some((atoms, nodes)) = collect_region(cx, n) else {
+/// Attempts to canonicalize one GF(2) region at `n`. When `allow_disjoint` crosses disjoint
+/// `Or`/`Add` nodes, `require_cancel` restricts commitment to regions where at least one atom
+/// cancels out (`plans.len() < atoms.len()`), avoiding replacing disjoint bit-assemblies with
+/// multi-atom XOR/bswap spellings that hinder `shuffle` and `linear_mba`.
+fn step_region(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+    w: Width,
+    allow_disjoint: bool,
+    require_cancel: bool,
+) -> Result<Option<Step>, Stop> {
+    let Some((mut atoms, mut nodes, has_disjoint)) = collect_roots(cx, &[n], 2, allow_disjoint)
+    else {
         return Ok(None);
     };
+    if require_cancel && !has_disjoint {
+        return Ok(None);
+    }
+    // Avoid peeling a constant flip (`x ^ K` or `~x`) off a shared node when `x` is a leaf atom
+    // that enters the region exclusively through that single node: doing so never cancels `x` or
+    // collapses any bit movement, and manufactures an extra constant XOR while breaking sharing.
+    let mut has_leaf_flip = false;
+    for &u in &nodes {
+        if u == n {
+            continue;
+        }
+        let un = cx.node(u);
+        let flip_src = match un.op {
+            OpCode::Not => Some(un.a),
+            OpCode::Xor if cx.is_const(un.a) => Some(un.b),
+            OpCode::Xor if cx.is_const(un.b) => Some(un.a),
+            _ => None,
+        };
+        if flip_src.is_some_and(|x| atoms.contains(&x)) {
+            has_leaf_flip = true;
+            break;
+        }
+    }
+    if has_leaf_flip {
+        super::refresh_uses(r, cx)?;
+        let mut promoted = false;
+        for atom in &mut atoms {
+            let x = *atom;
+            let mut sole_parent: Option<u32> = None;
+            let mut multiple = false;
+            for &u in &nodes {
+                let un = cx.node(u);
+                for c in varying_children(cx, &un) {
+                    if c == x {
+                        if sole_parent.is_some() {
+                            multiple = true;
+                            break;
+                        }
+                        sole_parent = Some(u);
+                    }
+                }
+                if multiple {
+                    break;
+                }
+            }
+            if !multiple
+                && let Some(u) = sole_parent
+                && u != n
+                && r.life.live.uses(u).is_some_and(|uses| uses > 1)
+            {
+                let un = cx.node(u);
+                let is_const_flip = un.op == OpCode::Not
+                    || (un.op == OpCode::Xor && (cx.is_const(un.a) || cx.is_const(un.b)));
+                if is_const_flip {
+                    *atom = u;
+                    nodes.retain(|&id| id != u);
+                    promoted = true;
+                }
+            }
+        }
+        if promoted {
+            if nodes.len() < 2 {
+                return Ok(None);
+            }
+            atoms.sort_by(|a, b| cx.order(*a, *b));
+        }
+    }
     r.meter.charge(
         Counter::PassWork,
         (nodes.len() * atoms.len().max(1) * 3) as u64,
@@ -813,6 +900,9 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<O
         {
             plans.push(p);
         }
+    }
+    if require_cancel && plans.len() > 1 && plans.len() >= atoms.len() {
+        return Ok(None);
     }
     let konst_cost = if plans.is_empty() {
         1
@@ -876,6 +966,31 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<O
     )?))
 }
 
+/// The xor pass's GF(2)-affine canonicalizer at `n`, if it applies.
+pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Option<Step>, Stop> {
+    let w = cx.width_of(n);
+    if w.bits() == 0 || w.bits() > gf2::MAX_BITS || !can_root(cx, n) {
+        return Ok(None);
+    }
+    let sum = summary_of(r, cx, n);
+    if !sum.moves || sum.ops < 2 {
+        return Ok(None);
+    }
+    let mut declined = None;
+    if can_root_mode(cx, n, false) {
+        match step_region(r, cx, n, w, false, false)? {
+            Some(step @ Step::To(..)) => return Ok(Some(step)),
+            other => declined = other,
+        }
+    }
+    if sum.bloom.count_ones() as usize <= MAX_ATOMS
+        && let Some(step) = step_region(r, cx, n, w, true, true)?
+    {
+        return Ok(Some(step));
+    }
+    Ok(declined)
+}
+
 /// Scratch state kept across a single `Runner` call.
 #[derive(Default)]
 pub(crate) struct State {
@@ -909,5 +1024,113 @@ mod tests {
                     if *k == (wb - 4) as u32
             ));
         }
+    }
+
+    #[test]
+    fn disjoint_or_cancels_or_consolidates_single_atom_without_breaking_shared_flips() {
+        use crate::engine::{Budget, Engine, Run, Strategy};
+        use crate::{ParseOptions, Width};
+
+        let engine = Engine::builder()
+            .builtin()
+            .strategy(Strategy::deobfuscate())
+            .build()
+            .unwrap();
+        let o64 = ParseOptions::width(Width::W64);
+
+        // 1. Multi-atom disjoint `Or` vs `Add` cancellation still collapses to 0.
+        let mut cx = Context::new();
+        let cancel = cx
+            .parse(
+                "((x & 0x0f0f0f0f0f0f0f0f) | (y & 0xf0f0f0f0f0f0f0f0)) \
+                 ^ ((x & 0x0f0f0f0f0f0f0f0f) + (y & 0xf0f0f0f0f0f0f0f0))",
+                &o64,
+            )
+            .unwrap();
+        let out_cancel = engine
+            .run(
+                &mut cx,
+                &[cancel],
+                Run::default().with_per_call(Budget::fuel(1 << 13)),
+            )
+            .unwrap();
+        assert!(
+            cx.as_const(out_cancel.roots[0].expr)
+                .unwrap()
+                .unwrap()
+                .is_zero()
+        );
+
+        // 2. Single-atom disjoint `Or` byte-swap assembly still collapses to `rotl(bswap(x), 32) & M`.
+        let bs = cx
+            .parse(
+                "((x & 0x330000000000) << 8) | ((x & 0x8100000000) << 24) \
+                 | ((x & 0xac000000000000) >>u 8)",
+                &o64,
+            )
+            .unwrap();
+        let out_bs = engine
+            .run(
+                &mut cx,
+                &[bs],
+                Run::default().with_per_call(Budget::fuel(1 << 13)),
+            )
+            .unwrap();
+        let rendered_bs = cx.display(out_bs.roots[0].expr).to_string();
+        assert!(
+            rendered_bs.contains("bswap(x)"),
+            "expected single-atom bswap collapse, got: {rendered_bs}"
+        );
+
+        // 3. Shared constant-XOR leaf (`p = x ^ K`) feeding a byte assembly must keep `p` intact
+        //    rather than peeling `^ K` out into a separate constant XOR.
+        let shared = cx
+            .parse(
+                "let p = x ^ 0xe024ac2ee35d7799; \
+                 let lo = ((p >>u 48 & 255) | (p >>u 40 << 8)) & 65535; \
+                 (p >>u 32 << 16 | lo) + p",
+                &o64,
+            )
+            .unwrap();
+        let out_shared = engine
+            .run(
+                &mut cx,
+                &[shared],
+                Run::default().with_per_call(Budget::fuel(1 << 13)),
+            )
+            .unwrap();
+        let rendered_shared = cx.display(out_shared.roots[0].expr).to_string();
+        assert!(
+            !rendered_shared.contains("44068") && !rendered_shared.contains("0xac24"),
+            "shared constant-XOR leaf should not be peeled out: {rendered_shared}"
+        );
+
+        // 4. `plan_square` must not select a multi-diagonal `Bswap` plan (e.g. odd-byte-rotated
+        //    `bswap` fixed points mixed with another `bswap` diagonal).
+        let w = Width::W64;
+        let mut rows = vec![ZERO_ROW; 64];
+        // Bytes 0 and 4 stay in place (fixed points of `rotl(bswap, 8)`), while bytes 1, 2, 3
+        // map via `rotl(bswap, 40)` (`dst_byte = (7 - src_byte + 5) % 8 = (12 - src_byte) % 8`).
+        for b in [0usize, 4] {
+            for bit in 0..8 {
+                row_set(&mut rows[b * 8 + bit], b * 8 + bit);
+            }
+        }
+        for (dst, src) in [(1usize, 3usize), (2, 2), (3, 1)] {
+            for bit in 0..8 {
+                row_set(&mut rows[dst * 8 + bit], src * 8 + bit);
+            }
+        }
+        let plan = plan_square(&rows, w, 64);
+        assert!(
+            !matches!(
+                plan,
+                SquarePlan::Diags {
+                    pre: Some(UnOp::Bswap),
+                    ref terms
+                } if terms.len() > 1
+            ),
+            "plan_square must not emit multi-diagonal Bswap plans"
+        );
     }
 }

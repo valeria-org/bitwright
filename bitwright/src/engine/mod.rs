@@ -54,6 +54,21 @@ pub use stats::{
 };
 pub use trace::Trace;
 
+/// Minimizes a 1-bit Boolean combination of comparisons against constants (`&`, `|`, `~`, `^`
+/// over unsigned, signed, and range comparisons) across multiple variables under optional
+/// `assumptions` within `budget`.
+///
+/// Returns `Ok(Some((minimized, reliance)))` when strictly simplified (tracking every assumption
+/// constraint relied upon in `reliance`), or `Ok(None)` when unchanged or over budget.
+pub fn minimize_interval_predicate(
+    cx: &mut Context,
+    pred: Expr,
+    assumptions: Option<&Assumptions>,
+    budget: Budget,
+) -> Result<Option<(Expr, Reliance)>, Error> {
+    pass::intervals::minimize_predicate(cx, pred, assumptions, budget)
+}
+
 use budget::{Counter, Meter};
 use dispatch::DispatchNet;
 
@@ -2370,6 +2385,7 @@ impl Runner<'_, '_> {
                         continue;
                     }
                     let mba = !local && self.is_mba(phase);
+                    let arr_sort = node.op.is_array_sort();
                     // A question asked before the operands are walked, over the node as it is.
                     // In the MBA phase, the one at the top of a fragment (see
                     // `pass::mba_first`); in the demanded-bits phase, the one of a tall node
@@ -2377,25 +2393,29 @@ impl Runner<'_, '_> {
                     // taken as a pass's is below, with nothing to wait on.
                     let mut first: Option<(u32, Fin)> = None;
                     #[cfg(feature = "mba")]
-                    if mba && !self.first.contains_key(&n) {
+                    if !arr_sort && mba && !self.first.contains_key(&n) {
                         self.explain = None;
                         let inner = self.inner;
                         if let PhaseImpl::Mba(cfg) = &inner.phases[phase] {
                             first = pass::mba_first(self, cx, cfg, n)?;
                         }
                     }
-                    if matches!(
-                        self.inner.phases[phase],
-                        PhaseImpl::Pass(pass::PassKind::Demanded)
-                    ) && pass::demanded::asks_first(self, cx, n)
+                    if !arr_sort
+                        && matches!(
+                            self.inner.phases[phase],
+                            PhaseImpl::Pass(pass::PassKind::Demanded)
+                        )
+                        && pass::demanded::asks_first(self, cx, n)
                     {
                         self.explain = None;
                         first = pass::demanded::first(self, cx, n)?;
                     }
-                    if matches!(
-                        self.inner.phases[phase],
-                        PhaseImpl::Pass(pass::PassKind::Words)
-                    ) && pass::words::asks_first(self, cx, n)
+                    if !arr_sort
+                        && matches!(
+                            self.inner.phases[phase],
+                            PhaseImpl::Pass(pass::PassKind::Words)
+                        )
+                        && pass::words::asks_first(self, cx, n)
                     {
                         self.explain = None;
                         first = pass::words::first(self, cx, n)?;
@@ -2480,11 +2500,15 @@ impl Runner<'_, '_> {
                     }
                     // An explanation belongs to the step that records it.
                     self.explain = None;
-                    let step = match &self.inner.phases[phase] {
-                        PhaseImpl::Local(..) => self.rewrite(cx, phase, n)?,
-                        PhaseImpl::Pass(k) => pass::step(self, cx, *k, n)?,
-                        #[cfg(feature = "mba")]
-                        PhaseImpl::Mba(cfg) => pass::mba_step(self, cx, cfg, n)?,
+                    let step = if arr_sort {
+                        Step::Normal(Fin::FINAL)
+                    } else {
+                        match &self.inner.phases[phase] {
+                            PhaseImpl::Local(..) => self.rewrite(cx, phase, n)?,
+                            PhaseImpl::Pass(k) => pass::step(self, cx, *k, n)?,
+                            #[cfg(feature = "mba")]
+                            PhaseImpl::Mba(cfg) => pass::mba_step(self, cx, cfg, n)?,
+                        }
                     };
                     match step {
                         Step::To(r, fin) if pending.contains_key(&r) => {
@@ -2864,6 +2888,10 @@ impl Runner<'_, '_> {
                 out = Err(Stop::Exhausted(e));
                 break;
             }
+            let op = cx.node(i).op;
+            if op.is_array_sort() {
+                continue;
+            }
             let seed = cx.meta[i as usize].shash;
             // A symbol's points agree with what the host declared of it.
             let declared = cx.declared_at(i);
@@ -2871,6 +2899,12 @@ impl Runner<'_, '_> {
                 let v = point_value(seed, w, k);
                 declared.map_or(v, |d| d.fit(&v))
             };
+            if op.is_arr() {
+                let w = cx.width_of(i);
+                let vals: Vec<BitVec> = (0..points).map(|k| point(w, k)).collect();
+                samples.insert(i, vals.into_boxed_slice());
+                continue;
+            }
             // The operands' samples, looked up once for the node (not once per point), and
             // the node's in a vector of its final size.
             let mut kids: [(u32, &[BitVec]); 3] = [(u32::MAX, &[]); 3];

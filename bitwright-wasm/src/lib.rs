@@ -66,6 +66,12 @@ const CHECK_RULES: u32 = 21;
 const LEAN_TO_RULES: u32 = 22;
 const RUN_SMTLIB: u32 = 23;
 const FUNCTIONAL_DEF: u32 = 24;
+const SATURATE: u32 = 25;
+const SYNTHESIZE_WITH: u32 = 26;
+const DECOMPOSE: u32 = 27;
+const IS_DETERMINED_BY: u32 = 28;
+const TIGHTEN_FACTS: u32 = 29;
+const OPTIMIZE: u32 = 30;
 
 /// The command line's deobfuscation strategy: the MBA service, on bitwright's own evidence.
 fn deobfuscate_strategy() -> Strategy {
@@ -219,7 +225,7 @@ fn call(op: u32, a: &str, b: &str, n: u32) -> Result<String, String> {
             let mut cx = Context::new();
             let o = ParseOptions::width(width(n)?);
             let e = cx.parse(a, &o).map_err(|e| e.to_string())?;
-            let mut standard = false;
+            let mut preset = "deobfuscate";
             let mut trusted = false;
             let mut phases: Option<Vec<String>> = None;
             let mut assumptions = bw::Assumptions::new();
@@ -232,8 +238,12 @@ fn call(op: u32, a: &str, b: &str, n: u32) -> Result<String, String> {
                 },
             };
             for line in opts.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                if line == "standard" {
-                    standard = true;
+                if line == "standard"
+                    || line == "decompile"
+                    || line == "compile"
+                    || line == "deobfuscate"
+                {
+                    preset = line;
                 } else if line == "trusted" {
                     trusted = true;
                 } else if let Some(list) = line.strip_prefix("phases ") {
@@ -255,8 +265,12 @@ fn call(op: u32, a: &str, b: &str, n: u32) -> Result<String, String> {
                 let group_refs: Vec<&str> = groups.iter().map(String::as_str).collect();
                 let mut strategy = if let Some(names) = &phases {
                     custom_strategy(names)?
-                } else if standard {
+                } else if preset == "standard" {
                     Strategy::standard()
+                } else if preset == "decompile" {
+                    Strategy::decompile()
+                } else if preset == "compile" {
+                    Strategy::compile()
                 } else {
                     deobfuscate_strategy()
                 };
@@ -275,8 +289,22 @@ fn call(op: u32, a: &str, b: &str, n: u32) -> Result<String, String> {
             } else if let Some(names) = phases {
                 own_engine = custom_engine(&names)?;
                 &own_engine
-            } else if standard {
+            } else if preset == "standard" {
                 own_engine = Engine::standard();
+                &own_engine
+            } else if preset == "decompile" {
+                own_engine = Engine::builder()
+                    .builtin()
+                    .strategy(Strategy::decompile())
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                &own_engine
+            } else if preset == "compile" {
+                own_engine = Engine::builder()
+                    .builtin()
+                    .strategy(Strategy::compile())
+                    .build()
+                    .map_err(|e| e.to_string())?;
                 &own_engine
             } else {
                 deobfuscator()
@@ -405,8 +433,346 @@ fn call(op: u32, a: &str, b: &str, n: u32) -> Result<String, String> {
                 },
             )
         }
+        SATURATE => saturate_op(a, b, n),
+        SYNTHESIZE_WITH => synthesize_with_op(a, b, n),
+        DECOMPOSE => decompose_op(a, b, n),
+        IS_DETERMINED_BY => is_determined_by_op(a, b, n),
+        TIGHTEN_FACTS => tighten_facts_op(a, b, n),
+        OPTIMIZE => optimize_op(a, b, n),
         _ => Err(format!("unknown operation {op}")),
     }
+}
+
+fn saturate_op(a: &str, b: &str, n: u32) -> Result<String, String> {
+    use bw::eqsat::{CostModel, ExtractionMode, SaturateConfig, Saturator, SearchRun};
+    const CORE_GROUPS: &[&str] = &[
+        "eqsat.assoc",
+        "eqsat.distrib",
+        "eqsat.distrib_and",
+        "eqsat.distrib_or",
+        "eqsat.negation",
+        "eqsat.cancel",
+    ];
+    const EXTENDED_GROUPS: &[&str] = &[
+        "eqsat.casts",
+        "eqsat.shifts",
+        "eqsat.select",
+        "eqsat.cmp",
+        "eqsat.bitops",
+        "eqsat.facts",
+    ];
+    let mut cx = Context::new();
+    let o = ParseOptions::width(width(n)?);
+    let root = cx.parse(a, &o).map_err(|e| e.to_string())?;
+    let mut mode = ExtractionMode::Tree;
+    let mut latency = false;
+    let mut extended = false;
+    let mut iterations: Option<u8> = None;
+    let mut groups: Option<Vec<String>> = None;
+    let mut assumptions = bw::Assumptions::new();
+    for line in b.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line == "dag" || line == "mode dag" {
+            mode = ExtractionMode::Dag;
+        } else if line == "latency" || line == "mode latency" {
+            latency = true;
+        } else if line == "tree" || line == "mode tree" {
+            mode = ExtractionMode::Tree;
+            latency = false;
+        } else if line == "extended" {
+            extended = true;
+        } else if let Some(rest) = line.strip_prefix("iterations ") {
+            iterations = Some(
+                rest.trim()
+                    .parse::<u8>()
+                    .map_err(|e| format!("iterations: {e}"))?,
+            );
+        } else if let Some(rest) = line.strip_prefix("groups ") {
+            groups = Some(
+                rest.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect(),
+            );
+        } else if let Some(p) = line.strip_prefix("assume ") {
+            let pe = cx.parse(p, &o).map_err(|e| format!("assume {p}: {e}"))?;
+            assumptions
+                .assume_true(&mut cx, pe)
+                .map_err(|e| format!("assume: {e}"))?;
+        } else {
+            return Err(format!("unknown saturate option `{line}`"));
+        }
+    }
+    let names: Vec<String> = match groups {
+        Some(g) => g,
+        None if extended => CORE_GROUPS
+            .iter()
+            .chain(EXTENDED_GROUPS.iter())
+            .map(|s| (*s).to_string())
+            .collect(),
+        None => CORE_GROUPS.iter().map(|s| (*s).to_string()).collect(),
+    };
+    let mut needs_extended = extended;
+    for name in &names {
+        if EXTENDED_GROUPS.contains(&name.as_str()) {
+            needs_extended = true;
+        } else if !CORE_GROUPS.contains(&name.as_str()) {
+            return Err(format!("unknown eqsat group `{name}`"));
+        }
+    }
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut cfg = if needs_extended {
+        SaturateConfig::extended()
+    } else {
+        SaturateConfig::default()
+    };
+    if let Some(iters) = iterations {
+        cfg = cfg.with_iterations(iters);
+    }
+    let (mut sat, _) = Saturator::builtin_groups(&refs, cfg);
+    sat = sat.with_cost_model(CostModel::ast_size().with_mode(mode).with_latency(latency));
+    let mut run = SearchRun::default();
+    if !assumptions.is_empty() {
+        run = run.with_assumptions(&assumptions);
+    }
+    let rep = sat
+        .search(&mut cx, &[root], run)
+        .map_err(|e| e.to_string())?;
+    Ok(match rep.roots[0].candidate {
+        Some(cand) => cx.display(cand).to_string(),
+        None => String::new(),
+    })
+}
+
+fn synthesize_with_op(a: &str, b: &str, n: u32) -> Result<String, String> {
+    let mut cx = Context::new();
+    let o = ParseOptions::width(width(n)?);
+    let root = cx.parse(a, &o).map_err(|e| e.to_string())?;
+    let mut cfg = bw::synth::Config::default();
+    let mut assumptions = bw::Assumptions::new();
+    for line in b.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line == "extended" {
+            cfg = cfg.with_rotations(true).with_bitops(true);
+        } else if line == "rotations" {
+            cfg = cfg.with_rotations(true);
+        } else if line == "bitops" {
+            cfg = cfg.with_bitops(true);
+        } else if let Some(rest) = line.strip_prefix("max_size ") {
+            cfg = cfg.with_max_size(rest.trim().parse().map_err(|e| format!("max_size: {e}"))?);
+        } else if let Some(rest) = line.strip_prefix("comparisons ") {
+            cfg = cfg.with_comparisons(rest.trim() == "1" || rest.trim() == "true");
+        } else if let Some(rest) = line.strip_prefix("selects ") {
+            cfg = cfg.with_selects(rest.trim() == "1" || rest.trim() == "true");
+        } else if let Some(rest) = line.strip_prefix("max_consts ") {
+            cfg = cfg.with_max_consts(
+                rest.trim()
+                    .parse()
+                    .map_err(|e| format!("max_consts: {e}"))?,
+            );
+        } else if let Some(rest) = line.strip_prefix("conflicts ") {
+            cfg = cfg.with_conflicts(rest.trim().parse().map_err(|e| format!("conflicts: {e}"))?);
+        } else if let Some(rest) = line.strip_prefix("propagations ") {
+            cfg = cfg.with_propagations(
+                rest.trim()
+                    .parse()
+                    .map_err(|e| format!("propagations: {e}"))?,
+            );
+        } else if let Some(p) = line.strip_prefix("assume ") {
+            let pe = cx.parse(p, &o).map_err(|e| format!("assume {p}: {e}"))?;
+            assumptions
+                .assume_true(&mut cx, pe)
+                .map_err(|e| format!("assume: {e}"))?;
+        } else {
+            return Err(format!("unknown synthesize option `{line}`"));
+        }
+    }
+    let res = if assumptions.is_empty() {
+        bw::synth::synthesize(&mut cx, root, &cfg)
+    } else {
+        bw::synth::synthesize_with(&mut cx, root, &cfg, &assumptions)
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(match res {
+        Some(s) => cx.display(s).to_string(),
+        None => String::new(),
+    })
+}
+
+fn decompose_op(a: &str, b: &str, n: u32) -> Result<String, String> {
+    let mut cx = Context::new();
+    let o = ParseOptions::width(width(n)?);
+    let root = cx.parse(a, &o).map_err(|e| e.to_string())?;
+    let mut preset = "standard";
+    let mut cfg = bw::cases::Config::default();
+    let mut assumptions = bw::Assumptions::new();
+    for line in b.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(p) = line.strip_prefix("engine ") {
+            preset = match p.trim() {
+                "standard" => "standard",
+                "deobfuscate" => "deobfuscate",
+                "decompile" => "decompile",
+                "compile" => "compile",
+                other => return Err(format!("unknown engine `{other}`")),
+            };
+        } else if let Some(rest) = line.strip_prefix("max_depth ") {
+            cfg = cfg.with_max_depth(rest.trim().parse().map_err(|e| format!("max_depth: {e}"))?);
+        } else if let Some(rest) = line.strip_prefix("max_leaves ") {
+            cfg = cfg.with_max_leaves(
+                rest.trim()
+                    .parse()
+                    .map_err(|e| format!("max_leaves: {e}"))?,
+            );
+        } else if let Some(p) = line.strip_prefix("assume ") {
+            let pe = cx.parse(p, &o).map_err(|e| format!("assume {p}: {e}"))?;
+            assumptions
+                .assume_true(&mut cx, pe)
+                .map_err(|e| format!("assume: {e}"))?;
+        } else {
+            return Err(format!("unknown decompose option `{line}`"));
+        }
+    }
+    let own;
+    let engine: &Engine = match preset {
+        "deobfuscate" => deobfuscator(),
+        "decompile" => {
+            own = Engine::builder()
+                .builtin()
+                .strategy(Strategy::decompile())
+                .build()
+                .map_err(|e| e.to_string())?;
+            &own
+        }
+        "compile" => {
+            own = Engine::builder()
+                .builtin()
+                .strategy(Strategy::compile())
+                .build()
+                .map_err(|e| e.to_string())?;
+            &own
+        }
+        _ => {
+            own = Engine::standard();
+            &own
+        }
+    };
+    let assump = (!assumptions.is_empty()).then_some(&assumptions);
+    let dec =
+        bw::cases::decompose(&mut cx, engine, root, assump, &cfg).map_err(|e| e.to_string())?;
+    let j = |s: &str| format!("{:?}", s);
+    let expr_e = dec.cases.to_expr(&mut cx).map_err(|e| e.to_string())?;
+    let expr_s = cx.display(expr_e).to_string();
+    let leaves: Vec<String> = dec
+        .cases
+        .leaves()
+        .into_iter()
+        .map(|(path, leaf)| {
+            let p: Vec<String> = path
+                .into_iter()
+                .map(|(g, holds)| format!("[{},{}]", j(&cx.display(g).to_string()), holds))
+                .collect();
+            format!(
+                "{{\"path\":[{}],\"value\":{}}}",
+                p.join(","),
+                j(&cx.display(leaf).to_string())
+            )
+        })
+        .collect();
+    Ok(format!(
+        "{{\"depth\":{},\"expr\":{},\"leaves\":[{}]}}",
+        dec.cases.depth(),
+        j(&expr_s),
+        leaves.join(",")
+    ))
+}
+
+fn is_determined_by_op(a: &str, b: &str, n: u32) -> Result<String, String> {
+    let mut cx = Context::new();
+    let o = ParseOptions::width(width(n)?);
+    let mut solver = bw::solve::Solver::default();
+    for line in a.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let p = cx.parse(line, &o).map_err(|e| e.to_string())?;
+        solver.assert(&cx, p).map_err(|e| e.to_string())?;
+    }
+    let mut parts = b.split('\0');
+    let target_str = parts.next().ok_or_else(|| "missing target".to_string())?;
+    let target = cx.parse(target_str, &o).map_err(|e| e.to_string())?;
+    let mut inputs = Vec::new();
+    for inp in parts.filter(|s| !s.is_empty()) {
+        inputs.push(cx.parse(inp, &o).map_err(|e| e.to_string())?);
+    }
+    Ok(
+        match solver
+            .is_determined_by(&mut cx, target, &inputs)
+            .map_err(|e| e.to_string())?
+        {
+            bw::Truth::True => "true".into(),
+            bw::Truth::False => "false".into(),
+            bw::Truth::Unknown => "unknown".into(),
+        },
+    )
+}
+
+fn tighten_facts_op(a: &str, b: &str, n: u32) -> Result<String, String> {
+    let mut cx = Context::new();
+    let o = ParseOptions::width(width(n)?);
+    let mut solver = bw::solve::Solver::default();
+    for line in a.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let p = cx.parse(line, &o).map_err(|e| e.to_string())?;
+        solver.assert(&cx, p).map_err(|e| e.to_string())?;
+    }
+    let e = cx.parse(b, &o).map_err(|e| e.to_string())?;
+    let w = cx.width(e).map_err(|e| e.to_string())?.bits();
+    let Some(f) = solver
+        .tighten_facts(&mut cx, e)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok("unsat".into());
+    };
+    let (k, u, s) = (f.known(), f.urange(), f.srange());
+    Ok(format!(
+        "{{\"width\":{w},\"knownZero\":\"{:x}\",\"knownOne\":\"{:x}\",\"umin\":\"{:x}\",\"umax\":\"{:x}\",\"ustride\":\"{:x}\",\"smin\":\"{:x}\",\"smax\":\"{:x}\"}}",
+        k.known_zero(),
+        k.known_one(),
+        u.lo(),
+        u.hi(),
+        u.stride(),
+        s.lo(),
+        s.hi(),
+    ))
+}
+
+fn optimize_op(a: &str, b: &str, n: u32) -> Result<String, String> {
+    let mut cx = Context::new();
+    let o = ParseOptions::width(width(n)?);
+    let mut solver = bw::solve::Solver::default();
+    for line in a.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let p = cx.parse(line, &o).map_err(|e| e.to_string())?;
+        solver.assert(&cx, p).map_err(|e| e.to_string())?;
+    }
+    let (hdr, expr_str) = b
+        .split_once('\n')
+        .ok_or_else(|| "optimize expects `<min|max> <unsigned|signed>\\n<expr>`".to_string())?;
+    let fields: Vec<&str> = hdr.split_whitespace().collect();
+    let (maximize, signed) = match fields.as_slice() {
+        ["min", "unsigned"] => (false, false),
+        ["min", "signed"] => (false, true),
+        ["max", "unsigned"] => (true, false),
+        ["max", "signed"] => (true, true),
+        _ => return Err(format!("invalid optimize header `{hdr}`")),
+    };
+    let e = cx.parse(expr_str.trim(), &o).map_err(|e| e.to_string())?;
+    let opt = match (maximize, signed) {
+        (false, false) => solver.minimize(&mut cx, e),
+        (false, true) => solver.minimize_signed(&mut cx, e),
+        (true, false) => solver.maximize(&mut cx, e),
+        (true, true) => solver.maximize_signed(&mut cx, e),
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(match opt {
+        bw::solve::Optimum::Found(v) => format!("{v:#x}"),
+        bw::solve::Optimum::Unsat => "unsat".into(),
+        _ => "unknown".into(),
+    })
 }
 
 /// A value for a symbol of `w` bits: decimal, or hex with `0x`; negative with a leading `-`.
@@ -648,4 +1014,104 @@ fn buffer(status: u8, s: &str) -> *mut u8 {
     out[1..5].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
     out[5..].copy_from_slice(bytes);
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn track7_wasm_ops_and_lean_sync() {
+        assert_eq!(
+            call(
+                SIMPLIFY_WITH,
+                "(x ^ y) + 2 * (x & y)",
+                "engine decompile",
+                32
+            )
+            .unwrap(),
+            "x + y"
+        );
+        assert_eq!(
+            call(
+                SIMPLIFY_WITH,
+                "(x ^ y) + 2 * (x & y)",
+                "engine deobfuscate\nclasses\ncontext_push 0",
+                32
+            )
+            .unwrap(),
+            "x + y"
+        );
+        assert!(
+            call(TRACE, "(x ^ y) + 2 * (x & y)", "decompile", 32)
+                .unwrap()
+                .contains("\"strategy\":\"decompile\"")
+        );
+
+        let sat = call(SATURATE, "a * b + a * c", "mode dag", 32).unwrap();
+        assert!(!sat.is_empty());
+        assert_eq!(
+            call(EQUIVALENT, "a * b + a * c", &sat, 32).unwrap(),
+            "equivalent"
+        );
+
+        let lat = call(
+            SATURATE,
+            "((a + b) + c) + d",
+            "mode latency\ngroups eqsat.assoc",
+            32,
+        )
+        .unwrap();
+        assert!(!lat.is_empty());
+        assert_eq!(
+            call(EQUIVALENT, "((a + b) + c) + d", &lat, 32).unwrap(),
+            "equivalent"
+        );
+
+        assert_eq!(
+            call(
+                SYNTHESIZE_WITH,
+                "(r << 5) | (r >>u 27)",
+                "max_size 5\nrotations",
+                32
+            )
+            .unwrap(),
+            "rotl(r, 5)"
+        );
+        assert_eq!(
+            call(SYNTHESIZE_WITH, "x & 15", "assume x <u 16", 8).unwrap(),
+            "x"
+        );
+
+        let dec = call(DECOMPOSE, "select(a <u 10, 1:32, 2:32)", "", 32).unwrap();
+        assert!(dec.contains("\"depth\":1"));
+
+        assert_eq!(
+            call(IS_DETERMINED_BY, "y == (x ^ 5)", "y\0x", 8).unwrap(),
+            "true"
+        );
+        assert_eq!(
+            call(IS_DETERMINED_BY, "y <u 10", "y\0x", 8).unwrap(),
+            "false"
+        );
+
+        let tf = call(TIGHTEN_FACTS, "x <u 4", "x", 8).unwrap();
+        assert!(tf.contains("\"umin\":\"0\"") && tf.contains("\"umax\":\"3\""));
+        assert_eq!(
+            call(OPTIMIZE, "x <u 4", "min unsigned\nx", 8).unwrap(),
+            "0x0"
+        );
+        assert_eq!(
+            call(OPTIMIZE, "x <u 4", "max unsigned\nx", 8).unwrap(),
+            "0x3"
+        );
+
+        // Lean export: clz/ctz and >64-bit rotation amounts now work cleanly!
+        let clz_lean = call(TO_LEAN, "clz(x)", "", 8).unwrap();
+        assert!(clz_lean.contains("extractLsb'"));
+        let ctz_lean = call(TO_LEAN, "ctz(x)", "", 8).unwrap();
+        assert!(ctz_lean.contains("extractLsb'"));
+        let rot128 = call(TO_LEAN, "rotl(x, 0x10000000000000001)", "", 128).unwrap();
+        assert_eq!(rot128, "(x.rotateLeft 1)");
+    }
 }

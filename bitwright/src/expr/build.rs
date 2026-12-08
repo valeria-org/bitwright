@@ -744,7 +744,7 @@ impl Context {
     /// Rebuilds node `i` with new children, through the canonicalizing constructors.
     pub(crate) fn rebuild(&mut self, i: u32, kids: [u32; 3]) -> Result<u32, Error> {
         let n = self.node(i);
-        if matches!(n.op, OpCode::Const | OpCode::Sym) {
+        if matches!(n.op, OpCode::Const | OpCode::Sym | OpCode::ArrSym) {
             return Ok(i);
         }
         let fp = self.fp_desc(i);
@@ -762,7 +762,7 @@ impl Context {
     ) -> Result<u32, Error> {
         let [a, b, c] = kids;
         match n.op {
-            OpCode::Const | OpCode::Sym => Err(Error::Contract(
+            OpCode::Const | OpCode::Sym | OpCode::ArrSym => Err(Error::Contract(
                 "a constant or symbol rebuilt as an operation".into(),
             )),
             OpCode::Zext => self.c_zext(a, n.width),
@@ -770,6 +770,11 @@ impl Context {
             OpCode::Extract => self.c_extract(a, n.b as u16, n.width),
             OpCode::Concat => self.c_concat(a, b),
             OpCode::Select => self.c_select(a, b, c),
+            OpCode::ArrConst => self.c_array_const(n.b as u16, a),
+            OpCode::ArrStore => self.c_array_store(a, b, c),
+            OpCode::ArrIte => self.c_array_ite(a, b, c),
+            OpCode::ArrSelect => self.c_array_select(a, b),
+            OpCode::ArrEq => self.c_array_eq(a, b),
             op if op.as_ext().is_some() => {
                 let (arity, k) = op.as_ext().unwrap_or((1, 0));
                 self.c_ext_at(n.aux, k, &[a, b, c][..arity])
@@ -869,6 +874,11 @@ impl Context {
                     }
                 }
                 self.id(s)
+            }
+            OpCode::ArrSym => {
+                let e = &src.arr_symbols.entries[n.a as usize];
+                let a = self.array_symbol(e.key.clone(), e.index_width, e.elem_width)?;
+                self.array_id(a)
             }
             op => {
                 if op.as_ext().is_some() {
@@ -1294,6 +1304,319 @@ impl Context {
         let hi = self.smulhi(a, b)?;
         let lo = self.mul(a, b)?;
         self.concat(hi, lo)
+    }
+
+    // ----- arrays (QF_ABV) ------------------------------------------------------------------
+
+    /// A constant array `(Array (_ BitVec index) (_ BitVec E))` mapping every index to `value`.
+    pub fn array_const(&mut self, index: Width, value: Expr) -> Result<super::ArrayExpr, Error> {
+        let v = self.id(value)?;
+        if self.node(v).op.is_array_sort() {
+            return Err(Error::Unsupported(
+                "array element value must be a bit-vector".into(),
+            ));
+        }
+        let id = self.c_array_const(index.bits(), v)?;
+        Ok(self.array_handle(id))
+    }
+
+    /// Functional array update `store(base, index, value)`.
+    pub fn array_store(
+        &mut self,
+        base: super::ArrayExpr,
+        index: Expr,
+        value: Expr,
+    ) -> Result<super::ArrayExpr, Error> {
+        let b = self.array_id(base)?;
+        let i = self.id(index)?;
+        let v = self.id(value)?;
+        if self.node(i).op.is_array_sort() || self.node(v).op.is_array_sort() {
+            return Err(Error::Unsupported(
+                "array store index and value must be bit-vectors".into(),
+            ));
+        }
+        let (idx_w, elem_w) = self
+            .array_sort_of(b)
+            .ok_or_else(|| Error::Contract("array node without array sort".into()))?;
+        if self.wid(i) != idx_w.bits() {
+            return Err(WidthError::Mismatch {
+                left: idx_w.bits(),
+                right: self.wid(i),
+            }
+            .into());
+        }
+        if self.wid(v) != elem_w.bits() {
+            return Err(WidthError::Mismatch {
+                left: elem_w.bits(),
+                right: self.wid(v),
+            }
+            .into());
+        }
+        let id = self.c_array_store(b, i, v)?;
+        Ok(self.array_handle(id))
+    }
+
+    /// Conditional array selection `cond ? then_arr : else_arr` with 1-bit `cond`.
+    pub fn array_ite(
+        &mut self,
+        cond: Expr,
+        then_arr: super::ArrayExpr,
+        else_arr: super::ArrayExpr,
+    ) -> Result<super::ArrayExpr, Error> {
+        let c = self.id(cond)?;
+        let t = self.array_id(then_arr)?;
+        let e = self.array_id(else_arr)?;
+        if self.node(c).op.is_array_sort() {
+            return Err(Error::Unsupported(
+                "condition must be a 1-bit vector".into(),
+            ));
+        }
+        if self.wid(c) != 1 {
+            return Err(WidthError::Mismatch {
+                left: 1,
+                right: self.wid(c),
+            }
+            .into());
+        }
+        let (ti, te) = self
+            .array_sort_of(t)
+            .ok_or_else(|| Error::Contract("array node without array sort".into()))?;
+        let (ei, ee) = self
+            .array_sort_of(e)
+            .ok_or_else(|| Error::Contract("array node without array sort".into()))?;
+        if ti != ei {
+            return Err(WidthError::Mismatch {
+                left: ti.bits(),
+                right: ei.bits(),
+            }
+            .into());
+        }
+        if te != ee {
+            return Err(WidthError::Mismatch {
+                left: te.bits(),
+                right: ee.bits(),
+            }
+            .into());
+        }
+        let id = self.c_array_ite(c, t, e)?;
+        Ok(self.array_handle(id))
+    }
+
+    /// Array read `select(array, index)`, returning a bit-vector of the array's element width.
+    pub fn array_select(&mut self, array: super::ArrayExpr, index: Expr) -> Result<Expr, Error> {
+        let a = self.array_id(array)?;
+        let i = self.id(index)?;
+        if self.node(i).op.is_array_sort() {
+            return Err(Error::Unsupported(
+                "array index must be a bit-vector".into(),
+            ));
+        }
+        let (idx_w, _) = self
+            .array_sort_of(a)
+            .ok_or_else(|| Error::Contract("array node without array sort".into()))?;
+        if self.wid(i) != idx_w.bits() {
+            return Err(WidthError::Mismatch {
+                left: idx_w.bits(),
+                right: self.wid(i),
+            }
+            .into());
+        }
+        let id = self.c_array_select(a, i)?;
+        Ok(self.handle(id))
+    }
+
+    /// Extensional array equality `a == b`, returning a 1-bit expression.
+    pub fn array_eq(&mut self, a: super::ArrayExpr, b: super::ArrayExpr) -> Result<Expr, Error> {
+        let ia = self.array_id(a)?;
+        let ib = self.array_id(b)?;
+        let (ai, ae) = self
+            .array_sort_of(ia)
+            .ok_or_else(|| Error::Contract("array node without array sort".into()))?;
+        let (bi, be) = self
+            .array_sort_of(ib)
+            .ok_or_else(|| Error::Contract("array node without array sort".into()))?;
+        if ai != bi {
+            return Err(WidthError::Mismatch {
+                left: ai.bits(),
+                right: bi.bits(),
+            }
+            .into());
+        }
+        if ae != be {
+            return Err(WidthError::Mismatch {
+                left: ae.bits(),
+                right: be.bits(),
+            }
+            .into());
+        }
+        let id = self.c_array_eq(ia, ib)?;
+        Ok(self.handle(id))
+    }
+
+    pub(crate) fn c_array_const(&mut self, idx_w: u16, val: u32) -> Result<u32, Error> {
+        let elem_w = self.wid(val);
+        self.mk(Node::new(
+            OpCode::ArrConst,
+            elem_w,
+            val,
+            u32::from(idx_w),
+            0,
+        ))
+    }
+
+    pub(crate) fn c_array_store(
+        &mut self,
+        mut base: u32,
+        idx: u32,
+        val: u32,
+    ) -> Result<u32, Error> {
+        // Redundant same-index overwrite: `store(store(a, i, _), i, v) => store(a, i, v)`.
+        while self.node(base).op == OpCode::ArrStore && self.node(base).b == idx {
+            base = self.node(base).a;
+        }
+        // No-op store on a constant array of the same value.
+        let bn = self.node(base);
+        if bn.op == OpCode::ArrConst && bn.a == val {
+            return Ok(base);
+        }
+        // No-op store of own read: `store(a, i, select(a, i)) => a`.
+        let vn = self.node(val);
+        if vn.op == OpCode::ArrSelect && vn.a == base && vn.b == idx {
+            return Ok(base);
+        }
+        let elem_w = self.wid(val);
+        self.mk(Node::new(OpCode::ArrStore, elem_w, base, idx, val))
+    }
+
+    pub(crate) fn c_array_ite(
+        &mut self,
+        mut cond: u32,
+        mut t: u32,
+        mut e: u32,
+    ) -> Result<u32, Error> {
+        if let Some(c) = self.const_val(cond) {
+            return Ok(if !c.is_zero() { t } else { e });
+        }
+        if t == e {
+            return Ok(t);
+        }
+        if self.node(cond).op == OpCode::Not {
+            cond = self.node(cond).a;
+            core::mem::swap(&mut t, &mut e);
+        }
+        let elem_w = self.wid(t);
+        self.mk(Node::new(OpCode::ArrIte, elem_w, cond, t, e))
+    }
+
+    pub(crate) fn c_array_select(&mut self, mut arr: u32, idx: u32) -> Result<u32, Error> {
+        let idx_const = self.const_val(idx);
+        // Bounded O(chain) fold through `ArrConst` and `ArrStore` with syntactically equal or
+        // provably distinct constant indices.
+        for _ in 0..4096 {
+            let n = self.node(arr);
+            match n.op {
+                OpCode::ArrConst => return Ok(n.a),
+                OpCode::ArrStore => {
+                    if n.b == idx {
+                        return Ok(n.c);
+                    }
+                    if let (Some(ic), Some(jc)) = (idx_const, self.const_val(n.b))
+                        && ic != jc
+                    {
+                        arr = n.a;
+                        continue;
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let elem_w = self.wid(arr);
+        self.mk(Node::new(OpCode::ArrSelect, elem_w, arr, idx, 0))
+    }
+
+    pub(crate) fn c_array_eq(&mut self, mut a: u32, mut b: u32) -> Result<u32, Error> {
+        if a == b {
+            return self.mk_const_u64(1, 1);
+        }
+        let (na, nb) = (self.node(a), self.node(b));
+        if na.op == OpCode::ArrConst && nb.op == OpCode::ArrConst {
+            // Every BitVec index sort has >= 2 elements, so const(v1) == const(v2) <=> v1 == v2.
+            return self.c_cmp(CmpOp::Eq, na.a, nb.a);
+        }
+        if self.order(a, b) == core::cmp::Ordering::Greater {
+            core::mem::swap(&mut a, &mut b);
+        }
+        self.mk(Node::new(OpCode::ArrEq, 1, a, b, 0))
+    }
+
+    /// SMT-LIB / BTOR2 overflow predicates (`bvuaddo`, `bvusubo`, `bvsaddo`, `bvssubo`,
+    /// `bvumulo`, `bvsmulo`, `bvsdivo`): whether the exact result is outside the `W`-bit range.
+    pub(crate) fn bv_overflow(&mut self, op: &str, a: Expr, b: Expr) -> Result<Expr, Error> {
+        let w = self.width(a)?;
+        let zero = self.constant(&BitVec::zero(w))?;
+        let negative = |cx: &mut Context, e: Expr| cx.cmp(CmpOpExt::Slt, e, zero);
+        match op {
+            "bvuaddo" | "uaddo" => {
+                let sum = self.bin(BinOp::Add, a, b)?;
+                self.cmp(CmpOpExt::Ult, sum, a)
+            }
+            "bvusubo" | "usubo" => self.cmp(CmpOpExt::Ult, a, b),
+            "bvsaddo" | "saddo" => {
+                let sum = self.bin(BinOp::Add, a, b)?;
+                let (x, y) = (self.bin(BinOp::Xor, a, sum)?, self.bin(BinOp::Xor, b, sum)?);
+                let both = self.bin(BinOp::And, x, y)?;
+                negative(self, both)
+            }
+            "bvssubo" | "ssubo" => {
+                let diff = self.bin(BinOp::Sub, a, b)?;
+                let (x, y) = (self.bin(BinOp::Xor, a, b)?, self.bin(BinOp::Xor, a, diff)?);
+                let both = self.bin(BinOp::And, x, y)?;
+                negative(self, both)
+            }
+            "bvumulo" | "umulo" => {
+                let hi = self.bin(BinOp::UMulHi, a, b)?;
+                self.cmp(CmpOpExt::Ne, hi, zero)
+            }
+            "bvsmulo" | "smulo" => {
+                let (hi, lo) = (self.bin(BinOp::SMulHi, a, b)?, self.bin(BinOp::Mul, a, b)?);
+                let sign = self.constant(&BitVec::wrapping_from_u64(w, u64::from(w.bits() - 1)))?;
+                let ext = self.bin(BinOp::AShr, lo, sign)?;
+                self.cmp(CmpOpExt::Ne, hi, ext)
+            }
+            _ => {
+                let (smin, ones) = (
+                    self.constant(&BitVec::smin(w))?,
+                    self.constant(&BitVec::ones(w))?,
+                );
+                let (x, y) = (
+                    self.cmp(CmpOpExt::Eq, a, smin)?,
+                    self.cmp(CmpOpExt::Eq, b, ones)?,
+                );
+                self.bin(BinOp::And, x, y)
+            }
+        }
+    }
+
+    /// SMT-LIB / BTOR2 `bvsmod`: signed remainder taking the divisor's sign.
+    pub(crate) fn bv_smod(&mut self, s: Expr, t: Expr) -> Result<Expr, Error> {
+        let w = self.width(s)?;
+        let zero = self.zero(w)?;
+        let ms = self.cmp(CmpOpExt::Slt, s, zero)?;
+        let mt = self.cmp(CmpOpExt::Slt, t, zero)?;
+        let ns = self.un(UnOp::Neg, s)?;
+        let nt = self.un(UnOp::Neg, t)?;
+        let abs_s = self.select(ms, ns, s)?;
+        let abs_t = self.select(mt, nt, t)?;
+        let u = self.bin(BinOp::URem, abs_s, abs_t)?;
+        let nu = self.un(UnOp::Neg, u)?;
+        let u_is_0 = self.cmp(CmpOpExt::Eq, u, zero)?;
+        let neg_u_plus_t = self.bin(BinOp::Add, nu, t)?;
+        let u_plus_t = self.bin(BinOp::Add, u, t)?;
+        let if_ms = self.select(mt, nu, neg_u_plus_t)?;
+        let if_not_ms = self.select(mt, u_plus_t, u)?;
+        let r = self.select(ms, if_ms, if_not_ms)?;
+        self.select(u_is_0, u, r)
     }
 }
 

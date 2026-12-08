@@ -15,8 +15,8 @@ pub(crate) const fn bit(op: OpCode) -> Mask {
     1 << (op as u8)
 }
 
-// Every opcode (the floating-point ones last) must fit the mask.
-const _: () = assert!((OpCode::FToU as u8) < Mask::BITS as u8);
+// Every opcode (the array ones last) must fit the mask.
+const _: () = assert!((OpCode::ArrEq as u8) < Mask::BITS as u8);
 
 struct Entry {
     rule: u32,

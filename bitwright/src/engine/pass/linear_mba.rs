@@ -211,6 +211,8 @@ pub(crate) struct Scratch {
     /// subsequent rounds avoids recomputing identical signatures and CoBRA decompositions while
     /// refcounts have not dropped.
     declined: IdMap<u32, (Vec<u32>, u32)>,
+    /// Reusable workspace for bit-position arbitrary-mask linear MBA proving & normalization.
+    bitpos: super::bitpos_mba::LinearWorkspace,
 }
 
 impl Scratch {
@@ -2270,7 +2272,28 @@ fn difference_is_zero(
         return Ok(false);
     }
     let Some(mut reg) = region_with(cx, n, &mut r.linear_mba, true) else {
-        return difference_is_zero_split(r, cx, n, max_atoms);
+        if difference_is_zero_split(r, cx, n, max_atoms)? {
+            return Ok(true);
+        }
+        if cx.wid(n) <= 64 {
+            let cap = r.meter.left_in(|b| b.pass_work).min(1 << 12);
+            if cap > 0 {
+                let bcfg = super::bitpos_mba::LinearConfig::default().with_max_work(cap);
+                let mut work = 0u64;
+                let ans = super::bitpos_mba::prove_linear_constant_u64(
+                    cx,
+                    n,
+                    &bcfg,
+                    &mut r.linear_mba.bitpos,
+                    &mut work,
+                );
+                r.meter.charge(Counter::PassWork, work)?;
+                if ans == Some(0) {
+                    return Ok(true);
+                }
+            }
+        }
+        return Ok(false);
     };
     if !reg.mixed || reg.bounds.is_empty() {
         return Ok(false);
@@ -2443,7 +2466,9 @@ fn emit_candidate(
 
 /// Evaluate `n`'s linear-MBA signature (assuming no narrow casts to lift) and pick the cheapest
 /// [`Candidate`] purely as data without committing or leaving nodes alive.
-type PlainCandidate = (u32, Vec<u32>, Vec<u32>, Candidate);
+/// Returns `(est, orig_ops, atoms, bounds, candidate)` where `orig_ops` is the count of non-constant
+/// interior operations in `n`'s region above `atoms`.
+type PlainCandidate = (u32, u32, Vec<u32>, Vec<u32>, Candidate);
 
 fn best_candidate_plain(
     r: &mut Runner<'_, '_>,
@@ -2525,7 +2550,12 @@ fn best_candidate_plain(
     let Some((est, cand)) = cands.into_iter().next() else {
         return Ok(None);
     };
-    Ok(Some((est, reg.atoms, reg.bounds, cand)))
+    let orig_ops = reg
+        .order
+        .iter()
+        .filter(|&&id| cx.const_val(id).is_none())
+        .count() as u32;
+    Ok(Some((est, orig_ops, reg.atoms, reg.bounds, cand)))
 }
 
 /// When an additive sum exceeds [`MAX_ATOMS`] because purely linear terms are added alongside a
@@ -2650,7 +2680,7 @@ fn solve_split_orthogonal(
     let m_full = linear::emit(r, cx, &linear::Form::of(bias, &mixed))?;
     let solved = best_candidate_plain(r, cx, m_full, max_sig_work);
     super::discard(r, cx, before_m);
-    let Some((_, atoms, mut stops, cand)) = solved? else {
+    let Some((_, _, atoms, mut stops, cand)) = solved? else {
         return Ok(None);
     };
     if !atoms.iter().all(|&v| v < before_m) || !stops.iter().all(|&v| v < before_m) {
@@ -2800,7 +2830,8 @@ fn solve_split_components(
                     let sub = linear::emit(r, cx, &linear::Form::of(BitVec::zero(w), &grp))?;
                     let solved = best_candidate_plain(r, cx, sub, max_sig_work);
                     super::discard(r, cx, before_m);
-                    if let Some((est, atoms, stops_c, cand)) = solved?
+                    if let Some((est, orig_ops, atoms, stops_c, cand)) = solved?
+                        && est < orig_ops
                         && est < cur_est
                         && atoms.iter().all(|&v| v < before_m)
                         && stops_c.iter().all(|&v| v < before_m)
@@ -2894,11 +2925,18 @@ fn solve_split_components(
                         .iter()
                         .filter(|&&(t, _)| is_bitwise(cx.node(t).op))
                         .count() as u32;
+                let inner_est = linear::estimate(&linear::Form::of(BitVec::zero(w), &inner))
+                    + inner
+                        .iter()
+                        .filter(|&&(t, _)| is_bitwise(cx.node(t).op))
+                        .count() as u32;
                 let before_m = cx.len() as u32;
                 let sub = linear::emit(r, cx, &linear::Form::of(BitVec::zero(w), &inner))?;
                 let solved = best_candidate_plain(r, cx, sub, max_sig_work);
                 super::discard(r, cx, before_m);
-                if let Some((est, atoms, stops_c, cand)) = solved?
+                if let Some((est, orig_ops, atoms, stops_c, cand)) = solved?
+                    && est < orig_ops
+                    && est < inner_est
                     && est.saturating_add(2) < cur_est
                     && atoms.iter().all(|&v| v < before_m)
                     && stops_c.iter().all(|&v| v < before_m)
@@ -3083,7 +3121,7 @@ fn solve_select_coeff_mba(
                     return Ok(Some(SelectArmPlan::Masked(konst, aff, msk, st)));
                 }
             }
-            if let Some((_, atoms, bounds, cand)) =
+            if let Some((_, _, atoms, bounds, cand)) =
                 best_candidate_plain(r, cx, arm_root, max_sig_work)?
                 && atoms.iter().all(|&v| v < before_probe)
                 && bounds.iter().all(|&v| v < before_probe)
@@ -3277,12 +3315,12 @@ fn masked_linear_form(
 ) -> Result<Option<MaskedForm>, Stop> {
     const MAX_MASKED_VARS: usize = 4;
     const MAX_MASKED_PARTS: usize = 64;
-    const MAX_MASKED_NODES: usize = 1024;
     const MAX_MASKED_RESIDUALS: usize = 4;
 
     if !matches!(cx.node(n).op, OpCode::Add | OpCode::Sub) || k == 0 || k > cx.wid(n) {
         return Ok(None);
     }
+    let max_masked_nodes: usize = if k < cx.wid(n) { 256 } else { 1024 };
     let Some((bias, terms)) = flatten_top_linear(cx, n) else {
         return Ok(None);
     };
@@ -3360,7 +3398,7 @@ fn masked_linear_form(
         if slot_of.contains_key(&id) {
             continue;
         }
-        if order.len() + stack.len() > MAX_MASKED_NODES {
+        if order.len() + stack.len() > max_masked_nodes {
             return Ok(None);
         }
         if let Some(v) = cx.const_val(id) {
@@ -3632,35 +3670,35 @@ fn masked_linear_form(
 
     // Partition covering bit 0 has `rep_bits[p0] == 0` (exact mod 2^W).
     let p0 = rep_bits.iter().position(|&b| b == 0).unwrap_or(0);
+    let one = BitVec::one(w);
     let mut const_part = bias;
     let mut affine_terms: Vec<(u32, BitVec)> = Vec::new();
     let mut masked_terms: Vec<MaskedResidual> = Vec::new();
     for (j, &var) in vars.iter().enumerate() {
         let s = 1usize << j;
-        let k_j = acc[p0 * corners + s];
+        let k_p0 = acc[p0 * corners + s];
         let mut all_match = true;
         for (p, &tz) in rep_bits.iter().enumerate() {
-            let diff = BitVec::bin_unchecked(BinOp::Sub, &acc[p * corners + s], &k_j);
+            let diff = BitVec::bin_unchecked(BinOp::Sub, &acc[p * corners + s], &k_p0);
             if !vanishes(&diff, tz) {
                 all_match = false;
                 break;
             }
         }
         if all_match {
-            if !k_j.is_zero() {
-                affine_terms.push((var, k_j));
+            if !k_p0.is_zero() {
+                affine_terms.push((var, k_p0));
             }
             continue;
         }
         // Try folding single-variable fixed bits into `const_part` first.
         let mut folded_by_known = false;
         if vars.len() == 1
-            && k_j.is_zero()
             && let (Some(bits), fin) = super::known(r, cx, var)?
             && fin.rel.is_none()
         {
             let unknown = bits.unknown_mask();
-            let one = bits.known_one();
+            let known_one = bits.known_one();
             let mut extra = zero;
             let mut ok = true;
             for (p, &tz) in rep_bits.iter().enumerate() {
@@ -3671,7 +3709,7 @@ fn masked_linear_form(
                         ok = false;
                         break;
                     }
-                    let on = BitVec::bin_unchecked(BinOp::And, &one, &parts[p]);
+                    let on = BitVec::bin_unchecked(BinOp::And, &known_one, &parts[p]);
                     let term = BitVec::bin_unchecked(BinOp::Mul, diff, &on);
                     extra = BitVec::bin_unchecked(BinOp::Add, &extra, &term);
                 }
@@ -3687,51 +3725,101 @@ fn masked_linear_form(
         if k < wb {
             return Ok(None);
         }
-        // Group partitions with non-vanishing residual `diff_p = acc[p, s] - k_j` into minimal
-        // `(mask, coeff, min_tz)` classes.
-        let mut classes: Vec<(BitVec, BitVec, u16)> = Vec::new();
-        for (p, &tz) in rep_bits.iter().enumerate() {
-            let diff = BitVec::bin_unchecked(BinOp::Sub, &acc[p * corners + s], &k_j);
-            if vanishes(&diff, tz) {
-                continue;
-            }
-            if let Some(found) = classes.iter_mut().find(|(_, dc, min_tz)| {
-                let cmp_tz = (*min_tz).min(tz);
-                let delta = BitVec::bin_unchecked(BinOp::Sub, &diff, dc);
-                vanishes(&delta, cmp_tz)
-            }) {
-                found.0 = BitVec::bin_unchecked(BinOp::Or, &found.0, &parts[p]);
-                if tz < found.2 {
-                    found.1 = diff;
-                    found.2 = tz;
-                }
-            } else {
-                if masked_terms.len() + classes.len() >= MAX_MASKED_RESIDUALS {
-                    return Ok(None);
-                }
-                classes.push((parts[p], diff, tz));
+        // Evaluate candidate base coefficients `cand_k` (starting with `0`, then every distinct
+        // partition coefficient) to minimize emitted terms. Whenever any partition is dead
+        // (`acc[p, s] == 0`), `cand_k = 0` strictly beats any non-zero anchor (avoiding invented
+        // `var * C - (var & M_dead) * C` cancellation pairs); when all partitions are live,
+        // a non-zero anchor absorbs one mask or collapses two opposite-sign classes into one XOR.
+        let rem_slots = MAX_MASKED_RESIDUALS.saturating_sub(masked_terms.len());
+        if rem_slots == 0 {
+            return Ok(None);
+        }
+        let mut cands: Vec<BitVec> = Vec::with_capacity(parts.len() + 1);
+        cands.push(zero);
+        for p in 0..parts.len() {
+            let ck = acc[p * corners + s];
+            if !cands.contains(&ck) {
+                cands.push(ck);
             }
         }
-        // Single-class XOR identity: `k_j * var + (-2 * k_j) * (var & M) == k_j * (var ^ M) - k_j * M`.
-        if classes.len() == 1 && !k_j.is_zero() {
-            let (mask_m, diff_m, tz_m) = classes[0];
-            let two_k = BitVec::bin_unchecked(BinOp::Add, &k_j, &k_j);
-            let sum_check = BitVec::bin_unchecked(BinOp::Add, &diff_m, &two_k);
-            if vanishes(&sum_check, tz_m) {
-                let neg_k = BitVec::un_unchecked(UnOp::Neg, &k_j);
-                if neg_k < k_j {
-                    let inv_m = BitVec::un_unchecked(UnOp::Not, &mask_m);
-                    let m_plus_1 = BitVec::bin_unchecked(BinOp::Add, &mask_m, &BitVec::one(w));
-                    let adj = BitVec::bin_unchecked(BinOp::Mul, &neg_k, &m_plus_1);
-                    const_part = BitVec::bin_unchecked(BinOp::Add, &const_part, &adj);
-                    masked_terms.push((var, inv_m, neg_k, true));
-                } else {
-                    let km = BitVec::bin_unchecked(BinOp::Mul, &k_j, &mask_m);
-                    const_part = BitVec::bin_unchecked(BinOp::Sub, &const_part, &km);
-                    masked_terms.push((var, mask_m, k_j, true));
+        type AnchorPlan = (
+            (usize, usize, u8, u32),
+            BitVec,
+            Vec<(BitVec, BitVec, u16)>,
+            bool,
+        );
+        let mut best: Option<AnchorPlan> = None;
+        for cand_k in cands {
+            let mut classes: Vec<(BitVec, BitVec, u16)> = Vec::new();
+            let mut overflow = false;
+            for (p, &tz) in rep_bits.iter().enumerate() {
+                let diff = BitVec::bin_unchecked(BinOp::Sub, &acc[p * corners + s], &cand_k);
+                if vanishes(&diff, tz) {
+                    continue;
                 }
+                if let Some(found) = classes.iter_mut().find(|(_, dc, min_tz)| {
+                    let cmp_tz = (*min_tz).min(tz);
+                    let delta = BitVec::bin_unchecked(BinOp::Sub, &diff, dc);
+                    vanishes(&delta, cmp_tz)
+                }) {
+                    found.0 = BitVec::bin_unchecked(BinOp::Or, &found.0, &parts[p]);
+                    if tz < found.2 {
+                        found.1 = diff;
+                        found.2 = tz;
+                    }
+                } else {
+                    if classes.len() >= rem_slots {
+                        overflow = true;
+                        break;
+                    }
+                    classes.push((parts[p], diff, tz));
+                }
+            }
+            if overflow {
                 continue;
             }
+            // Single-class XOR identity:
+            // `cand_k * var + (-2 * cand_k) * (var & M) == cand_k * (var ^ M) - cand_k * M`.
+            let is_xor = classes.len() == 1 && !cand_k.is_zero() && {
+                let (_, diff_m, tz_m) = classes[0];
+                let two_k = BitVec::bin_unchecked(BinOp::Add, &cand_k, &cand_k);
+                let sum_check = BitVec::bin_unchecked(BinOp::Add, &diff_m, &two_k);
+                vanishes(&sum_check, tz_m)
+            };
+            let score = if is_xor {
+                (1usize, 1usize, 0u8, 0u32)
+            } else {
+                let total_terms = usize::from(!cand_k.is_zero()) + classes.len();
+                let mask_count = classes.len();
+                let non_unit = u8::from(!cand_k.is_zero() && cand_k != one && cand_k != ones);
+                let res_pop: u32 = classes
+                    .iter()
+                    .map(|(m, _, _)| m.limbs().iter().map(|l| l.count_ones()).sum::<u32>())
+                    .sum();
+                (total_terms, mask_count, non_unit, res_pop)
+            };
+            if best.as_ref().is_none_or(|b| score < b.0) {
+                best = Some((score, cand_k, classes, is_xor));
+            }
+        }
+        let Some((_, k_j, classes, is_xor)) = best else {
+            return Ok(None);
+        };
+        if is_xor {
+            let (mask_m, _, _) = classes[0];
+            let neg_k = BitVec::un_unchecked(UnOp::Neg, &k_j);
+            if neg_k < k_j {
+                let inv_m = BitVec::un_unchecked(UnOp::Not, &mask_m);
+                let m_plus_1 = BitVec::bin_unchecked(BinOp::Add, &mask_m, &one);
+                let adj = BitVec::bin_unchecked(BinOp::Mul, &neg_k, &m_plus_1);
+                const_part = BitVec::bin_unchecked(BinOp::Add, &const_part, &adj);
+                masked_terms.push((var, inv_m, neg_k, true));
+            } else {
+                let km = BitVec::bin_unchecked(BinOp::Mul, &k_j, &mask_m);
+                const_part = BitVec::bin_unchecked(BinOp::Sub, &const_part, &km);
+                masked_terms.push((var, mask_m, k_j, true));
+            }
+            continue;
         }
         if !k_j.is_zero() {
             affine_terms.push((var, k_j));
@@ -3762,6 +3850,143 @@ fn masked_linear_form(
     )))
 }
 
+/// Runs bit-position arbitrary-mask linear MBA proving, normalization, `mba_mul_mod`, and
+/// `xorsum` completion on `n`, committing only when strictly smaller (or a constant).
+fn solve_bitpos_mba(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+    max_sig_work: Option<u64>,
+) -> Result<Option<Step>, Stop> {
+    let w = cx.wid(n);
+    if w == 0 || w > 64 {
+        return Ok(None);
+    }
+    let op = cx.node(n).op;
+    let is_mul = op == OpCode::Mul;
+    let is_sum_root = matches!(op, OpCode::Add | OpCode::Sub)
+        || (op == OpCode::Not && matches!(cx.node(cx.node(n).a).op, OpCode::Add | OpCode::Sub));
+    if !is_mul && !is_sum_root {
+        return Ok(None);
+    }
+    // Only run on the top of an `Add`/`Sub` chain (never every partial prefix link).
+    if matches!(op, OpCode::Add | OpCode::Sub)
+        && r.chain_parent
+            .get(&n)
+            .is_some_and(|&p| matches!(cx.node(p).op, OpCode::Add | OpCode::Sub | OpCode::Neg))
+    {
+        return Ok(None);
+    }
+    let cap = (r.meter.left_in(|b| b.pass_work) / 32)
+        .min(max_sig_work.unwrap_or(1 << 13))
+        .min(1 << 13);
+    if cap < 64 {
+        return Ok(None);
+    }
+    let bcfg = super::bitpos_mba::LinearConfig::default()
+        .with_max_work(cap)
+        .with_xorsum(false);
+    let before = cx.len() as u32;
+    let mut work = 0u64;
+    let cand: Option<u32> = if is_mul {
+        super::bitpos_mba::simplify_mul_mod_engine(
+            cx,
+            n,
+            &bcfg,
+            &mut r.linear_mba.bitpos,
+            &mut work,
+        )
+        .map_err(Stop::Error)?
+    } else if let Some(v) = super::bitpos_mba::prove_linear_constant_u64(
+        cx,
+        n,
+        &bcfg,
+        &mut r.linear_mba.bitpos,
+        &mut work,
+    ) {
+        Some(r.build(cx, |cx| cx.mk_const_u64(w, v))?)
+    } else {
+        let mut c = super::bitpos_mba::normalize_linear_mod_engine(
+            cx,
+            n,
+            w,
+            &bcfg,
+            &mut r.linear_mba.bitpos,
+            &mut work,
+        )
+        .map_err(Stop::Error)?;
+        if c.is_none()
+            && matches!(op, OpCode::Add | OpCode::Sub)
+            && work < cap
+            && let Some(completed) = super::bitpos_mba::complete_xorsum_engine(
+                cx,
+                n,
+                &bcfg,
+                &mut r.linear_mba.bitpos,
+                &mut work,
+            )
+            .map_err(Stop::Error)?
+        {
+            c = if let Some(v) = super::bitpos_mba::prove_linear_constant_u64(
+                cx,
+                completed,
+                &bcfg,
+                &mut r.linear_mba.bitpos,
+                &mut work,
+            ) {
+                Some(r.build(cx, |cx| cx.mk_const_u64(w, v))?)
+            } else {
+                super::bitpos_mba::normalize_linear_mod_engine(
+                    cx,
+                    completed,
+                    w,
+                    &bcfg,
+                    &mut r.linear_mba.bitpos,
+                    &mut work,
+                )
+                .map_err(Stop::Error)?
+                .or(Some(completed))
+            };
+        }
+        c
+    };
+    r.meter.charge(Counter::PassWork, work)?;
+    let Some(e) = cand.filter(|&e| e != n) else {
+        super::discard(r, cx, before);
+        return Ok(None);
+    };
+    super::discard_but(r, cx, before, e);
+    let mut stops = Vec::new();
+    let mut seen: IdMap<u32, ()> = IdMap::default();
+    let mut todo = vec![e];
+    while let Some(i) = todo.pop() {
+        if seen.insert(i, ()).is_some() {
+            continue;
+        }
+        if i < before {
+            stops.push(i);
+        } else {
+            todo.extend(cx.node(i).children());
+        }
+    }
+    let tree = |i: u32| cx.meta[i as usize].tree;
+    let tie = tree(n) != u32::MAX && tree(e) < tree(n);
+    match finish_with(
+        r,
+        cx,
+        PassKind::LinearMba,
+        n,
+        e,
+        before,
+        &stops,
+        Fin::FINAL,
+        tie,
+    )? {
+        Step::Normal(_) => Ok(None),
+        step => Ok(Some(step)),
+    }
+}
+
 /// [`step`] when `commit`; else the form alone ([`normal`]).
 /// When `max_sig_work` is `Some(cap)`, skip evaluating signatures whose cost exceeds `cap`.
 fn solve(
@@ -3772,6 +3997,12 @@ fn solve(
     max_sig_work: Option<u64>,
 ) -> Result<(Step, Option<u32>), Stop> {
     let op = cx.node(n).op;
+    if commit
+        && op == OpCode::Mul
+        && let Some(step @ Step::To(..)) = solve_bitpos_mba(r, cx, n, max_sig_work)?
+    {
+        return Ok((step, None));
+    }
     if commit
         && matches!(op, OpCode::Add | OpCode::Sub)
         && let Some(step @ Step::To(..)) = solve_select_coeff_mba(r, cx, n, max_sig_work)?
@@ -3804,6 +4035,9 @@ fn solve(
             if let Some(step @ Step::To(..)) = solve_split_components(r, cx, n, max_sig_work)? {
                 return Ok((step, None));
             }
+            if let Some(step @ Step::To(..)) = solve_bitpos_mba(r, cx, n, max_sig_work)? {
+                return Ok((step, None));
+            }
         }
         count(r).atomized += 1;
         return Ok((Step::Normal(Fin::FINAL), None));
@@ -3826,6 +4060,9 @@ fn solve(
                 return Ok((step, None));
             }
             if let Some(step @ Step::To(..)) = solve_split_components(r, cx, n, max_sig_work)? {
+                return Ok((step, None));
+            }
+            if let Some(step @ Step::To(..)) = solve_bitpos_mba(r, cx, n, max_sig_work)? {
                 return Ok((step, None));
             }
         }
@@ -4117,22 +4354,40 @@ pub(super) fn simplify_prefix(
     {
         return Ok(None);
     }
-    if let Some((konst, mut terms, masked, _, original)) = masked_linear_form(r, cx, n, k)?
-        && (terms.len() + masked.len() < original || terms.is_empty())
-    {
-        for (var, mask, coeff, is_xor) in masked {
-            let term = r.build(cx, |cx| {
-                let mk = cx.mk_const(&mask)?;
-                cx.c_bin(if is_xor { BinOp::Xor } else { BinOp::And }, var, mk)
-            })?;
-            terms.push((term, coeff));
-        }
-        let e = linear::emit(r, cx, &linear::Form::of(konst, &terms))?;
-        if e != n {
-            return Ok(Some(e));
-        }
-    }
     let Some(mut reg) = region(cx, n, &mut r.linear_mba) else {
+        if let Some((konst, mut terms, masked, _, original)) = masked_linear_form(r, cx, n, k)?
+            && (terms.len() + masked.len() < original || terms.is_empty())
+        {
+            for (var, mask, coeff, is_xor) in masked {
+                let term = r.build(cx, |cx| {
+                    let mk = cx.mk_const(&mask)?;
+                    cx.c_bin(if is_xor { BinOp::Xor } else { BinOp::And }, var, mk)
+                })?;
+                terms.push((term, coeff));
+            }
+            let e = linear::emit(r, cx, &linear::Form::of(konst, &terms))?;
+            if e != n {
+                return Ok(Some(e));
+            }
+        }
+        let cap = (r.meter.left_in(|b| b.pass_work) / 16).min(1 << 11);
+        if cap >= 64 {
+            let bcfg = super::bitpos_mba::LinearConfig::default().with_max_work(cap);
+            let mut work = 0u64;
+            let res = super::bitpos_mba::normalize_linear_mod_engine(
+                cx,
+                n,
+                k,
+                &bcfg,
+                &mut r.linear_mba.bitpos,
+                &mut work,
+            )
+            .map_err(Stop::Error)?;
+            r.meter.charge(Counter::PassWork, work)?;
+            if let Some(e) = res.filter(|&e| e != n) {
+                return Ok(Some(e));
+            }
+        }
         return Ok(None);
     };
     if !reg.mixed || !reg.lifts.is_empty() || reg.atoms.is_empty() || reg.order.len() < 3 {
@@ -4847,6 +5102,144 @@ let %19 = %11 + (%8 | %10) - %9 - %0 * 0x223dab214e6d6bba - 3988;
             &deriv_sel,
             &deriv_lanes,
             &deriv_concat,
+        );
+    }
+
+    #[test]
+    fn masked_linear_form_anchors_at_zero_when_dead_bits_dominate() {
+        use crate::engine::{Budget, Engine, Run, Strategy};
+        use crate::{Bounded, ParseOptions, Width};
+
+        let engine = Engine::builder()
+            .builtin()
+            .strategy(Strategy::deobfuscate())
+            .build()
+            .unwrap();
+        let o32 = ParseOptions::width(Width::W32);
+
+        // Bit 0 is in a small nonzero partition (`m_live`), while most bits (`m_dead`, 22 bits)
+        // cancel to effective coefficient 0. Anchoring on bit 0 would fabricate an unmasked
+        // `x * 0x2a4df44b` plus a dead-bit cancellation term `-(x & ~m_live) * 0x2a4df44b`.
+        let mut cx = Context::new();
+        let src = "\
+            let m_live = 0x24006051:32; \
+            let m_dead = 0x5b7f97a6:32; \
+            (x & m_live) * 0x2a4df44b + (x & m_dead) * 0x12345678 + (~x & m_dead) * 0x12345678";
+        let e = cx.parse(src, &o32).unwrap();
+        let (out, deriv) = engine
+            .derive(
+                &mut cx,
+                e,
+                Run::default().with_per_call(Budget::fuel(1 << 14)),
+            )
+            .unwrap();
+        let rendered = cx.display(out.expr).to_string();
+        let Bounded::Exact(sz) = cx.dag_size(&[out.expr], 64).unwrap() else {
+            panic!("expected compact DAG");
+        };
+        assert!(
+            sz <= 8,
+            "expected dead bits to stay masked out in <= 8 nodes, got {sz}: {rendered}"
+        );
+        assert!(
+            rendered.contains("0x24006051"),
+            "expected masked live partition, got: {rendered}"
+        );
+        #[cfg(feature = "prove")]
+        {
+            let rep = deriv.check(&crate::prove::Config::default()).unwrap();
+            assert!(rep.certified() && rep.unproved.is_empty(), "{rep:?}");
+        }
+        let _ = &deriv;
+    }
+
+    #[test]
+    fn split_components_only_factors_equal_multiplier_buckets_that_simplify() {
+        use crate::engine::{Budget, Engine, Run, Strategy};
+        use crate::{ParseOptions, Width};
+
+        let engine = Engine::builder()
+            .builtin()
+            .strategy(Strategy::deobfuscate())
+            .build()
+            .unwrap();
+        let o32 = ParseOptions::width(Width::W32);
+
+        // 1. >8-atom sum containing two unsimplifiable terms sharing multiplier `0x13579bdf`:
+        //    must NOT nest them as `((a & b) - (c & d)) * 0x13579bdf`, which hides them from
+        //    outer flat MBA passes without reducing op count.
+        let mut cx = Context::new();
+        let unsimplifiable = "\
+            (a & b) * 0x13579bdf - (c & d) * 0x13579bdf \
+            + e * 3 + f * 5 + g * 7 + h * 11 + i * 13 + j * 17 + k * 19";
+        let e_flat = cx.parse(unsimplifiable, &o32).unwrap();
+        let out_flat = engine
+            .run(
+                &mut cx,
+                &[e_flat],
+                Run::default().with_per_call(Budget::fuel(1 << 13)),
+            )
+            .unwrap();
+        let rendered_flat = cx.display(out_flat.roots[0].expr).to_string();
+        assert!(
+            !rendered_flat.contains(") * 0x13579bdf")
+                || rendered_flat.contains("(a & b) * 0x13579bdf"),
+            "unsimplifiable equal-multiplier bucket should not be factored: {rendered_flat}"
+        );
+
+        // 2. >8-atom sum where the equal-multiplier bucket genuinely collapses:
+        //    `(a & b) * C + (a ^ b) * C -> (a | b) * C`.
+        let simplifiable = "\
+            (a & b) * 0x13579bdf + (a ^ b) * 0x13579bdf \
+            + e * 3 + f * 5 + g * 7 + h * 11 + i * 13 + j * 17 + k * 19";
+        let e_simp = cx.parse(simplifiable, &o32).unwrap();
+        let (out_simp, deriv_simp) = engine
+            .derive(
+                &mut cx,
+                e_simp,
+                Run::default().with_per_call(Budget::fuel(1 << 14)),
+            )
+            .unwrap();
+        let rendered_simp = cx.display(out_simp.expr).to_string();
+        assert!(
+            rendered_simp.contains("a | b") || rendered_simp.contains("b | a"),
+            "simplifiable equal-multiplier bucket should collapse to `(a | b) * C`: {rendered_simp}"
+        );
+        #[cfg(feature = "prove")]
+        {
+            let rep = deriv_simp.check(&crate::prove::Config::default()).unwrap();
+            assert!(rep.certified() && rep.unproved.is_empty(), "{rep:?}");
+        }
+        let _ = &deriv_simp;
+    }
+
+    #[test]
+    fn prefix_masked_linear_mba_folds_cleanly_within_tight_pass_work() {
+        use crate::engine::{Budget, Engine, Run, Strategy};
+        use crate::{ParseOptions, Width};
+
+        let engine = Engine::builder()
+            .builtin()
+            .strategy(Strategy::deobfuscate())
+            .build()
+            .unwrap();
+        let o32 = ParseOptions::width(Width::W32);
+        let mut cx = Context::new();
+        let src = "trunc<8>((x & 0xff) * 3 + (~x & 0xff) * 3 + (y & 0xf0) + (~y & 0xf0))";
+        let e = cx.parse(src, &o32).unwrap();
+        let out = engine
+            .run(
+                &mut cx,
+                &[e],
+                Run::default().with_per_call(Budget::fuel(1 << 13)),
+            )
+            .unwrap();
+        // Low 8 bits of `0xff * 3 + 0xf0 = 0x2fd + 0xf0 = 0x3ed` -> `0xed`.
+        assert_eq!(
+            cx.as_const(out.roots[0].expr)
+                .unwrap()
+                .and_then(|v| v.to_u64()),
+            Some(0xed)
         );
     }
 }

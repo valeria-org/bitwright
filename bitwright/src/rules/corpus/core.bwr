@@ -1796,9 +1796,26 @@ group core.float {
     }
     /// Widening and narrowing back is exact for numbers (every number of the narrower format
     /// is one of the wider).
-    #[example("fp.convert.rne.f64.f32(fp.convert.rne.f32.f64(fp.from_sbv.rne.f32(i:16)))" => "fp.from_sbv.rne.f32(i:16)")]
+    #[example("fp.convert.rne.f64.f32(fp.convert.rne.f32.f64(fp.from_sbv.rne.f32(i:32)))" => "fp.from_sbv.rne.f32(i:32)")]
     rule widen_narrow<E, S, F, T>(x: E + S, r: rm, q: rm) where E <= F, S <= T {
         fp.convert.r<F, T, E, S>(fp.convert.q<E, S, F, T>(x)) => x if fp.not_nan<E, S>(x)
+    }
+    /// Converting a format to itself is the identity on every non-NaN value.
+    #[example("fp.convert.rne.f32.f32(fp.from_sbv.rne.f32(i:32))" => "fp.from_sbv.rne.f32(i:32)")]
+    rule convert_same<E, S>(x: E + S, r: rm) {
+        fp.convert.r<E, S, E, S>(x) => x if fp.not_nan<E, S>(x)
+    }
+    /// `fma(x, +0, z)` is `z` when `x` is finite and `z` is non-NaN and non-zero.
+    #[example("fp.fma.rne.f32(fp.from_sbv.rne.f32(i:8), 0:32, fp.from_ubv.rne.f32(u:8 | 1))" => "fp.from_ubv.rne.f32(u:8 | 1)")]
+    rule fma_zero_prod<E, S>(x: E + S, z: E + S, r: rm) {
+        fp.fma.r<E, S>(x, fp.zero<E, S>, z) => z
+        if fp.finite<E, S>(x) && fp.not_nan<E, S>(z) && fp.nonzero<E, S>(z)
+    }
+    /// `fma(x, -0, z)` is `z` when `x` is finite and `z` is non-NaN and non-zero.
+    #[example("fp.fma.rne.f32(fp.from_sbv.rne.f32(i:8), 0x80000000:32, fp.from_ubv.rne.f32(u:8 | 1))" => "fp.from_ubv.rne.f32(u:8 | 1)")]
+    rule fma_nzero_prod<E, S>(x: E + S, z: E + S, r: rm) {
+        fp.fma.r<E, S>(x, fp.nzero<E, S>, z) => z
+        if fp.finite<E, S>(x) && fp.not_nan<E, S>(z) && fp.nonzero<E, S>(z)
     }
 }
 
@@ -1845,5 +1862,11 @@ group core.float_values {
     #[example("fp.convert.rne.f64.f32(fp.convert.rne.f32.f64(p:32))" => "p:32")]
     rule widen_narrow<E, S, F, T>(x: E + S, r: rm, q: rm) where E <= F, S <= T {
         fp.convert.r<F, T, E, S>(fp.convert.q<E, S, F, T>(x)) => x
+    }
+    /// Converting a format to itself is `x` as a float.
+    #[float_values]
+    #[example("fp.convert.rne.f32.f32(p:32)" => "p:32")]
+    rule convert_same<E, S>(x: E + S, r: rm) {
+        fp.convert.r<E, S, E, S>(x) => x
     }
 }

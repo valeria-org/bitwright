@@ -17,7 +17,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock};
 
 use bw::check::{CheckConfig, Verdict, check_program};
-use bw::engine::{Budget, Each, End, Engine, Exhausted, Run, Sharing, Strategy};
+use bw::engine::{Budget, Each, End, Engine, Exhausted, Phase, Run, Sharing, Strategy};
 use bw::fp::{FpCmpOp, FpFormat, FpOp, FpTest, RoundingMode};
 use bw::mba::{MbaConfig, MbaTrust, NormalFormSolver};
 use bw::rules::{Ledger, RuleProgram};
@@ -166,6 +166,7 @@ const FPTESTS: [FpTest; 7] = [
 const PRESET_STANDARD: c_int = 0;
 const PRESET_DEOBFUSCATE: c_int = 1;
 const PRESET_COMPILE: c_int = 2;
+const PRESET_DECOMPILE: c_int = 3;
 
 const SHARINGS: [Sharing; 2] = [Sharing::Roots, Sharing::Ignored];
 
@@ -444,6 +445,8 @@ pub struct BwEngineBuilder {
     refuse: Vec<String>,
     sharing: Option<Sharing>,
     max_region: Option<u32>,
+    classes: bool,
+    context_push: Option<bool>,
     /// Host rewrites, each with whether it is trusted.
     rewrites: Vec<(Arc<compiler::HostRewrite>, bool)>,
 }
@@ -1488,7 +1491,7 @@ impl BwEngineBuilder {
     fn new(preset: c_int) -> Res<BwEngineBuilder> {
         if !matches!(
             preset,
-            PRESET_STANDARD | PRESET_DEOBFUSCATE | PRESET_COMPILE
+            PRESET_STANDARD | PRESET_DEOBFUSCATE | PRESET_COMPILE | PRESET_DECOMPILE
         ) {
             return Err(invalid(format!("unknown preset {preset}")));
         }
@@ -1500,6 +1503,8 @@ impl BwEngineBuilder {
             refuse: Vec::new(),
             sharing: None,
             max_region: None,
+            classes: false,
+            context_push: None,
             rewrites: Vec::new(),
         })
     }
@@ -1511,6 +1516,8 @@ impl BwEngineBuilder {
             && !self.float_values
             && self.sharing.is_none()
             && self.max_region.is_none()
+            && !self.classes
+            && self.context_push.is_none()
             && self.rewrites.is_empty()
     }
 
@@ -1522,6 +1529,7 @@ impl BwEngineBuilder {
                 deobfuscate_strategy()
             }
             PRESET_COMPILE => Strategy::compile(),
+            PRESET_DECOMPILE => Strategy::decompile(),
             _ => Strategy::standard(),
         };
         let mut groups: Vec<String> = Vec::new();
@@ -1554,6 +1562,12 @@ impl BwEngineBuilder {
         if let Some(n) = self.max_region {
             strategy = strategy.with_max_region(n);
         }
+        if self.classes && !strategy.phases.iter().any(|p| matches!(p, Phase::Classes)) {
+            strategy.phases.push(Phase::Classes);
+        }
+        if let Some(cp) = self.context_push {
+            strategy = strategy.with_context_push(cp);
+        }
         strategy = strategy.with_float_values(self.float_values);
         b.strategy(strategy)
             .build()
@@ -1565,10 +1579,12 @@ impl BwEngineBuilder {
 fn preset_engine(preset: c_int) -> Res<Engine> {
     static DEOBFUSCATE: OnceLock<Engine> = OnceLock::new();
     static COMPILE: OnceLock<Engine> = OnceLock::new();
+    static DECOMPILE: OnceLock<Engine> = OnceLock::new();
     let cell = match preset {
         PRESET_STANDARD => return Ok(Engine::standard()),
         PRESET_DEOBFUSCATE => &DEOBFUSCATE,
         PRESET_COMPILE => &COMPILE,
+        PRESET_DECOMPILE => &DECOMPILE,
         _ => return Err(invalid(format!("unknown preset {preset}"))),
     };
     if let Some(e) = cell.get() {

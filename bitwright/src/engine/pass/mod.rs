@@ -1,6 +1,7 @@
 //! Normal-form passes (design §8): each is a deterministic function from a node (whose operands
 //! are already normal) to a candidate replacement, committed only when it is strictly smaller.
 
+pub(crate) mod bitpos_mba;
 pub(crate) mod bitwise;
 #[cfg(feature = "prove")]
 mod borrows;
@@ -20,6 +21,7 @@ mod division;
 pub(super) mod forms;
 mod gated;
 pub(crate) mod gf2;
+pub(crate) mod intervals;
 pub(super) mod invert;
 mod limbs;
 pub(super) mod linear;

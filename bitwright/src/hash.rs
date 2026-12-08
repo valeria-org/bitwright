@@ -92,3 +92,6 @@ impl BuildHasher for IdBuild {
 
 /// A `HashMap` keyed by node indices or other small integers.
 pub(crate) type IdMap<K, V> = std::collections::HashMap<K, V, IdBuild>;
+
+/// A `HashSet` keyed by node indices or other small integers.
+pub(crate) type IdSet<K> = std::collections::HashSet<K, IdBuild>;

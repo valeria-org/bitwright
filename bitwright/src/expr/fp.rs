@@ -115,6 +115,7 @@ impl Context {
                 | FpOp::Le
                 | FpOp::Eq
                 | FpOp::RoundToIntegral(_)
+                | FpOp::Convert { .. }
                 | FpOp::FromSInt(_)
                 | FpOp::FromUInt(_)
                 | FpOp::ToSInt(..)
@@ -138,9 +139,16 @@ impl Context {
             FpOp::Fma(rm) if self.fp_is(k[1], &one) => {
                 Some(self.c_fp(with(FpOp::Add(rm)), &[k[0], k[2]])?)
             }
+            FpOp::Fma(rm) if self.fp_is(k[0], &one) => {
+                Some(self.c_fp(with(FpOp::Add(rm)), &[k[1], k[2]])?)
+            }
             FpOp::Fma(rm) if self.fp_is(k[1], &neg_one) && self.fneg_of(f, k[0]).is_some() => {
                 let a = self.fneg_of(f, k[0]).unwrap();
                 Some(self.c_fp(with(FpOp::Add(rm)), &[a, k[2]])?)
+            }
+            FpOp::Fma(rm) if self.fp_is(k[0], &neg_one) && self.fneg_of(f, k[1]).is_some() => {
+                let b = self.fneg_of(f, k[1]).unwrap();
+                Some(self.c_fp(with(FpOp::Add(rm)), &[b, k[2]])?)
             }
             FpOp::Fma(rm)
                 if (rm != RoundingMode::Rtn && self.fp_is(k[2], &f.zero(true)))
@@ -300,6 +308,44 @@ impl Context {
                     None
                 }
             }
+            FpOp::Convert { rm, to } => {
+                let n = self.node(k[0]);
+                if n.op == super::OpCode::FConvert
+                    && let Some(da) = self.fp_desc(k[0])
+                    && da.format != to
+                    && da.format.eb() <= f.eb()
+                    && da.format.sb() <= f.sb()
+                    && matches!(da.op, FpOp::Convert { to: mid, .. } if mid == f)
+                {
+                    let a0 = n.a;
+                    Some(self.c_fp(
+                        Desc {
+                            op: FpOp::Convert { rm, to },
+                            format: da.format,
+                        },
+                        &[a0],
+                    )?)
+                } else if to != f
+                    && matches!(n.op, super::OpCode::FFromS | super::OpCode::FFromU)
+                    && self.fp_desc(k[0]).is_some_and(|inner| inner.format == f)
+                {
+                    let signed_in = n.op == super::OpCode::FFromS;
+                    let i = n.a;
+                    let m = u32::from(self.wid(i));
+                    if Self::exact_int_fit(f, signed_in, m) {
+                        let op = if signed_in {
+                            FpOp::FromSInt(rm)
+                        } else {
+                            FpOp::FromUInt(rm)
+                        };
+                        Some(self.c_fp(Desc { op, format: to }, &[i])?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
             FpOp::FromSInt(rm) | FpOp::FromUInt(rm) => {
                 let n = self.node(k[0]);
                 match (d.op, n.op) {
@@ -311,6 +357,16 @@ impl Context {
             _ => None,
         };
         Ok(r)
+    }
+
+    /// Whether every `m`-bit signed or unsigned integer is exactly representable in `f`.
+    fn exact_int_fit(f: FpFormat, signed: bool, m: u32) -> bool {
+        let emax = (1u32 << (f.eb() - 1)) - 1;
+        if signed {
+            m - 1 <= f.sb() && m - 1 <= emax
+        } else {
+            m <= f.sb() && m <= emax + 1
+        }
     }
 
     /// `to_int(from_int(i))` when every value of `i` converts exactly and fits the result:
@@ -334,12 +390,7 @@ impl Context {
             return Ok(None);
         }
         let m = u32::from(self.wid(i));
-        let emax = (1u32 << (f.eb() - 1)) - 1;
-        let exact = if signed_in {
-            m - 1 <= f.sb() && m - 1 <= emax
-        } else {
-            m <= f.sb() && m <= emax + 1
-        };
+        let exact = Self::exact_int_fit(f, signed_in, m);
         let out = u32::from(w.bits());
         // The result's range must hold every value: signed into signed needs n ≥ m, unsigned
         // into unsigned n ≥ m, unsigned into signed n > m; a negative value into unsigned

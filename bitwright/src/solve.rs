@@ -113,6 +113,9 @@ pub struct Config {
     /// Whether causal 2-adic T-function equations are solved by Hensel root-lifting before
     /// bit-blasting.
     pub hensel: bool,
+    /// Whether bit-table affine sum guards (`S(v) == K`) are solved via exact preimage inversion
+    /// before bit-blasting.
+    pub affine_bits: bool,
     /// Whether a question over one symbol `x` of an even width up to 64 bits, made of
     /// equations that read `x` through `x + rotl(x, W)` and `x - rotl(x, W)` (`W` half the
     /// width), is solved half by half before any circuit. The sum of the halves comes first,
@@ -150,6 +153,10 @@ impl Backend {
     pub fn new(make: impl Fn() -> Box<dyn prove::Backend> + Send + Sync + 'static) -> Self {
         Backend(std::sync::Arc::new(make))
     }
+
+    pub(crate) fn make(&self) -> Box<dyn prove::Backend> {
+        (self.0)()
+    }
 }
 
 impl core::fmt::Debug for Backend {
@@ -176,6 +183,7 @@ impl Default for Config {
             incremental_nodes: 1 << 21,
             solve_equations: true,
             hensel: true,
+            affine_bits: true,
             halves: true,
             simplifier: None,
             backend: None,
@@ -200,6 +208,7 @@ setters!(Config {
     with_incremental_nodes: incremental_nodes: usize,
     with_solve_equations: solve_equations: bool,
     with_hensel: hensel: bool,
+    with_affine_bits: affine_bits: bool,
     with_halves: halves: bool,
     with_simplifier: simplifier: Option<crate::engine::Engine>,
     with_backend: backend: Option<Backend>,
@@ -315,6 +324,8 @@ pub enum DecidedBy {
     Abstraction,
     /// 2-adic Hensel root-lifting on causal T-function equations.
     Hensel,
+    /// Exact bit-affine sum preimage inversion on bit-table hash guards.
+    AffineBits,
     /// [`Config::halves`]: a word solved through the sum and the difference of its halves.
     Halves,
     /// [`Config::quick`].
@@ -360,9 +371,16 @@ impl Decision {
 /// A slice's answer: a model, complete over the slice's symbols, or none.
 type Answer = Result<Option<Model>, Unknown>;
 
-/// A slice's answer, what decided it, its tier when decided, and, of an unsatisfiable one,
-/// positions in the slice of members that conflict when the search or cache named them.
-type SliceAnswer = (Answer, DecidedBy, Option<Tier>, Option<Vec<usize>>);
+/// A slice's answer, its optional array model, what decided it, its tier when decided, and,
+/// of an unsatisfiable one, positions in the slice of members that conflict when the search or
+/// cache named them.
+type SliceAnswer = (
+    Answer,
+    Option<crate::ArrayModel>,
+    DecidedBy,
+    Option<Tier>,
+    Option<Vec<usize>>,
+);
 
 /// Answers of slices, by their assertions in index order.
 #[derive(Clone, Debug, Default)]
@@ -427,6 +445,8 @@ pub struct Solver {
     frames: Vec<usize>,
     /// The model of the last `Sat`, kept across checks (and pops) as a first guess.
     model: Option<Model>,
+    /// Concrete array values of the last `Sat` over array assertions, if any.
+    array_model: Option<crate::ArrayModel>,
     last: Option<Checked>,
     cache: Cache,
     /// Answers from elsewhere and for elsewhere, when the solver was given any.
@@ -514,6 +534,7 @@ impl Solver {
         self.assertions.clear();
         self.frames.clear();
         self.model = None;
+        self.array_model = None;
         self.last = None;
     }
 
@@ -580,6 +601,7 @@ impl Solver {
         }
         self.last = None;
         self.model = None;
+        self.array_model = None;
         self.cache.exact.retain(|key, _| !key.iter().any(since));
         self.cache.unsat.retain(|(key, _)| !key.iter().any(since));
         if let Some(c) = &mut self.circuit {
@@ -646,6 +668,7 @@ impl Solver {
         if self.declaration_revision != cx.declaration_revision {
             self.declaration_revision = cx.declaration_revision;
             self.model = None;
+            self.array_model = None;
             self.last = None;
             self.cache = Cache::default();
         }
@@ -668,7 +691,12 @@ impl Solver {
         }
         let mut checked_live = false;
         let old = self.model.clone();
+        let old_arrays = self.array_model.clone();
         let mut model_map: HashMap<crate::SymbolKey, BitVec> = old
+            .as_ref()
+            .map(|m| m.iter().cloned().collect())
+            .unwrap_or_default();
+        let mut array_model_map: HashMap<crate::SymbolKey, crate::ConcreteArray> = old_arrays
             .as_ref()
             .map(|m| m.iter().cloned().collect())
             .unwrap_or_default();
@@ -676,13 +704,25 @@ impl Solver {
         let mut unknown = None;
         for part in self.slices(cx, &open)? {
             let es: Vec<Expr> = part.iter().map(|&i| open[i].1).collect();
-            let (answer, how, tier, conflicting) =
-                self.answer(cx, &es, &open, &mut checked_live, old.as_deref(), deadline)?;
+            let (answer, arr_ans, how, tier, conflicting) = self.answer(
+                cx,
+                &es,
+                &open,
+                &mut checked_live,
+                old.as_deref(),
+                old_arrays.as_deref(),
+                deadline,
+            )?;
             by = by.max(how);
             match answer {
                 Ok(Some(m)) => {
                     for (key, v) in m {
                         model_map.insert(key, v);
+                    }
+                    if let Some(am) = arr_ans {
+                        for (key, v) in am {
+                            array_model_map.insert(key, v);
+                        }
                     }
                 }
                 Ok(None) => {
@@ -706,6 +746,9 @@ impl Solver {
         let mut model: Model = model_map.into_iter().collect();
         model.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         self.model = Some(model);
+        let mut array_model: crate::ArrayModel = array_model_map.into_iter().collect();
+        array_model.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        self.array_model = (!array_model.is_empty()).then_some(array_model);
         Ok(Decision::of(Status::Sat, Some(by), Some(Tier::Model)))
     }
 
@@ -738,10 +781,12 @@ impl Solver {
         let mut has_sym: crate::hash::IdMap<u32, bool> = crate::hash::IdMap::default();
         for &n in &order {
             let node = cx.node(n);
-            let sym = node.op == crate::expr::OpCode::Sym
-                || node
-                    .children()
-                    .any(|c| has_sym.get(&c).copied().unwrap_or(false));
+            let sym = matches!(
+                node.op,
+                crate::expr::OpCode::Sym | crate::expr::OpCode::ArrSym
+            ) || node
+                .children()
+                .any(|c| has_sym.get(&c).copied().unwrap_or(false));
             has_sym.insert(n, sym);
         }
         let mut owner: crate::hash::IdMap<u32, usize> = crate::hash::IdMap::default();
@@ -787,6 +832,7 @@ impl Solver {
     }
 
     /// Whether one slice's assertions hold together, what decided it, and its tier.
+    #[allow(clippy::too_many_arguments)]
     fn answer(
         &mut self,
         cx: &mut Context,
@@ -794,15 +840,23 @@ impl Solver {
         open: &[(CoreItem, Expr)],
         checked_live: &mut bool,
         old: Option<&[(crate::SymbolKey, BitVec)]>,
+        old_arrays: Option<&[(crate::SymbolKey, crate::ConcreteArray)]>,
         deadline: Option<Deadline<'_>>,
     ) -> Result<SliceAnswer, Error> {
+        let has_arrays = es.iter().any(|&e| cx.has_arrays(e.index()));
         if let Some(old_m) = old
-            && holds(cx, es, old_m)?
+            && holds_with_arrays(cx, es, old_m, old_arrays.unwrap_or(&[]))?
         {
             let m = complete(cx, es, old_m)?;
-            return Ok((Ok(Some(m)), DecidedBy::LastModel, Some(Tier::Model), None));
+            return Ok((
+                Ok(Some(m)),
+                old_arrays.map(|a| a.to_vec()),
+                DecidedBy::LastModel,
+                Some(Tier::Model),
+                None,
+            ));
         }
-        let caching = self.cfg.cache_entries > 0;
+        let caching = self.cfg.cache_entries > 0 && !has_arrays;
         let key = if caching {
             let mut k = es.to_vec();
             k.sort_by_key(|e| e.index());
@@ -816,13 +870,14 @@ impl Solver {
                 Some(Ok(m)) => {
                     return Ok((
                         Ok(Some(m.clone())),
+                        None,
                         DecidedBy::Cache,
                         Some(Tier::Model),
                         None,
                     ));
                 }
                 Some(Err(tier)) => {
-                    return Ok((Ok(None), DecidedBy::Cache, Some(*tier), None));
+                    return Ok((Ok(None), None, DecidedBy::Cache, Some(*tier), None));
                 }
                 None => {}
             }
@@ -841,14 +896,14 @@ impl Solver {
                     .map(|(k, _)| k)
                     .collect();
                 let conflicting = (!conflicting.is_empty()).then_some(conflicting);
-                return Ok((Ok(None), DecidedBy::Cache, Some(tier), conflicting));
+                return Ok((Ok(None), None, DecidedBy::Cache, Some(tier), conflicting));
             }
         }
         // Answers from elsewhere, by what the slice is (not where it is): a model is
         // checked, an "unsatisfiable" is taken on the slice's hashes.
-        let named = match &self.answers {
-            Some(_) => Some(Answers::key(cx, es)?),
-            None => None,
+        let named = match (&self.answers, has_arrays) {
+            (Some(_), false) => Some(Answers::key(cx, es)?),
+            _ => None,
         };
         let mut skip_kept = false;
         let mut kept_budget: Option<u64> = None;
@@ -860,7 +915,13 @@ impl Solver {
                         self.cache
                             .insert(self.cfg.cache_entries, key, Ok(m.clone()));
                     }
-                    return Ok((Ok(Some(m)), DecidedBy::Remembered, Some(Tier::Model), None));
+                    return Ok((
+                        Ok(Some(m)),
+                        None,
+                        DecidedBy::Remembered,
+                        Some(Tier::Model),
+                        None,
+                    ));
                 }
                 Some(None) => {
                     if caching {
@@ -869,6 +930,7 @@ impl Solver {
                     }
                     return Ok((
                         Ok(None),
+                        None,
                         DecidedBy::Remembered,
                         Some(Tier::Remembered),
                         None,
@@ -892,26 +954,35 @@ impl Solver {
         }
         let passed = |d: Option<Deadline<'_>>| d.is_some_and(|d| d.clock.now_ticks() >= d.at);
         if passed(deadline) {
-            return Ok((Err(Unknown::Deadline), DecidedBy::Cache, None, None));
+            return Ok((Err(Unknown::Deadline), None, DecidedBy::Cache, None, None));
         }
-        if self.cfg.probes > 0 {
+        if !has_arrays && (self.cfg.probes > 0 || self.cfg.local_search > 0) {
             let start = old.unwrap_or(&[]);
-            let probed = match repair(cx, es, start)? {
-                Some(m) => Some(m),
-                None => match probe(cx, es, self.cfg.probes)? {
+            let mut best_seed: Option<Model> = None;
+            let mut probed = if self.cfg.probes > 0 {
+                match repair(cx, es, start)? {
                     Some(m) => Some(m),
-                    None if self.cfg.local_search > 0 => {
-                        match local_search(cx, es, start, self.cfg.local_search, deadline)? {
-                            Ok(m) => m,
-                            Err(Unknown::Deadline) => {
-                                return Ok((Err(Unknown::Deadline), DecidedBy::Probe, None, None));
-                            }
-                            Err(_) => None,
+                    None => match probe_with_best(cx, es, self.cfg.probes)? {
+                        ProbeHit::Solved(m) => Some(m),
+                        ProbeHit::Best(m) => {
+                            best_seed = m;
+                            None
                         }
-                    }
-                    None => None,
-                },
+                    },
+                }
+            } else {
+                None
             };
+            if probed.is_none() && self.cfg.local_search > 0 {
+                let ls_seed = best_seed.as_deref().unwrap_or(start);
+                probed = match local_search(cx, es, ls_seed, self.cfg.local_search, deadline)? {
+                    Ok(m) => m,
+                    Err(Unknown::Deadline) => {
+                        return Ok((Err(Unknown::Deadline), None, DecidedBy::Probe, None, None));
+                    }
+                    Err(_) => None,
+                };
+            }
             if let Some(m) = probed {
                 if caching {
                     self.cache
@@ -920,10 +991,11 @@ impl Solver {
                 if let (Some(answers), Some(name)) = (&mut self.answers, named) {
                     answers.learn(name, &Some(m.clone()), DecidedBy::Probe, None);
                 }
-                return Ok((Ok(Some(m)), DecidedBy::Probe, Some(Tier::Model), None));
+                return Ok((Ok(Some(m)), None, DecidedBy::Probe, Some(Tier::Model), None));
             }
         }
-        if self.cfg.halves
+        if !has_arrays
+            && self.cfg.halves
             && let Some(m) = self.halves(cx, es, deadline)?
         {
             if caching {
@@ -933,7 +1005,13 @@ impl Solver {
             if let (Some(answers), Some(name)) = (&mut self.answers, named) {
                 answers.learn(name, &Some(m.clone()), DecidedBy::Halves, None);
             }
-            return Ok((Ok(Some(m)), DecidedBy::Halves, Some(Tier::Model), None));
+            return Ok((
+                Ok(Some(m)),
+                None,
+                DecidedBy::Halves,
+                Some(Tier::Model),
+                None,
+            ));
         }
         // The quick attempt on the kept circuit stands in for the one on a new circuit.
         // Decide and return BEFORE doing prover-only preprocessing (equations, unconstrained,
@@ -943,7 +1021,13 @@ impl Solver {
             && !skip_kept
         {
             if passed(deadline) {
-                return Ok((Err(Unknown::Deadline), DecidedBy::Incremental, None, None));
+                return Ok((
+                    Err(Unknown::Deadline),
+                    None,
+                    DecidedBy::Incremental,
+                    None,
+                    None,
+                ));
             }
             if !*checked_live {
                 *checked_live = true;
@@ -959,7 +1043,7 @@ impl Solver {
                 Some(b) => quick.with_max_conflicts(quick.max_conflicts.min(b)),
                 None => quick,
             };
-            if let Some(decided) = self.kept_attempt(cx, es, &quick)? {
+            if let Some((decided, arr_m)) = self.kept_attempt(cx, es, &quick)? {
                 return self.finish_slice(
                     cx,
                     es,
@@ -967,15 +1051,43 @@ impl Solver {
                     key,
                     named,
                     decided,
+                    arr_m,
                     DecidedBy::Incremental,
                     Tier::Search,
                 );
             }
+            if !has_arrays {
+                // Quick incremental SAT did not decide (e.g., wide nonlinear mul/div/shift/FP);
+                // try a fast bounded word-level propagation walk before full bit-blasting.
+                let seed = old.unwrap_or(&[]);
+                match local_search(cx, es, seed, 512, deadline)? {
+                    Ok(Some(m)) => {
+                        if caching {
+                            self.cache
+                                .insert(self.cfg.cache_entries, key, Ok(m.clone()));
+                        }
+                        if let (Some(answers), Some(name)) = (&mut self.answers, named) {
+                            answers.learn(name, &Some(m.clone()), DecidedBy::Probe, None);
+                        }
+                        return Ok((Ok(Some(m)), None, DecidedBy::Probe, Some(Tier::Model), None));
+                    }
+                    Err(Unknown::Deadline) => {
+                        return Ok((Err(Unknown::Deadline), None, DecidedBy::Probe, None, None));
+                    }
+                    _ => {}
+                }
+            }
         }
         // Optional abstraction over nonlinear products/divisions before prover preprocessing.
-        if self.cfg.abstraction {
+        if !has_arrays && self.cfg.abstraction {
             if passed(deadline) {
-                return Ok((Err(Unknown::Deadline), DecidedBy::Abstraction, None, None));
+                return Ok((
+                    Err(Unknown::Deadline),
+                    None,
+                    DecidedBy::Abstraction,
+                    None,
+                    None,
+                ));
             }
             let (limits, max_nodes) = match self.cfg.quick {
                 Some(q) => (q.limits(), q.max_nodes.max(self.cfg.prove.max_nodes)),
@@ -997,12 +1109,19 @@ impl Solver {
                         key,
                         named,
                         decided,
+                        None,
                         DecidedBy::Abstraction,
                         Tier::Search,
                     );
                 }
                 Err(Unknown::Deadline) => {
-                    return Ok((Err(Unknown::Deadline), DecidedBy::Abstraction, None, None));
+                    return Ok((
+                        Err(Unknown::Deadline),
+                        None,
+                        DecidedBy::Abstraction,
+                        None,
+                        None,
+                    ));
                 }
                 _ => {}
             }
@@ -1013,23 +1132,23 @@ impl Solver {
         let mut rewrote = false;
         let has_conjuncts = es.len() > 1
             || (es.len() == 1 && matches!(cx.view(es[0])?, crate::View::Bin(BinOp::And, ..)));
-        let (mut left, mut trail) = if self.cfg.solve_equations && has_conjuncts {
+        let (mut left, mut trail) = if !has_arrays && self.cfg.solve_equations && has_conjuncts {
             let (l, t) = solve_equations(cx, es)?;
             rewrote |= !t.is_empty();
             (l, t)
         } else {
             (es.to_vec(), Vec::new())
         };
-        if self.cfg.unconstrained {
+        if !has_arrays && self.cfg.unconstrained {
             let (rest, taken) = eliminate_unconstrained(cx, &left, &mut trail)?;
             rewrote |= !taken.is_empty();
             left = rest;
             trail.extend(taken);
         }
         let can_search = self.cfg.quick.is_some() || self.cfg.prove.max_conflicts > 0;
-        if self.cfg.hensel && can_search && !left.is_empty() {
+        if !has_arrays && self.cfg.hensel && can_search && !left.is_empty() {
             if passed(deadline) {
-                return Ok((Err(Unknown::Deadline), DecidedBy::Hensel, None, None));
+                return Ok((Err(Unknown::Deadline), None, DecidedBy::Hensel, None, None));
             }
             use crate::invert::hensel::{HenselLimits, HenselOutcome, solve as hensel_solve};
             match hensel_solve(cx, &left, &HenselLimits::default())? {
@@ -1051,7 +1170,13 @@ impl Solver {
                         if let (Some(answers), Some(name)) = (&mut self.answers, named) {
                             answers.learn(name, &Some(m.clone()), DecidedBy::Hensel, None);
                         }
-                        return Ok((Ok(Some(m)), DecidedBy::Hensel, Some(Tier::Model), None));
+                        return Ok((
+                            Ok(Some(m)),
+                            None,
+                            DecidedBy::Hensel,
+                            Some(Tier::Model),
+                            None,
+                        ));
                     }
                 }
                 HenselOutcome::Unsat => {
@@ -1067,9 +1192,77 @@ impl Solver {
                     if let (Some(answers), Some(name)) = (&mut self.answers, named) {
                         answers.learn(name, &None, DecidedBy::Hensel, None);
                     }
-                    return Ok((Ok(None), DecidedBy::Hensel, Some(tier), None));
+                    return Ok((Ok(None), None, DecidedBy::Hensel, Some(tier), None));
                 }
                 HenselOutcome::Unknown => {}
+            }
+        }
+        if !has_arrays
+            && self.cfg.affine_bits
+            && self.cfg.prove.affine_bits_max_bits != 0
+            && can_search
+            && !left.is_empty()
+        {
+            if passed(deadline) {
+                return Ok((
+                    Err(Unknown::Deadline),
+                    None,
+                    DecidedBy::AffineBits,
+                    None,
+                    None,
+                ));
+            }
+            use crate::invert::affine_bits::{SolveOutcome, solve_assertions};
+            match solve_assertions(
+                cx,
+                &left,
+                self.cfg.prove.affine_bits_max_bits,
+                None,
+                deadline,
+            )? {
+                SolveOutcome::Candidate(mut found) => {
+                    if !trail.is_empty() {
+                        let ts: Vec<Expr> = trail.iter().map(|&(_, t)| t).collect();
+                        let values = eval_in(cx, &ts, &found)?;
+                        for ((k_sym, _), v) in trail.iter().zip(values) {
+                            found.retain(|(k, _)| k != k_sym);
+                            found.push((k_sym.clone(), v));
+                        }
+                    }
+                    let m = complete(cx, es, &found)?;
+                    if holds(cx, es, &m)? {
+                        if caching {
+                            self.cache
+                                .insert(self.cfg.cache_entries, key, Ok(m.clone()));
+                        }
+                        if let (Some(answers), Some(name)) = (&mut self.answers, named) {
+                            answers.learn(name, &Some(m.clone()), DecidedBy::AffineBits, None);
+                        }
+                        return Ok((
+                            Ok(Some(m)),
+                            None,
+                            DecidedBy::AffineBits,
+                            Some(Tier::Model),
+                            None,
+                        ));
+                    }
+                }
+                SolveOutcome::Unsat => {
+                    let tier = if rewrote {
+                        Tier::Simplifier
+                    } else {
+                        Tier::Search
+                    };
+                    if caching {
+                        self.cache
+                            .insert(self.cfg.cache_entries, key, Err(Tier::Earlier));
+                    }
+                    if let (Some(answers), Some(name)) = (&mut self.answers, named) {
+                        answers.learn(name, &None, DecidedBy::AffineBits, None);
+                    }
+                    return Ok((Ok(None), None, DecidedBy::AffineBits, Some(tier), None));
+                }
+                SolveOutcome::Unknown => {}
             }
         }
         let left = match self.cfg.simplifier.clone() {
@@ -1098,7 +1291,7 @@ impl Solver {
                         root.end,
                         crate::engine::End::BudgetTerminated(crate::engine::Exhausted::Deadline)
                     ) {
-                        return Ok((Err(Unknown::Deadline), DecidedBy::Prover, None, None));
+                        return Ok((Err(Unknown::Deadline), None, DecidedBy::Prover, None, None));
                     }
                     rewrote |= root.expr != part;
                     out.push(root.expr);
@@ -1150,8 +1343,8 @@ impl Solver {
             } else {
                 satisfy_within(cx, all, &cfg, deadline)?
             };
-            let answer = match outcome {
-                Ok(Some(mut found)) => {
+            let (answer, arr_ans) = match outcome {
+                Ok(Some((mut found, arr_m))) => {
                     // The symbols solved for, at the values of what they equal.
                     if !trail.is_empty() {
                         let ts: Vec<Expr> = trail.iter().map(|&(_, t)| t).collect();
@@ -1164,11 +1357,11 @@ impl Solver {
                     // Complete over the slice's symbols: one the prover left open takes its
                     // declared known-one bits (zero when unconstrained).
                     let m = complete(cx, es, &found)?;
-                    Some(m)
+                    (Some(m), arr_m)
                 }
-                Ok(None) => None,
+                Ok(None) => (None, None),
                 Err(Unknown::Deadline) => {
-                    return Ok((Err(Unknown::Deadline), by, None, None));
+                    return Ok((Err(Unknown::Deadline), None, by, None, None));
                 }
                 Err(why) => {
                     unknown = Some(why);
@@ -1195,10 +1388,10 @@ impl Solver {
             if let (Some(answers), Some(name)) = (&mut self.answers, named) {
                 answers.learn(name, &answer, by, None);
             }
-            return Ok((Ok(answer), by, Some(tier), None));
+            return Ok((Ok(answer), arr_ans, by, Some(tier), None));
         }
         let why = unknown.unwrap_or_else(|| Unknown::Unsupported("no attempt configured".into()));
-        Ok((Err(why), DecidedBy::Prover, None, None))
+        Ok((Err(why), None, DecidedBy::Prover, None, None))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1210,6 +1403,7 @@ impl Solver {
         key: Vec<Expr>,
         named: Option<(Vec<(u64, u64)>, u64)>,
         decided: prove::IncrementalAnswer,
+        arr_model: Option<crate::ArrayModel>,
         by: DecidedBy,
         unsat_tier: Tier,
     ) -> Result<SliceAnswer, Error> {
@@ -1220,7 +1414,7 @@ impl Solver {
             }
             prove::IncrementalAnswer::Unsat(ks) => (None, Some(ks), unsat_tier),
             prove::IncrementalAnswer::Unknown(why) => {
-                return Ok((Err(why), by, None, None));
+                return Ok((Err(why), None, by, None, None));
             }
         };
         if caching {
@@ -1238,7 +1432,7 @@ impl Solver {
             };
             answers.learn(name, &answer, by, used);
         }
-        Ok((Ok(answer), by, Some(tier), conflicting))
+        Ok((Ok(answer), arr_model, by, Some(tier), conflicting))
     }
 
     /// [`Config::halves`]: a model of `es` found half by half, if `es` is such a question and
@@ -1307,13 +1501,14 @@ impl Solver {
 
     /// [`Config::backend`] on what the prover's simplifier left of `all`, within the
     /// prover's budget. (Its search is not interrupted: a deadline is read before it.)
+    #[allow(clippy::type_complexity)]
     fn backend_attempt(
         &mut self,
         cx: &mut Context,
         all: Expr,
         cfg: &prove::Config,
         deadline: Option<Deadline<'_>>,
-    ) -> Result<Answer, Error> {
+    ) -> Result<Result<Option<(Model, Option<crate::ArrayModel>)>, Unknown>, Error> {
         let Some(make) = &self.cfg.backend else {
             return Ok(Err(Unknown::Unsupported("no backend".into())));
         };
@@ -1331,10 +1526,16 @@ impl Solver {
         let mut circuit = prove::Incremental::on((make.0)(), cfg.max_nodes);
         Ok(match circuit.solve(cx, &[predicate], cfg.limits())? {
             // Equal to `all` everywhere: a model of one is a model of the other.
-            prove::IncrementalAnswer::Sat(m) if holds(cx, &[all], &m)? => Ok(Some(m)),
-            prove::IncrementalAnswer::Sat(_) => Err(Unknown::Unsupported(
-                "the backend's model does not hold".into(),
-            )),
+            prove::IncrementalAnswer::Sat(m) => {
+                let arr_m = circuit.array_model().cloned();
+                if holds_with_arrays(cx, &[all], &m, arr_m.as_deref().unwrap_or(&[]))? {
+                    Ok(Some((m, arr_m)))
+                } else {
+                    Err(Unknown::Unsupported(
+                        "the backend's model does not hold".into(),
+                    ))
+                }
+            }
             prove::IncrementalAnswer::Unsat(_) => Ok(None),
             prove::IncrementalAnswer::Unknown(why) => Err(why),
         })
@@ -1342,12 +1543,13 @@ impl Solver {
 
     /// The quick attempt on the kept circuit: its answer when it has one worth having (a
     /// model it gives is checked by evaluation; one that fails the check is no answer).
+    #[allow(clippy::type_complexity)]
     fn kept_attempt(
         &mut self,
         cx: &mut Context,
         es: &[Expr],
         quick: &prove::Config,
-    ) -> Result<Option<prove::IncrementalAnswer>, Error> {
+    ) -> Result<Option<(prove::IncrementalAnswer, Option<crate::ArrayModel>)>, Error> {
         if (self.circuit.as_ref()).is_some_and(|c| c.nodes() > self.cfg.incremental_nodes) {
             self.circuit = None;
         }
@@ -1361,13 +1563,18 @@ impl Solver {
         });
         let before = circuit.conflicts();
         let answer = circuit.solve(cx, es, quick.limits())?;
+        let arr_m = circuit.array_model().cloned();
         self.kept_conflicts = circuit
             .exact_conflicts()
             .then(|| circuit.conflicts().saturating_sub(before));
         Ok(match answer {
-            prove::IncrementalAnswer::Sat(ref m) if !holds(cx, es, m)? => None,
+            prove::IncrementalAnswer::Sat(ref m)
+                if !holds_with_arrays(cx, es, m, arr_m.as_deref().unwrap_or(&[]))? =>
+            {
+                None
+            }
             prove::IncrementalAnswer::Unknown(_) => None,
-            decided => Some(decided),
+            decided => Some((decided, arr_m)),
         })
     }
 
@@ -1398,12 +1605,45 @@ impl Solver {
         }
     }
 
+    /// After a check answered [`Status::Sat`]: concrete array values of any array symbols
+    /// constrained by the assertions.
+    pub fn array_model(&self) -> Option<&crate::ArrayModel> {
+        match self.last.as_ref()?.status {
+            Status::Sat => self.array_model.as_ref(),
+            _ => None,
+        }
+    }
+
     /// After [`Status::Sat`]: the value of `e` in the model (`None` otherwise).
     pub fn value(&self, cx: &mut Context, e: Expr) -> Result<Option<BitVec>, Error> {
         let Some(m) = self.model() else {
             return Ok(None);
         };
-        Ok(Some(eval_in(cx, &[e], m)?.remove(0)))
+        let arrays = self.array_model.as_deref().unwrap_or(&[]);
+        Ok(Some(eval_in_with_arrays(cx, &[e], m, arrays)?.remove(0)))
+    }
+
+    /// After [`Status::Sat`]: the concrete value of array expression `a` in the model (`None`
+    /// otherwise).
+    pub fn array_value(
+        &self,
+        cx: &mut Context,
+        a: crate::ArrayExpr,
+    ) -> Result<Option<crate::ConcreteArray>, Error> {
+        let Some(m) = self.model() else {
+            return Ok(None);
+        };
+        let arrays = self.array_model.as_deref().unwrap_or(&[]);
+        let map: HashMap<&crate::SymbolKey, BitVec> = m.iter().map(|(k, v)| (k, *v)).collect();
+        let env = FnEnv(|key: &crate::SymbolKey, w: Width| {
+            Some(
+                map.get(key)
+                    .copied()
+                    .filter(|v| v.width() == w)
+                    .unwrap_or_else(|| BitVec::zero(w)),
+            )
+        });
+        Ok(Some(cx.eval_array(a, &env, arrays)?))
     }
 
     /// Enumerates up to `limit` distinct values `expr` can take under the current assertions
@@ -1479,6 +1719,44 @@ impl Solver {
             {
                 return Ok(Values::Exact(exact));
             }
+            if !all_preds.is_empty()
+                && self.cfg.affine_bits
+                && self.cfg.prove.affine_bits_max_bits != 0
+                && let Some(exact) = crate::invert::affine_bits::enumerate_via_guard(
+                    cx,
+                    expr,
+                    &all_preds,
+                    limit,
+                    self.cfg.prove.affine_bits_max_bits,
+                    None,
+                    deadline,
+                )?
+            {
+                return Ok(Values::Exact(exact));
+            }
+        }
+        if self.cfg.prove.enumeration_work != 0
+            && deadline.is_none_or(|d| d.clock.now_ticks() < d.at)
+        {
+            let expr_id = cx.id(expr)?;
+            let mut pred_ids = Vec::with_capacity(self.assertions.len() + assumptions.len());
+            for &p in self.assertions.iter().chain(assumptions.iter()) {
+                pred_ids.push(cx.id(p)?);
+            }
+            let scfg = crate::prove::SmallDomainConfig::default()
+                .with_max_bits(self.cfg.prove.early_enumeration_bits.min(12))
+                .with_max_evals(self.cfg.prove.enumeration_work.min(1 << 22))
+                .with_max_values(limit);
+            if let Some((dom, false)) = crate::prove::sample_words::analyze_small_domain_ids(
+                cx, expr_id, &pred_ids, None, &scfg, deadline,
+            ) {
+                match dom {
+                    crate::prove::SmallDomain::Infeasible => return Ok(Values::Exact(Vec::new())),
+                    crate::prove::SmallDomain::Constant(c) => return Ok(Values::Exact(vec![c])),
+                    crate::prove::SmallDomain::Values(vs) => return Ok(Values::Exact(vs)),
+                    crate::prove::SmallDomain::Symbol(_) | crate::prove::SmallDomain::Varies => {}
+                }
+            }
         }
         self.push();
         let res = (|| -> Result<Values, Error> {
@@ -1486,6 +1764,36 @@ impl Solver {
                 self.assert(cx, a)?;
             }
             let mut found: Vec<BitVec> = Vec::new();
+            // Pre-seed reachable values via assumption-guided sampling (Global scope) so SAT only
+            // needs to find missing values or prove completeness in one UNSAT check.
+            let has_arrays = self
+                .assertions
+                .iter()
+                .chain(core::iter::once(&expr))
+                .any(|&e| cx.id(e).ok().is_some_and(|id| cx.has_arrays(id)));
+            if !has_arrays && deadline.is_none_or(|d| d.clock.now_ticks() < d.at) {
+                let mut assum = crate::Assumptions::new();
+                for &p in &self.assertions {
+                    assum.assume_true(cx, p)?;
+                }
+                if assum.is_infeasible() {
+                    return Ok(Values::Exact(Vec::new()));
+                }
+                let scfg = crate::sample::Config::default()
+                    .with_scope(crate::sample::Scope::Global)
+                    .with_moves(crate::sample::Moves::OnSparse);
+                let ss = crate::sample::collect_until(cx, &[expr], Some(&assum), &scfg, deadline)?;
+                let seeded = ss.values(cx, expr, limit)?;
+                if seeded.len() > limit {
+                    return Ok(Values::AtLeast(seeded.into_iter().take(limit).collect()));
+                }
+                for v in seeded {
+                    found.push(v);
+                    let k = cx.constant(&v)?;
+                    let ne = cx.cmp(crate::CmpOpExt::Ne, expr, k)?;
+                    self.assert(cx, ne)?;
+                }
+            }
             loop {
                 match self.check_within(cx, &[], deadline)? {
                     Status::Unsat => {
@@ -1676,6 +1984,7 @@ impl Solver {
             cb(&best_val);
         }
         let mut best_model = self.model.clone();
+        let mut best_array_model = self.array_model.clone();
         let mut best_last = self.last.clone();
 
         let bound = if maximize {
@@ -1742,6 +2051,7 @@ impl Solver {
                 Status::Sat => {
                     let Some(v) = self.value(cx, expr)? else {
                         self.model = best_model;
+                        self.array_model = best_array_model;
                         return Ok(Optimum::Unknown(Unknown::Unsupported(
                             "missing model value".into(),
                         )));
@@ -1751,6 +2061,7 @@ impl Solver {
                     }
                     best_val = v;
                     best_model = self.model.clone();
+                    best_array_model = self.array_model.clone();
                     if let (Some(bl), Some(nl)) = (&mut best_last, &self.last) {
                         bl.by = bl.by.max(nl.by);
                     }
@@ -1771,11 +2082,13 @@ impl Solver {
                 }
                 Status::Unknown(why) => {
                     self.model = best_model;
+                    self.array_model = best_array_model;
                     return Ok(Optimum::Unknown(why));
                 }
             }
         }
         self.model = best_model;
+        self.array_model = best_array_model;
         self.last = best_last;
         Ok(Optimum::Found(best_val))
     }
@@ -4146,26 +4459,40 @@ fn definition(
 
 /// [`prove::satisfy`] that also stops at a deadline: the search runs in slices, the clock
 /// read between them.
+#[allow(clippy::type_complexity)]
 fn satisfy_within(
     cx: &mut Context,
     p: Expr,
     cfg: &prove::Config,
     deadline: Option<Deadline<'_>>,
-) -> Result<Result<Option<Model>, Unknown>, Error> {
-    let Some(deadline) = deadline else {
-        return prove::satisfy(cx, p, cfg);
-    };
-    let passed = || deadline.clock.now_ticks() >= deadline.at;
+) -> Result<Result<Option<(Model, Option<crate::ArrayModel>)>, Unknown>, Error> {
+    let has_arrays = cx.has_arrays(cx.id(p)?);
+    if deadline.is_none() && !has_arrays {
+        return Ok(prove::satisfy(cx, p, cfg)?.map(|opt| opt.map(|m| (m, None))));
+    }
+    let passed = || deadline.is_some_and(|d| d.clock.now_ticks() >= d.at);
     if passed() {
         return Ok(Err(Unknown::Deadline));
     }
     let np = cx.un(UnOp::Not, p)?;
     let env = prove::Env {
-        deadline: Some(deadline),
+        deadline,
         ..prove::Env::process()
     };
     let mut q = Question::build(cx, np, None, &[], cfg, env)?;
     let total = cfg.limits();
+    if deadline.is_none() {
+        let done = q.stats();
+        let rem = Limits {
+            conflicts: total.conflicts.saturating_sub(done.conflicts),
+            propagations: total.propagations.saturating_sub(done.propagations),
+        };
+        return Ok(match q.solve(cx, rem)? {
+            Outcome::Proved(_) => Ok(None),
+            Outcome::Refuted(m) => Ok(Some((m, q.take_array_model()))),
+            Outcome::Unknown(why) => Err(why),
+        });
+    }
     loop {
         let done = q.stats();
         let slice = Limits {
@@ -4173,9 +4500,9 @@ fn satisfy_within(
             propagations: (total.propagations.saturating_sub(done.propagations))
                 .min(SLICE_PROPAGATIONS),
         };
-        match q.solve_until(cx, slice, Some(deadline))? {
+        match q.solve_until(cx, slice, deadline)? {
             Outcome::Proved(_) => return Ok(Ok(None)),
-            Outcome::Refuted(m) => return Ok(Ok(Some(m))),
+            Outcome::Refuted(m) => return Ok(Ok(Some((m, q.take_array_model())))),
             Outcome::Unknown(u) if matches!(u.reason(), Unknown::Budget { .. }) => {
                 let after = q.stats();
                 if q.outcome().is_some()
@@ -4216,14 +4543,24 @@ fn eval_in(
     es: &[Expr],
     model: &[(crate::SymbolKey, BitVec)],
 ) -> Result<Vec<BitVec>, Error> {
-    let map: HashMap<&crate::SymbolKey, BitVec> = model.iter().map(|(k, v)| (k, *v)).collect();
-    eval_in_map(cx, es, &map)
+    eval_in_with_arrays(cx, es, model, &[])
 }
 
-fn eval_in_map(
+fn eval_in_with_arrays(
+    cx: &mut Context,
+    es: &[Expr],
+    model: &[(crate::SymbolKey, BitVec)],
+    arrays: &[(crate::SymbolKey, crate::ConcreteArray)],
+) -> Result<Vec<BitVec>, Error> {
+    let map: HashMap<&crate::SymbolKey, BitVec> = model.iter().map(|(k, v)| (k, *v)).collect();
+    eval_in_map_with_arrays(cx, es, &map, arrays)
+}
+
+fn eval_in_map_with_arrays(
     cx: &mut Context,
     es: &[Expr],
     map: &HashMap<&crate::SymbolKey, BitVec>,
+    arrays: &[(crate::SymbolKey, crate::ConcreteArray)],
 ) -> Result<Vec<BitVec>, Error> {
     let mut defaults: HashMap<crate::SymbolKey, BitVec> = HashMap::new();
     // (With nothing declared every default is zero: the symbols are not looked up.)
@@ -4246,13 +4583,20 @@ fn eval_in_map(
                 .unwrap_or_else(|| BitVec::zero(w)),
         )
     });
-    cx.eval(es, &env)
+    cx.eval_with_arrays(es, &env, arrays)
 }
 
 /// A model of `es` among `tries` assignments: every symbol all ones, then each symbol a
 /// value drawn from its name's place and the try's number (zero, all ones, one, a small
 /// number or any value), projected onto any declared known bits, the same for the same question.
-fn probe(cx: &mut Context, es: &[Expr], tries: u32) -> Result<Option<Model>, Error> {
+enum ProbeHit {
+    Solved(Model),
+    Best(Option<Model>),
+}
+
+/// Evaluates `es` on `tries` deterministic assignments, returning either a satisfying model or the
+/// assignment that left the fewest predicates false (for seeding local search).
+fn probe_with_best(cx: &mut Context, es: &[Expr], tries: u32) -> Result<ProbeHit, Error> {
     let mut fp_formats: crate::hash::IdMap<crate::SymbolId, crate::fp::FpFormat> =
         Default::default();
     for e in cx.post_order(es)? {
@@ -4303,6 +4647,7 @@ fn probe(cx: &mut Context, es: &[Expr], tries: u32) -> Result<Option<Model>, Err
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     };
+    let mut best: Option<(usize, Model)> = None;
     for t in 0..tries {
         let model: Model = (symbols.iter().enumerate())
             .map(|(si, (k, w, specials))| {
@@ -4334,11 +4679,16 @@ fn probe(cx: &mut Context, es: &[Expr], tries: u32) -> Result<Option<Model>, Err
                 (k.clone(), fit_declared(cx, k, v))
             })
             .collect();
-        if holds(cx, es, &model)? {
-            return Ok(Some(model));
+        let vals = eval_in(cx, es, &model)?;
+        let broken = vals.iter().filter(|v| v.is_zero()).count();
+        if broken == 0 && holds(cx, es, &model)? {
+            return Ok(ProbeHit::Solved(model));
+        }
+        if best.as_ref().is_none_or(|(b, _)| broken < *b) {
+            best = Some((broken, model));
         }
     }
-    Ok(None)
+    Ok(ProbeHit::Best(best.map(|(_, m)| m)))
 }
 
 /// The rounds of [`abstracted`], and the definitions a round may add.
@@ -4550,10 +4900,10 @@ fn repair(
     Ok(holds(cx, es, &r.model)?.then_some(r.model))
 }
 
-/// A model of `es` by a walk from `start`: each round takes a predicate that is false and
-/// makes it true by a repair, or changes one of its symbols at random (a bit, or the whole
-/// value), and keeps the change when no more predicates are false than before, or one time
-/// in eight anyway. `None` when `rounds` end first; a model returned is evaluated.
+/// A model of `es` by word-level propagation local search (Bitwuzla `prop`-style walk from
+/// `start`): picks an unsatisfied root, propagates exact inverse (`inv`) or consistent (`cons`)
+/// values down to a symbol leaf, updates incrementally with early cutoff, and verifies any found
+/// assignment via `holds`.
 fn local_search(
     cx: &mut Context,
     es: &[Expr],
@@ -4561,83 +4911,18 @@ fn local_search(
     rounds: u32,
     deadline: Option<Deadline<'_>>,
 ) -> Result<Result<Option<Model>, Unknown>, Error> {
-    let mut model = complete(cx, es, start)?;
-    if model.is_empty() {
+    if rounds == 0 {
         return Ok(Ok(None));
     }
-    let mut state = 0x243f_6a88_85a3_08d3u64;
-    let mut next = move || {
-        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    };
-    let falses = |cx: &mut Context, m: &Model| -> Result<Vec<usize>, Error> {
-        let values = eval_in(cx, es, m)?;
-        Ok((0..es.len()).filter(|&k| values[k].is_zero()).collect())
-    };
-    let mut pred_syms: Vec<Option<Vec<SymbolId>>> = vec![None; es.len()];
-    let mut wrong = falses(cx, &model)?;
-    for round in 0..rounds {
-        if wrong.is_empty() {
-            return Ok(Ok(holds(cx, es, &model)?.then_some(model)));
+    let budget = crate::prove::prop::PropBudget::moves(rounds);
+    match crate::prove::prop::search(cx, es, start, budget, deadline)? {
+        Ok(Some(found)) => {
+            let model = complete(cx, es, &found)?;
+            Ok(Ok(holds(cx, es, &model)?.then_some(model)))
         }
-        if round > 0
-            && round.is_multiple_of(64)
-            && deadline.is_some_and(|d| d.clock.now_ticks() >= d.at)
-        {
-            return Ok(Err(Unknown::Deadline));
-        }
-        let k = wrong[(next() % wrong.len() as u64) as usize];
-        let mut candidate = model.clone();
-        let mut moved = false;
-        if next() % 4 != 0 {
-            let mut r = Repair {
-                model: candidate,
-                fixed: Vec::new(),
-                partial: false,
-                steps: 32,
-            };
-            moved = r.make(cx, es[k], true)?;
-            candidate = r.model;
-        }
-        if !moved {
-            // A symbol of the predicate: one bit of it, or all of it.
-            if pred_syms[k].is_none() {
-                pred_syms[k] = Some(cx.symbols_in(&[es[k]])?);
-            }
-            let ids = pred_syms[k].as_deref().unwrap_or(&[]);
-            if ids.is_empty() {
-                return Ok(Ok(None));
-            }
-            let id = ids[(next() % ids.len() as u64) as usize];
-            let Some(key) = cx.symbol_key(id).cloned() else {
-                continue;
-            };
-            if let Some(slot) = candidate.iter_mut().find(|(f, _)| *f == key) {
-                let w = slot.1.width();
-                let change = if next() % 2 == 0 {
-                    let one = BitVec::wrapping_from_u64(w, 1);
-                    let by = BitVec::wrapping_from_u64(w, next() % u64::from(w.bits()));
-                    BitVec::apply_bin(BinOp::Shl, &one, &by).unwrap_or(one)
-                } else {
-                    let limbs: [u64; 8] = core::array::from_fn(|_| next());
-                    BitVec::wrapping_from_limbs(w, &limbs)
-                };
-                let xored = BitVec::apply_bin(BinOp::Xor, &slot.1, &change).unwrap_or(slot.1);
-                slot.1 = fit_declared(cx, &key, xored);
-            }
-        }
-        let after = falses(cx, &candidate)?;
-        if after.len() <= wrong.len() || next() % 8 == 0 {
-            model = candidate;
-            wrong = after;
-        }
+        Ok(None) => Ok(Ok(None)),
+        Err(why) => Ok(Err(why)),
     }
-    Ok(Ok(
-        (wrong.is_empty() && holds(cx, es, &model)?).then_some(model)
-    ))
 }
 
 struct Repair {
@@ -4667,12 +4952,20 @@ impl Repair {
         match cx.view(e)? {
             View::Un(UnOp::Not, a) if cx.width(a)? == Width::W1 => self.make(cx, a, !want),
             View::Bin(BinOp::And, a, b) if want => {
+                let saved = (self.model.clone(), self.fixed.len());
                 let a_ok = !self.value(cx, a)?.is_zero() || self.make(cx, a, true)?;
                 if !a_ok {
+                    self.model = saved.0;
+                    self.fixed.truncate(saved.1);
                     return Ok(false);
                 }
                 let b_ok = !self.value(cx, b)?.is_zero() || self.make(cx, b, true)?;
-                Ok(b_ok)
+                if !b_ok || self.value(cx, a)?.is_zero() {
+                    self.model = saved.0;
+                    self.fixed.truncate(saved.1);
+                    return Ok(false);
+                }
+                Ok(true)
             }
             View::Bin(BinOp::And, a, b) if !want => {
                 if self.value(cx, a)?.is_zero() || self.value(cx, b)?.is_zero() {
@@ -4687,12 +4980,20 @@ impl Repair {
                 self.make(cx, b, false)
             }
             View::Bin(BinOp::Or, a, b) if !want => {
+                let saved = (self.model.clone(), self.fixed.len());
                 let a_ok = self.value(cx, a)?.is_zero() || self.make(cx, a, false)?;
                 if !a_ok {
+                    self.model = saved.0;
+                    self.fixed.truncate(saved.1);
                     return Ok(false);
                 }
                 let b_ok = self.value(cx, b)?.is_zero() || self.make(cx, b, false)?;
-                Ok(b_ok)
+                if !b_ok || !self.value(cx, a)?.is_zero() {
+                    self.model = saved.0;
+                    self.fixed.truncate(saved.1);
+                    return Ok(false);
+                }
+                Ok(true)
             }
             View::Bin(BinOp::Or, a, b) if want => {
                 if !self.value(cx, a)?.is_zero() || !self.value(cx, b)?.is_zero() {
@@ -4933,7 +5234,15 @@ impl Repair {
                 let (Ok(h), Ok(l)) = (target.extract(lw.bits(), hw), target.extract(0, lw)) else {
                     return Ok(false);
                 };
-                Ok(self.set(cx, hi, h)? && self.set(cx, lo, l)?)
+                let saved = (self.model.clone(), self.fixed.len());
+                let ok = self.set_part(cx, hi, h)?
+                    && self.set_part(cx, lo, l)?
+                    && self.value(cx, e)? == target;
+                if !ok {
+                    self.model = saved.0;
+                    self.fixed.truncate(saved.1);
+                }
+                Ok(ok)
             }
             View::Select { cond, then, els } => {
                 let c = self.value(cx, cond)?;
@@ -4954,6 +5263,15 @@ fn holds(
     ps: &[Expr],
     model: &[(crate::SymbolKey, BitVec)],
 ) -> Result<bool, Error> {
+    holds_with_arrays(cx, ps, model, &[])
+}
+
+fn holds_with_arrays(
+    cx: &mut Context,
+    ps: &[Expr],
+    model: &[(crate::SymbolKey, BitVec)],
+    arrays: &[(crate::SymbolKey, crate::ConcreteArray)],
+) -> Result<bool, Error> {
     let map: HashMap<&crate::SymbolKey, BitVec> = model.iter().map(|(k, v)| (k, *v)).collect();
     if cx.any_declared() {
         for sym in cx.symbols_in(ps)? {
@@ -4970,7 +5288,9 @@ fn holds(
             }
         }
     }
-    Ok(eval_in_map(cx, ps, &map)?.iter().all(|v| !v.is_zero()))
+    Ok(eval_in_map_with_arrays(cx, ps, &map, arrays)?
+        .iter()
+        .all(|v| !v.is_zero()))
 }
 
 enum CheckCand {

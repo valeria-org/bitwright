@@ -208,9 +208,9 @@ export function explainCard(run, step) {
       const sources = new Map();
       const cells = why.bits.map((b) => {
         if (b === 0 || b === 1) return String(b);
-        const [of, bit] = b;
+        const [of, bit, not] = b;
         if (!sources.has(of)) sources.set(of, String.fromCharCode(97 + sources.size));
-        return `${sources.get(of)}${bit}`;
+        return `${not ? "~" : ""}${sources.get(of)}${bit}`;
       });
       const row = h("div", { class: "mono", style: { display: "flex", flexWrap: "wrap", gap: "2px", fontSize: "10.5px" } });
       for (let i = cells.length - 1; i >= 0; i--) row.append(h("span", { title: `bit ${i}`, style: { border: "1px solid var(--line)", borderRadius: "2px", padding: "1px 3px", minWidth: "26px", textAlign: "center" } }, cells[i]));

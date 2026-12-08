@@ -519,13 +519,16 @@ impl<'a> Session<'a> {
                     }
                 }
                 for name in self.env.journal.clone() {
-                    let Some(&(val @ Val::Array(idx, _), _)) = self.env.globals.get(name.as_str())
-                    else {
+                    let Some(&(val, _)) = self.env.globals.get(name.as_str()) else {
                         continue;
                     };
-                    let (idx_w, elem_w) = {
-                        let mem = &self.env.out.arrays[idx as usize].1;
-                        (mem.addr_width(), mem.cell_width())
+                    let (idx_w, elem_w) = match val {
+                        Val::Array(idx, _) => {
+                            let mem = &self.env.out.arrays[idx as usize].1;
+                            (mem.addr_width(), mem.cell_width())
+                        }
+                        Val::ArrNode(arr) => self.cx.array_sort(arr)?,
+                        _ => continue,
                     };
                     if let Some(value) = self.array_text(val)? {
                         let _ = write!(
@@ -563,7 +566,7 @@ impl<'a> Session<'a> {
                         vals.push((t, val, zero));
                         continue;
                     }
-                    if matches!(val, Val::Array(..) | Val::Arr(_)) {
+                    if matches!(val, Val::Array(..) | Val::Arr(_) | Val::ArrNode(_)) {
                         let zero = self.cx.bool(false)?;
                         vals.push((t, val, zero));
                         continue;
@@ -592,7 +595,7 @@ impl<'a> Session<'a> {
                         parts.push(format!("({} {value})", sx.text(t)));
                         continue;
                     }
-                    if matches!(val, Val::Array(..) | Val::Arr(_)) {
+                    if matches!(val, Val::Array(..) | Val::Arr(_) | Val::ArrNode(_)) {
                         let Some(value) = self.array_text(val)? else {
                             return Err(sx.err(t, "no model"));
                         };
@@ -1026,6 +1029,19 @@ impl<'a> Session<'a> {
                     Ok(Some((idx_w, elem_w, dv, has_const, map)))
                 }
             },
+            Val::ArrNode(arr) => {
+                let Some(ca) = self.solver.array_value(self.cx, arr)? else {
+                    visited.pop();
+                    return Ok(None);
+                };
+                Ok(Some((
+                    ca.index_width,
+                    ca.elem_width,
+                    ca.default,
+                    true,
+                    ca.entries,
+                )))
+            }
             _ => Ok(None),
         };
         visited.pop();

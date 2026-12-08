@@ -506,6 +506,8 @@ pub(super) enum Val {
     Array(u32, crate::memory::Version),
     /// An array made from others (an [`Arr`] of the environment).
     Arr(u32),
+    /// A native `QF_ABV` array node in the expression context (used in solver sessions).
+    ArrNode(crate::ArrayExpr),
     /// A bit-vector above 512 bits (a [`Wide`] of the environment): limbs.
     Wide(u32),
     /// An integer with a range: a signed bit-vector wide enough for it (see `int`).
@@ -528,7 +530,7 @@ impl Val {
     pub(super) fn expr(self) -> Option<Expr> {
         match self {
             Val::Bv(e) | Val::Bool(e) | Val::Fp(e, _) | Val::RmVar(e) | Val::Int(e) => Some(e),
-            Val::Rm(_) | Val::Array(..) | Val::Arr(_) | Val::Wide(_) => None,
+            Val::Rm(_) | Val::Array(..) | Val::Arr(_) | Val::ArrNode(_) | Val::Wide(_) => None,
         }
     }
 }
@@ -1334,6 +1336,30 @@ impl<'a, 's> State<'a, 's> {
         }
     }
 
+    fn array_symbol_of(
+        &mut self,
+        name: &str,
+        index: Width,
+        elem: Width,
+    ) -> Result<crate::ArrayExpr, Error> {
+        match self.cx.array_symbol(key_of(name), index, elem) {
+            Err(Error::Unsupported(_)) if self.env.session => {
+                let mut k = 1u32;
+                loop {
+                    let other = format!("{name}!{k}");
+                    match self
+                        .cx
+                        .array_symbol(SymbolKey::from(other.as_str()), index, elem)
+                    {
+                        Err(Error::Unsupported(_)) => k += 1,
+                        r => return r,
+                    }
+                }
+            }
+            r => r,
+        }
+    }
+
     /// `(f a…)` of a defined function: its body with the parameters bound, read in the
     /// function's own scope (the caller's `let`s are not visible in it).
     fn expand(
@@ -1381,6 +1407,10 @@ impl<'a, 's> State<'a, 's> {
         let name = sx.name(name_id)?;
         let sort = self.sort(sx, sort_id)?;
         if let Sort::Array(i, e) = sort {
+            if self.env.session {
+                let a = self.array_symbol_of(name, i, e)?;
+                return self.bind_global(sx, name_id, name, Val::ArrNode(a));
+            }
             // Read symbols must not capture any script name, even one declared later.
             // Keep the usual readable prefix unless its numbered reads could collide.
             let mut read_name = name.to_string();
@@ -1454,7 +1484,7 @@ impl<'a, 's> State<'a, 's> {
             (Val::Fp(_, f), Sort::Fp(g)) => f == g,
             (Val::Wide(_), Sort::Wide(n)) => self.wide_bits(v) == n,
             (Val::Int(_), Sort::Int) => true,
-            (Val::Array(..) | Val::Arr(_), Sort::Array(i, e)) => {
+            (Val::Array(..) | Val::Arr(_) | Val::ArrNode(_), Sort::Array(i, e)) => {
                 self.array_sort(v)? == Some((i, e))
             }
             _ => false,
@@ -1479,6 +1509,7 @@ impl<'a, 's> State<'a, 's> {
                     Arr::Const(i, e) => return Ok(Some((i, self.cx.width(e)?))),
                     Arr::Ite(_, a, _) | Arr::Store(a, ..) => v = a,
                 },
+                Val::ArrNode(a) => return Ok(Some(self.cx.array_sort(a)?)),
                 _ => return Ok(None),
             }
         }
@@ -1503,13 +1534,20 @@ impl<'a, 's> State<'a, 's> {
                     }
                     Arr::Store(x, j, v) => {
                         let here = self.cx.cmp(CmpOpExt::Eq, i, j)?;
-                        let below = self.read(x, i)?;
-                        self.cx.select(here, v, below)?
+                        match self.cx.as_const(here)? {
+                            Some(b) if !b.is_zero() => v,
+                            Some(_) => self.read(x, i)?,
+                            None => {
+                                let below = self.read(x, i)?;
+                                self.cx.select(here, v, below)?
+                            }
+                        }
                     }
                 };
                 self.env.read_cache.insert((k, i.index()), res);
                 Ok(res)
             }
+            Val::ArrNode(arr) => self.cx.array_select(arr, i),
             _ => Err(Error::Unsupported("expected an array".into())),
         }
     }
@@ -1545,6 +1583,12 @@ impl<'a, 's> State<'a, 's> {
     /// where the two differ, and when true makes them agree at every index an array is read
     /// or written at, now or later.
     fn array_equal(&mut self, a: Val, b: Val) -> Result<Expr, Error> {
+        if a == b {
+            return self.cx.bool(true);
+        }
+        if let (Val::ArrNode(aa), Val::ArrNode(bb)) = (a, b) {
+            return self.cx.array_eq(aa, bb);
+        }
         if let Some(&(e, ..)) =
             (self.env.array_eqs.iter()).find(|&&(_, x, y)| (x == a && y == b) || (x == b && y == a))
         {
@@ -1804,6 +1848,10 @@ impl<'a, 's> State<'a, 's> {
                         let value = self.bv(sx, v, value)?;
                         if self.cx.width(value)? != element {
                             return Err(sx.err(v, "the value is not the array's element sort"));
+                        }
+                        if self.env.session {
+                            let arr = self.cx.array_const(index, value)?;
+                            return Ok(Val::ArrNode(arr));
                         }
                         self.env.arrs.push(Arr::Const(index, value));
                         return Ok(Val::Arr(self.env.arrs.len() as u32 - 1));
@@ -2075,7 +2123,9 @@ impl<'a, 's> State<'a, 's> {
             if self.cx.width(i)? != index {
                 return Err(sx.err(args[1].0, "the index is not the array's index sort"));
             }
-            self.note_index(i)?;
+            if !matches!(array, Val::ArrNode(_)) {
+                self.note_index(i)?;
+            }
             if op == "select" {
                 return Ok(Val::Bv(self.read(array, i)?));
             }
@@ -2087,6 +2137,7 @@ impl<'a, 's> State<'a, 's> {
                 ));
             }
             return Ok(match array {
+                Val::ArrNode(arr) => Val::ArrNode(self.cx.array_store(arr, i, v)?),
                 Val::Array(m, at) => {
                     let mem = &mut self.env.out.arrays[m as usize].1;
                     let next = mem.store(self.cx, at, i, v)?;
@@ -2245,7 +2296,7 @@ impl<'a, 's> State<'a, 's> {
                     Val::Bv(_) => 1,
                     Val::Fp(..) => 2,
                     Val::Rm(_) | Val::RmVar(_) => 3,
-                    Val::Array(..) | Val::Arr(_) => 4,
+                    Val::Array(..) | Val::Arr(_) | Val::ArrNode(_) => 4,
                     Val::Wide(_) => 5,
                     Val::Int(_) => 6,
                 };
@@ -2356,12 +2407,18 @@ impl<'a, 's> State<'a, 's> {
                         let (a, b) = (number(t)?, number(f)?);
                         Ok(Val::RmVar(self.cx.select(c, a, b)?))
                     }
-                    (Val::Array(..) | Val::Arr(_), Val::Array(..) | Val::Arr(_)) => {
+                    (
+                        Val::Array(..) | Val::Arr(_) | Val::ArrNode(_),
+                        Val::Array(..) | Val::Arr(_) | Val::ArrNode(_),
+                    ) => {
                         if self.array_sort(t)? != self.array_sort(f)? {
                             return Err(sx.err(id, "ite arms of different sorts"));
                         }
                         if t == f {
                             return Ok(t);
+                        }
+                        if let (Val::ArrNode(ta), Val::ArrNode(fa)) = (t, f) {
+                            return Ok(Val::ArrNode(self.cx.array_ite(c, ta, fa)?));
                         }
                         if !self.env.session
                             && let (Val::Array(m1, v1), Val::Array(m2, v2)) = (t, f)
@@ -2913,77 +2970,12 @@ impl<'s> State<'_, 's> {
 /// SMT-LIB's overflow predicates of two operands: whether the exact result of the operation
 /// is outside the range of the width, unsigned (`u`) or two's complement (`s`).
 fn overflows(cx: &mut Context, op: &str, a: Expr, b: Expr) -> Result<Expr, Error> {
-    let w = cx.width(a)?;
-    let zero = cx.constant(&BitVec::zero(w))?;
-    // The sign bit of `e`, as a Boolean.
-    let negative = |cx: &mut Context, e: Expr| cx.cmp(CmpOpExt::Slt, e, zero);
-    match op {
-        // The sum wrapped below an operand.
-        "bvuaddo" => {
-            let sum = cx.bin(BinOp::Add, a, b)?;
-            cx.cmp(CmpOpExt::Ult, sum, a)
-        }
-        "bvusubo" => cx.cmp(CmpOpExt::Ult, a, b),
-        // Operands of one sign, a sum of the other.
-        "bvsaddo" => {
-            let sum = cx.bin(BinOp::Add, a, b)?;
-            let (x, y) = (cx.bin(BinOp::Xor, a, sum)?, cx.bin(BinOp::Xor, b, sum)?);
-            let both = cx.bin(BinOp::And, x, y)?;
-            negative(cx, both)
-        }
-        // Operands of different signs, a difference of the subtrahend's.
-        "bvssubo" => {
-            let diff = cx.bin(BinOp::Sub, a, b)?;
-            let (x, y) = (cx.bin(BinOp::Xor, a, b)?, cx.bin(BinOp::Xor, a, diff)?);
-            let both = cx.bin(BinOp::And, x, y)?;
-            negative(cx, both)
-        }
-        // The high half of the product is not the extension of its low half.
-        "bvumulo" => {
-            let hi = cx.bin(BinOp::UMulHi, a, b)?;
-            cx.cmp(CmpOpExt::Ne, hi, zero)
-        }
-        "bvsmulo" => {
-            let (hi, lo) = (cx.bin(BinOp::SMulHi, a, b)?, cx.bin(BinOp::Mul, a, b)?);
-            let sign = cx.constant(&BitVec::wrapping_from_u64(w, u64::from(w.bits() - 1)))?;
-            let ext = cx.bin(BinOp::AShr, lo, sign)?;
-            cx.cmp(CmpOpExt::Ne, hi, ext)
-        }
-        // The one quotient out of range: the least value by -1.
-        _ => {
-            let (smin, ones) = (
-                cx.constant(&BitVec::smin(w))?,
-                cx.constant(&BitVec::ones(w))?,
-            );
-            let (x, y) = (
-                cx.cmp(CmpOpExt::Eq, a, smin)?,
-                cx.cmp(CmpOpExt::Eq, b, ones)?,
-            );
-            cx.bin(BinOp::And, x, y)
-        }
-    }
+    cx.bv_overflow(op, a, b)
 }
 
 /// SMT-LIB's `bvsmod`: the remainder taking the divisor's sign.
 fn smod(cx: &mut Context, s: Expr, t: Expr) -> Result<Expr, Error> {
-    let w = cx.width(s)?;
-    let zero = cx.zero(w)?;
-    let ms = cx.cmp(CmpOpExt::Slt, s, zero)?;
-    let mt = cx.cmp(CmpOpExt::Slt, t, zero)?;
-    let ns = cx.un(UnOp::Neg, s)?;
-    let nt = cx.un(UnOp::Neg, t)?;
-    let abs_s = cx.select(ms, ns, s)?;
-    let abs_t = cx.select(mt, nt, t)?;
-    let u = cx.bin(BinOp::URem, abs_s, abs_t)?;
-    let nu = cx.un(UnOp::Neg, u)?;
-    let u_is_0 = cx.cmp(CmpOpExt::Eq, u, zero)?;
-    let neg_u_plus_t = cx.bin(BinOp::Add, nu, t)?;
-    let u_plus_t = cx.bin(BinOp::Add, u, t)?;
-    // (ms, mt): (0,0) u; (1,0) −u + t; (0,1) u + t; (1,1) −u.
-    let if_ms = cx.select(mt, nu, neg_u_plus_t)?;
-    let if_not_ms = cx.select(mt, u_plus_t, u)?;
-    let r = cx.select(ms, if_ms, if_not_ms)?;
-    cx.select(u_is_0, u, r)
+    cx.bv_smod(s, t)
 }
 
 /// The symbol key for an SMT-LIB name: `#k` and `$k` are integer and fresh keys.

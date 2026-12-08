@@ -78,9 +78,21 @@ pub(super) fn eval_sigs(r: &mut Runner<'_, '_>, cx: &Context, order: &[u32]) -> 
         if r.demanded.view_sigs.contains_key(&i) {
             continue;
         }
+        let op = cx.node(i).op;
+        if op.is_array_sort() {
+            continue;
+        }
         let seed = cx.meta[i as usize].shash;
         let declared = cx.declared_at(i);
         let w = cx.width_of(i);
+        if op.is_arr() {
+            let mut vals = [BitVec::zero(w); LANES];
+            for (k, out) in vals.iter_mut().enumerate() {
+                *out = view_point(seed, w, k);
+            }
+            r.demanded.view_sigs.insert(i, vals);
+            continue;
+        }
         let mut kids: [(u32, Option<[BitVec; LANES]>); 3] = [(u32::MAX, None); 3];
         for (slot, c) in cx.node(i).children().enumerate() {
             kids[slot] = (c, r.demanded.view_sigs.get(&c).copied());

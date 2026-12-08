@@ -1,6 +1,7 @@
 //! One circuit and one search for many questions.
 
 use super::aig::{self, Aig, Cnf, L};
+use super::arrays::{self, ArrayState};
 use super::blast::Bits;
 use super::sat::{self, Backend, Limits, Lit, Solver};
 use super::{
@@ -66,6 +67,8 @@ pub struct Incremental<B = Solver> {
     bits: IdMap<u32, Bits>,
     symbols: Vec<(u32, Bits)>,
     ext_calls: Vec<ExtCall>,
+    arrays: ArrayState,
+    last_array_model: Option<crate::ArrayModel>,
     /// The gates each predicate added when it was first asked.
     added: IdMap<u32, u32>,
     cnf: Cnf,
@@ -90,6 +93,8 @@ impl<B: Backend> Incremental<B> {
             bits: IdMap::default(),
             symbols: Vec::new(),
             ext_calls: Vec::new(),
+            arrays: ArrayState::default(),
+            last_array_model: None,
             added: IdMap::default(),
             cnf: Cnf::empty(false),
             solver: backend,
@@ -143,6 +148,7 @@ impl<B: Backend> Incremental<B> {
         predicates: &[Expr],
         limits: Limits,
     ) -> Result<Answer, Error> {
+        self.last_array_model = None;
         let ids = cx.ids(predicates)?;
         let mut roots = Vec::with_capacity(ids.len());
         let unseen = ids.iter().filter(|i| !self.bits.contains_key(i)).count();
@@ -150,6 +156,7 @@ impl<B: Backend> Incremental<B> {
         // (Read before the circuit is handed over: its size is part of the allowance.)
         let allowed = (self.max_nodes).min(self.g.len().saturating_add(growth));
         let prev_ext_len = self.ext_calls.len();
+        let prev_arr_mark = self.arrays.mark();
         let new_axioms: Vec<L>;
         {
             let mut b = Blaster::resume(
@@ -158,6 +165,7 @@ impl<B: Backend> Incremental<B> {
                 core::mem::take(&mut self.bits),
                 core::mem::take(&mut self.symbols),
                 core::mem::take(&mut self.ext_calls),
+                core::mem::take(&mut self.arrays),
                 allowed,
             );
             let mut failure = None;
@@ -181,7 +189,14 @@ impl<B: Backend> Incremental<B> {
                     }
                 }
             }
-            (self.g, self.bits, self.symbols, self.ext_calls, new_axioms) = b.into_parts();
+            (
+                self.g,
+                self.bits,
+                self.symbols,
+                self.ext_calls,
+                new_axioms,
+                self.arrays,
+            ) = b.into_parts();
             if let Some(f) = failure {
                 return f;
             }
@@ -203,6 +218,8 @@ impl<B: Backend> Incremental<B> {
                 }
             }
         }
+        self.arrays
+            .encode_roots_since(prev_arr_mark, &mut encode_roots);
         self.cnf
             .extend(&self.g, &encode_roots, &mut self.solver, false);
         for &ax in &new_axioms {
@@ -227,6 +244,19 @@ impl<B: Backend> Incremental<B> {
         }
         let mut rem_limits = limits;
         let mut uf_refinements = 0u32;
+        let mut arr_refinements = 0u32;
+        let query_has_arrays = ids.iter().any(|&i| cx.has_arrays(i));
+        let active_nodes_opt: Option<IdMap<u32, ()>> =
+            if query_has_arrays || !self.ext_calls.is_empty() {
+                Some(
+                    cx.post_order_ids(&ids)
+                        .into_iter()
+                        .map(|id| (id, ()))
+                        .collect(),
+                )
+            } else {
+                None
+            };
         loop {
             let step_before = (self.solver.conflicts(), self.solver.propagations());
             let ans = self.solver.solve_assuming(&lits, rem_limits);
@@ -236,17 +266,19 @@ impl<B: Backend> Incremental<B> {
             rem_limits.propagations = rem_limits.propagations.saturating_sub(dp);
             match ans {
                 sat::Answer::Sat(model) => {
-                    let needed: Option<IdMap<u32, ()>> =
-                        if self.ext_calls.is_empty() && self.symbols.len() > 32 {
-                            Some(
-                                cx.symbols_in(predicates)?
-                                    .into_iter()
-                                    .map(|id| (id.index(), ()))
-                                    .collect(),
-                            )
-                        } else {
-                            None
-                        };
+                    let needed: Option<IdMap<u32, ()>> = if self.ext_calls.is_empty()
+                        && !query_has_arrays
+                        && self.symbols.len() > 32
+                    {
+                        Some(
+                            cx.symbols_in(predicates)?
+                                .into_iter()
+                                .map(|id| (id.index(), ()))
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    };
                     let mut out =
                         Vec::with_capacity(needed.as_ref().map_or(self.symbols.len(), |s| s.len()));
                     for (node, bits) in &self.symbols {
@@ -280,22 +312,54 @@ impl<B: Backend> Incremental<B> {
                         }
                         out.push((key, v));
                     }
-                    if self.ext_calls.is_empty() {
+                    if self.ext_calls.is_empty() && !query_has_arrays {
                         return Ok(Answer::Sat(out));
+                    }
+                    let mut arr_model: crate::ArrayModel = Vec::new();
+                    if query_has_arrays {
+                        match self.arrays.check_and_refine(
+                            cx,
+                            &mut self.g,
+                            &mut self.cnf,
+                            &mut self.solver,
+                            &model,
+                            active_nodes_opt.as_ref(),
+                        )? {
+                            arrays::RefineResult::Refined => {
+                                arr_refinements += 1;
+                                if arr_refinements >= arrays::MAX_ARRAY_REFINEMENTS
+                                    || rem_limits.conflicts == 0
+                                    || rem_limits.propagations == 0
+                                {
+                                    return Ok(Answer::Unknown(Unknown::Budget {
+                                        conflicts: self.solver.conflicts(),
+                                        propagations: self.solver.propagations(),
+                                    }));
+                                }
+                                continue;
+                            }
+                            arrays::RefineResult::Consistent(am) => {
+                                arr_model = am;
+                            }
+                        }
                     }
                     let mut full_env = out.clone();
                     super::complete_model_for_slice(cx, predicates, &mut full_env)?;
-                    let vals = cx.eval(predicates, &full_env[..])?;
+                    let vals = cx.eval_with_arrays(predicates, &full_env[..], &arr_model)?;
                     if vals.iter().all(|v| !v.is_zero()) {
+                        if query_has_arrays {
+                            self.last_array_model = Some(arr_model);
+                        }
                         return Ok(Answer::Sat(full_env));
+                    }
+                    if self.ext_calls.is_empty() {
+                        return Ok(Answer::Unknown(Unknown::Unsupported(
+                            "array model verification disagreed with SAT assignment".into(),
+                        )));
                     }
                     // Prefer refining `ext_calls` reachable from `predicates`, falling back to
                     // all tracked calls when an unexpanded op came from inside an expanded op.
-                    let active_nodes: IdMap<u32, ()> = cx
-                        .post_order_ids(&ids)
-                        .into_iter()
-                        .map(|id| (id, ()))
-                        .collect();
+                    let active_nodes = active_nodes_opt.as_ref().expect("computed");
                     let active_ext: Vec<ExtCall> = self
                         .ext_calls
                         .iter()
@@ -355,6 +419,11 @@ impl<B: Backend> Incremental<B> {
         }
     }
 
+    /// Concrete array values from the last [`Answer::Sat`] over an array formula, if any.
+    pub fn array_model(&self) -> Option<&crate::ArrayModel> {
+        self.last_array_model.as_ref()
+    }
+
     /// Does this backend report exact conflict counts (see [`Backend::exact_conflicts`])?
     pub(crate) fn exact_conflicts(&self) -> bool {
         self.solver.exact_conflicts()
@@ -369,6 +438,8 @@ impl<B: Backend> Incremental<B> {
         self.symbols.retain(|&(i, _)| i < at.nodes());
         self.ext_calls
             .retain(|c| c.node < at.nodes() && c.args.iter().all(|&a| a < at.nodes()));
+        self.arrays.forget_since(at.nodes());
+        self.last_array_model = None;
         self.added.retain(|&i, _| i < at.nodes());
     }
 }
@@ -482,9 +553,10 @@ impl<'c> Prepared<'c> {
                 Err(e) => return Ok(Err(b.unknown(e)?)),
             }
         }
-        if !b.ext_calls.is_empty() {
+        if !b.ext_calls.is_empty() || !b.arrays.is_empty() {
             return Ok(Err(Unknown::Unsupported(
-                "unexpanded extension operations need a standalone Question".into(),
+                "unexpanded extension or array operations need a standalone Question or Incremental"
+                    .into(),
             )));
         }
         if b.g.len() > cfg.max_nodes {

@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use bitwright::check::{RewriteCheckConfig, RewriteFailure};
 use bitwright::engine::{PassCounts, Rewrite, Site, Stats};
+use bitwright::fp::{FpCmpOp, FpOp, FpTest};
 use bitwright::translate::{Lowered, Lowering, Template};
 use bitwright::{BinOp, CmpOpExt, Expr, KnownBits, PrintOptions, UnOp, View, Width};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -21,7 +22,8 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use super::{
-    BitwrightError, Facts, OrRaise, PyContext, PyExpr, py_facts, to_bitvec, to_int, width, wrap,
+    BitwrightError, Facts, OrRaise, PyContext, PyExpr, PyFpFormat, py_facts, rounding, to_bitvec,
+    to_int, width, wrap,
 };
 
 // ----- the deadlock guard ---------------------------------------------------------------------
@@ -382,6 +384,100 @@ impl PySite {
     /// `cond ? then : els`, with a 1-bit condition.
     fn select(&self, cond: u64, then: u64, els: u64) -> PyResult<Option<u64>> {
         self.make(|s| s.select(handle(cond)?, handle(then)?, handle(els)?))
+    }
+
+    /// Floating-point operation named `op` (`"add"`, `"mul"`, `"div"`, `"fma"`, `"sqrt"`, `"rem"`,
+    /// `"round"`, `"min"`, `"max"`, `"eq"`, `"lt"`, `"le"`, `"convert"`, `"from_sbv"`,
+    /// `"from_ubv"`, `"to_sbv"`, `"to_ubv"`) of format `fmt` on operand handles `args`.
+    #[pyo3(signature = (op, fmt, args, *, rm = "rne", to = None, width = None))]
+    fn fp(
+        &self,
+        op: &str,
+        fmt: PyFpFormat,
+        args: Vec<u64>,
+        rm: &str,
+        to: Option<PyFpFormat>,
+        width: Option<u16>,
+    ) -> PyResult<Option<u64>> {
+        let rm = rounding(rm)?;
+        let fp_op = match op {
+            "add" => FpOp::Add(rm),
+            "mul" => FpOp::Mul(rm),
+            "div" => FpOp::Div(rm),
+            "fma" => FpOp::Fma(rm),
+            "sqrt" => FpOp::Sqrt(rm),
+            "rem" => FpOp::Rem,
+            "round" => FpOp::RoundToIntegral(rm),
+            "min" => FpOp::Min,
+            "max" => FpOp::Max,
+            "eq" => FpOp::Eq,
+            "lt" => FpOp::Lt,
+            "le" => FpOp::Le,
+            "convert" => {
+                let to =
+                    to.ok_or_else(|| PyValueError::new_err("fp(\"convert\", ...) requires `to`"))?;
+                FpOp::Convert { to: to.f, rm }
+            }
+            "from_sbv" => FpOp::FromSInt(rm),
+            "from_ubv" => FpOp::FromUInt(rm),
+            "to_sbv" => {
+                let w = width
+                    .ok_or_else(|| PyValueError::new_err("fp(\"to_sbv\", ...) requires `width`"))?;
+                FpOp::ToSInt(rm, super::width(w)?)
+            }
+            "to_ubv" => {
+                let w = width
+                    .ok_or_else(|| PyValueError::new_err("fp(\"to_ubv\", ...) requires `width`"))?;
+                FpOp::ToUInt(rm, super::width(w)?)
+            }
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown floating-point operator {other:?}"
+                )));
+            }
+        };
+        let Some(exprs) = args.into_iter().map(handle).collect::<Option<Vec<_>>>() else {
+            return Ok(None);
+        };
+        self.make(|s| s.fp(fp_op, fmt.f, &exprs))
+    }
+
+    /// Floating-point comparison named `op` (`"eq"`, `"lt"`, `"le"`, `"gt"`, `"ge"`) of format
+    /// `fmt` (1-bit result).
+    fn fp_cmp(&self, op: &str, fmt: PyFpFormat, a: u64, b: u64) -> PyResult<Option<u64>> {
+        let cmp = match op {
+            "eq" => FpCmpOp::Eq,
+            "lt" => FpCmpOp::Lt,
+            "le" => FpCmpOp::Le,
+            "gt" => FpCmpOp::Gt,
+            "ge" => FpCmpOp::Ge,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown floating-point comparison {other:?}"
+                )));
+            }
+        };
+        self.make(|s| s.fp_cmp(fmt.f, cmp, handle(a)?, handle(b)?))
+    }
+
+    /// Floating-point classification test named `test` (`"nan"`, `"inf"`, `"zero"`,
+    /// `"subnormal"`, `"normal"`, `"neg"`, `"pos"`) of format `fmt` (1-bit result).
+    fn fp_test(&self, test: &str, fmt: PyFpFormat, a: u64) -> PyResult<Option<u64>> {
+        let t = match test {
+            "nan" => FpTest::Nan,
+            "inf" | "infinite" => FpTest::Infinite,
+            "zero" => FpTest::Zero,
+            "subnormal" => FpTest::Subnormal,
+            "normal" => FpTest::Normal,
+            "neg" | "negative" => FpTest::Negative,
+            "pos" | "positive" => FpTest::Positive,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown floating-point test {other:?}"
+                )));
+            }
+        };
+        self.make(|s| s.fp_test(fmt.f, t, handle(a)?))
     }
 
     fn __repr__(&self) -> &'static str {

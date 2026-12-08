@@ -779,11 +779,19 @@ impl CaseStage {
             ccfg.candidates = (budget.node_visits / 1024).min(ccfg.candidates as u64) as usize;
         }
         let goal = cx.handle(self.goal);
+        let mut cons_assumptions = crate::Assumptions::new();
+        for &c in &self.cons {
+            cons_assumptions.assume_true(cx, cx.handle(c))?;
+            if cons_assumptions.is_infeasible() {
+                stats.held = 1;
+                return Ok(Verdict::Proved);
+            }
+        }
         let d = crate::cases::decompose_simplified_until(
             cx,
             &self.engine,
             goal,
-            None,
+            (!self.cons.is_empty()).then_some(&cons_assumptions),
             &ccfg,
             deadline,
         )?;

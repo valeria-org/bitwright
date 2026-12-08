@@ -470,7 +470,10 @@ pub(crate) fn transfer_floats(
             .map(|(k, a)| {
                 let dec = decode(f, a);
                 match fp_args.get(k).copied().flatten() {
-                    Some(side) => Floats::meet(f, dec, side).unwrap_or(dec),
+                    Some(side) => Floats::meet(f, dec, side).unwrap_or(Floats {
+                        nan: false,
+                        range: None,
+                    }),
                     None => dec,
                 }
             })
@@ -591,17 +594,69 @@ pub(crate) fn transfer_floats(
         }
         FpOp::Fma(rm) => {
             let (a, b, c) = (&x[0], &x[1], &x[2]);
-            let zero_inf = (may(f, a, FpTest::Zero) && may(f, b, FpTest::Infinite))
-                || (may(f, a, FpTest::Infinite) && may(f, b, FpTest::Zero));
-            let inf_clash = (may(f, a, FpTest::Infinite) || may(f, b, FpTest::Infinite))
-                && may(f, c, FpTest::Infinite);
+            let zero_inf = !same_pair
+                && ((may(f, a, FpTest::Zero) && may(f, b, FpTest::Infinite))
+                    || (may(f, a, FpTest::Infinite) && may(f, b, FpTest::Zero)));
+            let inf_clash = if same_pair {
+                // `x * x` is always `>= +0`, so `Inf - Inf` only occurs when `c` can be `-Inf`.
+                may(f, a, FpTest::Infinite) && c.range.is_some_and(|(clo, _)| clo == f.inf(true))
+            } else {
+                (may(f, a, FpTest::Infinite) || may(f, b, FpTest::Infinite))
+                    && may(f, c, FpTest::Infinite)
+            };
             let range = match (a.range, b.range, c.range) {
-                (Some((alo, ahi)), Some((blo, bhi)), Some((clo, chi))) => {
-                    let mut v = Vec::with_capacity(8);
-                    for p in [alo, ahi] {
-                        for q in [blo, bhi] {
-                            for r in [clo, chi] {
-                                v.push(f.fma(rm, &p, &q, &r).unwrap_or(f.nan()));
+                (Some(ra), Some(rb), Some(rc)) => {
+                    let pa = if zero_inf || inf_clash {
+                        boundary_points(f, ra)
+                    } else {
+                        vec![ra.0, ra.1]
+                    };
+                    let pb = if same_pair {
+                        Vec::new()
+                    } else if zero_inf || inf_clash {
+                        boundary_points(f, rb)
+                    } else {
+                        vec![rb.0, rb.1]
+                    };
+                    let pc = if inf_clash {
+                        boundary_points(f, rc)
+                    } else {
+                        vec![rc.0, rc.1]
+                    };
+                    let mut v = Vec::new();
+                    if same_pair {
+                        for p in &pa {
+                            for r in &pc {
+                                if let Ok(val) = f.fma(rm, p, p, r)
+                                    && !is(f, FpTest::Nan, &val)
+                                {
+                                    v.push(val);
+                                }
+                            }
+                        }
+                        // If `0` is in `ra`, `0 * 0 + c = c` is also an extremum of `x^2 + c`.
+                        if cmp(f, &ra.0, &f.zero(false)) != Ordering::Greater
+                            && cmp(f, &ra.1, &f.zero(false)) != Ordering::Less
+                        {
+                            let z = f.zero(false);
+                            for r in &pc {
+                                if let Ok(val) = f.fma(rm, &z, &z, r)
+                                    && !is(f, FpTest::Nan, &val)
+                                {
+                                    v.push(val);
+                                }
+                            }
+                        }
+                    } else {
+                        for p in &pa {
+                            for q in &pb {
+                                for r in &pc {
+                                    if let Ok(val) = f.fma(rm, p, q, r)
+                                        && !is(f, FpTest::Nan, &val)
+                                    {
+                                        v.push(val);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1008,18 +1063,18 @@ pub(crate) fn backward_floats(
 ) -> Option<BackwardFpOut> {
     use crate::fp::FpTest;
     let f = d.format;
-    let decode_arg = |k: usize| -> Floats {
+    let decode_arg = |k: usize| -> Option<Floats> {
         let dec = decode(f, args[k]);
         match arg_fp.get(k).copied().flatten() {
-            Some(side) => Floats::meet(f, dec, side).unwrap_or(dec),
-            None => dec,
+            Some(side) => Floats::meet(f, dec, side),
+            None => Some(dec),
         }
     };
-    let decode_res = |out_f: FpFormat| -> Floats {
+    let decode_res = |out_f: FpFormat| -> Option<Floats> {
         let dec = decode(out_f, r);
         match r_fp {
-            Some(side) => Floats::meet(out_f, dec, side).unwrap_or(dec),
-            None => dec,
+            Some(side) => Floats::meet(out_f, dec, side),
+            None => Some(dec),
         }
     };
     // If the forward image cannot intersect `r`, no concrete input tuple maps into `r`.
@@ -1035,7 +1090,7 @@ pub(crate) fn backward_floats(
                 return Some(([None, None, None], fp_out));
             };
             let holds = !rv.is_zero();
-            let (da, db) = (decode_arg(0), decode_arg(1));
+            let (da, db) = (decode_arg(0)?, decode_arg(1)?);
             if holds {
                 // Every IEEE comparison is false when either operand is a NaN.
                 let (Some((alo, ahi)), Some((blo, bhi))) = (da.range, db.range) else {
@@ -1155,7 +1210,7 @@ pub(crate) fn backward_floats(
             }
         }
         FpOp::Add(_) | FpOp::Mul(_) | FpOp::Div(_) | FpOp::Fma(_) | FpOp::Rem => {
-            let dr = decode_res(f);
+            let dr = decode_res(f)?;
             let res_may_nan = dr.nan && r.contains(&f.nan());
             if !res_may_nan && dr.range.is_none() {
                 return None;
@@ -1166,9 +1221,9 @@ pub(crate) fn backward_floats(
             let (rlo, rhi) = dr.range?;
             let lo_pad = prev_down(f, &rlo);
             let hi_pad = next_up(f, &rhi);
-            let da = decode_arg(0);
-            let db = decode_arg(1);
-            let mut targets = [da, db, if args.len() > 2 { decode_arg(2) } else { da }];
+            let da = decode_arg(0)?;
+            let db = decode_arg(1)?;
+            let mut targets = [da, db, if args.len() > 2 { decode_arg(2)? } else { da }];
             for t in targets.iter_mut().take(args.len()) {
                 t.nan = false;
             }
@@ -1283,11 +1338,106 @@ pub(crate) fn backward_floats(
                         .and_then(|rk| clamp_total(f, rk, (max_neg, max_pos)));
                     targets[1].range = exclude_val(f, targets[1].range, &f.zero(false));
                 }
+                FpOp::Fma(_) => {
+                    // `a * b + c ∈ [rlo, rhi]` => bound `c` via `r - a * b` (using directed
+                    // rounding on the product endpoints) and bound `a`/`b` when `c` and the
+                    // other factor are finite and nonzero.
+                    if !is(f, FpTest::Infinite, &lo_pad) && !is(f, FpTest::Infinite, &hi_pad) {
+                        if let (Some((alo, ahi)), Some((blo, bhi))) = (da.range, db.range)
+                            && !is(f, FpTest::Infinite, &alo)
+                            && !is(f, FpTest::Infinite, &ahi)
+                            && !is(f, FpTest::Infinite, &blo)
+                            && !is(f, FpTest::Infinite, &bhi)
+                        {
+                            let mut plows = Vec::with_capacity(4);
+                            let mut phighs = Vec::with_capacity(4);
+                            for av in [&alo, &ahi] {
+                                for bv in [&blo, &bhi] {
+                                    if let Ok(v) = f.mul(RoundingMode::Rtn, av, bv) {
+                                        plows.push(v);
+                                    }
+                                    if let Ok(v) = f.mul(RoundingMode::Rtp, av, bv) {
+                                        phighs.push(v);
+                                    }
+                                }
+                            }
+                            if let (Some((plo, _)), Some((_, phi))) =
+                                (bounds(f, &plows), bounds(f, &phighs))
+                                && !is(f, FpTest::Infinite, &plo)
+                                && !is(f, FpTest::Infinite, &phi)
+                            {
+                                let c_lo = at_least(
+                                    f,
+                                    &f.sub(RoundingMode::Rtn, &lo_pad, &phi)
+                                        .unwrap_or(f.inf(true)),
+                                );
+                                let c_hi = at_most(
+                                    f,
+                                    &f.sub(RoundingMode::Rtp, &hi_pad, &plo)
+                                        .unwrap_or(f.inf(false)),
+                                );
+                                targets[2].range = targets[2]
+                                    .range
+                                    .and_then(|r0| clamp_total(f, r0, (c_lo, c_hi)));
+                            }
+                        }
+                        if let Some((clo, chi)) = targets[2].range
+                            && !is(f, FpTest::Infinite, &clo)
+                            && !is(f, FpTest::Infinite, &chi)
+                        {
+                            let p_lo = f
+                                .sub(RoundingMode::Rtn, &lo_pad, &chi)
+                                .unwrap_or(f.inf(true));
+                            let p_hi = f
+                                .sub(RoundingMode::Rtp, &hi_pad, &clo)
+                                .unwrap_or(f.inf(false));
+                            if !is(f, FpTest::Infinite, &p_lo) && !is(f, FpTest::Infinite, &p_hi) {
+                                let refine_factor = |own: &mut Floats, other: Floats| {
+                                    let Some((olo, ohi)) = other.range else {
+                                        return;
+                                    };
+                                    let nonzero_finite = !is(f, FpTest::Infinite, &olo)
+                                        && !is(f, FpTest::Infinite, &ohi)
+                                        && (cmp(f, &olo, &f.zero(false)) == Ordering::Greater
+                                            || cmp(f, &ohi, &f.zero(false)) == Ordering::Less);
+                                    if !nonzero_finite {
+                                        return;
+                                    }
+                                    let mut lows = Vec::with_capacity(4);
+                                    let mut highs = Vec::with_capacity(4);
+                                    for pv in [&p_lo, &p_hi] {
+                                        for bv in [&olo, &ohi] {
+                                            if let Ok(v) = f.div(RoundingMode::Rtn, pv, bv) {
+                                                lows.push(v);
+                                            }
+                                            if let Ok(v) = f.div(RoundingMode::Rtp, pv, bv) {
+                                                highs.push(v);
+                                            }
+                                        }
+                                    }
+                                    if let (Some((a_lo, _)), Some((_, a_hi))) =
+                                        (bounds(f, &lows), bounds(f, &highs))
+                                    {
+                                        own.range = own.range.and_then(|r0| {
+                                            clamp_total(
+                                                f,
+                                                r0,
+                                                (at_least(f, &a_lo), at_most(f, &a_hi)),
+                                            )
+                                        });
+                                    }
+                                };
+                                refine_factor(&mut targets[0], db);
+                                refine_factor(&mut targets[1], da);
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
             let mut out = [None, None, None];
             for (k, &arg) in args.iter().enumerate() {
-                let orig = decode_arg(k);
+                let orig = decode_arg(k)?;
                 if targets[k] != orig {
                     fp_out[k] = Some((f, targets[k]));
                 }
@@ -1296,12 +1446,12 @@ pub(crate) fn backward_floats(
             Some((out, fp_out))
         }
         FpOp::RoundToIntegral(_) => {
-            let dr = decode_res(f);
+            let dr = decode_res(f)?;
             let res_may_nan = dr.nan && r.contains(&f.nan());
             if !res_may_nan && dr.range.is_none() {
                 return None;
             }
-            let da = decode_arg(0);
+            let da = decode_arg(0)?;
             if dr.range.is_none() {
                 let ta = Floats {
                     nan: da.nan,
@@ -1345,12 +1495,12 @@ pub(crate) fn backward_floats(
             Some(([None, None, None], fp_out))
         }
         FpOp::Sqrt(_) => {
-            let dr = decode_res(f);
+            let dr = decode_res(f)?;
             let res_may_nan = dr.nan && r.contains(&f.nan());
             if !res_may_nan && dr.range.is_none() {
                 return None;
             }
-            let da = decode_arg(0);
+            let da = decode_arg(0)?;
             let one = BitVec::one(f.width());
             if dr.range.is_none() {
                 // Result must be NaN: operand is NaN or strictly negative (`< −0.0`).
@@ -1404,12 +1554,12 @@ pub(crate) fn backward_floats(
             Some(([None, None, None], fp_out))
         }
         FpOp::Convert { to, .. } => {
-            let dr = decode_res(to);
+            let dr = decode_res(to)?;
             let res_may_nan = dr.nan && r.contains(&to.nan());
             if !res_may_nan && dr.range.is_none() {
                 return None;
             }
-            let da = decode_arg(0);
+            let da = decode_arg(0)?;
             if dr.range.is_none() {
                 let ta = Floats {
                     nan: da.nan,
@@ -1450,7 +1600,7 @@ pub(crate) fn backward_floats(
             Some(([None, None, None], fp_out))
         }
         FpOp::Min | FpOp::Max => {
-            let dr = decode_res(f);
+            let dr = decode_res(f)?;
             let res_may_nan = dr.nan && r.contains(&f.nan());
             if !res_may_nan && dr.range.is_none() {
                 return None;
@@ -1459,7 +1609,7 @@ pub(crate) fn backward_floats(
                 return Some(([None, None, None], fp_out));
             }
             let (rlo, rhi) = dr.range?;
-            let (da, db) = (decode_arg(0), decode_arg(1));
+            let (da, db) = (decode_arg(0)?, decode_arg(1)?);
             if da.range.is_none() && db.range.is_none() {
                 return None;
             }
@@ -1507,7 +1657,7 @@ pub(crate) fn backward_floats(
             Some(([fa, fb, None], fp_out))
         }
         FpOp::FromSInt(rm) | FpOp::FromUInt(rm) => {
-            let (rlo, rhi) = decode_res(f).range?;
+            let (rlo, rhi) = decode_res(f)?.range?;
             let signed = matches!(d.op, FpOp::FromSInt(_));
             let w = args[0].width();
             let (min_v, max_v) = if signed {
@@ -1554,21 +1704,45 @@ pub(crate) fn backward_floats(
         }
         FpOp::ToSInt(rm, w) | FpOp::ToUInt(rm, w) => {
             let signed = matches!(d.op, FpOp::ToSInt(..));
-            let mut da = decode_arg(0);
+            let mut da = decode_arg(0)?;
             let orig = da;
             let one_w = BitVec::one(w);
             if !r.contains(&BitVec::zero(w)) {
                 da.nan = false;
             }
+            // `0.5` is exact in every valid `FpFormat` (`eb >= 2, sb >= 2`).
+            let one_f = f.from_uint(RoundingMode::Rne, &BitVec::one(Width::W8));
+            let two_f = f.from_uint(RoundingMode::Rne, &BitVec::wrapping_from_u64(Width::W8, 2));
+            let half_f = f.div(RoundingMode::Rne, &one_f, &two_f).unwrap_or(one_f);
             let (a_lo, a_hi) = if signed {
                 let (ilo, ihi) = (r.srange.lo(), r.srange.hi());
                 let lo = if ilo != BitVec::smin(w) {
-                    at_least(f, &f.from_sint(RoundingMode::Rtn, &sub(&ilo, &one_w)))
+                    let bound = match rm {
+                        RoundingMode::Rtn => f.from_sint(RoundingMode::Rtn, &ilo),
+                        RoundingMode::Rtz if !ilo.msb() && !ilo.is_zero() => {
+                            f.from_sint(RoundingMode::Rtn, &ilo)
+                        }
+                        RoundingMode::Rne | RoundingMode::Rna => {
+                            let base = f.from_sint(RoundingMode::Rtn, &ilo);
+                            f.sub(RoundingMode::Rtn, &base, &half_f).unwrap_or(base)
+                        }
+                        _ => f.from_sint(RoundingMode::Rtn, &sub(&ilo, &one_w)),
+                    };
+                    at_least(f, &bound)
                 } else {
                     f.inf(true)
                 };
                 let hi = if ihi != BitVec::smax(w) {
-                    at_most(f, &f.from_sint(RoundingMode::Rtp, &add(&ihi, &one_w)))
+                    let bound = match rm {
+                        RoundingMode::Rtp => f.from_sint(RoundingMode::Rtp, &ihi),
+                        RoundingMode::Rtz if ihi.msb() => f.from_sint(RoundingMode::Rtp, &ihi),
+                        RoundingMode::Rne | RoundingMode::Rna => {
+                            let base = f.from_sint(RoundingMode::Rtp, &ihi);
+                            f.add(RoundingMode::Rtp, &base, &half_f).unwrap_or(base)
+                        }
+                        _ => f.from_sint(RoundingMode::Rtp, &add(&ihi, &one_w)),
+                    };
+                    at_most(f, &bound)
                 } else {
                     f.inf(false)
                 };
@@ -1576,19 +1750,37 @@ pub(crate) fn backward_floats(
             } else {
                 let (ilo, ihi) = (r.urange.lo(), r.urange.hi());
                 let lo = if !ilo.is_zero() {
-                    let prev = f.from_uint(RoundingMode::Rtn, &sub(&ilo, &one_w));
-                    max_total(f, BitVec::one(f.width()), at_least(f, &prev))
+                    let bound = match rm {
+                        RoundingMode::Rtn | RoundingMode::Rtz => {
+                            f.from_uint(RoundingMode::Rtn, &ilo)
+                        }
+                        RoundingMode::Rne | RoundingMode::Rna => {
+                            let base = f.from_uint(RoundingMode::Rtn, &ilo);
+                            f.sub(RoundingMode::Rtn, &base, &half_f).unwrap_or(base)
+                        }
+                        RoundingMode::Rtp => f.from_uint(RoundingMode::Rtn, &sub(&ilo, &one_w)),
+                    };
+                    max_total(f, BitVec::one(f.width()), at_least(f, &bound))
                 } else {
                     f.inf(true)
                 };
                 let hi = if !ihi.is_ones() {
-                    at_most(f, &f.from_uint(RoundingMode::Rtp, &add(&ihi, &one_w)))
+                    let bound = match rm {
+                        RoundingMode::Rtp => f.from_uint(RoundingMode::Rtp, &ihi),
+                        RoundingMode::Rne | RoundingMode::Rna => {
+                            let base = f.from_uint(RoundingMode::Rtp, &ihi);
+                            f.add(RoundingMode::Rtp, &base, &half_f).unwrap_or(base)
+                        }
+                        RoundingMode::Rtn | RoundingMode::Rtz => {
+                            f.from_uint(RoundingMode::Rtp, &add(&ihi, &one_w))
+                        }
+                    };
+                    at_most(f, &bound)
                 } else {
                     f.inf(false)
                 };
                 (lo, hi)
             };
-            let _ = rm;
             da.range = da.range.and_then(|ra| clamp_total(f, ra, (a_lo, a_hi)));
             if da != orig {
                 fp_out[0] = Some((f, da));

@@ -249,3 +249,133 @@ fn the_book_examples() {
         }
     }
 }
+
+/// Track 7B FFI parity: EqSat (Tree/DAG/Latency/CostNode), extended synth, decompile/classes/
+/// context_push, solver reset/depth/core/is_determined_by, memory zeroed/lazy/endian, cases,
+/// and Site::fp* across C++17 and C++20.
+#[test]
+fn track7_ffi_parity_cpp() {
+    let cxx = compiler("CXX", "c++");
+    let code = r#"#include "bitwright.hpp"
+#include <cassert>
+
+static uint64_t custom_cost(void *user, const bw_cost_node *n) {
+    int *calls = static_cast<int *>(user);
+    (*calls)++;
+    if (n->kind == BW_KIND_BINARY && n->op == BW_MUL) return 20;
+    return 1;
+}
+
+int main() {
+    bitwright::Context cx;
+    auto a = cx.symbol("a", 32);
+    auto b = cx.symbol("b", 32);
+    auto c = cx.symbol("c", 32);
+    auto d = cx.symbol("d", 32);
+
+    // Preset::Decompile, classes, context_push
+    auto dec = bitwright::Engine::decompile();
+    auto custom = bitwright::EngineBuilder(bitwright::Preset::Deobfuscate)
+                      .classes(true)
+                      .context_push(false)
+                      .build();
+    assert(dec.simplify(a + 0) == a);
+    assert(custom.simplify(cx.parse("(a ^ b) + 2 * (a & b)", 32)).str() == "a + b");
+
+    // EqSat: Tree + CostNode callback, Latency, and joint multi-root DAG
+    auto mac = cx.parse("a * b + a * c", 32);
+    auto want_mac = cx.parse("a * (b + c)", 32);
+    int cost_calls = 0;
+    bitwright::EqsatConfig ecfg;
+    ecfg.mode = bitwright::EqsatMode::Tree;
+    ecfg.cost_fn = &custom_cost;
+    ecfg.cost_user = &cost_calls;
+    auto sat = bitwright::saturate(mac, ecfg);
+    assert(sat.has_value() && *sat == want_mac && cost_calls > 0);
+
+    bitwright::EqsatConfig lcfg;
+    lcfg.mode = bitwright::EqsatMode::Latency;
+    lcfg.groups = {"eqsat.assoc"};
+    auto chain = ((a + b) + c) + d;
+    auto lat = bitwright::saturate(chain, lcfg);
+    assert(lat.has_value() && bitwright::equivalent(chain, *lat) == true);
+
+    bitwright::EqsatConfig bcfg;
+    bcfg.mode = bitwright::EqsatMode::Dag;
+    auto batch = bitwright::saturate_batch({mac, cx.parse("a * b + a * d", 32)}, bcfg);
+    assert(batch.size() == 2 && batch[0].has_value() && batch[1].has_value());
+
+    // Extended synthesis with assumptions
+    auto x = cx.symbol("x", 8);
+    bitwright::Assumptions asmp;
+    asmp.assume(x.cmp(bitwright::CmpOp::Ult, cx.constant(8, 16)));
+    bitwright::SynthConfig scfg;
+    auto syn = bitwright::synthesize_with(x & 15, scfg, &asmp);
+    assert(syn.has_value() && *syn == x);
+
+    // Solver reset, depth, core, is_determined_by
+    bitwright::Solver s(cx);
+    auto y = cx.symbol("y", 8);
+    s.add(y.cmp(bitwright::CmpOp::Eq, x ^ 5));
+    assert(s.is_determined_by(y, {x}) == bitwright::Truth::True);
+    s.push();
+    assert(s.depth() == 1);
+    s.add(x.cmp(bitwright::CmpOp::Eq, cx.constant(8, 1)));
+    assert(s.check({x.cmp(bitwright::CmpOp::Eq, cx.constant(8, 2))}) == false);
+    auto core = s.core();
+    assert(!core.empty());
+    s.reset();
+    assert(s.depth() == 0 && s.check() == true);
+
+    // Memory zeroed, lazy, store_endian, load_endian
+    bitwright::Memory zm("zm", 32, 8);
+    zm.zeroed();
+    assert(zm.load(a, 2).value()->to_u64() == 0);
+    bitwright::Memory lm("lm", 32, 8);
+    lm.lazy();
+    lm.store_endian(a, cx.constant(16, 0x0102), true);
+    assert(bitwright::equivalent(lm.load_endian(a, 2, true), cx.constant(16, 0x0102)) == true);
+    assert(bitwright::equivalent(lm.load_endian(a, 2, false), cx.constant(16, 0x0201)) == true);
+
+    // Case decomposition
+    auto sel = a.cmp(bitwright::CmpOp::Ult, cx.constant(32, 10))
+                   .select(cx.constant(32, 1), cx.constant(32, 2));
+    bitwright::Cases cases(cx, bitwright::Engine::standard(), sel);
+    assert(cases.depth() == 1 && cases.leaf_count() == 2);
+    assert(bitwright::equivalent(cases.to_expr(), sel) == true);
+
+    // Site::fp / fp_cmp / fp_test + new FP8/TF32 formats
+    assert(bitwright::F8_E5M2.width() == 8 && bitwright::F8_E4M3_IEEE.width() == 8 &&
+           bitwright::TF32.width() == 19);
+    bool fp_seen = false;
+    bitwright::Rewrite rw;
+    rw.name = "t.fp";
+    rw.fn = [&](bitwright::Site &site, bw_expr n) -> bw_expr {
+        auto info = site.node(n);
+        if (info && info->kind == bitwright::Kind::Fp && info->op == BW_FP_ADD) {
+            auto c_lt = site.fp_cmp(bitwright::FpCmp::Lt, bitwright::F32, info->children[0],
+                                    info->children[1]);
+            auto t_nan = site.fp_test(bitwright::FpTest::IsNan, bitwright::F32, info->children[0]);
+            auto built = site.fp(bitwright::FpOp::Add, bitwright::F32, info->children);
+            if (c_lt != BW_NULL_EXPR && t_nan != BW_NULL_EXPR && built != BW_NULL_EXPR) {
+                fp_seen = true;
+            }
+        }
+        return BW_NULL_EXPR;
+    };
+    auto fa = cx.symbol("fa", 32);
+    auto fb = cx.symbol("fb", 32);
+    auto fadd = fa.fadd(fb, bitwright::F32);
+    auto fp_eng = bitwright::EngineBuilder(bitwright::Preset::Compile).rewrite(rw, true).build();
+    fp_eng.simplify(fadd);
+    assert(fp_seen);
+    return 0;
+}
+"#;
+    let src = Path::new(env!("CARGO_TARGET_TMPDIR")).join("track7-ffi-parity.cpp");
+    std::fs::write(&src, code).unwrap();
+    for std in ["-std=c++17", "-std=c++20"] {
+        let out = build_and_run(&cxx, &[std], &src, &format!("track7-ffi-parity-{std}"));
+        assert_eq!(out, "");
+    }
+}

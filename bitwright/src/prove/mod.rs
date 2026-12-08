@@ -33,6 +33,7 @@
 
 pub mod aig;
 mod anf;
+pub(crate) mod arrays;
 pub mod blast;
 mod cuts;
 pub mod domain;
@@ -41,13 +42,16 @@ mod exhaustion;
 pub mod finite;
 mod fp;
 mod incremental;
+mod lanes;
 mod lean;
 pub mod lrat;
 pub mod mixer;
 mod opaque;
+pub(crate) mod prop;
 mod relations;
+mod respelled;
 mod rule;
-mod sample_words;
+pub(crate) mod sample_words;
 pub mod sat;
 mod split;
 mod sums;
@@ -61,6 +65,8 @@ use crate::facts::Assumptions;
 use crate::hash::IdMap;
 use crate::{BitVec, SymbolKey, Width};
 
+pub use crate::expr::Model;
+pub use crate::invert::affine_bits::{AffineBitsCache, GuardPreimages};
 pub use anf::Algebra;
 pub use exhaustion::Exhaustion;
 /// What an [`Incremental`] answers.
@@ -70,6 +76,7 @@ pub(crate) use lean::lean_equation;
 pub use lean::lean_theorem;
 pub use rule::{RuleOutcome, WidthReport, rule, rule_all_widths};
 pub(crate) use sample_words::{GuardTruth, guard_truth};
+pub use sample_words::{SmallDomain, SmallDomainConfig};
 pub use split::CaseSplits;
 
 use aig::{Aig, Cnf, L};
@@ -293,6 +300,19 @@ pub struct Config {
     /// few bits on), is left to the search at that cost and no more. Not for a
     /// [`certificate`](Self::certificate). 2^14 by default; 0: never. See [`Stats::algebra`].
     pub algebra_work: u64,
+    /// Maximum total demanded free input bits tried by the early pre-simplification exhaustive
+    /// evaluator on DAGs of up to 65,536 nodes (`0` disables the early pass; hard cap `16`;
+    /// default `12`). Requires `enumeration_work != 0` and `!certificate`.
+    pub early_enumeration_bits: u8,
+    /// Match BV comparisons and 1-bit guards in the goal against algebraically or bit-sliced
+    /// equivalent facts in `Assumptions` (and unify equivalent sibling `select` guards inside
+    /// the goal) via bounded unconditional sub-proofs before simplification. On by default;
+    /// requires [`simplify`](Self::simplify) and `!certificate`.
+    pub respell: bool,
+    /// Maximum active input bits solved by the bit-affine sum preimage solver before opaque
+    /// checks (`0` disables; `1..=32` uses 2-way MITM, `33..=64` enables 4-way
+    /// Schroeppel-Shamir; default `32`). Requires [`simplify`](Self::simplify) and `!certificate`.
+    pub affine_bits_max_bits: u8,
 }
 
 impl Default for Config {
@@ -325,6 +345,9 @@ impl Default for Config {
             escalation: true,
             opaque_checks: true,
             algebra_work: 1 << 14,
+            early_enumeration_bits: 12,
+            respell: true,
+            affine_bits_max_bits: 32,
         }
     }
 }
@@ -357,6 +380,9 @@ setters!(Config {
     with_escalation: escalation: bool,
     with_opaque_checks: opaque_checks: bool,
     with_algebra_work: algebra_work: u64,
+    with_early_enumeration_bits: early_enumeration_bits: u8,
+    with_respell: respell: bool,
+    with_affine_bits_max_bits: affine_bits_max_bits: u8,
 });
 
 impl Config {
@@ -576,6 +602,8 @@ pub(crate) struct Env<'a> {
     /// The checks no search here decides that the question may still be asked without, one
     /// inside another ([`Config::opaque_checks`]).
     pub(crate) opaque: u8,
+    /// Guard preventing recursive SIMD lane-decomposition attempts.
+    pub(crate) in_lane_proof: bool,
 }
 
 impl Env<'static> {
@@ -586,6 +614,7 @@ impl Env<'static> {
             escalated: false,
             after: None,
             opaque: OPAQUE_DEPTH,
+            in_lane_proof: false,
         }
     }
 }
@@ -1001,6 +1030,8 @@ pub(crate) struct Blaster<'c> {
     pub(crate) ext_calls: Vec<ExtCall>,
     /// Functional-consistency and injectivity axioms (`1` = holds) over `ext_calls`.
     pub(crate) ext_axioms: Vec<L>,
+    /// Lazy QF_ABV array theory state accumulated while blasting array nodes.
+    pub(crate) arrays: arrays::ArrayState,
     selectors: Vec<L>,
     selector_hints: bool,
     input_cancellation: bool,
@@ -1023,6 +1054,7 @@ impl<'c> Blaster<'c> {
             symbols: Vec::new(),
             ext_calls: Vec::new(),
             ext_axioms: Vec::new(),
+            arrays: arrays::ArrayState::default(),
             selectors: Vec::new(),
             selector_hints: false,
             input_cancellation: false,
@@ -1045,6 +1077,7 @@ impl<'c> Blaster<'c> {
         bits: IdMap<u32, Bits>,
         symbols: Vec<(u32, Bits)>,
         ext_calls: Vec<ExtCall>,
+        arrays: arrays::ArrayState,
         max_nodes: usize,
     ) -> Blaster<'c> {
         Blaster {
@@ -1052,6 +1085,7 @@ impl<'c> Blaster<'c> {
             bits,
             symbols,
             ext_calls,
+            arrays,
             hardwire_declared: false,
             ..Blaster::new(cx, max_nodes)
         }
@@ -1067,6 +1101,7 @@ impl<'c> Blaster<'c> {
         Vec<(u32, Bits)>,
         Vec<ExtCall>,
         Vec<L>,
+        arrays::ArrayState,
     ) {
         (
             self.g,
@@ -1074,6 +1109,7 @@ impl<'c> Blaster<'c> {
             self.symbols,
             self.ext_calls,
             self.ext_axioms,
+            self.arrays,
         )
     }
 
@@ -1414,6 +1450,56 @@ impl<'c> Blaster<'c> {
                     _ => pext(g, a, b),
                 }
             }
+            OpCode::ArrSym => {
+                let entry = &self.cx.arr_symbols.entries[n.a as usize];
+                let key = entry.key.clone();
+                let (idx_w, elem_w) = (entry.index_width, entry.elem_width);
+                self.arrays.record_sym(i, key, idx_w, elem_w);
+                Vec::new()
+            }
+            OpCode::ArrConst => {
+                let idx_w = Width::new(n.b as u16)?;
+                let elem_w = self.cx.width_of(i);
+                let val_bits = self.bits[&n.a].clone();
+                self.arrays.record_const(i, idx_w, elem_w, val_bits);
+                Vec::new()
+            }
+            OpCode::ArrStore => {
+                let idx_w = self.cx.width_of(n.b);
+                let elem_w = self.cx.width_of(n.c);
+                let idx_bits = self.bits[&n.b].clone();
+                let val_bits = self.bits[&n.c].clone();
+                self.arrays
+                    .record_store(i, n.a, n.b, idx_w, elem_w, idx_bits, val_bits);
+                Vec::new()
+            }
+            OpCode::ArrIte => {
+                let (idx_w, elem_w) = self
+                    .cx
+                    .array_sort_of(i)
+                    .ok_or_else(|| Error::Contract("array ite without sort".into()))?;
+                let cond_bit = self.bits[&n.a][0];
+                self.arrays.record_ite(i, idx_w, elem_w, cond_bit, n.b, n.c);
+                Vec::new()
+            }
+            OpCode::ArrSelect => {
+                let idx_w = self.cx.width_of(n.b);
+                let elem_w = self.cx.width_of(i);
+                let idx_bits = self.bits[&n.b].clone();
+                let out_bits: Bits = (0..w).map(|_| g.input()).collect();
+                self.arrays
+                    .record_select(i, n.a, n.b, idx_w, elem_w, idx_bits, out_bits.clone());
+                out_bits
+            }
+            OpCode::ArrEq => {
+                let (idx_w, elem_w) = self
+                    .cx
+                    .array_sort_of(n.a)
+                    .ok_or_else(|| Error::Contract("array eq without sort".into()))?;
+                let eq_bit = g.input();
+                self.arrays.record_eq(i, n.a, n.b, idx_w, elem_w, eq_bit);
+                vec![eq_bit]
+            }
             op if op.as_ext().is_some() => self.ext(i)?,
             _ => {
                 let kids: Vec<Bits> = n.children().map(|c| self.bits[&c].clone()).collect();
@@ -1530,12 +1616,26 @@ impl<'c> Blaster<'c> {
                     if j == m || prev_args[j] != arg_ids[j] {
                         kbs.push(crate::facts::KnownBits::unknown(jw));
                     } else {
-                        let h = self.cx.handle(arg_ids[j]);
-                        let kb = self
-                            .cx
-                            .facts(h)
-                            .ok()
-                            .map_or_else(|| crate::facts::KnownBits::unknown(jw), |f| f.known());
+                        let mut z_limbs = [0u64; 8];
+                        let mut o_limbs = [0u64; 8];
+                        for (bit_i, &l) in arg_bits[j].iter().enumerate() {
+                            if l == aig::FALSE {
+                                z_limbs[bit_i / 64] |= 1 << (bit_i % 64);
+                            } else if l == aig::TRUE {
+                                o_limbs[bit_i / 64] |= 1 << (bit_i % 64);
+                            }
+                        }
+                        let from_bits = crate::facts::KnownBits::from_masks(
+                            BitVec::wrapping_from_limbs(jw, &z_limbs),
+                            BitVec::wrapping_from_limbs(jw, &o_limbs),
+                        );
+                        let kb = if self.hardwire_declared
+                            && let Ok(f) = self.cx.facts(self.cx.handle(arg_ids[j]))
+                        {
+                            from_bits.meet(&f.known()).unwrap_or(from_bits)
+                        } else {
+                            from_bits
+                        };
                         kbs.push(kb);
                     }
                 }
@@ -1586,8 +1686,12 @@ struct Search {
     /// What the sweep cost ([`Config::sweeping`]), counted in the totals.
     swept: sweep::Work,
     ext_calls: Vec<ExtCall>,
+    arrays: arrays::ArrayState,
+    /// Retained AIG when lazy array refinement may allocate fresh equality/Skolem literals.
+    aig: Option<Aig>,
     certificate: bool,
     uf_refinements: u32,
+    arr_refinements: u32,
 }
 
 /// A question, blasted and encoded once, then decided in as many steps as its caller likes: a
@@ -1639,6 +1743,8 @@ pub struct Question {
     /// The question by the two sides of a check no search here decides
     /// ([`Config::opaque_checks`]).
     sides: Option<Box<Sides>>,
+    /// Concrete array model reconstructed alongside a refutation of an array formula.
+    array_model: Option<crate::ArrayModel>,
 }
 
 /// A question asked by the two sides of a check no search here decides
@@ -1780,6 +1886,7 @@ impl Question {
             escalated: false,
             after: None,
             opaque: OPAQUE_DEPTH,
+            in_lane_proof: false,
         };
         Self::build(cx, p, assumptions, &[], cfg, env)
     }
@@ -1811,6 +1918,7 @@ impl Question {
             escalation: None,
             guard: None,
             sides: None,
+            array_model: None,
         };
         let decided = |mut q: Question, o: Outcome| {
             q.outcome = Some(o);
@@ -1850,6 +1958,53 @@ impl Question {
         {
             return decided(q, Outcome::Unknown(Unknown::Deadline));
         }
+        if cfg.simplify
+            && !cfg.certificate
+            && external_constraints == 0
+            && cons.is_empty()
+            && !env.escalated
+            && try_prove_linear_goal(cx, goal_node)?
+        {
+            q.stats.rewritten = true;
+            return decided(q, Outcome::Proved(None));
+        }
+        // Early demanded-bits exhaustive evaluation on large DAGs (`<= 65,536` nodes) whose
+        // demanded input support is small (`<= early_enumeration_bits`), before expensive
+        // simplification or bit-blasting.
+        if !cfg.certificate
+            && !env.escalated
+            && cfg.enumeration_work != 0
+            && (cfg.simplify || cfg.exhaustive_inputs != 0)
+            && (cfg.early_enumeration_bits != 0 || cfg.exhaustive_inputs != 0)
+            && let Some((outcome, evaluated, has_disjoint)) = sample_words::try_early_enumerate(
+                cx,
+                goal_node,
+                &cons,
+                assumptions,
+                cfg,
+                env.deadline,
+            )
+        {
+            q.stats.samples = q.stats.samples.saturating_add(evaluated);
+            match outcome {
+                Outcome::Proved(_) => return decided(q, Outcome::Proved(None)),
+                Outcome::Refuted(mut model) => {
+                    complete_model(cx, q.root, &mut model)?;
+                    if has_disjoint {
+                        if let Some(o) = q.try_refuted(cx, model)? {
+                            return decided(q, o);
+                        }
+                    } else {
+                        let o = q.refuted(cx, model)?;
+                        return decided(q, o);
+                    }
+                }
+                Outcome::Unknown(Unknown::Deadline) => {
+                    return decided(q, Outcome::Unknown(Unknown::Deadline));
+                }
+                Outcome::Unknown(_) => {}
+            }
+        }
         // Reserve at least one ordinary circuit batch. Sample the *original implication*
         // so even constraints hidden inside the predicate participate in witness validation.
         // With external premises, reserve the second batch for the scoped
@@ -1871,6 +2026,24 @@ impl Question {
             if let Some(model) = model {
                 let outcome = q.refuted(cx, model)?;
                 return decided(q, outcome);
+            }
+        }
+        // Exact preimage rewriting for bit-table affine sum guards (`S(v) == K`), run BEFORE
+        // `opaque::find` so solvable bit-table hashes are decided instead of reported `Opaque`.
+        if cfg.affine_bits_max_bits != 0 && !env.escalated && cfg.simplify && !cfg.certificate {
+            let next = crate::invert::affine_bits::rewrite_guards(
+                cx,
+                goal_node,
+                cfg.affine_bits_max_bits,
+                None,
+                env.deadline,
+            )?;
+            if next != goal_node {
+                goal_node = next;
+                q.stats.rewritten = true;
+                if cx.const_val(goal_node).is_some_and(|v| !v.is_zero()) {
+                    return decided(q, Outcome::Proved(None));
+                }
             }
         }
         // A check no search here decides that the simplifier cannot be what undoes: one of
@@ -1963,6 +2136,31 @@ impl Question {
         if cfg.simplify && !cfg.certificate {
             let mut allowance = crate::engine::Allowance::new(cfg.simplify_budget);
             let engine = (env.simplifiers).engine_of(cfg.strict, cfg.proved_words, env.escalated);
+            if cfg.respell && !env.escalated {
+                let next = respelled::apply(
+                    cx,
+                    goal_node,
+                    assumptions,
+                    &[],
+                    cfg,
+                    engine,
+                    &mut allowance,
+                    env.deadline,
+                )?;
+                if next != goal_node {
+                    goal_node = next;
+                    q.stats.rewritten = true;
+                    if cx.const_val(goal_node).is_some_and(|v| !v.is_zero()) {
+                        q.stats.simplification = Simplification {
+                            ran: true,
+                            spent: allowance.spent(),
+                            stopped: None,
+                            decided: true,
+                        };
+                        return decided(q, Outcome::Proved(None));
+                    }
+                }
+            }
             // One batch of samples of the question as asked before any simplification: one
             // that fails at random points is refuted for the cost of evaluating it.
             if env.escalated
@@ -2089,6 +2287,58 @@ impl Question {
                         decided: true,
                     };
                     return decided(q, Outcome::Proved(None));
+                }
+                if cfg.respell && !env.escalated && deduped.len() >= 2 && deduped.len() <= 16 {
+                    let mut changed_units = false;
+                    let mut extras = Vec::with_capacity(deduped.len().saturating_sub(1));
+                    for idx in 0..deduped.len() {
+                        extras.clear();
+                        for (j, &u) in deduped.iter().enumerate() {
+                            if j != idx {
+                                extras.push((u, true));
+                            }
+                        }
+                        let next = respelled::apply(
+                            cx,
+                            deduped[idx],
+                            assumptions,
+                            &extras,
+                            cfg,
+                            engine,
+                            &mut allowance,
+                            env.deadline,
+                        )?;
+                        if next != deduped[idx] {
+                            deduped[idx] = next;
+                            changed_units = true;
+                            if cx.const_val(next).is_some_and(|v| v.is_zero()) {
+                                q.stats.simplification = Simplification {
+                                    ran: true,
+                                    spent: allowance.spent(),
+                                    stopped: None,
+                                    decided: true,
+                                };
+                                return decided(q, Outcome::Proved(None));
+                            }
+                        }
+                    }
+                    if changed_units {
+                        q.stats.rewritten = true;
+                        let mut bad = cx.mk_const_u64(1, 1)?;
+                        for &unit in &deduped {
+                            bad = cx.c_bin(crate::BinOp::And, bad, unit)?;
+                        }
+                        goal_node = cx.c_un(crate::UnOp::Not, bad)?;
+                        if cx.const_val(goal_node).is_some_and(|v| !v.is_zero()) {
+                            q.stats.simplification = Simplification {
+                                ran: true,
+                                spent: allowance.spent(),
+                                stopped: None,
+                                decided: true,
+                            };
+                            return decided(q, Outcome::Proved(None));
+                        }
+                    }
                 }
                 let mut guard_idxs: Vec<usize> = (0..deduped.len())
                     .filter(|&idx| is_liftable_guard(cx, deduped[idx]))
@@ -2968,6 +3218,17 @@ impl Question {
         {
             return decided(q, Outcome::Unknown(Unknown::Deadline));
         }
+        if cfg.simplify
+            && !cfg.certificate
+            && goal_node != root
+            && external_constraints == 0
+            && cons.is_empty()
+            && !env.escalated
+            && try_prove_linear_goal(cx, goal_node)?
+        {
+            q.stats.rewritten = true;
+            return decided(q, Outcome::Proved(None));
+        }
         let mut word_sampled = false;
         let explicit_word_sample = cfg.word_sampling || cfg.sample_mode == SampleMode::Words;
         // Simplification can expose a literal compared with a selected payload. Random
@@ -3049,6 +3310,24 @@ impl Question {
                 }
                 Outcome::Proved(_) if cfg.certificate => exhausted = true,
                 other => return decided(q, other),
+            }
+        }
+        // Rewrite any bit-table hash guards exposed by simplification before post-simplification
+        // `opaque::find` can classify them as `Unknown::Opaque`.
+        if cfg.affine_bits_max_bits != 0 && cfg.simplify && !cfg.certificate {
+            let next = crate::invert::affine_bits::rewrite_guards(
+                cx,
+                goal_node,
+                cfg.affine_bits_max_bits,
+                None,
+                env.deadline,
+            )?;
+            if next != goal_node {
+                goal_node = next;
+                q.stats.rewritten = true;
+                if cx.const_val(goal_node).is_some_and(|v| !v.is_zero()) {
+                    return decided(q, Outcome::Proved(None));
+                }
             }
         }
         // A check no search here decides that only the simplified goal shows: where the side
@@ -3179,6 +3458,10 @@ impl Question {
                 if joint_fallback.is_some() {
                     joint_fallback = Some(factored[cons_end]);
                 }
+            }
+            // SIMD / packed-lane single-lane generalization before full-word blasting.
+            if let Some(outcome) = lanes::try_prove(cx, &q, goal_node, &cons, cfg, &env)? {
+                return decided(q, outcome);
             }
         }
         // The question as asked, where writing its sums again changes it.
@@ -3358,7 +3641,17 @@ impl Question {
                 q.symbols.push((k, w, bits));
             }
         }
-        if exhausted && b.ext_calls.is_empty() {
+        let has_uf = !b.ext_calls.is_empty();
+        let has_arrays = !b.arrays.is_empty();
+        if has_arrays && cfg.certificate {
+            return decided(
+                q,
+                Outcome::Unknown(Unknown::Unsupported(
+                    "certificates are not supported for formulas with arrays".into(),
+                )),
+            );
+        }
+        if exhausted && !has_uf && !has_arrays {
             let exhaustion = Exhaustion::of(&b.g, goal, &extra);
             if exhaustion.inputs() <= u32::from(cfg.exhaustive_inputs.min(63)) {
                 let cert = Certificate {
@@ -3371,7 +3664,11 @@ impl Question {
             }
         }
         // Sampled: a lane where the constraints hold and the goal does not refutes it.
-        let batches = if word_sampled { 0 } else { remaining_batches };
+        let batches = if word_sampled || has_arrays {
+            0
+        } else {
+            remaining_batches
+        };
         let pinned_inputs: Vec<Option<bool>> = if batches > 0
             && let Some(eff) = eff_assumptions
             && !eff.is_empty()
@@ -3397,7 +3694,6 @@ impl Question {
         } else {
             Vec::new()
         };
-        let has_uf = !b.ext_calls.is_empty();
         for batch in 0..batches {
             let vals = b.g.eval_words(|k| {
                 if let Some(&Some(bit_val)) = pinned_inputs.get(k as usize) {
@@ -3437,7 +3733,7 @@ impl Question {
             }
         }
         // Decided as polynomials over GF(2), where those stay small: no search.
-        if cfg.algebra_work != 0 && !cfg.certificate {
+        if cfg.algebra_work != 0 && !cfg.certificate && !has_arrays {
             // (A product a node at least: a circuit whose polynomials are no larger than it
             // is is decided at any size, for less than writing its clauses takes.)
             let allowance = cfg.algebra_work.max(b.g.len() as u64);
@@ -3485,6 +3781,10 @@ impl Question {
                 }
             }
         }
+        if has_arrays {
+            b.arrays
+                .encode_roots_since(arrays::ArrayMark::default(), &mut roots);
+        }
         let mut cnf = Cnf::encode_with_xor3(
             &b.g,
             &roots,
@@ -3510,7 +3810,7 @@ impl Question {
         // whatever the searches' own, so a question resumed in steps is swept as one asked at
         // once.
         let mut swept = sweep::Work::default();
-        if cfg.sweeping {
+        if cfg.sweeping && !has_arrays {
             // The two sides of an equality, whose inner nodes a sweep can merge across.
             let sides = match b.cx.node(goal_node) {
                 n if n.op == OpCode::Eq => match (b.bits.get(&n.a), b.bits.get(&n.b)) {
@@ -3557,18 +3857,18 @@ impl Question {
             } else {
                 (goal_node, Vec::new(), 0)
             }),
-            Limits {
-                conflicts: q.stats.conflicts.saturating_add(cfg.max_conflicts),
-                propagations: q.stats.propagations.saturating_add(cfg.max_propagations),
-            },
+            cfg.limits(),
         );
         q.search = Some(Box::new(Search {
             solver,
             cnf,
             swept,
             ext_calls: b.ext_calls,
+            arrays: b.arrays,
+            aig: has_arrays.then_some(b.g),
             certificate: cfg.certificate,
             uf_refinements: 0,
+            arr_refinements: 0,
         }));
         Ok(q)
     }
@@ -3687,14 +3987,61 @@ impl Question {
                 }
                 Answer::Sat(model) => {
                     let has_uf = !self.search.as_ref().expect("checked").ext_calls.is_empty();
+                    let has_arrays = !self.search.as_ref().expect("checked").arrays.is_empty();
                     let ce = {
                         let cnf = &self.search.as_ref().expect("checked").cnf;
                         Question::counterexample(&self.symbols, |l| cnf.value(l, &model))
                     };
-                    if !has_uf {
+                    if !has_uf && !has_arrays {
                         break self.refuted(cx, ce)?;
                     }
-                    if let Some(refuted) = self.try_refuted(cx, ce.clone())? {
+                    if has_arrays {
+                        let res = {
+                            let s = self.search.as_mut().expect("checked");
+                            let g = s.aig.as_mut().expect("retained for arrays");
+                            s.arrays.check_and_refine(
+                                cx,
+                                g,
+                                &mut s.cnf,
+                                &mut s.solver,
+                                &model,
+                                None,
+                            )?
+                        };
+                        match res {
+                            arrays::RefineResult::Refined => {
+                                let s = self.search.as_mut().expect("checked");
+                                s.arr_refinements += 1;
+                                if s.arr_refinements >= arrays::MAX_ARRAY_REFINEMENTS {
+                                    break Outcome::Unknown(Unknown::Budget {
+                                        conflicts: after.0,
+                                        propagations: after.2,
+                                    });
+                                }
+                                if rem_limits.conflicts == 0 || rem_limits.propagations == 0 {
+                                    return Ok(Outcome::Unknown(Unknown::Budget {
+                                        conflicts: after.0,
+                                        propagations: after.2,
+                                    }));
+                                }
+                                continue;
+                            }
+                            arrays::RefineResult::Consistent(arr_model) => {
+                                if let Some(refuted) =
+                                    self.try_refuted_with_arrays(cx, ce.clone(), &arr_model)?
+                                {
+                                    self.array_model = Some(arr_model);
+                                    break refuted;
+                                }
+                                if !has_uf {
+                                    return Err(Error::Contract(format!(
+                                        "the prover's array counterexample does not refute {}",
+                                        cx.display(self.root)
+                                    )));
+                                }
+                            }
+                        }
+                    } else if let Some(refuted) = self.try_refuted(cx, ce.clone())? {
                         break refuted;
                     }
                     let s = self.search.as_mut().expect("checked");
@@ -3858,6 +4205,15 @@ impl Question {
         self.outcome.as_ref()
     }
 
+    /// Concrete array values reconstructed alongside a refutation of an array formula, if any.
+    pub fn array_model(&self) -> Option<&crate::ArrayModel> {
+        self.array_model.as_ref()
+    }
+
+    pub(crate) fn take_array_model(&mut self) -> Option<crate::ArrayModel> {
+        self.array_model.take()
+    }
+
     /// The work done on the question so far.
     pub fn stats(&self) -> Stats {
         self.stats
@@ -3962,6 +4318,28 @@ impl Question {
                     other => other,
                 }));
             }
+            // Word-level propagation local search on the negated goal + constraints catches wide
+            // nonlinear/division/shift counterexamples when bit-blasting exceeded node/conflict caps.
+            if !cfg.certificate && cfg.samples > 0 {
+                let not_goal = cx.not(cx.handle(goal))?;
+                let mut preds = Vec::with_capacity(1 + cons.len());
+                preds.push(not_goal);
+                for &c in &cons {
+                    preds.push(cx.handle(c));
+                }
+                match prop::search(cx, &preds, &[], prop::PropBudget::moves(512), deadline)? {
+                    Ok(Some(mut model)) => {
+                        complete_model(cx, self.root, &mut model)?;
+                        if let Some(refuted) = self.try_refuted(cx, model)? {
+                            return Ok(Some(refuted));
+                        }
+                    }
+                    Err(Unknown::Deadline) => {
+                        return Ok(Some(Outcome::Unknown(Unknown::Deadline)));
+                    }
+                    _ => {}
+                }
+            }
             // Full enumeration was unaffordable. On a few words try small values of
             // each independently; a joint prefix can leave every later word at zero.
             // Replay the actual constrained question, not a branch stripped of its guard.
@@ -4024,6 +4402,7 @@ impl Question {
             // On the special unsearched retry, recheck the residual opaque guard rather
             // than encoding it if normalization did not remove it.
             opaque: u8::from(too_large.is_none()),
+            in_lane_proof: false,
         };
         let mut again = Question::build(cx, e.p, e.assumptions.as_ref(), &[], &cfg, env)?;
         let out = again.solve_until(cx, cfg.limits(), deadline)?;
@@ -4108,12 +4487,21 @@ impl Question {
 
     /// `Some(Refuted(ce))` if `ce` refutes `self.root` under `cx.eval`, else `None`.
     fn try_refuted(&self, cx: &mut Context, ce: Model) -> Result<Option<Outcome>, Error> {
+        self.try_refuted_with_arrays(cx, ce, &[])
+    }
+
+    fn try_refuted_with_arrays(
+        &self,
+        cx: &mut Context,
+        ce: Model,
+        arrays: &[(SymbolKey, crate::ConcreteArray)],
+    ) -> Result<Option<Outcome>, Error> {
         let mut env: std::collections::HashMap<SymbolKey, BitVec> =
             std::collections::HashMap::with_capacity(ce.len());
         for (k, v) in &ce {
             env.entry(k.clone()).or_insert(*v);
         }
-        let v = cx.eval(&[self.root], &env)?[0];
+        let v = cx.eval_with_arrays(&[self.root], &env, arrays)?[0];
         Ok(v.is_zero().then_some(Outcome::Refuted(ce)))
     }
 
@@ -4413,9 +4801,8 @@ pub fn equal(cx: &mut Context, a: Expr, b: Expr, cfg: &Config) -> Result<Outcome
     Question::equal(cx, a, b, cfg)?.solve_remaining(cx, cfg)
 }
 
-/// Values of symbols, as a counterexample or a model gives them.
-pub type Model = Vec<(SymbolKey, BitVec)>;
-
+/// Values of symbols, as a counterexample or a model gives them (defined in [`crate::sample::Model`]).
+///
 /// A value of the symbols that makes the 1-bit `p` true, if there is one: `Refuted` of `¬p`
 /// read back as a model (`Ok(Some)`), `Ok(None)` when `p` is unsatisfiable, and `Err` with the
 /// reason when not decided.
@@ -4576,5 +4963,157 @@ fn lone_guarded_word(cx: &Context, units: &[u32]) -> Option<GuardedWord> {
         Some(GuardedWord::ScopedBit)
     } else {
         Some(GuardedWord::OperandFirst)
+    }
+}
+
+/// Evaluates a `1..=64`-bit expression exhaustively over its backward-demanded input bits
+/// (under optional `assumptions`), returning `Ok(Some(SmallDomain))` when the demanded support
+/// fits within `cfg` (`max_bits <= 16`, `max_nodes <= 65,536`, `max_evals`).
+///
+/// Returns `Ok(None)` when the expression exceeds `cfg` or cannot be lowered to a 64-bit word
+/// program (or when `assumptions` contains disjoint constraints whose feasibility is unknown and
+/// the connected component was not infeasible).
+pub fn analyze_small_domain(
+    cx: &mut Context,
+    expr: Expr,
+    assumptions: Option<&Assumptions>,
+    cfg: &SmallDomainConfig,
+) -> Result<Option<SmallDomain>, Error> {
+    let id = cx.id(expr)?;
+    let cons: Vec<u32> = match assumptions {
+        Some(a) => {
+            if a.is_infeasible() {
+                return Ok(Some(SmallDomain::Infeasible));
+            }
+            a.predicates(cx)?
+                .into_iter()
+                .map(|p| cx.id(p))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        None => Vec::new(),
+    };
+    let Some((dom, has_disjoint)) =
+        sample_words::analyze_small_domain_ids(cx, id, &cons, assumptions, cfg, None)
+    else {
+        return Ok(None);
+    };
+    if has_disjoint && !matches!(dom, SmallDomain::Infeasible) {
+        return Ok(None);
+    }
+    Ok(Some(dom))
+}
+
+/// Rewrites `expr` by replacing BV comparisons and 1-bit guards that are unconditionally
+/// equivalent (or complementary) to facts in `assumptions` or to simpler sibling guards inside
+/// `expr`.
+///
+/// Works on expressions of any width (for example, a 64-bit `select(rcx <u F, K, fallback)`
+/// whose guard matches an assumed `rcx <u F'` or `F' <=u rcx`, or a DAG with differently-sliced
+/// encodings of the same `select` guard). IEEE-754 floating-point comparisons are never rewritten.
+pub fn respell(
+    cx: &mut Context,
+    expr: Expr,
+    assumptions: &Assumptions,
+    cfg: &Config,
+) -> Result<Expr, Error> {
+    let id = cx.id(expr)?;
+    let simplifiers = Simplifiers::default();
+    let engine = simplifiers.engine_of(cfg.strict, cfg.proved_words, false);
+    let mut allowance = crate::engine::Allowance::new(cfg.simplify_budget);
+    let out = respelled::apply(
+        cx,
+        id,
+        Some(assumptions),
+        &[],
+        cfg,
+        engine,
+        &mut allowance,
+        None,
+    )?;
+    Ok(cx.handle(out))
+}
+
+/// Solves a 1-bit bit-table hash guard (`S(v) == K`, `(S(v) ^ K) | aux == 0`, etc.) where `S(v)`
+/// is an exact bit-affine sum of 1–4-bit lookup tables over a causally invertible function `v` of
+/// one symbol's low bits.
+///
+/// Returns `Ok(Some(GuardPreimages))` with the exact sorted preimages (or empty `values` when the
+/// guard is identically equal to `elsewhere`), or `Ok(None)` if the guard is not a recognized
+/// bit-table sum, exceeds `max_bits` active bits, or has more than 64 preimages.
+pub fn solve_bit_table_guard(
+    cx: &Context,
+    guard: Expr,
+    max_bits: u8,
+    cache: Option<&mut AffineBitsCache>,
+) -> Result<Option<GuardPreimages>, Error> {
+    crate::invert::affine_bits::solve_guard(cx, guard, max_bits, cache, None)
+}
+
+/// Certifies whether `e` can only evaluate to values in `values` under `assumptions`: proves
+/// validity of `(e == values[0]) | ... | (e == values[k-1])` (or `false` when `values` is empty).
+///
+/// Pairing [`crate::sample::collect`] (with [`crate::sample::Scope::Global`]) with
+/// `complete_values` turns a sampled set of reachable values into an exact, sound value set with
+/// a single validity query.
+pub fn complete_values(
+    cx: &mut Context,
+    e: Expr,
+    values: &[BitVec],
+    assumptions: Option<&Assumptions>,
+    cfg: &Config,
+) -> Result<Outcome, Error> {
+    let w = cx.width(e)?;
+    let goal = if values.is_empty() {
+        cx.bool(false)?
+    } else {
+        let mut disj: Option<Expr> = None;
+        for v in values {
+            if v.width() != w {
+                return Err(crate::WidthError::Mismatch {
+                    left: w.bits(),
+                    right: v.width().bits(),
+                }
+                .into());
+            }
+            let k = cx.constant(v)?;
+            let eq = cx.eq(e, k)?;
+            disj = Some(match disj {
+                None => eq,
+                Some(prev) => cx.bin(crate::BinOp::Or, prev, eq)?,
+            });
+        }
+        disj.expect("non-empty values")
+    };
+    valid_under(cx, goal, assumptions, cfg)
+}
+
+/// Fast unconditional bit-position linear MBA check for `a == b` or `a != b` (`2..=64`-bit).
+fn try_prove_linear_goal(cx: &mut Context, goal_node: u32) -> Result<bool, Error> {
+    let gn = cx.node(goal_node);
+    if !matches!(gn.op, OpCode::Eq | OpCode::Ne) {
+        return Ok(false);
+    }
+    let gw = cx.wid(gn.a);
+    if gw <= 1 || gw > 64 {
+        return Ok(false);
+    }
+    let lcfg = crate::engine::pass::bitpos_mba::LinearConfig::default().with_max_work(1 << 14);
+    let mut ws = crate::engine::pass::bitpos_mba::LinearWorkspace::new();
+    let mut work = 0u64;
+    if gn.op == OpCode::Eq {
+        crate::engine::pass::bitpos_mba::decide_linear_equal_id(
+            cx, gn.a, gn.b, None, &lcfg, &mut ws, &mut work,
+        )
+    } else {
+        let cp = cx.checkpoint();
+        let proved_ne = (|| -> Result<bool, Error> {
+            let diff = cx.c_bin(crate::BinOp::Sub, gn.a, gn.b)?;
+            Ok(crate::engine::pass::bitpos_mba::decide_linear_const_id(
+                cx, diff, &lcfg, &mut ws, &mut work,
+            )?
+            .is_some_and(|v| !v.is_zero()))
+        })();
+        cx.rollback(cp)?;
+        proved_ne
     }
 }

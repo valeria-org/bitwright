@@ -472,7 +472,7 @@ fn errors_leave_outputs_alone_and_are_described() {
         assert_eq!(bw_un(cx.0, 7, x, &mut e), BW_ERR_INVALID_ARGUMENT);
         assert_eq!(bw_bin(cx.0, -1, x, x, &mut e), BW_ERR_INVALID_ARGUMENT);
         assert_eq!(bw_cmp(cx.0, 10, x, x, &mut e), BW_ERR_INVALID_ARGUMENT);
-        assert!(bw_engine_new(3).is_null());
+        assert!(bw_engine_new(4).is_null());
         assert!(last_error().contains("preset"));
         // Width rules.
         let y = cx.sym("y", 16);
@@ -1599,7 +1599,7 @@ mod compiler {
                 BW_ERR_INVALID_ARGUMENT
             );
         }
-        assert!(bw_engine_builder_new(3).is_null());
+        assert!(bw_engine_builder_new(4).is_null());
     }
 
     #[test]

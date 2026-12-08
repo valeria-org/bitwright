@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 
 use bitwright::check::{CheckConfig, Verdict, check_program};
-use bitwright::engine::{Budget, Each, End, Engine, Run, Sharing, Strategy};
+use bitwright::engine::{Budget, Each, End, Engine, Phase, Run, Sharing, Strategy};
 use bitwright::fp::{FpCmpOp, FpFormat, FpOp, FpTest, RoundingMode};
 use bitwright::mba::{MbaConfig, MbaTrust, NormalFormSolver};
 use bitwright::rules::{Ledger, RuleProgram};
@@ -198,8 +198,8 @@ fn truth(t: Truth) -> Option<bool> {
 )]
 // Not `Copy`: PyO3's `from_py_object` clones the value, which clippy flags on a `Copy` type.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct PyFpFormat {
-    f: FpFormat,
+pub(crate) struct PyFpFormat {
+    pub(crate) f: FpFormat,
 }
 
 #[pymethods]
@@ -243,7 +243,7 @@ impl PyFpFormat {
 }
 
 /// A rounding mode by its name in the text syntax.
-fn rounding(rm: &str) -> PyResult<RoundingMode> {
+pub(crate) fn rounding(rm: &str) -> PyResult<RoundingMode> {
     RoundingMode::from_name(rm).ok_or_else(|| {
         PyValueError::new_err(format!(
             "unknown rounding mode {rm:?} (\"rne\", \"rna\", \"rtp\", \"rtn\" or \"rtz\")"
@@ -1434,26 +1434,132 @@ impl PyExpr {
     }
 
     /// The smallest equal expression synthesis finds (proved), or None.
-    #[pyo3(signature = (*, max_size = 7, rotations = false, bitops = false))]
+    #[pyo3(signature = (
+        *,
+        max_size = 7,
+        rotations = false,
+        bitops = false,
+        extended = false,
+        assumptions = None,
+        cost_fn = None,
+        allowed_un = None,
+        allowed_bin = None,
+        comparisons = None,
+        selects = None,
+        max_consts = None,
+        conflicts = None,
+        propagations = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
     fn synthesize(
         slf: PyRef<'_, Self>,
         max_size: u8,
         rotations: bool,
         bitops: bool,
+        extended: bool,
+        assumptions: Option<&PyAssumptions>,
+        cost_fn: Option<Py<PyAny>>,
+        allowed_un: Option<Vec<String>>,
+        allowed_bin: Option<Vec<String>>,
+        comparisons: Option<bool>,
+        selects: Option<bool>,
+        max_consts: Option<usize>,
+        conflicts: Option<u64>,
+        propagations: Option<u64>,
     ) -> PyResult<Option<PyExpr>> {
         let py = slf.py();
-        more::synthesize(py, slf, max_size, rotations, bitops)
+        more::synthesize(
+            py,
+            slf,
+            max_size,
+            rotations,
+            bitops,
+            extended,
+            assumptions,
+            cost_fn,
+            allowed_un,
+            allowed_bin,
+            comparisons,
+            selects,
+            max_consts,
+            conflicts,
+            propagations,
+        )
     }
 
     /// The equality-saturation search's smaller candidate, or None.
-    #[pyo3(signature = (*, groups = None, dag = false))]
+    #[pyo3(signature = (
+        *,
+        groups = None,
+        dag = false,
+        extended = false,
+        latency = false,
+        assumptions = None,
+        cost_fn = None,
+        cost_node_fn = None,
+        iterations = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
     fn saturate(
         slf: PyRef<'_, Self>,
         groups: Option<Vec<String>>,
         dag: bool,
+        extended: bool,
+        latency: bool,
+        assumptions: Option<&PyAssumptions>,
+        cost_fn: Option<Py<PyAny>>,
+        cost_node_fn: Option<Py<PyAny>>,
+        iterations: Option<u8>,
     ) -> PyResult<Option<PyExpr>> {
         let py = slf.py();
-        more::saturate(py, slf, groups, dag)
+        more::saturate(
+            py,
+            slf,
+            groups,
+            dag,
+            extended,
+            latency,
+            assumptions,
+            cost_fn,
+            cost_node_fn,
+            iterations,
+        )
+    }
+
+    /// Decomposes this expression into a guarded case tree. See `bitwright.decompose`.
+    #[pyo3(signature = (
+        *,
+        engine = None,
+        assumptions = None,
+        max_depth = 4,
+        max_leaves = 16,
+        max_guard_nodes = 64,
+        candidates = 32,
+        budget = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn decompose(
+        slf: PyRef<'_, Self>,
+        engine: Option<&PyEngine>,
+        assumptions: Option<&PyAssumptions>,
+        max_depth: u8,
+        max_leaves: usize,
+        max_guard_nodes: u32,
+        candidates: usize,
+        budget: Option<&PyBudget>,
+    ) -> PyResult<more::PyCase> {
+        let py = slf.py();
+        more::decompose(
+            py,
+            slf,
+            engine,
+            assumptions,
+            max_depth,
+            max_leaves,
+            max_guard_nodes,
+            candidates,
+            budget,
+        )
     }
 }
 
@@ -1558,8 +1664,8 @@ impl Facts {
 /// they are added. They belong to the context of their first predicate.
 #[pyclass(frozen, name = "Assumptions", module = "bitwright")]
 #[derive(Debug, Default)]
-struct PyAssumptions {
-    a: Mutex<Assumptions>,
+pub(crate) struct PyAssumptions {
+    pub(crate) a: Mutex<Assumptions>,
 }
 
 impl PyAssumptions {
@@ -1625,8 +1731,8 @@ impl PyAssumptions {
 /// schedule. Unset fields keep the default; `None` is unlimited.
 #[pyclass(frozen, skip_from_py_object, name = "Budget", module = "bitwright")]
 #[derive(Debug, Clone, Copy)]
-struct PyBudget {
-    b: Budget,
+pub(crate) struct PyBudget {
+    pub(crate) b: Budget,
 }
 
 fn uncap(v: u64) -> Option<u64> {
@@ -1904,6 +2010,8 @@ struct Options {
     float_values: bool,
     sharing: Option<Sharing>,
     max_region: Option<u32>,
+    classes: bool,
+    context_push: Option<bool>,
     /// Host rewrites, each with whether it is trusted.
     rewrites: Vec<(Arc<compiler::PyHostRewrite>, bool)>,
 }
@@ -1914,6 +2022,8 @@ impl Options {
             && !self.float_values
             && self.sharing.is_none()
             && self.max_region.is_none()
+            && !self.classes
+            && self.context_push.is_none()
             && self.rewrites.is_empty()
     }
 }
@@ -1968,6 +2078,12 @@ fn build(
     if let Some(n) = options.max_region {
         strategy = strategy.with_max_region(n);
     }
+    if options.classes && !strategy.phases.iter().any(|p| matches!(p, Phase::Classes)) {
+        strategy.phases.push(Phase::Classes);
+    }
+    if let Some(cp) = options.context_push {
+        strategy = strategy.with_context_push(cp);
+    }
     strategy = strategy.with_float_values(options.float_values);
     b.strategy(strategy)
         .build()
@@ -1983,8 +2099,8 @@ fn build(
 /// Immutable; shared freely.
 #[pyclass(frozen, name = "Engine", module = "bitwright")]
 #[derive(Debug)]
-struct PyEngine {
-    engine: Engine,
+pub(crate) struct PyEngine {
+    pub(crate) engine: Engine,
     /// Rules and passes whose rewrites are refused, by name.
     refuse: Vec<String>,
 }
@@ -2036,7 +2152,20 @@ impl PyEngine {
     /// node at sampled points; `trusted_rewrites` are not sampled (after `check_rewrite`, say).
     /// Their groups run in every rule phase.
     #[new]
-    #[pyo3(signature = (preset = "standard", *, rules = Vec::new(), max_rounds = None, float_values = false, refuse = Vec::new(), sharing = None, max_region = None, rewrites = Vec::new(), trusted_rewrites = Vec::new()))]
+    #[pyo3(signature = (
+        preset = "standard",
+        *,
+        rules = Vec::new(),
+        max_rounds = None,
+        float_values = false,
+        refuse = Vec::new(),
+        sharing = None,
+        max_region = None,
+        classes = false,
+        context_push = None,
+        rewrites = Vec::new(),
+        trusted_rewrites = Vec::new(),
+    ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         preset: &str,
@@ -2046,6 +2175,8 @@ impl PyEngine {
         refuse: Vec<String>,
         sharing: Option<&str>,
         max_region: Option<u32>,
+        classes: bool,
+        context_push: Option<bool>,
         rewrites: Vec<PyRef<'_, compiler::PyRewrite>>,
         trusted_rewrites: Vec<PyRef<'_, compiler::PyRewrite>>,
     ) -> PyResult<Self> {
@@ -2065,6 +2196,8 @@ impl PyEngine {
             float_values,
             sharing,
             max_region,
+            classes,
+            context_push,
             rewrites: rewrites
                 .iter()
                 .map(|r| (r.r.clone(), false))
@@ -2112,6 +2245,16 @@ impl PyEngine {
     fn deobfuscate() -> PyResult<Self> {
         Ok(PyEngine {
             engine: preset("deobfuscate")?,
+            refuse: Vec::new(),
+        })
+    }
+
+    /// The decompilation engine: standard passes plus divisions by constants, carry networks
+    /// and bit counts, and bit shuffles, without the MBA passes.
+    #[staticmethod]
+    fn decompile() -> PyResult<Self> {
+        Ok(PyEngine {
+            engine: preset("decompile")?,
             refuse: Vec::new(),
         })
     }
@@ -2273,7 +2416,12 @@ fn _bitwright(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Outcome>()?;
     m.add_class::<SmtScript>()?;
     m.add_class::<PyFpFormat>()?;
-    let named = FpFormat::NAMED.into_iter().chain([(FpFormat::X87, "x87")]);
+    let named = FpFormat::NAMED.into_iter().chain([
+        (FpFormat::X87, "x87"),
+        (FpFormat::F8_E5M2, "f8_e5m2"),
+        (FpFormat::F8_E4M3_IEEE, "f8_e4m3_ieee"),
+        (FpFormat::TF32, "tf32"),
+    ]);
     for (f, name) in named {
         m.add(name.to_uppercase(), PyFpFormat { f })?;
     }
@@ -2283,6 +2431,8 @@ fn _bitwright(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("RuleError", py.get_type::<RuleError>())?;
     m.add_function(wrap_pyfunction!(check_rules, m)?)?;
     m.add_function(wrap_pyfunction!(simplify, m)?)?;
+    m.add_class::<more::PyCostNode>()?;
+    m.add_class::<more::PyCase>()?;
     m.add_class::<more::PyMemory>()?;
     m.add_class::<more::LiftedBlock>()?;
     m.add_class::<more::TransformReport>()?;
@@ -2290,6 +2440,8 @@ fn _bitwright(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(more::equivalent, m)?)?;
     m.add_function(wrap_pyfunction!(more::synthesize, m)?)?;
     m.add_function(wrap_pyfunction!(more::saturate, m)?)?;
+    m.add_function(wrap_pyfunction!(more::saturate_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(more::decompose, m)?)?;
     m.add_function(wrap_pyfunction!(more::lift_pcode, m)?)?;
     m.add_function(wrap_pyfunction!(more::lift_vex, m)?)?;
     m.add_function(wrap_pyfunction!(more::lift_llvm, m)?)?;

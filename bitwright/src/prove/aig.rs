@@ -132,7 +132,7 @@ impl Aig {
     }
 
     /// Node `n`'s operands, when it is a gate.
-    pub(super) fn gate(&self, n: usize) -> Option<(L, L)> {
+    pub(crate) fn gate(&self, n: usize) -> Option<(L, L)> {
         match self.nodes[n] {
             Node::And(a, b) => Some((a, b)),
             _ => None,
@@ -140,7 +140,7 @@ impl Aig {
     }
 
     /// Whether node `n` is an input.
-    pub(super) fn is_input(&self, n: usize) -> bool {
+    pub(crate) fn is_input(&self, n: usize) -> bool {
         matches!(self.nodes[n], Node::Input)
     }
 

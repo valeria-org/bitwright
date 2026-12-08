@@ -525,6 +525,72 @@ pub unsafe extern "C" fn bw_site_select(s: *mut BwSite, c: u64, t: u64, f: u64) 
     }
 }
 
+/// # Safety
+/// `s` is a callback's site; `args` holds `n` handles (or NULL when `n == 0`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn bw_site_fp(
+    s: *mut BwSite,
+    op: c_int,
+    rm: c_int,
+    format: super::BwFpFormat,
+    args: *const u64,
+    n: usize,
+    to: super::BwFpFormat,
+    int_width: u16,
+) -> u64 {
+    unsafe {
+        make(s, |site| {
+            let name = table(&super::FPOPS, op, "").ok()?;
+            let op = super::fp_op(name, rm, to, int_width).ok()?;
+            let fmt = super::fp_format(format).ok()?;
+            let raw = slice(args, n, "args").ok()?;
+            let mut es = Vec::with_capacity(n);
+            for &h in raw {
+                es.push(Expr::from_bits(h)?);
+            }
+            site.fp(op, fmt, &es)
+        })
+    }
+}
+
+/// # Safety
+/// `s` is a callback's site.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw_site_fp_cmp(
+    s: *mut BwSite,
+    op: c_int,
+    format: super::BwFpFormat,
+    a: u64,
+    b: u64,
+) -> u64 {
+    unsafe {
+        make(s, |site| {
+            let cmp = table(&super::FPCMPS, op, "").ok()?;
+            let fmt = super::fp_format(format).ok()?;
+            site.fp_cmp(fmt, cmp, Expr::from_bits(a)?, Expr::from_bits(b)?)
+        })
+    }
+}
+
+/// # Safety
+/// `s` is a callback's site.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw_site_fp_test(
+    s: *mut BwSite,
+    test: c_int,
+    format: super::BwFpFormat,
+    a: u64,
+) -> u64 {
+    unsafe {
+        make(s, |site| {
+            let t = table(&super::FPTESTS, test, "").ok()?;
+            let fmt = super::fp_format(format).ok()?;
+            site.fp_test(fmt, t, Expr::from_bits(a)?)
+        })
+    }
+}
+
 // ----- checking a rewrite ---------------------------------------------------------------------
 
 /// `bw_rewrite_check`.

@@ -30,10 +30,10 @@ use crate::ops::{BinOp, CmpOp, UnOp};
 use crate::value::wide::nlimbs;
 use crate::{BitVec, Width};
 
-pub use eval::{Env, FnEnv, Substitution};
+pub use eval::{ArrayModel, ConcreteArray, Env, FnEnv, Model, Substitution};
 pub(crate) use node::{AUX_POOLED, Node, OpCode};
-pub(crate) use symbols::{SymEntry, SymbolTable};
-pub use symbols::{SymbolId, SymbolKey};
+pub(crate) use symbols::{ArrSymEntry, ArrSymbolTable, SymEntry, SymbolTable};
+pub use symbols::{ArraySymbolId, SymbolId, SymbolKey};
 
 /// A state of a context to come back to ([`Context::checkpoint`], [`Context::rollback`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -42,6 +42,7 @@ pub struct Checkpoint {
     nodes: u32,
     wide: usize,
     symbols: u32,
+    arr_symbols: u32,
 }
 
 impl Checkpoint {
@@ -93,6 +94,44 @@ impl Expr {
 impl fmt::Debug for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "e{}", self.index)
+    }
+}
+
+/// A handle to an array-sorted expression node (`(Array (_ BitVec I) (_ BitVec E))`).
+///
+/// Distinct from [`Expr`] so bit-vector operations cannot be accidentally applied to arrays.
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+pub struct ArrayExpr {
+    index: u32,
+    tag: NonZeroU32,
+}
+
+impl ArrayExpr {
+    /// The node's arena index.
+    #[inline]
+    pub fn index(self) -> u32 {
+        self.index
+    }
+
+    /// The handle as one integer, never 0. [`ArrayExpr::from_bits`] reads it back.
+    #[inline]
+    pub fn to_bits(self) -> u64 {
+        u64::from(self.tag.get()) << 32 | u64::from(self.index)
+    }
+
+    /// The handle [`ArrayExpr::to_bits`] gave, or `None` for 0.
+    #[inline]
+    pub fn from_bits(bits: u64) -> Option<ArrayExpr> {
+        Some(ArrayExpr {
+            index: bits as u32,
+            tag: NonZeroU32::new((bits >> 32) as u32)?,
+        })
+    }
+}
+
+impl fmt::Debug for ArrayExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a{}", self.index)
     }
 }
 
@@ -226,6 +265,42 @@ pub enum View {
         /// The arguments.
         args: crate::ext::ExtArgs,
     },
+    /// An array symbol.
+    ArraySym(ArraySymbolId),
+    /// A constant array returning `value` at every index of width `index_width`.
+    ArrayConst {
+        /// Index bit-vector width.
+        index_width: Width,
+        /// The constant element value.
+        value: Expr,
+    },
+    /// Functional array update `store(base, index, value)`.
+    ArrayStore {
+        /// The base array.
+        base: ArrayExpr,
+        /// The written index.
+        index: Expr,
+        /// The written element value.
+        value: Expr,
+    },
+    /// Conditional array selection `cond ? then : els`.
+    ArrayIte {
+        /// 1-bit condition.
+        cond: Expr,
+        /// Array when `cond` is 1.
+        then: ArrayExpr,
+        /// Array when `cond` is 0.
+        els: ArrayExpr,
+    },
+    /// Array read `select(array, index)` (bit-vector result).
+    ArraySelect {
+        /// The array being read.
+        array: ArrayExpr,
+        /// The index.
+        index: Expr,
+    },
+    /// Extensional array equality `a == b` (1-bit result).
+    ArrayEq(ArrayExpr, ArrayExpr),
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -310,6 +385,7 @@ pub struct Context {
     interner: HashTable<u32>,
     pub(crate) wide_consts: Vec<u64>,
     pub(crate) symbols: SymbolTable,
+    pub(crate) arr_symbols: ArrSymbolTable,
     config: ContextConfig,
     generation: u32,
     pub(crate) declaration_revision: u64,
@@ -368,6 +444,7 @@ impl Context {
             interner: self.interner.clone(),
             wide_consts: self.wide_consts.clone(),
             symbols: self.symbols.clone(),
+            arr_symbols: self.arr_symbols.clone(),
             config: self.config.clone(),
             generation: self.generation,
             declaration_revision: self.declaration_revision,
@@ -402,6 +479,7 @@ impl Context {
             interner: HashTable::new(),
             wide_consts: Vec::new(),
             symbols: SymbolTable::default(),
+            arr_symbols: ArrSymbolTable::default(),
             config,
             generation: 0,
             declaration_revision: 0,
@@ -497,6 +575,7 @@ impl Context {
         self.interner.clear();
         self.wide_consts.clear();
         self.symbols.clear();
+        self.arr_symbols.clear();
         self.declaration_revision = 0;
         self.dag_cache.clear();
         if let Some(plan) = &mut self.eval_plan {
@@ -513,6 +592,12 @@ impl Context {
         self.tag = fresh_tag();
     }
 
+    /// The context's generation tag (changes on `Context::new` and `Context::clear`).
+    #[inline]
+    pub(crate) fn context_tag(&self) -> NonZeroU32 {
+        self.tag
+    }
+
     /// The state to come back to with [`rollback`](Self::rollback): what the context holds
     /// now.
     pub fn checkpoint(&self) -> Checkpoint {
@@ -521,6 +606,7 @@ impl Context {
             nodes: self.nodes.len() as u32,
             wide: self.wide_consts.len(),
             symbols: self.symbols.entries.len() as u32,
+            arr_symbols: self.arr_symbols.entries.len() as u32,
         }
     }
 
@@ -541,17 +627,25 @@ impl Context {
     /// context, of before a [`clear`](Self::clear), or of a state this context has already
     /// been rolled back past.
     pub fn rollback(&mut self, at: Checkpoint) -> Result<(), Error> {
-        let (nodes, symbols) = (at.nodes as usize, at.symbols as usize);
+        let (nodes, symbols, arr_symbols) = (
+            at.nodes as usize,
+            at.symbols as usize,
+            at.arr_symbols as usize,
+        );
         if at.tag != self.tag
             || nodes > self.nodes.len()
             || at.wide > self.wide_consts.len()
             || symbols > self.symbols.entries.len()
+            || arr_symbols > self.arr_symbols.entries.len()
         {
             return Err(Error::Contract(
                 "a checkpoint of another context or of a state already rolled back past".into(),
             ));
         }
-        if nodes == self.nodes.len() && symbols == self.symbols.entries.len() {
+        if nodes == self.nodes.len()
+            && symbols == self.symbols.entries.len()
+            && arr_symbols == self.arr_symbols.entries.len()
+        {
             return Ok(());
         }
         let seed = self.config.hash_seed;
@@ -566,6 +660,9 @@ impl Context {
         self.wide_consts.truncate(at.wide);
         for e in self.symbols.entries.drain(symbols..) {
             self.symbols.index.remove(&e.key);
+        }
+        for e in self.arr_symbols.entries.drain(arr_symbols..) {
+            self.arr_symbols.index.remove(&e.key);
         }
         self.dag_cache.clear();
         if let Some(plan) = &mut self.eval_plan {
@@ -662,6 +759,52 @@ impl Context {
         }
     }
 
+    #[inline]
+    pub(crate) fn array_id(&self, a: ArrayExpr) -> Result<u32, Error> {
+        if a.tag == self.tag
+            && (a.index as usize) < self.nodes.len()
+            && self.nodes[a.index as usize].op.is_array_sort()
+        {
+            return Ok(a.index);
+        }
+        if self.retired.contains(&a.tag.get()) {
+            Err(Error::StaleExpr)
+        } else {
+            Err(Error::ForeignExpr)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn array_handle(&self, index: u32) -> ArrayExpr {
+        ArrayExpr {
+            index,
+            tag: self.tag,
+        }
+    }
+
+    /// Returns `(index_width, elem_width)` of any array-sorted node `i`.
+    pub(crate) fn array_sort_of(&self, mut i: u32) -> Option<(Width, Width)> {
+        loop {
+            let n = self.node(i);
+            match n.op {
+                OpCode::ArrSym | OpCode::ArrConst => {
+                    return Some((Width::new(n.b as u16).ok()?, Width::new(n.width).ok()?));
+                }
+                OpCode::ArrStore => {
+                    return Some((self.width_of(n.b), Width::new(n.width).ok()?));
+                }
+                OpCode::ArrIte => i = n.b,
+                _ => return None,
+            }
+        }
+    }
+
+    /// Whether the DAG below node `i` contains any array operation.
+    #[inline]
+    pub(crate) fn has_arrays(&self, i: u32) -> bool {
+        (self.meta[i as usize].ops & OpCode::ARR_OPS_MASK) != 0
+    }
+
     pub(crate) fn ids(&self, es: &[Expr]) -> Result<Vec<u32>, Error> {
         es.iter().map(|&e| self.id(e)).collect()
     }
@@ -734,7 +877,7 @@ impl Context {
             }
         }
         match n.op {
-            OpCode::Extract => {
+            OpCode::Extract | OpCode::ArrConst => {
                 h = combine(h, u64::from(n.b));
                 h = combine(h, self.meta[n.a as usize].shash);
             }
@@ -973,6 +1116,11 @@ impl Context {
                     let kb = &self.symbols.entries[ny.a as usize].key;
                     ka.cmp(kb)
                 }
+                (OpCode::ArrSym, OpCode::ArrSym) => {
+                    let ka = &self.arr_symbols.entries[nx.a as usize].key;
+                    let kb = &self.arr_symbols.entries[ny.a as usize].key;
+                    ka.cmp(kb).then(nx.b.cmp(&ny.b))
+                }
                 _ => (nx.op as u8).cmp(&(ny.op as u8)).then(
                     self.meta[x as usize]
                         .shash
@@ -1149,7 +1297,10 @@ impl Context {
             );
             match node.op {
                 OpCode::Const | OpCode::Sym => {}
-                OpCode::Extract => {
+                OpCode::ArrSym => {
+                    h = combine(h, u64::from(node.b));
+                }
+                OpCode::Extract | OpCode::ArrConst => {
                     h = combine(h, u64::from(node.b));
                     h = combine(h, memo[&node.a]);
                 }
@@ -1165,7 +1316,7 @@ impl Context {
                         }
                     }
                     let commutative = node.op.as_bin().is_some_and(BinOp::is_commutative)
-                        || matches!(node.op, OpCode::Eq | OpCode::Ne);
+                        || matches!(node.op, OpCode::Eq | OpCode::Ne | OpCode::ArrEq);
                     if commutative {
                         let (a, b) = (memo[&node.a], memo[&node.b]);
                         h = combine(combine(h, a.min(b)), a.max(b));
@@ -1208,6 +1359,26 @@ impl Context {
                 then: h(n.b),
                 els: h(n.c),
             },
+            OpCode::ArrSym => View::ArraySym(ArraySymbolId(n.a)),
+            OpCode::ArrConst => View::ArrayConst {
+                index_width: Width::new(n.b as u16).unwrap_or(Width::W1),
+                value: h(n.a),
+            },
+            OpCode::ArrStore => View::ArrayStore {
+                base: self.array_handle(n.a),
+                index: h(n.b),
+                value: h(n.c),
+            },
+            OpCode::ArrIte => View::ArrayIte {
+                cond: h(n.a),
+                then: self.array_handle(n.b),
+                els: self.array_handle(n.c),
+            },
+            OpCode::ArrSelect => View::ArraySelect {
+                array: self.array_handle(n.a),
+                index: h(n.b),
+            },
+            OpCode::ArrEq => View::ArrayEq(self.array_handle(n.a), self.array_handle(n.b)),
             op if op.as_ext().is_some() => {
                 let (arity, k) = op.as_ext().unwrap_or((1, 0));
                 View::Ext {
@@ -1347,6 +1518,97 @@ impl Context {
     /// The number of symbols.
     pub fn symbol_count(&self) -> usize {
         self.symbols.entries.len()
+    }
+
+    // ----- array symbols --------------------------------------------------------------------
+
+    /// The array symbol for `key` with index width `index` and element width `elem`, created on
+    /// first use. A key has exactly one `(index, elem)` sort per context.
+    pub fn array_symbol(
+        &mut self,
+        key: impl Into<SymbolKey>,
+        index: Width,
+        elem: Width,
+    ) -> Result<ArrayExpr, Error> {
+        let key = key.into();
+        if let Some(&id) = self.arr_symbols.index.get(&key) {
+            let e = &self.arr_symbols.entries[id as usize];
+            if e.index_width != index || e.elem_width != elem {
+                return Err(Error::Unsupported(format!(
+                    "array symbol `{key}` declared as Array<{},{}>, requested Array<{},{}>",
+                    e.index_width, e.elem_width, index, elem
+                )));
+            }
+            return Ok(self.array_handle(e.node));
+        }
+        self.new_array_symbol(key, index, elem)
+            .map(|i| self.array_handle(i))
+    }
+
+    fn new_array_symbol(
+        &mut self,
+        key: SymbolKey,
+        index: Width,
+        elem: Width,
+    ) -> Result<u32, Error> {
+        let id = self.arr_symbols.entries.len() as u32;
+        let shash = combine(
+            combine(
+                combine(u64::from(OpCode::ArrSym as u8), u64::from(elem.bits())),
+                u64::from(index.bits()),
+            ),
+            key.structural_hash(),
+        );
+        let node = self.push(
+            Node::new(OpCode::ArrSym, elem.bits(), id, u32::from(index.bits()), 0),
+            shash,
+        )?;
+        self.arr_symbols.index.insert(key.clone(), id);
+        self.arr_symbols.entries.push(ArrSymEntry {
+            key,
+            index_width: index,
+            elem_width: elem,
+            node,
+        });
+        Ok(node)
+    }
+
+    /// A new array symbol with a key not yet used in this context.
+    pub fn fresh_array_symbol(&mut self, index: Width, elem: Width) -> Result<ArrayExpr, Error> {
+        loop {
+            let key = SymbolKey::Fresh(self.arr_symbols.next_fresh);
+            self.arr_symbols.next_fresh += 1;
+            if !self.arr_symbols.index.contains_key(&key) {
+                return self
+                    .new_array_symbol(key, index, elem)
+                    .map(|i| self.array_handle(i));
+            }
+        }
+    }
+
+    /// The `(index_width, elem_width)` sort of an array expression.
+    pub fn array_sort(&self, a: ArrayExpr) -> Result<(Width, Width), Error> {
+        let i = self.array_id(a)?;
+        self.array_sort_of(i)
+            .ok_or_else(|| Error::Contract("array node without array sort".into()))
+    }
+
+    /// An array symbol's key.
+    pub fn array_symbol_key(&self, id: ArraySymbolId) -> Option<&SymbolKey> {
+        self.arr_symbols.entries.get(id.0 as usize).map(|e| &e.key)
+    }
+
+    /// An array symbol's `(index_width, elem_width)` sort.
+    pub fn array_symbol_sort(&self, id: ArraySymbolId) -> Option<(Width, Width)> {
+        self.arr_symbols
+            .entries
+            .get(id.0 as usize)
+            .map(|e| (e.index_width, e.elem_width))
+    }
+
+    /// The number of array symbols.
+    pub fn array_symbol_count(&self) -> usize {
+        self.arr_symbols.entries.len()
     }
 
     /// Declares what the host knows of the value of symbol `s`: every bit `known` has as zero

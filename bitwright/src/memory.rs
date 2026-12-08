@@ -87,6 +87,9 @@ pub struct Memory {
     endian: Endian,
     /// Unknown cells read as zero, not as symbols.
     zeroed: bool,
+    /// Lower loads/stores/merges to native lazy `QF_ABV` array nodes instead of eager `select`
+    /// chains.
+    lazy: bool,
     regions: Vec<Region>,
     initial: Version,
     /// Version `k + 1` is store `k`; version 0 has no stores.
@@ -97,6 +100,10 @@ pub struct Memory {
     next_read: usize,
     /// Loads already built, by version and address.
     cache: HashMap<(Version, Expr), Expr>,
+    /// Cached native array nodes per version when `lazy` is enabled.
+    lazy_versions: HashMap<Version, crate::ArrayExpr>,
+    /// Conditional merges recorded as `(cond, v_then, v_else)` when `lazy` is enabled.
+    lazy_merges: HashMap<Version, (Expr, Version, Version)>,
 }
 
 impl core::fmt::Debug for Memory {
@@ -125,12 +132,15 @@ impl Memory {
             cell,
             endian,
             zeroed: false,
+            lazy: false,
             regions: Vec::new(),
             initial: fresh_version(0),
             stores: Vec::new(),
             reads: Vec::new(),
             next_read: 0,
             cache: HashMap::new(),
+            lazy_versions: HashMap::new(),
+            lazy_merges: HashMap::new(),
         }
     }
 
@@ -139,6 +149,17 @@ impl Memory {
     pub fn zeroed(mut self) -> Memory {
         self.zeroed = true;
         self.cache.clear();
+        self.lazy_versions.clear();
+        self
+    }
+
+    /// Opts into native lazy `QF_ABV` array lowering (`store`/`select`/`ite` array nodes resolved
+    /// on demand by the prover's lazy array theory engine instead of eager quadratic `select`
+    /// chains).
+    pub fn lazy(mut self) -> Memory {
+        self.lazy = true;
+        self.cache.clear();
+        self.lazy_versions.clear();
         self
     }
 
@@ -166,6 +187,7 @@ impl Memory {
             cells: cells.to_vec(),
         });
         self.cache.clear();
+        self.lazy_versions.clear();
         Ok(self)
     }
 
@@ -301,6 +323,8 @@ impl Memory {
         self.reads.truncate(at.reads);
         self.next_read = at.next_read;
         self.cache.clear();
+        self.lazy_versions.clear();
+        self.lazy_merges.retain(|v, _| (v.0 as usize) <= at.stores);
     }
 
     fn push_cell(&mut self, parent: Version, addr: Expr, cell: Expr) -> Version {
@@ -458,6 +482,17 @@ impl Memory {
         if let Some(c) = cx.as_const(cond)? {
             return Ok(if !c.is_zero() { v_then } else { v_else });
         }
+        if self.lazy {
+            let next = fresh_version(self.stores.len() as u32 + 1);
+            self.stores.push(Store {
+                version: next,
+                parent: None,
+                addr: cond,
+                cell: cond,
+            });
+            self.lazy_merges.insert(next, (cond, v_then, v_else));
+            return Ok(next);
+        }
 
         let mut then_rev: Vec<(Expr, Expr)> = Vec::new();
         let mut else_rev: Vec<(Expr, Expr)> = Vec::new();
@@ -570,6 +605,33 @@ impl Memory {
         self.load_endian(cx, at, addr, cells, self.endian)
     }
 
+    /// Like [`load`](Self::load), consulting `assumptions` to resolve symbolic address aliases
+    /// (for example via difference-bound pointer separation `p + 16 <=u q`).
+    pub fn load_under(
+        &mut self,
+        cx: &mut Context,
+        at: Version,
+        addr: Expr,
+        cells: u16,
+        assumptions: &crate::Assumptions,
+    ) -> Result<Expr, Error> {
+        self.load_endian_under(cx, at, addr, cells, self.endian, assumptions)
+    }
+
+    /// Like [`load_endian`](Self::load_endian), consulting `assumptions` to resolve symbolic
+    /// address aliases without introducing spurious `select`s.
+    pub fn load_endian_under(
+        &mut self,
+        cx: &mut Context,
+        at: Version,
+        addr: Expr,
+        cells: u16,
+        endian: Endian,
+        assumptions: &crate::Assumptions,
+    ) -> Result<Expr, Error> {
+        self.load_endian_inner(cx, at, addr, cells, endian, Some(assumptions))
+    }
+
     /// Like [`load`](Self::load), using an explicit byte/cell `endian` order for this access.
     pub fn load_endian(
         &mut self,
@@ -578,6 +640,18 @@ impl Memory {
         addr: Expr,
         cells: u16,
         endian: Endian,
+    ) -> Result<Expr, Error> {
+        self.load_endian_inner(cx, at, addr, cells, endian, None)
+    }
+
+    fn load_endian_inner(
+        &mut self,
+        cx: &mut Context,
+        at: Version,
+        addr: Expr,
+        cells: u16,
+        endian: Endian,
+        assumptions: Option<&crate::Assumptions>,
     ) -> Result<Expr, Error> {
         self.check_version(at)?;
         self.check_addr(cx, addr)?;
@@ -591,7 +665,10 @@ impl Memory {
         let mut parts = Vec::with_capacity(cells as usize);
         for k in 0..cells {
             let a = self.offset(cx, addr, u64::from(k))?;
-            parts.push(self.cell_at(cx, at, a)?);
+            parts.push(match assumptions {
+                Some(assump) => self.cell_at_under(cx, at, a, assump)?,
+                None => self.cell_at(cx, at, a)?,
+            });
         }
         // Least significant first; adjacent pieces of one value merge back into it, and
         // descending byte runs coalesce directly into a `bswap`.
@@ -843,10 +920,161 @@ impl Memory {
         })
     }
 
+    /// Checks whether addresses `a` and `b` are equal or distinct under `assumptions`, falling
+    /// back to `None` when alias equality remains open.
+    pub fn same_under(
+        cx: &mut Context,
+        a: Expr,
+        b: Expr,
+        assumptions: &crate::Assumptions,
+    ) -> Result<Option<bool>, Error> {
+        match Self::same(cx, a, b)? {
+            Ok(v) => Ok(Some(v)),
+            Err(_) => Ok(match cx.prove_under(Query::Eq(a, b), assumptions)?.truth {
+                Truth::True => Some(true),
+                Truth::False => Some(false),
+                Truth::Unknown => None,
+            }),
+        }
+    }
+
+    fn lazy_array_of(
+        &mut self,
+        cx: &mut Context,
+        root: Version,
+    ) -> Result<crate::ArrayExpr, Error> {
+        if let Some(&arr) = self.lazy_versions.get(&root) {
+            return Ok(arr);
+        }
+        let mut stack: Vec<(Version, bool)> = vec![(root, false)];
+        while let Some((v, ready)) = stack.pop() {
+            if self.lazy_versions.contains_key(&v) {
+                continue;
+            }
+            if v == self.initial {
+                let mut arr = if self.zeroed {
+                    let z = cx.zero(self.cell)?;
+                    cx.array_const(self.addr, z)?
+                } else {
+                    cx.array_symbol(self.name.as_str(), self.addr, self.cell)?
+                };
+                for r in 0..self.regions.len() {
+                    let start = self.regions[r].start;
+                    let cells = self.regions[r].cells.clone();
+                    for (k, cell) in cells.iter().enumerate() {
+                        let off = BitVec::wrapping_from_u64(self.addr, k as u64);
+                        let addr = BitVec::bin_unchecked(BinOp::Add, &start, &off);
+                        let a_e = cx.constant(&addr)?;
+                        let c_e = cx.constant(cell)?;
+                        arr = cx.array_store(arr, a_e, c_e)?;
+                    }
+                }
+                self.lazy_versions.insert(v, arr);
+                continue;
+            }
+            if let Some(&(cond, vt, ve)) = self.lazy_merges.get(&v) {
+                if !ready {
+                    stack.push((v, true));
+                    if !self.lazy_versions.contains_key(&ve) {
+                        stack.push((ve, false));
+                    }
+                    if !self.lazy_versions.contains_key(&vt) {
+                        stack.push((vt, false));
+                    }
+                } else {
+                    let ta = self.lazy_versions[&vt];
+                    let ea = self.lazy_versions[&ve];
+                    let arr = cx.array_ite(cond, ta, ea)?;
+                    self.lazy_versions.insert(v, arr);
+                }
+                continue;
+            }
+            let (parent, addr, cell) = {
+                let (p, s) = self.parent(v).expect("checked non-initial version");
+                (p, s.addr, s.cell)
+            };
+            if !ready {
+                stack.push((v, true));
+                if !self.lazy_versions.contains_key(&parent) {
+                    stack.push((parent, false));
+                }
+            } else {
+                let pa = self.lazy_versions[&parent];
+                let arr = cx.array_store(pa, addr, cell)?;
+                self.lazy_versions.insert(v, arr);
+            }
+        }
+        Ok(self.lazy_versions[&root])
+    }
+
+    fn cell_at_under(
+        &mut self,
+        cx: &mut Context,
+        at: Version,
+        a: Expr,
+        assumptions: &crate::Assumptions,
+    ) -> Result<Expr, Error> {
+        if self.lazy {
+            // Skip stores proven disequal under `assumptions` and hit stores proven equal,
+            // falling back to a single native `ArrSelect` over the remaining version.
+            let mut v = at;
+            while let Some((parent, s)) = self.parent(v) {
+                if self.lazy_merges.contains_key(&v) {
+                    break;
+                }
+                let (sa, sc) = (s.addr, s.cell);
+                match Self::same_under(cx, a, sa, assumptions)? {
+                    Some(true) => return Ok(sc),
+                    Some(false) => v = parent,
+                    None => break,
+                }
+            }
+            let arr = self.lazy_array_of(cx, v)?;
+            return cx.array_select(arr, a);
+        }
+        let mut pending: Vec<(Expr, Expr)> = Vec::new();
+        let mut found = None;
+        let mut v = at;
+        while let Some((parent, s)) = self.parent(v) {
+            let (sa, sc) = (s.addr, s.cell);
+            let res = match Self::same(cx, a, sa)? {
+                Ok(b) => Ok(b),
+                Err(eq) => match cx.prove_under(Query::Eq(a, sa), assumptions)?.truth {
+                    Truth::True => Ok(true),
+                    Truth::False => Ok(false),
+                    Truth::Unknown => Err(eq),
+                },
+            };
+            match res {
+                Ok(true) => {
+                    found = Some(sc);
+                    break;
+                }
+                Ok(false) => {}
+                Err(eq) => pending.push((eq, sc)),
+            }
+            v = parent;
+        }
+        let mut cur = match found {
+            Some(c) => c,
+            None => self.base(cx, a)?,
+        };
+        for (eq, sc) in pending.into_iter().rev() {
+            cur = cx.select(eq, sc, cur)?;
+        }
+        Ok(cur)
+    }
+
     /// The cell at `a` in version `at`.
     fn cell_at(&mut self, cx: &mut Context, at: Version, a: Expr) -> Result<Expr, Error> {
         if let Some(&e) = self.cache.get(&(at, a)) {
             return Ok(e);
+        }
+        if self.lazy {
+            let arr = self.lazy_array_of(cx, at)?;
+            let value = cx.array_select(arr, a)?;
+            self.cache.insert((at, a), value);
+            return Ok(value);
         }
         // Stores newest first; undecided ones become selects around what is below them.
         let mut pending: Vec<(Expr, Expr)> = Vec::new();
