@@ -82,6 +82,13 @@ impl Context {
         (n.op == super::OpCode::Xor && self.const_val(n.b) == Some(sign_mask(f))).then_some(n.a)
     }
 
+    /// The operand of a floating-point absolute value (`x & ~sign`) of format `f`.
+    fn fabs_of(&self, f: FpFormat, i: u32) -> Option<u32> {
+        let n = self.node(i);
+        (n.op == super::OpCode::And && self.const_val(n.b) == Some(BitVec::smax(f.width())))
+            .then_some(n.a)
+    }
+
     /// Whether node `i` is the constant `v` of format `f`.
     fn fp_is(&self, i: u32, v: &BitVec) -> bool {
         self.const_val(i).as_ref() == Some(v)
@@ -103,6 +110,7 @@ impl Context {
             FpOp::Fma(_)
                 | FpOp::Mul(_)
                 | FpOp::Div(_)
+                | FpOp::Rem
                 | FpOp::Lt
                 | FpOp::Le
                 | FpOp::Eq
@@ -122,16 +130,34 @@ impl Context {
             BitVec::bin_unchecked(BinOp::Shl, &e, &shift)
         };
         let (one, two) = (power(0), power(1));
+        let neg_one = BitVec::bin_unchecked(BinOp::Xor, &one, &sign_mask(f));
+        let flip_sign = |v: &BitVec| BitVec::bin_unchecked(BinOp::Xor, v, &sign_mask(f));
+        let is_neg_non_nan = |v: &BitVec| v.msb() && f.test(FpTest::Nan, v).is_ok_and(|nan| !nan);
         let with = |op| Desc { op, format: f };
         let r = match d.op {
             FpOp::Fma(rm) if self.fp_is(k[1], &one) => {
                 Some(self.c_fp(with(FpOp::Add(rm)), &[k[0], k[2]])?)
             }
-            FpOp::Fma(rm) if rm != RoundingMode::Rtn && self.fp_is(k[2], &f.zero(true)) => {
+            FpOp::Fma(rm) if self.fp_is(k[1], &neg_one) && self.fneg_of(f, k[0]).is_some() => {
+                let a = self.fneg_of(f, k[0]).unwrap();
+                Some(self.c_fp(with(FpOp::Add(rm)), &[a, k[2]])?)
+            }
+            FpOp::Fma(rm)
+                if (rm != RoundingMode::Rtn && self.fp_is(k[2], &f.zero(true)))
+                    || (rm == RoundingMode::Rtn && self.fp_is(k[2], &f.zero(false))) =>
+            {
                 Some(self.c_fp(with(FpOp::Mul(rm)), &[k[0], k[1]])?)
             }
+            FpOp::Fma(_) => match (self.fneg_of(f, k[0]), self.fneg_of(f, k[1])) {
+                (Some(a), Some(b)) => Some(self.c_fp(d, &[a, b, k[2]])?),
+                _ => None,
+            },
             FpOp::Mul(rm) if self.fp_is(k[1], &two) => {
                 Some(self.c_fp(with(FpOp::Add(rm)), &[k[0], k[0]])?)
+            }
+            FpOp::Mul(_) if k[0] == k[1] && self.fabs_of(f, k[0]).is_some() => {
+                let a = self.fabs_of(f, k[0]).unwrap();
+                Some(self.c_fp(d, &[a, a])?)
             }
             // ½ is subnormal in formats with a 2-bit exponent, so it is computed, not encoded.
             FpOp::Div(rm)
@@ -144,14 +170,86 @@ impl Context {
             }
             FpOp::Mul(_) | FpOp::Div(_) => match (self.fneg_of(f, k[0]), self.fneg_of(f, k[1])) {
                 (Some(a), Some(b)) => Some(self.c_fp(d, &[a, b])?),
+                (Some(a), None) if self.const_val(k[1]).is_some_and(|c| is_neg_non_nan(&c)) => {
+                    let c = flip_sign(&self.const_val(k[1]).unwrap());
+                    let kc = self.mk_const(&c)?;
+                    Some(self.c_fp(d, &[a, kc])?)
+                }
+                (None, Some(b))
+                    if matches!(d.op, FpOp::Div(_))
+                        && self.const_val(k[0]).is_some_and(|c| is_neg_non_nan(&c)) =>
+                {
+                    let c = flip_sign(&self.const_val(k[0]).unwrap());
+                    let kc = self.mk_const(&c)?;
+                    Some(self.c_fp(d, &[kc, b])?)
+                }
                 _ => None,
             },
+            FpOp::Rem => {
+                if let Some(y) = self.fneg_of(f, k[1]).or_else(|| self.fabs_of(f, k[1])) {
+                    Some(self.c_fp(d, &[k[0], y])?)
+                } else if let Some(c) = self.const_val(k[1])
+                    && is_neg_non_nan(&c)
+                {
+                    let kc = self.mk_const(&flip_sign(&c))?;
+                    Some(self.c_fp(d, &[k[0], kc])?)
+                } else if self.node(k[0]).op == super::OpCode::FRem
+                    && self.fp_desc(k[0]).is_some_and(|inner| inner.format == f)
+                    && self.node(k[0]).b == k[1]
+                {
+                    Some(k[0])
+                } else {
+                    None
+                }
+            }
             FpOp::Lt if k[0] == k[1] => Some(self.mk_const(&BitVec::from_bool(false))?),
             FpOp::Lt | FpOp::Le | FpOp::Eq => {
-                match (self.fneg_of(f, k[0]), self.fneg_of(f, k[1])) {
-                    (Some(a), Some(b)) if d.op == FpOp::Eq => Some(self.c_fp(d, &[a, b])?),
-                    (Some(a), Some(b)) => Some(self.c_fp(d, &[b, a])?),
-                    _ => None,
+                let nzero = f.zero(true);
+                if self.fp_is(k[0], &nzero) {
+                    let pz = self.mk_const(&f.zero(false))?;
+                    Some(self.c_fp(d, &[pz, k[1]])?)
+                } else if self.fp_is(k[1], &nzero) {
+                    let pz = self.mk_const(&f.zero(false))?;
+                    Some(self.c_fp(d, &[k[0], pz])?)
+                } else if let (Some(a), Some(b)) = (self.fneg_of(f, k[0]), self.fneg_of(f, k[1])) {
+                    if d.op == FpOp::Eq {
+                        Some(self.c_fp(d, &[a, b])?)
+                    } else {
+                        Some(self.c_fp(d, &[b, a])?)
+                    }
+                } else if let (Some(a), Some(c)) = (self.fneg_of(f, k[0]), self.const_val(k[1])) {
+                    let kc = self.mk_const(&flip_sign(&c))?;
+                    if d.op == FpOp::Eq {
+                        Some(self.c_fp(d, &[a, kc])?)
+                    } else {
+                        Some(self.c_fp(d, &[kc, a])?)
+                    }
+                } else if let (Some(c), Some(b)) = (self.const_val(k[0]), self.fneg_of(f, k[1])) {
+                    let kc = self.mk_const(&flip_sign(&c))?;
+                    if d.op == FpOp::Eq {
+                        Some(self.c_fp(d, &[kc, b])?)
+                    } else {
+                        Some(self.c_fp(d, &[b, kc])?)
+                    }
+                } else if self.node(k[0]).op == super::OpCode::FConvert
+                    && self.node(k[1]).op == super::OpCode::FConvert
+                    && let (Some(da), Some(db)) = (self.fp_desc(k[0]), self.fp_desc(k[1]))
+                    && da.format == db.format
+                    && da.format.eb() <= f.eb()
+                    && da.format.sb() <= f.sb()
+                    && matches!(da.op, FpOp::Convert { to, .. } if to == f)
+                    && matches!(db.op, FpOp::Convert { to, .. } if to == f)
+                {
+                    let (a0, b0) = (self.node(k[0]).a, self.node(k[1]).a);
+                    Some(self.c_fp(
+                        Desc {
+                            op: d.op,
+                            format: da.format,
+                        },
+                        &[a0, b0],
+                    )?)
+                } else {
+                    None
                 }
             }
             // Already integral: a rounded value; or a converted integer (exact, or rounded to a
@@ -171,8 +269,37 @@ impl Context {
             {
                 Some(k[0])
             }
-            // An integer that converts exactly converts back to itself, extended.
-            FpOp::ToSInt(_, w) | FpOp::ToUInt(_, w) => self.int_round_trip(d, f, k[0], w)?,
+            // An integer that converts exactly converts back to itself, extended; lossless
+            // widening before integer conversion or matching `roundToIntegral` is redundant.
+            FpOp::ToSInt(rm, w) | FpOp::ToUInt(rm, w) => {
+                if let Some(hit) = self.int_round_trip(d, f, k[0], w)? {
+                    Some(hit)
+                } else if self.node(k[0]).op == super::OpCode::FConvert
+                    && let Some(da) = self.fp_desc(k[0])
+                    && da.format.eb() <= f.eb()
+                    && da.format.sb() <= f.sb()
+                    && matches!(da.op, FpOp::Convert { to, .. } if to == f)
+                {
+                    let a0 = self.node(k[0]).a;
+                    Some(self.c_fp(
+                        Desc {
+                            op: d.op,
+                            format: da.format,
+                        },
+                        &[a0],
+                    )?)
+                } else if self.node(k[0]).op == super::OpCode::FRound
+                    && 1u32 << (f.eb() - 1) >= f.sb()
+                    && let Some(da) = self.fp_desc(k[0])
+                    && da.format == f
+                    && da.op == FpOp::RoundToIntegral(rm)
+                {
+                    let a0 = self.node(k[0]).a;
+                    Some(self.c_fp(d, &[a0])?)
+                } else {
+                    None
+                }
+            }
             FpOp::FromSInt(rm) | FpOp::FromUInt(rm) => {
                 let n = self.node(k[0]);
                 match (d.op, n.op) {

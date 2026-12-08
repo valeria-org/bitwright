@@ -39,7 +39,36 @@ pub(crate) enum EOp {
     Select,
 }
 
+/// Coarse operator tag for op-indexed e-matching (avoids scanning irrelevant e-classes).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum OpTag {
+    Const,
+    Un(UnOp),
+    Bin(BinOp),
+    Cmp(CmpOp),
+    Zext,
+    Sext,
+    Extract,
+    Concat,
+    Select,
+}
+
 impl EOp {
+    pub(crate) fn tag(&self) -> Option<OpTag> {
+        match self {
+            EOp::ConstSmall { .. } | EOp::ConstWide(_) => Some(OpTag::Const),
+            EOp::Leaf { .. } => None,
+            EOp::Un(u) => Some(OpTag::Un(*u)),
+            EOp::Bin(b) => Some(OpTag::Bin(*b)),
+            EOp::Cmp(c) => Some(OpTag::Cmp(*c)),
+            EOp::Zext(_) => Some(OpTag::Zext),
+            EOp::Sext(_) => Some(OpTag::Sext),
+            EOp::Extract { .. } => Some(OpTag::Extract),
+            EOp::Concat => Some(OpTag::Concat),
+            EOp::Select => Some(OpTag::Select),
+        }
+    }
+
     pub(crate) fn arity(&self) -> usize {
         match self {
             EOp::ConstSmall { .. } | EOp::ConstWide(_) | EOp::Leaf { .. } => 0,
@@ -121,8 +150,15 @@ pub(crate) struct EGraph {
 fn commutative(op: EOp) -> bool {
     matches!(
         op,
-        EOp::Bin(BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor)
-            | EOp::Cmp(CmpOp::Eq | CmpOp::Ne)
+        EOp::Bin(
+            BinOp::Add
+                | BinOp::Mul
+                | BinOp::UMulHi
+                | BinOp::SMulHi
+                | BinOp::And
+                | BinOp::Or
+                | BinOp::Xor
+        ) | EOp::Cmp(CmpOp::Eq | CmpOp::Ne)
     )
 }
 
@@ -248,6 +284,69 @@ impl EGraph {
             EOp::Select => super::CostOp::Select(cw),
         };
         (op, cw)
+    }
+
+    /// Operand-aware node description for [`super::CostModel::custom_node`].
+    pub(crate) fn cost_node(&mut self, idx: u32) -> super::CostNode {
+        let (op, width) = self.cost_op(idx);
+        let n = self.nodes[idx as usize];
+        let mut operand_consts = [None; 3];
+        for (slot, &kid) in operand_consts.iter_mut().zip(&n.kids[..n.op.arity()]) {
+            let kf = self.find(kid);
+            *slot = self.classes[kf as usize].konst;
+        }
+        let const_val = self.const_val(n.op);
+        super::CostNode {
+            op,
+            width,
+            operand_consts,
+            const_val,
+        }
+    }
+
+    /// Refines `c`'s class facts with `extra` (from caller `Assumptions`). Returns `false` if
+    /// `extra` conflicts with existing facts (infeasible assumption), without triggering `Contract`.
+    pub(crate) fn refine_class_facts(&mut self, c: ClassId, extra: Facts) -> bool {
+        let cf = self.find(c);
+        if self.classes[cf as usize].width != extra.width() {
+            return true;
+        }
+        let cur = self.classes[cf as usize].facts;
+        let Some(merged) = cur.meet(&extra) else {
+            return false;
+        };
+        if merged != cur {
+            self.classes[cf as usize].facts = merged;
+            if let Some(v) = merged.as_constant() {
+                match self.classes[cf as usize].konst {
+                    Some(x) if x != v => return false,
+                    Some(_) => {}
+                    None => {
+                        self.classes[cf as usize].konst = Some(v);
+                    }
+                }
+            }
+            self.pending.push(cf);
+        }
+        true
+    }
+
+    /// Canonical e-classes grouped by operator tag (ascending, deduplicated) for indexed e-matching.
+    pub(crate) fn classes_by_op(&mut self) -> IdMap<OpTag, Vec<ClassId>> {
+        let mut map: IdMap<OpTag, Vec<ClassId>> = IdMap::default();
+        for idx in 0..self.nodes.len() {
+            let Some(tag) = self.nodes[idx].op.tag() else {
+                continue;
+            };
+            let c = self.node_class[idx];
+            let cf = self.find(c);
+            map.entry(tag).or_default().push(cf);
+        }
+        for list in map.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        map
     }
 
     fn node_width(&mut self, n: &ENode) -> Option<Width> {
@@ -531,7 +630,10 @@ impl EGraph {
                 kept.push(p);
             }
             let c = self.find(c);
-            self.classes[c as usize].parents.extend(kept);
+            let dst = &mut self.classes[c as usize].parents;
+            dst.extend(kept);
+            dst.sort_unstable();
+            dst.dedup();
         }
         Ok(())
     }

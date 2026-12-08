@@ -19,13 +19,64 @@
 //! # Ok::<(), bitwright::Error>(())
 //! ```
 
-use std::collections::HashMap;
+use std::sync::Arc;
 
-use crate::prove::{self, Outcome};
-use crate::{BinOp, BitVec, CmpOp, Context, Error, Expr, SymbolKey, UnOp, View, Width};
+use crate::hash::IdMap;
+use crate::prove::{self, Outcome, Question};
+use crate::{
+    Assumptions, BinOp, BitVec, CmpOp, Context, Error, Expr, FnEnv, SymbolKey, UnOp, View, Width,
+};
+
+/// An operator shape scored by a [`Config::cost_fn`] objective.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SynthOp {
+    /// A bit-vector constant.
+    Const,
+    /// An input symbol.
+    Var,
+    /// A unary operator.
+    Un(UnOp),
+    /// A binary operator.
+    Bin(BinOp),
+    /// A 1-bit comparison.
+    Cmp(CmpOp),
+    /// Conditional `select`.
+    Select,
+    /// A width cast (`zext`, `sext`, `extract`, `concat`).
+    Cast,
+}
+
+/// Host-supplied per-node cost callback for strength-reduction synthesis (minimizing target-ISA
+/// cost rather than raw node count).
+pub struct CostFn(std::panic::AssertUnwindSafe<Arc<dyn Fn(SynthOp, Width) -> u64 + Send + Sync>>);
+
+impl Clone for CostFn {
+    fn clone(&self) -> Self {
+        Self(std::panic::AssertUnwindSafe(Arc::clone(&self.0.0)))
+    }
+}
+
+impl CostFn {
+    /// Wraps a cost callback.
+    pub fn new(f: impl Fn(SynthOp, Width) -> u64 + Send + Sync + 'static) -> Self {
+        Self(std::panic::AssertUnwindSafe(Arc::new(f)))
+    }
+
+    /// Evaluates the cost of operator `op` at result width `width`.
+    pub fn eval(&self, op: SynthOp, width: Width) -> u64 {
+        (self.0.0)(op, width)
+    }
+}
+
+impl core::fmt::Debug for CostFn {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("CostFn(..)")
+    }
+}
 
 /// How far to search.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Config {
     /// The largest candidate, in nodes (a tree: leaves and operators).
@@ -46,6 +97,8 @@ pub struct Config {
     pub restarts: usize,
     /// At most this many variables.
     pub max_vars: usize,
+    /// Maximum number of constants in the synthesis leaf pool (default `16`).
+    pub max_consts: usize,
     /// Whether candidates may hold comparisons (`== != <u <s`, each the value 0 or 1 at the
     /// target's width; a comparison counts one node, its extension none). On by default:
     /// `(x | -x) >>u 63` is `x != 0`, and a sum with a correction where a value is zero has
@@ -61,6 +114,36 @@ pub struct Config {
     /// Whether candidates may hold bit-count and reversal operators (`popcnt`, `clz`, `ctz`,
     /// `bitrev`, and `bswap` at byte-multiple widths). Off by default.
     pub bitops: bool,
+    /// Optional target-ISA cost objective: when set, synthesis accepts any proved equivalent
+    /// whose total DAG cost under `cost_fn` is strictly lower than the input's, even if it has
+    /// more nodes (enabling strength reduction such as `x * 3 => (x << 1) + x`).
+    pub cost_fn: Option<CostFn>,
+    /// Optional restriction/override of unary operators in the grammar.
+    pub allowed_un: Option<Vec<UnOp>>,
+    /// Optional restriction/override of binary operators in the grammar.
+    pub allowed_bin: Option<Vec<BinOp>>,
+}
+
+impl core::fmt::Debug for Config {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Config")
+            .field("max_size", &self.max_size)
+            .field("max_terms", &self.max_terms)
+            .field("samples", &self.samples)
+            .field("conflicts", &self.conflicts)
+            .field("propagations", &self.propagations)
+            .field("restarts", &self.restarts)
+            .field("max_vars", &self.max_vars)
+            .field("max_consts", &self.max_consts)
+            .field("comparisons", &self.comparisons)
+            .field("selects", &self.selects)
+            .field("rotations", &self.rotations)
+            .field("bitops", &self.bitops)
+            .field("cost_fn", &self.cost_fn.is_some())
+            .field("allowed_un", &self.allowed_un)
+            .field("allowed_bin", &self.allowed_bin)
+            .finish()
+    }
 }
 
 impl Default for Config {
@@ -73,10 +156,14 @@ impl Default for Config {
             propagations: u64::MAX,
             restarts: 8,
             max_vars: 4,
+            max_consts: 16,
             comparisons: true,
             selects: true,
             rotations: false,
             bitops: false,
+            cost_fn: None,
+            allowed_un: None,
+            allowed_bin: None,
         }
     }
 }
@@ -91,6 +178,16 @@ impl Config {
             ..Config::default()
         }
     }
+
+    /// Sets [`cost_fn`](Self::cost_fn) for target-ISA strength-reduction synthesis.
+    #[must_use]
+    pub fn with_cost_fn(
+        mut self,
+        f: impl Fn(SynthOp, Width) -> u64 + Send + Sync + 'static,
+    ) -> Self {
+        self.cost_fn = Some(CostFn::new(f));
+        self
+    }
 }
 
 setters!(Config {
@@ -101,10 +198,13 @@ setters!(Config {
     with_propagations: propagations: u64,
     with_restarts: restarts: usize,
     with_max_vars: max_vars: usize,
+    with_max_consts: max_consts: usize,
     with_comparisons: comparisons: bool,
     with_selects: selects: bool,
     with_rotations: rotations: bool,
     with_bitops: bitops: bool,
+    with_allowed_un: allowed_un ? Vec<UnOp>,
+    with_allowed_bin: allowed_bin ? Vec<BinOp>,
 });
 
 const UNARY_BASE: [UnOp; 2] = [UnOp::Not, UnOp::Neg];
@@ -123,25 +223,38 @@ const BINARY_BASE: [BinOp; 11] = [
 ];
 const BINARY_ROT: [BinOp; 2] = [BinOp::RotL, BinOp::RotR];
 
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 struct Grammar {
     comparisons: bool,
+    all_comparisons: bool,
     selects: bool,
     rotations: bool,
     bitops: bool,
+    allowed_un: Option<Vec<UnOp>>,
+    allowed_bin: Option<Vec<BinOp>>,
 }
 
 impl Grammar {
-    fn from_cfg(cfg: &Config) -> Self {
+    fn from_cfg(cfg: &Config, predicate_mode: bool) -> Self {
         Grammar {
-            comparisons: cfg.comparisons,
+            comparisons: cfg.comparisons || predicate_mode,
+            all_comparisons: predicate_mode,
             selects: cfg.selects,
             rotations: cfg.rotations,
             bitops: cfg.bitops,
+            allowed_un: cfg.allowed_un.clone(),
+            allowed_bin: cfg.allowed_bin.clone(),
         }
     }
 
-    fn unary_ops(self, bits: u16) -> Vec<UnOp> {
+    fn unary_ops(&self, bits: u16) -> Vec<UnOp> {
+        if let Some(ref custom) = self.allowed_un {
+            return custom
+                .iter()
+                .copied()
+                .filter(|&op| op != UnOp::Bswap || bits.is_multiple_of(8))
+                .collect();
+        }
         let mut ops = UNARY_BASE.to_vec();
         if self.bitops {
             ops.push(UnOp::Popcnt);
@@ -155,12 +268,23 @@ impl Grammar {
         ops
     }
 
-    fn binary_ops(self) -> Vec<BinOp> {
+    fn binary_ops(&self) -> Vec<BinOp> {
+        if let Some(ref custom) = self.allowed_bin {
+            return custom.clone();
+        }
         let mut ops = BINARY_BASE.to_vec();
         if self.rotations {
             ops.extend_from_slice(&BINARY_ROT);
         }
         ops
+    }
+
+    fn compare_ops(&self) -> &'static [CmpOp] {
+        if self.all_comparisons {
+            &COMPARE_ALL
+        } else {
+            &COMPARE
+        }
     }
 }
 
@@ -168,23 +292,45 @@ impl Grammar {
 /// more node (`a <=u b` is `1 ^ (b <u a)`).
 const COMPARE: [CmpOp; 4] = [CmpOp::Eq, CmpOp::Ne, CmpOp::Ult, CmpOp::Slt];
 
+/// Full comparison set used in 1-bit predicate synthesis so `a <=u b` and `a <=s b` are direct.
+const COMPARE_ALL: [CmpOp; 6] = [
+    CmpOp::Eq,
+    CmpOp::Ne,
+    CmpOp::Ult,
+    CmpOp::Ule,
+    CmpOp::Slt,
+    CmpOp::Sle,
+];
+
 /// The most pairs of terms tried as a candidate in one round (see `Search::pairs`).
 const MAX_PAIRS: usize = 64;
 
 fn commutative(op: BinOp) -> bool {
     matches!(
         op,
-        BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor
+        BinOp::Add
+            | BinOp::Mul
+            | BinOp::UMulHi
+            | BinOp::SMulHi
+            | BinOp::And
+            | BinOp::Or
+            | BinOp::Xor
     )
 }
 
 #[derive(Copy, Clone, Debug)]
 enum Term {
     Var(usize),
+    /// Zero-extended narrower symbol (`var_width < work_width`).
+    ZextVar(usize),
+    /// Sign-extended narrower symbol (`var_width < work_width`).
+    SextVar(usize),
+    /// Extracted slice `[lo, lo + work_width)` of a wider symbol (`var_width > work_width`).
+    ExtractVar(usize, u16),
     Const(u64),
     Un(UnOp, u32),
     Bin(BinOp, u32, u32),
-    /// A comparison, zero-extended to the target's width.
+    /// A comparison, zero-extended to the working width.
     Cmp(CmpOp, u32, u32),
     /// `select(c != 0, a, b)`.
     Sel(u32, u32, u32),
@@ -280,6 +426,24 @@ impl Lanes {
                     ((a << l) | (a >> (self.w - l))) & m
                 }
             }
+            BinOp::SDiv => {
+                let (sa, sb) = (self.sx(a), self.sx(b));
+                let r = if sb == 0 {
+                    if sa < 0 { 1 } else { -1 }
+                } else {
+                    sa.wrapping_div(sb)
+                };
+                (r as u64) & m
+            }
+            BinOp::SRem => {
+                let (sa, sb) = (self.sx(a), self.sx(b));
+                let r = if sb == 0 { sa } else { sa.wrapping_rem(sb) };
+                (r as u64) & m
+            }
+            BinOp::UMulHi => ((u128::from(a) * u128::from(b)) >> self.w) as u64 & m,
+            BinOp::SMulHi => {
+                ((i128::from(self.sx(a)) * i128::from(self.sx(b))) >> self.w) as u64 & m
+            }
             _ => unreachable!("an operator of the grammar"),
         }
     }
@@ -289,12 +453,14 @@ impl Lanes {
 struct Search<'a> {
     lanes: Lanes,
     points: &'a [Vec<u64>],
+    var_widths: &'a [Width],
     terms: Vec<Term>,
     sizes: Vec<u8>,
     /// Each term's values at the points, `points.len()` words per term.
     values: Vec<u64>,
-    seen: HashMap<u64, Vec<u32>>,
+    seen: IdMap<u64, Vec<u32>>,
     by_size: Vec<Vec<u32>>,
+    scratch: Vec<u64>,
 }
 
 enum Step {
@@ -324,11 +490,13 @@ impl Search<'_> {
         &self.values[t as usize * n..(t as usize + 1) * n]
     }
 
-    /// Adds a term with these values unless one with them exists: its index if new.
-    fn add(&mut self, t: Term, size: u8, row: Vec<u64>) -> Option<u32> {
-        let h = hash(&row);
+    /// Adds a term with the values currently in `self.scratch` unless one with them exists.
+    fn add_scratch(&mut self, t: Term, size: u8) -> Option<u32> {
+        let h = hash(&self.scratch);
         if let Some(list) = self.seen.get(&h)
-            && let Some(&k) = list.iter().find(|&&k| self.row(k) == &row[..])
+            && let Some(&k) = list
+                .iter()
+                .find(|&&k| self.row(k) == self.scratch.as_slice())
         {
             // A comparison takes the place of a term of its size with its values that is
             // none (`x == 0` of `1 >>u x`): it reads as what it is, and as a select's
@@ -344,39 +512,37 @@ impl Search<'_> {
         let k = self.terms.len() as u32;
         self.terms.push(t);
         self.sizes.push(size);
-        self.values.extend_from_slice(&row);
+        self.values.extend_from_slice(&self.scratch);
         self.seen.entry(h).or_default().push(k);
         self.by_size[size as usize].push(k);
         Some(k)
     }
 
-    /// Enumerates by size until a term behaves like `target` (skipping the ones in `refuted`).
-    /// Enumerates by size until a term behaves like `target` (skipping the ones in
-    /// `refuted`); then, where none does, looks for two of the terms whose sum, difference
-    /// or exclusive or does ([`pairs`](Self::pairs)).
+    /// Enumerates by size until a term behaves like `target` (skipping the ones in `refuted`);
+    /// then, where none does, looks for two of the terms whose sum, difference, exclusive or, or
+    /// STUN conditional `select` does ([`pairs`](Self::pairs)).
     fn run(
         &mut self,
         leaves: &[Term],
         target: &[u64],
         max_size: u8,
         max_terms: usize,
-        grammar: Grammar,
+        grammar: &Grammar,
         refuted: &mut dyn FnMut(u32, &Search<'_>) -> Result<bool, Error>,
     ) -> Result<Step, Error> {
         match self.enumerate(leaves, target, max_size, max_terms, grammar, refuted)? {
             Step::Candidate => Ok(Step::Candidate),
-            Step::Exhausted => self.pairs(target, refuted),
+            Step::Exhausted => self.pairs(target, grammar, refuted),
         }
     }
 
-    /// Two enumerated terms that make the target together: `t + c`, `t − c`, `c − t` or
-    /// `t ^ c`. For each term `t` the other is looked up by the values it must have, so an
-    /// answer of twice the enumeration's size is found where its top is one of these: a sum
-    /// with a correction (`x − 2 − zext(x == 0 | y == 0)`), a value with a flag in bits it
-    /// has clear. The smallest pairs are tried first, at most [`MAX_PAIRS`] of them.
+    /// Two enumerated terms that make the target together: `t + c`, `t − c`, `c − t`, `t ^ c`, or
+    /// (STUN) `select(cond, a, b)` where `a` agrees with `target` on `cond != 0` and `b` agrees on
+    /// `cond == 0`. The smallest pairs are tried first, at most [`MAX_PAIRS`] of them.
     fn pairs(
         &mut self,
         target: &[u64],
+        grammar: &Grammar,
         refuted: &mut dyn FnMut(u32, &Search<'_>) -> Result<bool, Error>,
     ) -> Result<Step, Error> {
         let n = self.n();
@@ -385,6 +551,11 @@ impl Search<'_> {
         let mut row = vec![0u64; n];
         for t in 0..count {
             for op in [BinOp::Add, BinOp::Sub, BinOp::Xor] {
+                if let Some(ref allowed) = grammar.allowed_bin
+                    && !allowed.contains(&op)
+                {
+                    continue;
+                }
                 // `c` with `t op c` the target; and for a difference, with `c − t` it too.
                 for flip in [false, true] {
                     if flip && op != BinOp::Sub {
@@ -421,6 +592,46 @@ impl Search<'_> {
                 }
             }
         }
+        // STUN conditional `select(cond, a, b)` unification over the smallest boolean conditions.
+        if grammar.selects {
+            let scan_limit = (count as usize).min(4096) as u32;
+            let mut conds: Vec<u32> = Vec::new();
+            for c in 0..scan_limit {
+                let rc = self.row(c);
+                if rc.iter().all(|&v| v <= 1) && rc.iter().any(|&v| v != rc[0]) {
+                    conds.push(c);
+                    if conds.len() >= 48 {
+                        break;
+                    }
+                }
+            }
+            for c in conds {
+                let rc = self.row(c);
+                let mut best_t: Option<u32> = None;
+                let mut best_f: Option<u32> = None;
+                for t in 0..scan_limit {
+                    let rt = self.row(t);
+                    if best_t.is_none() && (0..n).all(|p| rc[p] == 0 || rt[p] == target[p]) {
+                        best_t = Some(t);
+                    }
+                    if best_f.is_none() && (0..n).all(|p| rc[p] != 0 || rt[p] == target[p]) {
+                        best_f = Some(t);
+                    }
+                    if best_t.is_some() && best_f.is_some() {
+                        break;
+                    }
+                }
+                if let (Some(a), Some(b)) = (best_t, best_f)
+                    && a != b
+                {
+                    let sc = self.sizes[c as usize];
+                    let sa = self.sizes[a as usize];
+                    let sb = self.sizes[b as usize];
+                    let size = sc.saturating_add(sa).saturating_add(sb).saturating_add(1);
+                    found.push((size, sa.max(sb), Term::Sel(c, a, b)));
+                }
+            }
+        }
         found.sort_by_key(|f| (f.0, f.1));
         for (size, _, term) in found.into_iter().take(MAX_PAIRS) {
             // (Not among the terms of the enumeration: nothing is built over it.)
@@ -441,23 +652,31 @@ impl Search<'_> {
         target: &[u64],
         max_size: u8,
         max_terms: usize,
-        grammar: Grammar,
+        grammar: &Grammar,
         refuted: &mut dyn FnMut(u32, &Search<'_>) -> Result<bool, Error>,
     ) -> Result<Step, Error> {
         let n = self.n();
         let unary_ops = grammar.unary_ops(self.lanes.w as u16);
         let binary_ops = grammar.binary_ops();
+        let compare_ops = grammar.compare_ops();
         self.by_size = vec![Vec::new(); max_size as usize + 1];
+        self.scratch.resize(n, 0);
         for &l in leaves {
-            let row: Vec<u64> = (0..n)
-                .map(|p| match l {
-                    Term::Var(v) => self.points[p][v],
+            for p in 0..n {
+                self.scratch[p] = match l {
+                    Term::Var(v) | Term::ZextVar(v) => self.points[p][v] & self.lanes.mask,
+                    Term::SextVar(v) => {
+                        let sw = u32::from(self.var_widths[v].bits());
+                        let s = 64 - sw;
+                        (((self.points[p][v] << s) as i64) >> s) as u64 & self.lanes.mask
+                    }
+                    Term::ExtractVar(v, lo) => (self.points[p][v] >> lo) & self.lanes.mask,
                     Term::Const(c) => c,
                     _ => unreachable!("a leaf"),
-                })
-                .collect();
-            let is_target = row[..] == target[..];
-            if let Some(k) = self.add(l, 1, row)
+                };
+            }
+            let is_target = self.scratch.as_slice() == target;
+            if let Some(k) = self.add_scratch(l, 1)
                 && is_target
                 && !refuted(k, self)?
             {
@@ -469,9 +688,12 @@ impl Search<'_> {
             let prev: Vec<u32> = self.by_size[size as usize - 1].clone();
             for &op in &unary_ops {
                 for &a in &prev {
-                    let row: Vec<u64> = self.row(a).iter().map(|&x| self.lanes.un(op, x)).collect();
-                    let is_target = row[..] == target[..];
-                    if let Some(k) = self.add(Term::Un(op, a), size, row)
+                    let base = a as usize * n;
+                    for p in 0..n {
+                        self.scratch[p] = self.lanes.un(op, self.values[base + p]);
+                    }
+                    let is_target = self.scratch.as_slice() == target;
+                    if let Some(k) = self.add_scratch(Term::Un(op, a), size)
                         && is_target
                         && !refuted(k, self)?
                     {
@@ -492,19 +714,18 @@ impl Search<'_> {
                         continue;
                     }
                     for &a in &left {
+                        let ba = a as usize * n;
                         for &b in &right {
                             if commutative(op) && i == j && b < a {
                                 continue;
                             }
-                            let ra = self.row(a);
-                            let rb = self.row(b);
-                            let row: Vec<u64> = ra
-                                .iter()
-                                .zip(rb)
-                                .map(|(&x, &y)| self.lanes.bin(op, x, y))
-                                .collect();
-                            let is_target = row[..] == target[..];
-                            if let Some(k) = self.add(Term::Bin(op, a, b), size, row)
+                            let bb = b as usize * n;
+                            for p in 0..n {
+                                self.scratch[p] =
+                                    self.lanes.bin(op, self.values[ba + p], self.values[bb + p]);
+                            }
+                            let is_target = self.scratch.as_slice() == target;
+                            if let Some(k) = self.add_scratch(Term::Bin(op, a, b), size)
                                 && is_target
                                 && !refuted(k, self)?
                             {
@@ -519,25 +740,24 @@ impl Search<'_> {
                 if !grammar.comparisons {
                     continue;
                 }
-                for op in COMPARE {
+                for &op in compare_ops {
                     let symmetric = matches!(op, CmpOp::Eq | CmpOp::Ne);
                     if symmetric && i > j {
                         continue;
                     }
                     for &a in &left {
+                        let ba = a as usize * n;
                         for &b in &right {
                             if symmetric && i == j && b < a {
                                 continue;
                             }
-                            let ra = self.row(a);
-                            let rb = self.row(b);
-                            let row: Vec<u64> = ra
-                                .iter()
-                                .zip(rb)
-                                .map(|(&x, &y)| self.lanes.cmp(op, x, y))
-                                .collect();
-                            let is_target = row[..] == target[..];
-                            if let Some(k) = self.add(Term::Cmp(op, a, b), size, row)
+                            let bb = b as usize * n;
+                            for p in 0..n {
+                                self.scratch[p] =
+                                    self.lanes.cmp(op, self.values[ba + p], self.values[bb + p]);
+                            }
+                            let is_target = self.scratch.as_slice() == target;
+                            if let Some(k) = self.add_scratch(Term::Cmp(op, a, b), size)
                                 && is_target
                                 && !refuted(k, self)?
                             {
@@ -553,13 +773,21 @@ impl Search<'_> {
             if !grammar.selects {
                 continue;
             }
-            // Selects: a condition of size `ci` (two nodes at least: no leaf is one), arms
-            // of sizes `j` and `size − 1 − ci − j`.
-            for ci in 2..size.saturating_sub(2) {
+            // Selects: a condition of size `ci` (including 1-bit `ZextVar` leaves!), arms of
+            // sizes `j` and `size − 1 − ci − j`.
+            for ci in 1..size.saturating_sub(2) {
                 let conds: Vec<u32> = self.by_size[ci as usize]
                     .iter()
                     .copied()
                     .filter(|&c| {
+                        if ci == 1
+                            && !matches!(
+                                self.terms[c as usize],
+                                Term::ZextVar(v) if self.var_widths[v] == Width::W1
+                            )
+                        {
+                            return false;
+                        }
                         let row = self.row(c);
                         row.iter().all(|&v| v <= 1) && row.iter().any(|&v| v != row[0])
                     })
@@ -572,17 +800,23 @@ impl Search<'_> {
                     let left: Vec<u32> = self.by_size[j as usize].clone();
                     let right: Vec<u32> = self.by_size[(rest - j) as usize].clone();
                     for &c in &conds {
+                        let bc = c as usize * n;
                         for &a in &left {
+                            let ba = a as usize * n;
                             for &b in &right {
                                 if a == b {
                                     continue;
                                 }
-                                let (rc, ra, rb) = (self.row(c), self.row(a), self.row(b));
-                                let row: Vec<u64> = (0..n)
-                                    .map(|p| if rc[p] != 0 { ra[p] } else { rb[p] })
-                                    .collect();
-                                let is_target = row[..] == target[..];
-                                if let Some(k) = self.add(Term::Sel(c, a, b), size, row)
+                                let bb = b as usize * n;
+                                for p in 0..n {
+                                    self.scratch[p] = if self.values[bc + p] != 0 {
+                                        self.values[ba + p]
+                                    } else {
+                                        self.values[bb + p]
+                                    };
+                                }
+                                let is_target = self.scratch.as_slice() == target;
+                                if let Some(k) = self.add_scratch(Term::Sel(c, a, b), size)
                                     && is_target
                                     && !refuted(k, self)?
                                 {
@@ -600,10 +834,13 @@ impl Search<'_> {
         Ok(Step::Exhausted)
     }
 
-    /// Term `k` as an expression.
+    /// Term `k` as an expression of `width`.
     fn build(&self, cx: &mut Context, vars: &[Expr], width: Width, k: u32) -> Result<Expr, Error> {
         Ok(match self.terms[k as usize] {
             Term::Var(v) => vars[v],
+            Term::ZextVar(v) => cx.zext(vars[v], width)?,
+            Term::SextVar(v) => cx.sext(vars[v], width)?,
+            Term::ExtractVar(v, lo) => cx.extract(vars[v], lo, width)?,
             Term::Const(c) => cx.constant(&BitVec::wrapping_from_u64(width, c))?,
             Term::Un(op, a) => {
                 let a = self.build(cx, vars, width, a)?;
@@ -622,24 +859,14 @@ impl Search<'_> {
                     self.build(cx, vars, width, b)?,
                 );
                 let c = cx.cmp(op, a, b)?;
-                cx.zext(c, width)?
+                if width == Width::W1 {
+                    c
+                } else {
+                    cx.zext(c, width)?
+                }
             }
             Term::Sel(c, a, b) => {
-                // The condition as one bit: the comparison itself, or the term against 0.
-                let cond = match self.terms[c as usize] {
-                    Term::Cmp(op, x, y) => {
-                        let (x, y) = (
-                            self.build(cx, vars, width, x)?,
-                            self.build(cx, vars, width, y)?,
-                        );
-                        cx.cmp(op, x, y)?
-                    }
-                    _ => {
-                        let t = self.build(cx, vars, width, c)?;
-                        let zero = cx.zero(width)?;
-                        cx.cmp(CmpOp::Ne, t, zero)?
-                    }
-                };
+                let cond = self.build_cond(cx, vars, width, c)?;
                 let (a, b) = (
                     self.build(cx, vars, width, a)?,
                     self.build(cx, vars, width, b)?,
@@ -647,6 +874,57 @@ impl Search<'_> {
                 cx.select(cond, a, b)?
             }
         })
+    }
+
+    fn is_bool_row(&self, k: u32) -> bool {
+        self.row(k).iter().all(|&v| v <= 1)
+    }
+
+    /// Builds a `{0, 1}`-valued term directly as a 1-bit expression (for `Select` conditions and
+    /// 1-bit predicate synthesis over wider inputs).
+    fn build_cond(
+        &self,
+        cx: &mut Context,
+        vars: &[Expr],
+        width: Width,
+        k: u32,
+    ) -> Result<Expr, Error> {
+        match self.terms[k as usize] {
+            Term::Var(v) if self.var_widths[v] == Width::W1 => Ok(vars[v]),
+            Term::ZextVar(v) if self.var_widths[v] == Width::W1 => Ok(vars[v]),
+            Term::Const(0) => cx.zero(Width::W1),
+            Term::Const(1) => cx.one(Width::W1),
+            Term::Cmp(op, x, y) => {
+                let (x, y) = (
+                    self.build(cx, vars, width, x)?,
+                    self.build(cx, vars, width, y)?,
+                );
+                cx.cmp(op, x, y)
+            }
+            Term::Bin(op @ (BinOp::And | BinOp::Or | BinOp::Xor), x, y)
+                if self.is_bool_row(x) && self.is_bool_row(y) =>
+            {
+                if op == BinOp::Xor && matches!(self.terms[x as usize], Term::Const(1)) {
+                    let cy = self.build_cond(cx, vars, width, y)?;
+                    return cx.not(cy);
+                }
+                if op == BinOp::Xor && matches!(self.terms[y as usize], Term::Const(1)) {
+                    let cx_b = self.build_cond(cx, vars, width, x)?;
+                    return cx.not(cx_b);
+                }
+                let bx = self.build_cond(cx, vars, width, x)?;
+                let by = self.build_cond(cx, vars, width, y)?;
+                cx.bin(op, bx, by)
+            }
+            _ => {
+                let t = self.build(cx, vars, width, k)?;
+                if width == Width::W1 {
+                    Ok(t)
+                } else {
+                    cx.extract(t, 0, Width::W1)
+                }
+            }
+        }
     }
 }
 
@@ -702,111 +980,323 @@ pub struct Report {
     pub unproved: Option<(Expr, prove::Unknown)>,
 }
 
-/// A smaller expression equal to `e` (proved), over `e`'s variables, the constants it mentions,
-/// 0, 1, all ones, the width less one and the sign bit, and the configured operators (`~ − + − · &
-/// | ^ << >>u >>s udiv urem`, comparisons, `select`, and opt-in `rotations` / `bitops`); `None`
-/// when none is found within the limits. Supports all widths `1..=512` whose variables all have
-/// `e`'s width. [`synthesize_report`] also says which candidate was left unproved.
+fn expr_dag_cost(cx: &mut Context, root: Expr, cost_fn: &CostFn) -> Result<u64, Error> {
+    let mut total = 0u64;
+    for node in cx.post_order(&[root])? {
+        let w = cx.width(node)?;
+        let op = match cx.view(node)? {
+            View::Const(_) => SynthOp::Const,
+            View::Sym(_) => SynthOp::Var,
+            View::Un(u, _) => SynthOp::Un(u),
+            View::Bin(b, _, _) => SynthOp::Bin(b),
+            View::Cmp(c, _, _) => SynthOp::Cmp(c),
+            View::Select { .. } => SynthOp::Select,
+            _ => SynthOp::Cast,
+        };
+        total = total.saturating_add(cost_fn.eval(op, w));
+    }
+    Ok(total)
+}
+
+fn prove_equal_under(
+    cx: &mut Context,
+    a: Expr,
+    b: Expr,
+    assumptions: Option<&Assumptions>,
+    pcfg: &prove::Config,
+) -> Result<Outcome, Error> {
+    if assumptions.is_none() {
+        return prove::equal(cx, a, b, pcfg);
+    }
+    let eq = cx.eq(a, b)?;
+    let mut q = Question::valid_under(cx, eq, assumptions, pcfg)?;
+    q.solve(cx, pcfg.limits())
+}
+
+/// A smaller (or lower-cost under [`Config::cost_fn`]) expression equal to `e` (proved), over
+/// `e`'s variables, constants, and configured operators; `None` when none is found within the
+/// limits. Supports widths `1..=512`, mixed-width inputs (`<= 64` bits), and 1-bit predicate
+/// synthesis over wider inputs. [`synthesize_report`] also names any candidate left unproved.
 pub fn synthesize(cx: &mut Context, e: Expr, cfg: &Config) -> Result<Option<Expr>, Error> {
     Ok(synthesize_report(cx, e, cfg)?.found)
 }
 
+/// [`synthesize`], valid wherever `assumptions` hold.
+pub fn synthesize_with(
+    cx: &mut Context,
+    e: Expr,
+    cfg: &Config,
+    assumptions: &Assumptions,
+) -> Result<Option<Expr>, Error> {
+    Ok(synthesize_report_with(cx, e, cfg, assumptions)?.found)
+}
+
 /// [`synthesize`], with the candidate whose proof was not decided ([`Report::unproved`]).
 pub fn synthesize_report(cx: &mut Context, e: Expr, cfg: &Config) -> Result<Report, Error> {
+    synthesize_report_impl(cx, e, cfg, None)
+}
+
+/// [`synthesize_report`], valid wherever `assumptions` hold.
+pub fn synthesize_report_with(
+    cx: &mut Context,
+    e: Expr,
+    cfg: &Config,
+    assumptions: &Assumptions,
+) -> Result<Report, Error> {
+    if assumptions.is_infeasible() {
+        return Ok(Report::default());
+    }
+    synthesize_report_impl(cx, e, cfg, Some(assumptions))
+}
+
+fn synthesize_report_impl(
+    cx: &mut Context,
+    e: Expr,
+    cfg: &Config,
+    assumptions: Option<&Assumptions>,
+) -> Result<Report, Error> {
     let nothing = Ok(Report::default());
     let width = cx.width(e)?;
     let w = u32::from(width.bits());
     let ids = cx.symbols_in(&[e])?;
     let mut vars = Vec::with_capacity(ids.len());
+    let mut var_widths = Vec::with_capacity(ids.len());
     let mut keys: Vec<SymbolKey> = Vec::new();
+    let mut var_known: Vec<Option<crate::KnownBits>> = Vec::new();
     for id in ids {
         let (Some(k), Some(sw)) = (cx.symbol_key(id).cloned(), cx.symbol_width(id)) else {
             continue;
         };
-        if sw != width {
-            return nothing;
+        let sym = cx.symbol(k.clone(), sw)?;
+        let mut known = cx.declared_known(sym).ok().flatten();
+        if let Some(a) = assumptions
+            && let Ok(Some(af)) = cx.facts_with(sym, a)
+        {
+            let ak = af.known();
+            known = Some(match known {
+                Some(dk) => dk.meet(&ak).unwrap_or(dk),
+                None => ak,
+            });
         }
-        vars.push(cx.symbol(k.clone(), sw)?);
+        vars.push(sym);
+        var_widths.push(sw);
         keys.push(k);
+        var_known.push(known);
     }
     if vars.len() > cfg.max_vars {
         return nothing;
     }
-    // Candidates are enumerated by tree size, up to the target's less one; an answer must also
-    // be smaller as a DAG (what it costs).
-    let limit = (cx.tree_size(e)?.saturating_sub(1)).min(u32::from(cfg.max_size)) as u8;
+    let all_same_width = var_widths.iter().all(|&sw| sw == width);
+    let max_var_w = var_widths.iter().map(|sw| sw.bits()).max().unwrap_or(0);
+    // Candidates are enumerated by tree size: up to `tree_size(e) - 1` under size minimization, or
+    // `cfg.max_size` when a custom target-ISA `cost_fn` allows strength reduction.
+    let limit = if cfg.cost_fn.is_some() {
+        cfg.max_size
+    } else {
+        (cx.tree_size(e)?.saturating_sub(1)).min(u32::from(cfg.max_size)) as u8
+    };
     let dag = match cx.dag_size(&[e], u32::MAX)? {
         crate::Bounded::Exact(n) | crate::Bounded::AtLeast(n) => n,
+    };
+    let input_cost = match &cfg.cost_fn {
+        Some(f) => Some(expr_dag_cost(cx, e, f)?),
+        None => None,
     };
     if limit == 0 {
         return nothing;
     }
     if w > 64 {
-        return synthesize_wide(cx, e, width, &vars, &keys, limit, dag, cfg);
+        if !all_same_width {
+            return nothing;
+        }
+        return synthesize_wide(
+            cx,
+            e,
+            width,
+            &vars,
+            &keys,
+            &var_known,
+            limit,
+            dag,
+            input_cost,
+            assumptions,
+            cfg,
+        );
     }
-    let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
-    let mut leaves: Vec<Term> = (0..vars.len()).map(Term::Var).collect();
+    if max_var_w > 64 {
+        return nothing;
+    }
+    // 1-bit predicate mode: synthesize a 1-bit comparison/boolean expression over wider inputs!
+    let predicate_mode = width == Width::W1 && max_var_w > 1;
+    let work_width = if predicate_mode {
+        Width::new(max_var_w).unwrap_or(width)
+    } else {
+        width
+    };
+    let work_w = u32::from(work_width.bits());
+    let mask = if work_w == 64 {
+        u64::MAX
+    } else {
+        (1u64 << work_w) - 1
+    };
+    let mut leaves: Vec<Term> = Vec::new();
+    // Collect any explicit extract offsets from wider symbols in `e`.
+    let mut extra_extracts: Vec<(usize, u16)> = Vec::new();
+    if !all_same_width {
+        for x in cx.post_order(&[e])? {
+            if let View::Extract { lo, src } = cx.view(x)?
+                && cx.width(x)? == work_width
+                && let Some(vi) = vars.iter().position(|&v| v == src)
+                && lo > 0
+                && !extra_extracts.contains(&(vi, lo))
+            {
+                extra_extracts.push((vi, lo));
+            }
+        }
+    }
+    for (vi, &sw) in var_widths.iter().enumerate() {
+        if sw == work_width {
+            leaves.push(Term::Var(vi));
+        } else if sw.bits() < work_width.bits() {
+            leaves.push(Term::ZextVar(vi));
+            if !predicate_mode && sw.bits() > 1 {
+                leaves.push(Term::SextVar(vi));
+            }
+        } else {
+            leaves.push(Term::ExtractVar(vi, 0));
+            for &(evi, lo) in &extra_extracts {
+                if evi == vi {
+                    leaves.push(Term::ExtractVar(vi, lo));
+                }
+            }
+        }
+    }
     let mut consts = vec![
         0,
         1 & mask,
         mask,
-        u64::from(w - 1) & mask,
-        (1u64 << (w - 1)) & mask,
+        u64::from(work_w - 1) & mask,
+        (1u64 << (work_w - 1)) & mask,
     ];
-    for c in constants(cx, e, width)? {
+    let scraped = constants(cx, e, work_width)?;
+    for &c in &scraped {
         if !consts.contains(&c) {
             consts.push(c);
         }
     }
-    consts.dedup();
-    consts.truncate(10);
-    leaves.extend(consts.iter().map(|&c| Term::Const(c)));
-    // Sample points: boundary values, then pseudo-random ones.
-    let nv = vars.len();
-    let mut points: Vec<Vec<u64>> = Vec::new();
-    let specials = [
-        0,
-        1 & mask,
-        mask,
-        (1u64 << (w - 1)) & mask,
-        mask >> 1,
-        2 & mask,
-    ];
-    for s in 0..specials.len() {
-        points.push(
-            (0..nv)
-                .map(|v| specials[(s + v) % specials.len()])
-                .collect(),
-        );
+    // Derived constants (`log2(c)`, `c - 1`, `c + 1`, `~c`) for strength reduction & masks.
+    let max_consts = cfg.max_consts.max(5);
+    for &c in &scraped {
+        if consts.len() >= max_consts {
+            break;
+        }
+        let mut derived = [
+            c.wrapping_sub(1) & mask,
+            c.wrapping_add(1) & mask,
+            !c & mask,
+        ];
+        if c.is_power_of_two() {
+            let tz = u64::from(c.trailing_zeros()) & mask;
+            if !consts.contains(&tz) && consts.len() < max_consts {
+                consts.push(tz);
+            }
+        }
+        for d in &mut derived {
+            if !consts.contains(d) && consts.len() < max_consts {
+                consts.push(*d);
+            }
+        }
     }
-    let mut state = 0x2545_f491_4f6c_dd1du64 ^ u64::from(w);
+    consts.dedup();
+    consts.truncate(max_consts);
+    leaves.extend(consts.iter().map(|&c| Term::Const(c)));
+    // Sample points: boundary values (respecting each symbol's width, `declared_known`, and
+    // `assumptions`), then pseudo-random ones.
+    let nv = vars.len();
+    let fit_var = |v: usize, raw: u64| -> u64 {
+        let sw = var_widths[v];
+        let vm = if sw.bits() == 64 {
+            u64::MAX
+        } else {
+            (1u64 << sw.bits()) - 1
+        };
+        let mut x = raw & vm;
+        if let Some(kb) = var_known[v] {
+            let bv = BitVec::wrapping_from_u64(sw, x);
+            x = kb.fit(&bv).to_u64().unwrap_or(x) & vm;
+        }
+        x
+    };
+    let mut points: Vec<Vec<u64>> = Vec::new();
+    let mut push_if_valid = |cand: Vec<u64>, pts: &mut Vec<Vec<u64>>| -> Result<(), Error> {
+        if pts.contains(&cand) {
+            return Ok(());
+        }
+        if let Some(a) = assumptions
+            && !point_satisfies_assumptions(cx, &keys, &var_widths, &cand, a)?
+        {
+            return Ok(());
+        }
+        pts.push(cand);
+        Ok(())
+    };
+    let specials_for = |sw: Width| -> [u64; 6] {
+        let sb = u32::from(sw.bits());
+        let vm = if sb == 64 { u64::MAX } else { (1u64 << sb) - 1 };
+        [0, 1 & vm, vm, (1u64 << (sb - 1)) & vm, vm >> 1, 2 & vm]
+    };
+    for s in 0..6 {
+        let pt: Vec<u64> = (0..nv)
+            .map(|v| {
+                let sp = specials_for(var_widths[v]);
+                fit_var(v, sp[(s + v) % sp.len()])
+            })
+            .collect();
+        push_if_valid(pt, &mut points)?;
+    }
+    let mut state = 0x2545_f491_4f6c_dd1du64 ^ u64::from(work_w);
     let mut next = || {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
         state
     };
-    for _ in 0..cfg.samples {
-        points.push((0..nv).map(|_| next() & mask).collect());
+    let want_points = 6 + cfg.samples;
+    let max_draws = if assumptions.is_some() {
+        want_points * 16 + 64
+    } else {
+        cfg.samples + 8
+    };
+    for _ in 0..max_draws {
+        if points.len() >= want_points {
+            break;
+        }
+        let pt: Vec<u64> = (0..nv).map(|v| fit_var(v, next())).collect();
+        push_if_valid(pt, &mut points)?;
+    }
+    if points.is_empty() {
+        return nothing;
     }
     let pcfg = prove::Config::default()
         .with_max_conflicts(cfg.conflicts)
         .with_max_propagations(cfg.propagations);
-    let grammar = Grammar::from_cfg(cfg);
+    let grammar = Grammar::from_cfg(cfg, predicate_mode);
     for _restart in 0..=cfg.restarts {
         // The target's behavior at the points.
         let mut target = Vec::with_capacity(points.len());
         for p in &points {
-            target.push(value_at(cx, e, &keys, width, p)?);
+            target.push(value_at(cx, e, &keys, &var_widths, p)?);
         }
         let mut s = Search {
-            lanes: Lanes { w, mask },
+            lanes: Lanes { w: work_w, mask },
             points: &points,
+            var_widths: &var_widths,
             terms: Vec::new(),
             sizes: Vec::new(),
             values: Vec::new(),
-            seen: HashMap::new(),
+            seen: IdMap::default(),
             by_size: Vec::new(),
+            scratch: Vec::new(),
         };
         let mut counterexample: Option<Vec<u64>> = None;
         let mut found: Option<Expr> = None;
@@ -814,15 +1304,25 @@ pub fn synthesize_report(cx: &mut Context, e: Expr, cfg: &Config) -> Result<Repo
         let step = {
             let mut check = |k: u32, s: &Search<'_>| -> Result<bool, Error> {
                 // `true`: refuted (keep searching).
-                let cand = s.build(cx, &vars, width, k)?;
-                let smaller = match cx.dag_size(&[cand], dag)? {
-                    crate::Bounded::Exact(n) => n < dag,
-                    crate::Bounded::AtLeast(_) => false,
+                let cand = if predicate_mode {
+                    s.build_cond(cx, &vars, work_width, k)?
+                } else {
+                    s.build(cx, &vars, work_width, k)?
                 };
-                if cand == e || !smaller {
+                if cand == e {
                     return Ok(true);
                 }
-                match prove::equal(cx, e, cand, &pcfg)? {
+                let better = match (&cfg.cost_fn, input_cost) {
+                    (Some(f), Some(ic)) => expr_dag_cost(cx, cand, f)? < ic,
+                    _ => match cx.dag_size(&[cand], dag)? {
+                        crate::Bounded::Exact(n) => n < dag,
+                        crate::Bounded::AtLeast(_) => false,
+                    },
+                };
+                if !better {
+                    return Ok(true);
+                }
+                match prove_equal_under(cx, e, cand, assumptions, &pcfg)? {
                     Outcome::Proved(_) => {
                         found = Some(cand);
                         Ok(false)
@@ -849,7 +1349,7 @@ pub fn synthesize_report(cx: &mut Context, e: Expr, cfg: &Config) -> Result<Repo
                     }
                 }
             };
-            s.run(&leaves, &target, limit, cfg.max_terms, grammar, &mut check)?
+            s.run(&leaves, &target, limit, cfg.max_terms, &grammar, &mut check)?
         };
         if let Some(f) = found {
             return Ok(Report {
@@ -899,7 +1399,7 @@ struct WideSearch<'a> {
     terms: Vec<WideTerm>,
     sizes: Vec<u8>,
     values: Vec<BitVec>,
-    seen: HashMap<u64, Vec<u32>>,
+    seen: IdMap<u64, Vec<u32>>,
     by_size: Vec<Vec<u32>>,
 }
 
@@ -941,7 +1441,7 @@ impl WideSearch<'_> {
         target: &[BitVec],
         max_size: u8,
         max_terms: usize,
-        grammar: Grammar,
+        grammar: &Grammar,
         refuted: &mut dyn FnMut(u32, &WideSearch<'_>) -> Result<bool, Error>,
     ) -> Result<Step, Error> {
         match self.enumerate(leaves, target, max_size, max_terms, grammar, refuted)? {
@@ -1014,7 +1514,7 @@ impl WideSearch<'_> {
         target: &[BitVec],
         max_size: u8,
         max_terms: usize,
-        grammar: Grammar,
+        grammar: &Grammar,
         refuted: &mut dyn FnMut(u32, &WideSearch<'_>) -> Result<bool, Error>,
     ) -> Result<Step, Error> {
         let n = self.n();
@@ -1262,8 +1762,11 @@ fn synthesize_wide(
     width: Width,
     vars: &[Expr],
     keys: &[SymbolKey],
+    var_known: &[Option<crate::KnownBits>],
     limit: u8,
     dag: u32,
+    input_cost: Option<u64>,
+    assumptions: Option<&Assumptions>,
     cfg: &Config,
 ) -> Result<Report, Error> {
     let w = u32::from(width.bits());
@@ -1280,12 +1783,31 @@ fn synthesize_wide(
         }
     }
     consts.dedup();
-    consts.truncate(10);
+    consts.truncate(cfg.max_consts.max(5));
     let mut leaves: Vec<WideTerm> = (0..vars.len()).map(WideTerm::Var).collect();
     leaves.extend((0..consts.len()).map(WideTerm::Const));
 
     let nv = vars.len();
+    let fit_wide = |v: usize, raw: BitVec| -> BitVec {
+        match var_known[v] {
+            Some(kb) => kb.fit(&raw),
+            None => raw,
+        }
+    };
     let mut points: Vec<Vec<BitVec>> = Vec::new();
+    let mut push_wide_if_valid =
+        |cand: Vec<BitVec>, pts: &mut Vec<Vec<BitVec>>| -> Result<(), Error> {
+            if pts.contains(&cand) {
+                return Ok(());
+            }
+            if let Some(a) = assumptions
+                && !point_satisfies_assumptions_wide(cx, keys, &cand, a)?
+            {
+                return Ok(());
+            }
+            pts.push(cand);
+            Ok(())
+        };
     let specials = [
         BitVec::zero(width),
         BitVec::one(width),
@@ -1295,11 +1817,10 @@ fn synthesize_wide(
         BitVec::wrapping_from_u64(width, 2),
     ];
     for s in 0..specials.len() {
-        points.push(
-            (0..nv)
-                .map(|v| specials[(s + v) % specials.len()])
-                .collect(),
-        );
+        let pt: Vec<BitVec> = (0..nv)
+            .map(|v| fit_wide(v, specials[(s + v) % specials.len()]))
+            .collect();
+        push_wide_if_valid(pt, &mut points)?;
     }
     let nlimbs = usize::from(width.bits()).div_ceil(64);
     let mut state = 0x2545_f491_4f6c_dd1du64 ^ u64::from(w);
@@ -1309,20 +1830,31 @@ fn synthesize_wide(
         state ^= state << 17;
         state
     };
-    for _ in 0..cfg.samples {
-        points.push(
-            (0..nv)
-                .map(|_| {
-                    let limbs: Vec<u64> = (0..nlimbs).map(|_| next()).collect();
-                    BitVec::wrapping_from_limbs(width, &limbs)
-                })
-                .collect(),
-        );
+    let want_points = specials.len() + cfg.samples;
+    let max_draws = if assumptions.is_some() {
+        want_points * 16 + 64
+    } else {
+        cfg.samples + 8
+    };
+    for _ in 0..max_draws {
+        if points.len() >= want_points {
+            break;
+        }
+        let pt: Vec<BitVec> = (0..nv)
+            .map(|v| {
+                let limbs: Vec<u64> = (0..nlimbs).map(|_| next()).collect();
+                fit_wide(v, BitVec::wrapping_from_limbs(width, &limbs))
+            })
+            .collect();
+        push_wide_if_valid(pt, &mut points)?;
+    }
+    if points.is_empty() {
+        return Ok(Report::default());
     }
     let pcfg = prove::Config::default()
         .with_max_conflicts(cfg.conflicts)
         .with_max_propagations(cfg.propagations);
-    let grammar = Grammar::from_cfg(cfg);
+    let grammar = Grammar::from_cfg(cfg, false);
     for _restart in 0..=cfg.restarts {
         let mut target = Vec::with_capacity(points.len());
         for p in &points {
@@ -1335,7 +1867,7 @@ fn synthesize_wide(
             terms: Vec::new(),
             sizes: Vec::new(),
             values: Vec::new(),
-            seen: HashMap::new(),
+            seen: IdMap::default(),
             by_size: Vec::new(),
         };
         let mut counterexample: Option<Vec<BitVec>> = None;
@@ -1344,14 +1876,20 @@ fn synthesize_wide(
         let step = {
             let mut check = |k: u32, s: &WideSearch<'_>| -> Result<bool, Error> {
                 let cand = s.build(cx, vars, k)?;
-                let smaller = match cx.dag_size(&[cand], dag)? {
-                    crate::Bounded::Exact(n) => n < dag,
-                    crate::Bounded::AtLeast(_) => false,
-                };
-                if cand == e || !smaller {
+                if cand == e {
                     return Ok(true);
                 }
-                match prove::equal(cx, e, cand, &pcfg)? {
+                let better = match (&cfg.cost_fn, input_cost) {
+                    (Some(f), Some(ic)) => expr_dag_cost(cx, cand, f)? < ic,
+                    _ => match cx.dag_size(&[cand], dag)? {
+                        crate::Bounded::Exact(n) => n < dag,
+                        crate::Bounded::AtLeast(_) => false,
+                    },
+                };
+                if !better {
+                    return Ok(true);
+                }
+                match prove_equal_under(cx, e, cand, assumptions, &pcfg)? {
                     Outcome::Proved(_) => {
                         found = Some(cand);
                         Ok(false)
@@ -1376,7 +1914,7 @@ fn synthesize_wide(
                     }
                 }
             };
-            s.run(&leaves, &target, limit, cfg.max_terms, grammar, &mut check)?
+            s.run(&leaves, &target, limit, cfg.max_terms, &grammar, &mut check)?
         };
         if let Some(f) = found {
             return Ok(Report {
@@ -1397,6 +1935,58 @@ fn synthesize_wide(
     Ok(Report::default())
 }
 
+fn point_satisfies_assumptions(
+    cx: &mut Context,
+    keys: &[SymbolKey],
+    var_widths: &[Width],
+    p: &[u64],
+    assumptions: &Assumptions,
+) -> Result<bool, Error> {
+    if assumptions.store.seeds.is_empty() {
+        return Ok(true);
+    }
+    let vals: Vec<(SymbolKey, BitVec)> = keys
+        .iter()
+        .zip(var_widths)
+        .zip(p)
+        .map(|((k, &w), &v)| (k.clone(), BitVec::wrapping_from_u64(w, v)))
+        .collect();
+    let env = FnEnv(|key: &SymbolKey, _| vals.iter().find(|(k2, _)| k2 == key).map(|(_, v)| *v));
+    let roots: Vec<Expr> = assumptions.store.seeds.iter().map(|&(e, _)| e).collect();
+    let Ok(res) = cx.eval(&roots, &env) else {
+        return Ok(true);
+    };
+    Ok(assumptions
+        .store
+        .seeds
+        .iter()
+        .zip(&res)
+        .all(|((_, f), v)| f.contains(v)))
+}
+
+fn point_satisfies_assumptions_wide(
+    cx: &mut Context,
+    keys: &[SymbolKey],
+    p: &[BitVec],
+    assumptions: &Assumptions,
+) -> Result<bool, Error> {
+    if assumptions.store.seeds.is_empty() {
+        return Ok(true);
+    }
+    let vals: Vec<(SymbolKey, BitVec)> = keys.iter().cloned().zip(p.iter().copied()).collect();
+    let env = FnEnv(|key: &SymbolKey, _| vals.iter().find(|(k2, _)| k2 == key).map(|(_, v)| *v));
+    let roots: Vec<Expr> = assumptions.store.seeds.iter().map(|&(e, _)| e).collect();
+    let Ok(res) = cx.eval(&roots, &env) else {
+        return Ok(true);
+    };
+    Ok(assumptions
+        .store
+        .seeds
+        .iter()
+        .zip(&res)
+        .all(|((_, f), v)| f.contains(v)))
+}
+
 fn value_at_wide(
     cx: &mut Context,
     x: Expr,
@@ -1407,18 +1997,19 @@ fn value_at_wide(
     Ok(cx.eval(&[x], &env[..])?[0])
 }
 
-/// `x`'s value at `p`, a value for each symbol of `keys`.
+/// `x`'s value at `p`, a value for each symbol of `keys` at its own width in `var_widths`.
 fn value_at(
     cx: &mut Context,
     x: Expr,
     keys: &[SymbolKey],
-    width: Width,
+    var_widths: &[Width],
     p: &[u64],
 ) -> Result<u64, Error> {
     let env: Vec<(SymbolKey, BitVec)> = keys
         .iter()
+        .zip(var_widths)
         .zip(p)
-        .map(|(k, &v)| (k.clone(), BitVec::wrapping_from_u64(width, v)))
+        .map(|((k, &w), &v)| (k.clone(), BitVec::wrapping_from_u64(w, v)))
         .collect();
     Ok(cx.eval(&[x], &env[..])?[0].to_u64().unwrap_or(0))
 }

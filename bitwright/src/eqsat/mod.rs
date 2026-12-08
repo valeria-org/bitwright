@@ -101,28 +101,46 @@ pub enum ExtractionMode {
     /// Sum every subterm occurrence independently (tree cost).
     #[default]
     Tree,
-    /// Count shared equivalence classes once across the extracted DAG (and across roots of the
-    /// search batch).
+    /// Count shared equivalence classes once across the extracted DAG (and jointly across all
+    /// roots of a multi-root search batch).
     Dag,
 }
 
+/// Operand-aware node description scored by [`CostModel::custom_node`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CostNode {
+    /// The operator shape.
+    pub op: CostOp,
+    /// The node's result width.
+    pub width: Width,
+    /// Known constant values for each operand (in canonical operand order), if any.
+    pub operand_consts: [Option<BitVec>; 3],
+    /// The node's own constant value when `op == CostOp::Const`.
+    pub const_val: Option<BitVec>,
+}
+
 type CustomCostFn = Arc<dyn Fn(CostOp, Width) -> u64 + Send + Sync>;
+type CustomNodeCostFn = Arc<dyn Fn(&CostNode) -> u64 + Send + Sync>;
 
 #[derive(Clone)]
 enum CostKind {
     AstSize,
     Custom { id: u64, f: CustomCostFn },
+    CustomNode { id: u64, f: CustomNodeCostFn },
 }
 
 /// Structural or host-supplied operator cost model and [`ExtractionMode`] for equality-saturation
 /// extraction.
 ///
-/// Every operator weight is positive (`>= 1`; `0` returned by a custom callback is clamped to
-/// `1`), guaranteeing acyclic extraction even when the e-graph contains cyclic equivalences.
+/// [`CostModel::custom`] clamps `0` weights to `1`; [`CostModel::custom_node`] supports zero-cost
+/// operators (such as free wire slices `extract`/`concat`/`zext`) while preserving strictly
+/// acyclic extraction via lexicographic node-count tie-breaking.
 #[derive(Clone)]
 pub struct CostModel {
     kind: CostKind,
     mode: ExtractionMode,
+    latency: bool,
 }
 
 impl Default for CostModel {
@@ -136,12 +154,19 @@ impl core::fmt::Debug for CostModel {
         let kind = match &self.kind {
             CostKind::AstSize => "ast_size",
             CostKind::Custom { .. } => "custom",
+            CostKind::CustomNode { .. } => "custom_node",
         };
         f.debug_struct("CostModel")
             .field("kind", &kind)
             .field("mode", &self.mode)
+            .field("latency", &self.latency)
             .finish()
     }
+}
+
+fn next_cost_id() -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 impl CostModel {
@@ -150,6 +175,7 @@ impl CostModel {
         CostModel {
             kind: CostKind::AstSize,
             mode: ExtractionMode::Tree,
+            latency: false,
         }
     }
 
@@ -158,26 +184,59 @@ impl CostModel {
         CostModel {
             kind: CostKind::AstSize,
             mode: ExtractionMode::Dag,
+            latency: false,
+        }
+    }
+
+    /// Unit critical-path depth (`1` per operator level; `own + max(kids)`).
+    pub fn latency() -> CostModel {
+        CostModel {
+            kind: CostKind::AstSize,
+            mode: ExtractionMode::Tree,
+            latency: true,
         }
     }
 
     /// Host-supplied operator weights (`width` is the node's result width). Any weight of `0` is
-    /// clamped to `1` so cyclic equivalence classes always extract to acyclic expressions.
+    /// clamped to `1`; use [`CostModel::custom_node`] for zero-cost or operand-aware weights.
     pub fn custom(f: impl Fn(CostOp, Width) -> u64 + Send + Sync + 'static) -> CostModel {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         CostModel {
             kind: CostKind::Custom {
-                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+                id: next_cost_id(),
                 f: Arc::new(f),
             },
             mode: ExtractionMode::Tree,
+            latency: false,
         }
     }
 
-    /// Sets the [`ExtractionMode`] (`Tree` or `Dag`).
+    /// Operand-aware host-supplied weights that also permit `0`-cost operators (such as free
+    /// wire slices `extract`/`concat`/`zext` or free leaves). Acyclicity is preserved by
+    /// lexicographic node-count tie-breaking.
+    pub fn custom_node(f: impl Fn(&CostNode) -> u64 + Send + Sync + 'static) -> CostModel {
+        CostModel {
+            kind: CostKind::CustomNode {
+                id: next_cost_id(),
+                f: Arc::new(f),
+            },
+            mode: ExtractionMode::Tree,
+            latency: false,
+        }
+    }
+
+    /// Sets the [`ExtractionMode`] (`Tree` or `Dag`) and clears critical-path latency mode.
     #[must_use]
     pub fn with_mode(mut self, mode: ExtractionMode) -> CostModel {
         self.mode = mode;
+        self.latency = false;
+        self
+    }
+
+    /// Enables or disables critical-path latency extraction (`own + max(kids)`), usable with
+    /// unit or custom per-node delay weights.
+    #[must_use]
+    pub fn with_latency(mut self, latency: bool) -> CostModel {
+        self.latency = latency;
         self
     }
 
@@ -186,29 +245,57 @@ impl CostModel {
         self.mode
     }
 
-    /// The positive weight (`>= 1`) assigned to `(op, width)`.
+    /// Whether extraction minimizes critical-path delay (`own + max(kids)`).
+    pub fn is_latency(&self) -> bool {
+        self.latency
+    }
+
+    /// The positive weight (`>= 1`) assigned to `(op, width)` by non-operand-aware models.
     pub fn cost(&self, op: CostOp, width: Width) -> u64 {
         match &self.kind {
             CostKind::AstSize => 1,
             CostKind::Custom { f, .. } => f(op, width).max(1),
+            CostKind::CustomNode { f, .. } => f(&CostNode {
+                op,
+                width,
+                operand_consts: [None; 3],
+                const_val: None,
+            }),
         }
     }
 
+    /// The weight assigned to an operand-aware [`CostNode`] (may be `0` for `custom_node`).
+    pub fn node_cost(&self, node: &CostNode) -> u64 {
+        match &self.kind {
+            CostKind::AstSize => 1,
+            CostKind::Custom { f, .. } => f(node.op, node.width).max(1),
+            CostKind::CustomNode { f, .. } => f(node),
+        }
+    }
+
+    pub(crate) fn is_operand_aware(&self) -> bool {
+        matches!(self.kind, CostKind::CustomNode { .. })
+    }
+
     pub(crate) fn is_default_ast_tree(&self) -> bool {
-        matches!(self.kind, CostKind::AstSize) && self.mode == ExtractionMode::Tree
+        matches!(self.kind, CostKind::AstSize) && self.mode == ExtractionMode::Tree && !self.latency
     }
 
     fn epoch_mix(&self, base: u64) -> u64 {
         if self.is_default_ast_tree() {
             return base;
         }
-        let mode_tag = match self.mode {
-            ExtractionMode::Tree => 1u64,
-            ExtractionMode::Dag => 2u64,
+        let mode_tag = if self.latency {
+            3u64
+        } else {
+            match self.mode {
+                ExtractionMode::Tree => 1u64,
+                ExtractionMode::Dag => 2u64,
+            }
         };
         let kind_tag = match &self.kind {
             CostKind::AstSize => 0u64,
-            CostKind::Custom { id, .. } => *id,
+            CostKind::Custom { id, .. } | CostKind::CustomNode { id, .. } => *id,
         };
         combine(combine(base, mode_tag), kind_tag)
     }
@@ -367,6 +454,8 @@ pub struct SearchRun<'a> {
     pub deadline: Option<Deadline<'a>>,
     /// Cost model and extraction mode for this search (overrides the saturator's model when set).
     pub cost_model: Option<CostModel>,
+    /// Path/caller assumptions seeding e-class [`Facts`] for guarded equations (`eqsat.facts`).
+    pub assumptions: Option<&'a crate::Assumptions>,
 }
 
 setters!(SearchRun<'a> {
@@ -374,6 +463,7 @@ setters!(SearchRun<'a> {
     with_per_call: per_call ? Budget,
     with_deadline: deadline ? Deadline<'a>,
     with_cost_model: cost_model ? CostModel,
+    with_assumptions: assumptions ? &'a crate::Assumptions,
 });
 
 impl SearchRun<'_> {
@@ -652,6 +742,7 @@ impl Saturator {
             per_call,
             deadline,
             cost_model,
+            assumptions,
         } = run;
         let active_model = cost_model.unwrap_or_else(|| inner.cost_model.clone());
         let effective_epoch = active_model.epoch_mix(inner.epoch);
@@ -668,9 +759,10 @@ impl Saturator {
                 distinct_roots.push(r);
             }
         }
-        // In multi-root DAG mode, extraction and profitability weigh subterms shared across the
-        // batch's roots, so single-root context memoization is bypassed.
-        let use_memo = !(active_model.mode() == ExtractionMode::Dag && distinct_roots.len() > 1);
+        // In multi-root DAG mode or when caller `Assumptions` are active, bypass unconditional
+        // single-root context memoization.
+        let use_memo = assumptions.is_none()
+            && !(active_model.mode() == ExtractionMode::Dag && distinct_roots.len() > 1);
         if use_memo && cx.eqsat_memo.epoch != effective_epoch {
             cx.eqsat_memo.clear();
             cx.eqsat_memo.epoch = effective_epoch;
@@ -680,73 +772,103 @@ impl Saturator {
         // A deadline already passed withholds the batch, memo answers included.
         let mut cause: Option<RootEnd> = meter.deadline_now().err().map(RootEnd::Stopped);
         let mut failure: Option<Error> = None;
-        for (pos, &root) in distinct_roots.iter().enumerate() {
-            if use_memo && let Some(&(c, _)) = cx.eqsat_memo.entries.get(&root) {
-                stats.memo_hits += 1;
-                done.insert(root, (c, RootEnd::Memo));
-                if let Some(cand) = c {
-                    current_roots[pos] = cand;
-                }
-                continue;
-            }
-            match cause {
-                // A budget stop earlier in the batch: nothing more is searched.
-                Some(RootEnd::Stopped(e)) => {
-                    done.insert(root, (None, RootEnd::Stopped(e)));
-                    continue;
-                }
-                // Publication is already withheld: searching on would only spend the budget.
-                Some(_) => {
-                    done.insert(root, (None, RootEnd::Skipped));
-                    continue;
-                }
-                None => {}
-            }
-            let other_roots: Vec<u32> =
-                if active_model.mode() == ExtractionMode::Dag && current_roots.len() > 1 {
-                    current_roots
-                        .iter()
-                        .enumerate()
-                        .filter(|&(k, _)| k != pos)
-                        .map(|(_, &r)| r)
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-            let (cand, end) = match self.search_root(
+        // In multi-root `ExtractionMode::Dag`, saturate all roots jointly in one shared e-graph
+        // so cross-root algebraic CSE (e.g. `(a + b) * c` vs `a * c + b * c`) merges directly.
+        let mut batch_handled = false;
+        if cause.is_none() && active_model.mode() == ExtractionMode::Dag && distinct_roots.len() > 1
+        {
+            match self.search_batch_dag(
                 cx,
-                root,
-                &other_roots,
+                &distinct_roots,
                 &active_model,
+                assumptions,
                 &mut meter,
                 &mut stats,
             ) {
-                Ok(x) => x,
+                Ok(Some((batch_done, batch_cause))) => {
+                    done = batch_done;
+                    cause = batch_cause;
+                    batch_handled = true;
+                }
+                Ok(None) => {}
                 Err(e) => {
                     failure = Some(e);
-                    break;
+                    batch_handled = true;
                 }
-            };
-            match end {
-                RootEnd::Stopped(_) => cause = Some(end),
-                RootEnd::IterationCap if inner.cfg.publish == PublishPolicy::SaturatedOnly => {
-                    cause.get_or_insert(end);
+            }
+        }
+        if !batch_handled {
+            for (pos, &root) in distinct_roots.iter().enumerate() {
+                if use_memo && let Some(&(c, _)) = cx.eqsat_memo.entries.get(&root) {
+                    stats.memo_hits += 1;
+                    done.insert(root, (c, RootEnd::Memo));
+                    if let Some(cand) = c {
+                        current_roots[pos] = cand;
+                    }
+                    continue;
                 }
-                _ => {}
+                match cause {
+                    // A budget stop earlier in the batch: nothing more is searched.
+                    Some(RootEnd::Stopped(e)) => {
+                        done.insert(root, (None, RootEnd::Stopped(e)));
+                        continue;
+                    }
+                    // Publication is already withheld: searching on would only spend the budget.
+                    Some(_) => {
+                        done.insert(root, (None, RootEnd::Skipped));
+                        continue;
+                    }
+                    None => {}
+                }
+                let other_roots: Vec<u32> =
+                    if active_model.mode() == ExtractionMode::Dag && current_roots.len() > 1 {
+                        current_roots
+                            .iter()
+                            .enumerate()
+                            .filter(|&(k, _)| k != pos)
+                            .map(|(_, &r)| r)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                let (cand, end) = match self.search_root(
+                    cx,
+                    root,
+                    &other_roots,
+                    &active_model,
+                    assumptions,
+                    &mut meter,
+                    &mut stats,
+                ) {
+                    Ok(x) => x,
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                };
+                match end {
+                    RootEnd::Stopped(_) => cause = Some(end),
+                    RootEnd::IterationCap if inner.cfg.publish == PublishPolicy::SaturatedOnly => {
+                        cause.get_or_insert(end);
+                    }
+                    _ => {}
+                }
+                // Stable outcomes are memoized: saturated searches and admission declines. Never an
+                // incomplete search (an iteration cap, a budget or a deadline stop).
+                let stable = matches!(
+                    end,
+                    RootEnd::Saturated
+                        | RootEnd::DeclinedUnsupported
+                        | RootEnd::DeclinedAdmission(_)
+                );
+                if use_memo && stable {
+                    cx.eqsat_memo.entries.insert(root, (cand, end));
+                }
+                if let Some(c) = cand {
+                    current_roots[pos] = c;
+                }
+                done.insert(root, (cand, end));
             }
-            // Stable outcomes are memoized: saturated searches and admission declines. Never an
-            // incomplete search (an iteration cap, a budget or a deadline stop).
-            let stable = matches!(
-                end,
-                RootEnd::Saturated | RootEnd::DeclinedUnsupported | RootEnd::DeclinedAdmission(_)
-            );
-            if use_memo && stable {
-                cx.eqsat_memo.entries.insert(root, (cand, end));
-            }
-            if let Some(c) = cand {
-                current_roots[pos] = c;
-            }
-            done.insert(root, (cand, end));
         }
         let spent = meter.spent;
         if let Some(a) = allowance {
@@ -782,12 +904,147 @@ impl Saturator {
         })
     }
 
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn search_batch_dag(
+        &self,
+        cx: &mut Context,
+        roots: &[u32],
+        model: &CostModel,
+        assumptions: Option<&crate::Assumptions>,
+        meter: &mut Meter<'_>,
+        stats: &mut EqsatStats,
+    ) -> Result<Option<(IdMap<u32, (Option<u32>, RootEnd)>, Option<RootEnd>)>, Error> {
+        let cfg = &self.inner.cfg;
+        let first_w = cx.width_of(roots[0]);
+        let mut orders: Vec<Vec<u32>> = Vec::with_capacity(roots.len());
+        for &root in roots {
+            let meta = cx.meta[root as usize];
+            if meta.height > cfg.admission.max_root_height
+                || meta.tree > cfg.admission.max_root_tree_size
+            {
+                return Ok(None);
+            }
+            let w = cx.width_of(root);
+            if !cfg.fragment.extended_ops && w != first_w {
+                return Ok(None);
+            }
+            let Ok(order) = self.fragment(cx, root, w) else {
+                return Ok(None);
+            };
+            orders.push(order);
+        }
+        let mut eg = EGraph::new(first_w);
+        let mut at: IdMap<u32, ClassId> = IdMap::default();
+        let mut root_classes: Vec<ClassId> = Vec::with_capacity(roots.len());
+        for order in &orders {
+            let rc = match self.import_into(cx, &mut eg, order, assumptions, &mut at, meter) {
+                Ok(c) => c,
+                Err(Halt::Budget(e)) => {
+                    stats.budget_terminated += 1;
+                    let mut done = IdMap::default();
+                    for &r in roots {
+                        done.insert(r, (None, RootEnd::Stopped(e)));
+                    }
+                    return Ok(Some((done, Some(RootEnd::Stopped(e)))));
+                }
+                Err(Halt::Contract) => {
+                    return Err(Error::Contract(
+                        "constant folding disagreed on import".into(),
+                    ));
+                }
+            };
+            root_classes.push(rc);
+        }
+        if let Err(e) = eg.rebuild(meter) {
+            return match e {
+                Halt::Budget(ex) => {
+                    stats.budget_terminated += 1;
+                    let mut done = IdMap::default();
+                    for &r in roots {
+                        done.insert(r, (None, RootEnd::Stopped(ex)));
+                    }
+                    Ok(Some((done, Some(RootEnd::Stopped(ex)))))
+                }
+                Halt::Contract => Err(Error::Contract(
+                    "constant folding disagreed on batch import".into(),
+                )),
+            };
+        }
+        let end = match self.saturate(&mut eg, meter, stats) {
+            Ok(end) => end,
+            Err(Halt::Budget(e)) => {
+                stats.budget_terminated += 1;
+                stats.unions += eg.unions;
+                let mut done = IdMap::default();
+                for &r in roots {
+                    done.insert(r, (None, RootEnd::Stopped(e)));
+                }
+                return Ok(Some((done, Some(RootEnd::Stopped(e)))));
+            }
+            Err(Halt::Contract) => {
+                return Err(Error::Contract(
+                    "an admitted identity united two different constants".into(),
+                ));
+            }
+        };
+        stats.unions += eg.unions;
+        let cause = match end {
+            RootEnd::Stopped(_) => Some(end),
+            RootEnd::IterationCap if cfg.publish == PublishPolicy::SaturatedOnly => Some(end),
+            _ => None,
+        };
+        match end {
+            RootEnd::Saturated => stats.saturated += roots.len() as u64,
+            RootEnd::IterationCap => stats.iteration_capped += roots.len() as u64,
+            _ => {}
+        }
+        let empty = IdMap::default();
+        let best = match extract::costs_for_batch(&mut eg, &root_classes, model, &empty, meter) {
+            Ok(b) => b,
+            Err(e) => {
+                stats.budget_terminated += 1;
+                let mut done = IdMap::default();
+                for &r in roots {
+                    done.insert(r, (None, RootEnd::Stopped(e)));
+                }
+                return Ok(Some((done, Some(RootEnd::Stopped(e)))));
+            }
+        };
+        let mut built: Vec<u32> = Vec::with_capacity(roots.len());
+        for (&orig, &rc) in roots.iter().zip(&root_classes) {
+            let e = cx
+                .as_engine(|cx| extract::build(&mut eg, &best, rc, cx))?
+                .unwrap_or(orig);
+            built.push(e);
+        }
+        let before_cost = self.eval_dag_cost(cx, roots, first_w, model);
+        let after_cost = self.eval_dag_cost(cx, &built, first_w, model);
+        let improved = matches!((after_cost, before_cost), (Some(a), Some(b)) if a < b);
+        let mut done: IdMap<u32, (Option<u32>, RootEnd)> = IdMap::default();
+        for (&orig, &cand) in roots.iter().zip(&built) {
+            if improved && cand != orig {
+                if !agrees(cx, orig, cand, assumptions)? {
+                    return Err(Error::Contract(
+                        "an extracted candidate differs from its input at a sampled point".into(),
+                    ));
+                }
+                stats.changed += 1;
+                done.insert(orig, (Some(cand), end));
+            } else {
+                done.insert(orig, (None, end));
+            }
+        }
+        Ok(Some((done, cause)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn search_root(
         &self,
         cx: &mut Context,
         root: u32,
         other_roots: &[u32],
         model: &CostModel,
+        assumptions: Option<&crate::Assumptions>,
         meter: &mut Meter<'_>,
         stats: &mut EqsatStats,
     ) -> Result<(Option<u32>, RootEnd), Error> {
@@ -815,7 +1072,8 @@ impl Saturator {
             }
         };
         let mut eg = EGraph::new(w);
-        let rootc = match self.import(cx, &mut eg, &order, meter) {
+        let mut at = IdMap::default();
+        let rootc = match self.import_into(cx, &mut eg, &order, assumptions, &mut at, meter) {
             Ok(c) => c,
             Err(Halt::Budget(e)) => {
                 stats.budget_terminated += 1;
@@ -827,6 +1085,19 @@ impl Saturator {
                 ));
             }
         };
+        if assumptions.is_some()
+            && let Err(e) = eg.rebuild(meter)
+        {
+            return match e {
+                Halt::Budget(ex) => {
+                    stats.budget_terminated += 1;
+                    Ok((None, RootEnd::Stopped(ex)))
+                }
+                Halt::Contract => Err(Error::Contract(
+                    "constant folding disagreed on assumption import".into(),
+                )),
+            };
+        }
         let end = match self.saturate(&mut eg, meter, stats) {
             Ok(end) => end,
             Err(Halt::Budget(e)) => {
@@ -883,7 +1154,7 @@ impl Saturator {
         if !cheaper {
             return Ok((None, end));
         }
-        if !agrees(cx, root, e)? {
+        if !agrees(cx, root, e, assumptions)? {
             return Err(Error::Contract(
                 "an extracted candidate differs from its input at a sampled point".into(),
             ));
@@ -1040,10 +1311,22 @@ impl Saturator {
             n.width == root_w.bits()
         };
         if n.op == OpCode::Const {
-            return (model.cost(CostOp::Const, w), true);
+            let cn = CostNode {
+                op: CostOp::Const,
+                width: w,
+                operand_consts: [None; 3],
+                const_val: cx.const_val(i),
+            };
+            return (model.node_cost(&cn), true);
         }
         if n.op == OpCode::Sym || !width_ok || !node_in_fragment(n.op, extended) {
-            return (model.cost(CostOp::Symbol, w), true);
+            let cn = CostNode {
+                op: CostOp::Symbol,
+                width: w,
+                operand_consts: [None; 3],
+                const_val: None,
+            };
+            return (model.node_cost(&cn), true);
         }
         let op = if let Some(u) = n.op.as_un() {
             CostOp::Un(u)
@@ -1071,10 +1354,71 @@ impl Saturator {
                     lo: cx.width_of(n.b),
                 },
                 OpCode::Select => CostOp::Select(w),
-                _ => return (model.cost(CostOp::Symbol, w), true),
+                _ => {
+                    let cn = CostNode {
+                        op: CostOp::Symbol,
+                        width: w,
+                        operand_consts: [None; 3],
+                        const_val: None,
+                    };
+                    return (model.node_cost(&cn), true);
+                }
             }
         };
-        (model.cost(op, w), false)
+        let mut operand_consts = [None; 3];
+        if model.is_operand_aware() {
+            for (slot, c) in operand_consts.iter_mut().zip(n.children()) {
+                *slot = cx.const_val(c);
+            }
+        }
+        let cn = CostNode {
+            op,
+            width: w,
+            operand_consts,
+            const_val: None,
+        };
+        (model.node_cost(&cn), false)
+    }
+
+    fn eval_latency_cost(
+        &self,
+        cx: &Context,
+        root: u32,
+        root_w: Width,
+        model: &CostModel,
+    ) -> Option<u64> {
+        let cap = self.inner.cfg.max_root_nodes.saturating_mul(4) as usize;
+        let mut memo: IdMap<u32, u64> = IdMap::default();
+        let mut stack: Vec<(u32, bool)> = vec![(root, false)];
+        while let Some((i, expanded)) = stack.pop() {
+            if memo.contains_key(&i) {
+                continue;
+            }
+            if memo.len() > cap {
+                return None;
+            }
+            let (own, is_leaf) = self.expr_node_cost(cx, i, root_w, model);
+            if is_leaf {
+                memo.insert(i, own);
+                continue;
+            }
+            let n = cx.node(i);
+            if !expanded {
+                stack.push((i, true));
+                for c in n.children() {
+                    if !memo.contains_key(&c) {
+                        stack.push((c, false));
+                    }
+                }
+                continue;
+            }
+            let mut max_kid = 0u64;
+            for c in n.children() {
+                max_kid = max_kid.max(*memo.get(&c)?);
+            }
+            memo.insert(i, own.saturating_add(max_kid));
+        }
+        memo.get(&root).copied()
     }
 
     fn eval_tree_cost(
@@ -1158,6 +1502,24 @@ impl Saturator {
         root_w: Width,
         model: &CostModel,
     ) -> bool {
+        if model.is_latency() {
+            let (Some(le), Some(lr)) = (
+                self.eval_latency_cost(cx, cand, root_w, model),
+                self.eval_latency_cost(cx, root, root_w, model),
+            ) else {
+                return false;
+            };
+            if le != lr {
+                return le < lr;
+            }
+            return matches!(
+                (
+                    self.eval_dag_cost(cx, &[cand], root_w, model),
+                    self.eval_dag_cost(cx, &[root], root_w, model),
+                ),
+                (Some(de), Some(dr)) if de < dr
+            );
+        }
         match model.mode() {
             ExtractionMode::Tree => {
                 let (Some(ce), Some(cr)) = (
@@ -1244,16 +1606,21 @@ impl Saturator {
         Ok(order)
     }
 
-    fn import(
+    fn import_into(
         &self,
         cx: &mut Context,
         eg: &mut EGraph,
         order: &[u32],
+        assumptions: Option<&crate::Assumptions>,
+        at: &mut IdMap<u32, ClassId>,
         m: &mut Meter<'_>,
     ) -> Result<ClassId, Halt> {
         let extended = self.inner.cfg.fragment.extended_ops;
-        let mut at: IdMap<u32, ClassId> = IdMap::default();
+        let active_assump = assumptions.filter(|a| !a.is_infeasible());
         for &i in order {
+            if at.contains_key(&i) {
+                continue;
+            }
             let n = cx.node(i);
             let inside = node_in_fragment(n.op, extended);
             let mut leaf_facts: Option<Facts> = None;
@@ -1322,6 +1689,11 @@ impl Saturator {
                 }
             };
             let c = eg.add_with_facts(e, true, leaf_facts, m)?;
+            if let Some(a) = active_assump
+                && let Ok(Some(af)) = cx.facts_with(cx.handle(i), a)
+            {
+                eg.refine_class_facts(c, af);
+            }
             at.insert(i, c);
         }
         order
@@ -1338,10 +1710,7 @@ impl Saturator {
     ) -> Result<RootEnd, Halt> {
         let cfg = &self.inner.cfg;
         let max_w = cfg.fragment.max_width.min(Width::MAX_BITS);
-        let extended = cfg.fragment.extended_ops;
-        if extended {
-            eg.materialize_constants(m)?;
-        }
+        eg.materialize_constants(m)?;
         type AppliedKey = (usize, usize, ClassId, MatchOut);
         // Matches already applied (canonicalized when checked): they do not count toward the
         // per-equation cap, or an early redex could starve every later one.
@@ -1350,16 +1719,21 @@ impl Saturator {
         for _ in 0..cfg.iterations {
             stats.iterations += 1;
             let (n0, u0) = (eg.nodes.len(), eg.unions);
-            // Collect every identity's matches in both directions over the canonical classes,
-            // then apply them in collection order.
+            // Collect every identity's matches in both directions over op-indexed classes, then
+            // apply them in collection order.
             let mut apps: Vec<AppliedKey> = Vec::new();
             let classes = eg.canonical_classes();
+            let by_op = eg.classes_by_op();
             // Saturation can only be claimed when no equation had more matches than it took.
             let mut capped = false;
             for (ri, rule) in self.inner.rules.iter().enumerate() {
                 for dir in 0..if rule.bidirectional { 2 } else { 1 } {
+                    let target_classes: &[ClassId] = match pattern::root_op_tag(rule, dir) {
+                        Some(tag) => by_op.get(&tag).map_or(&[], Vec::as_slice),
+                        None => &classes,
+                    };
                     let mut left = cfg.matches_per_rule_iter as usize;
-                    for &c in &classes {
+                    for &c in target_classes {
                         if left == 0 && capped {
                             // Nothing more can be taken, and saturation is already ruled out.
                             break;
@@ -1415,8 +1789,18 @@ impl Saturator {
                 }
             }
             eg.rebuild(m)?;
-            if extended {
-                eg.materialize_constants(m)?;
+            eg.materialize_constants(m)?;
+            if eg.unions != u0 {
+                // Re-canonicalize applied match keys so post-union classes aren't re-matched.
+                let old = std::mem::take(&mut applied);
+                applied.reserve(old.len());
+                for (ri, dir, c, mo) in old {
+                    let canon_mo = MatchOut {
+                        widths: mo.widths,
+                        vars: mo.vars.into_iter().map(|x| eg.find(x)).collect(),
+                    };
+                    applied.insert((ri, dir, eg.find(c), canon_mo));
+                }
             }
             if eg.nodes.len() == n0 && eg.unions == u0 && !capped {
                 return Ok(RootEnd::Saturated);
@@ -1426,18 +1810,41 @@ impl Saturator {
     }
 }
 
-/// Whether `a` and `b` agree at seeded values of their symbols.
-fn agrees(cx: &mut Context, a: u32, b: u32) -> Result<bool, Error> {
+/// Whether `a` and `b` agree at seeded values of their symbols (satisfying `assumptions` when
+/// supplied).
+fn agrees(
+    cx: &mut Context,
+    a: u32,
+    b: u32,
+    assumptions: Option<&crate::Assumptions>,
+) -> Result<bool, Error> {
     let (ea, eb) = (cx.handle(a), cx.handle(b));
-    let syms = cx.symbols_in(&[ea, eb])?;
-    // With what the host declared of each (the points agree with it).
+    let mut roots = vec![ea, eb];
+    let seed_count = if let Some(assump) = assumptions {
+        for &(se, _) in &assump.store.seeds {
+            roots.push(se);
+        }
+        assump.store.seeds.len()
+    } else {
+        0
+    };
+    let syms = cx.symbols_in(&roots)?;
+    // With what the host declared (and assumed) of each symbol.
     let keys: Vec<(SymbolKey, Width, Option<crate::KnownBits>)> = syms
         .iter()
         .filter_map(|&s| {
             let key = cx.symbol_key(s)?.clone();
-            let known = cx
-                .find_symbol(&key)
-                .and_then(|e| cx.declared_known(e).ok().flatten());
+            let expr = cx.find_symbol(&key)?;
+            let mut known = cx.declared_known(expr).ok().flatten();
+            if let Some(assump) = assumptions
+                && let Ok(Some(af)) = cx.facts_with(expr, assump)
+            {
+                let ak = af.known();
+                known = Some(match known {
+                    Some(dk) => dk.meet(&ak).unwrap_or(dk),
+                    None => ak,
+                });
+            }
             Some((key, cx.symbol_width(s)?, known))
         })
         .collect();
@@ -1467,7 +1874,19 @@ fn agrees(cx: &mut Context, a: u32, b: u32) -> Result<bool, Error> {
             .collect();
         let env =
             FnEnv(|key: &SymbolKey, _| vals.iter().find(|(k2, _)| k2 == key).map(|(_, v)| *v));
-        let r = cx.eval(&[ea, eb], &env)?;
+        let r = cx.eval(&roots, &env)?;
+        if let Some(assump) = assumptions {
+            let holds = assump
+                .store
+                .seeds
+                .iter()
+                .enumerate()
+                .all(|(si, (_, f))| f.contains(&r[2 + si]));
+            if !holds {
+                continue;
+            }
+        }
+        let _ = seed_count;
         if r[0] != r[1] {
             return Ok(false);
         }

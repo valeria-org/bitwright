@@ -481,12 +481,15 @@ fn weighted_columns(mut columns: u64) -> usize {
 }
 
 // Factoring can expand narrow or highly correlated data. Keep the existing
-// representation unless the low bit is variable, the highest bit is not known
-// zero, and at least half the word consists of distinct nonconstant literals.
+// representation unless the width is in `32..=64`, the low bit is variable,
+// the highest bit is not known zero, and at least half the word consists of
+// distinct nonconstant literals.
 fn factorable_data(data: &[L]) -> bool {
-    if data.len() != 64 || data[0] <= TRUE || data[63] == FALSE {
+    let w = data.len();
+    if !(32..=64).contains(&w) || data[0] <= TRUE || data[w - 1] == FALSE {
         return false;
     }
+    let need = w / 2;
     let mut unique = [FALSE; 32];
     let mut len = 0;
     for &bit in data {
@@ -494,7 +497,7 @@ fn factorable_data(data: &[L]) -> bool {
         if bit != FALSE && !unique[..len].contains(&bit) {
             unique[len] = bit;
             len += 1;
-            if len == unique.len() {
+            if len == need {
                 return true;
             }
         }
@@ -512,9 +515,10 @@ fn correct_product(g: &mut Aig, product: Bits, source: &[L], correction: i8) -> 
 
 fn constant_factors(constant: &[L]) -> Option<(u64, u64, i8)> {
     let width = constant.len();
-    if width != 64 || constant[0] != TRUE {
+    if !(32..=64).contains(&width) || constant[0] != TRUE {
         return None;
     }
+    let mask = u64::MAX >> (64 - width);
     let value = constant.iter().enumerate().try_fold(0u64, |v, (i, &bit)| {
         (bit <= TRUE).then_some(v | (u64::from(bit == TRUE) << i))
     })?;
@@ -524,7 +528,7 @@ fn constant_factors(constant: &[L]) -> Option<(u64, u64, i8)> {
     }
     let mut best = original;
     let mut factors = None;
-    // Each factor * other + correction equals value modulo 2^64. A fixed
+    // Each factor * other + correction equals value modulo 2^width. A fixed
     // 381-candidate search permits two multiplication stages and one correction,
     // without recursion. Exact factorizations win ties and need no correction.
     // Newton steps double the inverse's correct bit count from one to 64.
@@ -535,11 +539,11 @@ fn constant_factors(constant: &[L]) -> Option<(u64, u64, i8)> {
         }
         let first_work = constant_work(factor, width);
         for correction in [0i8, 1, -1] {
-            let adjusted = value.wrapping_add_signed(-i64::from(correction));
-            let other = adjusted.wrapping_mul(inverse);
+            let adjusted = value.wrapping_add_signed(-i64::from(correction)) & mask;
+            let other = adjusted.wrapping_mul(inverse) & mask;
             let correction_work = match correction {
                 // The even product's low zeros copy the source without carrying.
-                1 if other != 0 => width - other.trailing_zeros() as usize,
+                1 if other != 0 => width - (other.trailing_zeros() as usize).min(width),
                 0 => 0,
                 _ => width,
             };
@@ -1169,6 +1173,26 @@ pub fn popcnt(g: &mut Aig, a: &[L]) -> Bits {
     count(g, a, a.len())
 }
 
+/// Balanced carry-free parity (`XOR` of all bits of `a`), using at most `a.len() - 1` XOR gates.
+pub fn parity(g: &mut Aig, a: &[L]) -> L {
+    let mut cur: Vec<L> = a.iter().copied().filter(|&l| l != FALSE).collect();
+    if cur.is_empty() {
+        return FALSE;
+    }
+    while cur.len() > 1 {
+        let mut next = Vec::with_capacity(cur.len().div_ceil(2));
+        for pair in cur.chunks(2) {
+            if pair.len() == 2 {
+                next.push(g.xor_phase(pair[0], pair[1]));
+            } else {
+                next.push(pair[0]);
+            }
+        }
+        cur = next;
+    }
+    cur[0]
+}
+
 /// Leading zeros: the number of prefixes (from the top) that are all zero.
 pub fn clz(g: &mut Aig, a: &[L]) -> Bits {
     let mut flags = Vec::with_capacity(a.len());
@@ -1201,7 +1225,7 @@ pub fn bitrev(a: &[L]) -> Bits {
 
 /// The high half of the full product (sign or zero extended to twice the width).
 pub fn mulhi(g: &mut Aig, a: &[L], b: &[L], signed: bool) -> Bits {
-    mulhi_impl(g, a, b, signed, false)
+    mulhi_impl(g, a, b, signed, a.len() >= 8)
 }
 
 /// [`mulhi`], compressing columns before one final carry-propagating addition.
@@ -1215,12 +1239,14 @@ fn mulhi_impl(g: &mut Aig, a: &[L], b: &[L], signed: bool, carry_save: bool) -> 
         // For w = 1: unsigned 1 * 1 = 1 (high bit 0), signed (-1) * (-1) = +1 = 0b01 (high bit 0).
         return vec![FALSE; w];
     }
-    // Unsigned multiplication by a constant benefits from signed-digit recoding at width 2w.
-    if !signed && (a.iter().all(|&l| l <= TRUE) || b.iter().all(|&l| l <= TRUE)) {
+    // Multiplication by a constant benefits from signed-digit recoding (and factoring) at width 2w.
+    if a.iter().all(|&l| l <= TRUE) || b.iter().all(|&l| l <= TRUE) {
         let mut a2 = a.to_vec();
         let mut b2 = b.to_vec();
-        a2.resize(2 * w, FALSE);
-        b2.resize(2 * w, FALSE);
+        let fa = if signed { a[w - 1] } else { FALSE };
+        let fb = if signed { b[w - 1] } else { FALSE };
+        a2.resize(2 * w, fa);
+        b2.resize(2 * w, fb);
         let p = if carry_save {
             mul_carry_save(g, &a2, &b2)
         } else {

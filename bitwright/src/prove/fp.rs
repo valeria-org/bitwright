@@ -40,10 +40,17 @@ impl F {
     }
 }
 
-/// Circuits over one AIG, with signed exponents of `ew` bits.
+/// Circuits over one AIG, with signed exponents of `ew` bits and per-operand
+/// `(may_nan, may_inf, may_zero)` hints from unconditional base facts.
 struct C<'g> {
     g: &'g mut Aig,
     ew: usize,
+    flags: [(bool, bool, bool); 3],
+}
+
+/// Tight signed exponent width for `f`: covers `±(2^(eb+1) + 6*p + 32)` with spare sign bits.
+fn ew_for(f: F) -> usize {
+    (f.eb + 4).max((usize::BITS - (6 * f.p + 32).leading_zeros()) as usize + 3)
 }
 
 /// A decoded operand: flags, and for a finite nonzero one `sig · 2^exp` with `sig` of `p` bits,
@@ -129,23 +136,39 @@ impl C<'_> {
     }
 
     /// `a >> s` (unsigned `s`), with the bits shifted out ORed into bit 0.
+    /// Single barrel right-shifter accumulating the sticky bit inline at each shift stage.
     fn shr_jam(&mut self, a: &[L], s: &[L]) -> Bits {
         let w = a.len();
-        let shifted = blast::shift(self.g, a, s, false, FALSE);
-        // The bits lost: a & ~(ones << s).
-        let ones = vec![TRUE; w];
-        let high = blast::shift(self.g, &ones, s, true, FALSE);
-        let lost_bits: Bits = a
-            .iter()
-            .zip(&high)
-            .map(|(&x, &h)| self.g.and(x, h ^ 1))
-            .collect();
-        let lost = self.any(&lost_bits);
-        let mut out = shifted;
-        if let Some(b0) = out.first_mut() {
-            *b0 = self.g.or(*b0, lost);
+        let mut cur = a.to_vec();
+        let mut sticky = FALSE;
+        for (k, &sk) in s.iter().enumerate() {
+            if sk == FALSE {
+                continue;
+            }
+            let amt = 1usize.checked_shl(k as u32).unwrap_or(usize::MAX);
+            if amt >= w {
+                let dropped = self.any(&cur);
+                let hit = self.and(sk, dropped);
+                sticky = self.or(sticky, hit);
+                for bit in &mut cur {
+                    *bit = self.g.and(*bit, sk ^ 1);
+                }
+            } else {
+                let dropped = self.any(&cur[..amt]);
+                let hit = self.and(sk, dropped);
+                sticky = self.or(sticky, hit);
+                let mut next = Vec::with_capacity(w);
+                for i in 0..w {
+                    let shifted = if i + amt < w { cur[i + amt] } else { FALSE };
+                    next.push(self.g.mux(sk, shifted, cur[i]));
+                }
+                cur = next;
+            }
         }
-        out
+        if let Some(b0) = cur.first_mut() {
+            *b0 = self.g.or(*b0, sticky);
+        }
+        cur
     }
 
     // ----- encodings --------------------------------------------------------------------------
@@ -180,16 +203,37 @@ impl C<'_> {
         Self::pack(f, sign, &field, &vec![TRUE; f.p - 1])
     }
 
-    fn unpack(&mut self, f: F, x: &[L]) -> Un {
+    fn unpack_arg(&mut self, arg: usize, f: F, x: &[L]) -> Un {
+        let (may_nan, may_inf, may_zero) = self.flags[arg];
         let sign = x[f.w - 1];
         let t: Bits = x[..f.p - 1].to_vec();
         let e: Bits = x[f.p - 1..f.p - 1 + f.eb].to_vec();
-        let e_ones = self.g.and_all(&e);
+        let e_ones = if may_nan || may_inf {
+            self.g.and_all(&e)
+        } else {
+            FALSE
+        };
         let e_zero = self.is_zero(&e);
-        let t_zero = self.is_zero(&t);
-        let nan = self.and(e_ones, t_zero ^ 1);
-        let inf = self.and(e_ones, t_zero);
-        let zero = self.and(e_zero, t_zero);
+        let t_zero = if may_nan || may_inf || may_zero {
+            self.is_zero(&t)
+        } else {
+            FALSE
+        };
+        let nan = if may_nan {
+            self.and(e_ones, t_zero ^ 1)
+        } else {
+            FALSE
+        };
+        let inf = if may_inf {
+            self.and(e_ones, t_zero)
+        } else {
+            FALSE
+        };
+        let zero = if may_zero {
+            self.and(e_zero, t_zero)
+        } else {
+            FALSE
+        };
         // Normal: 1.t, exp = e − bias − p + 1.
         let mut sig_n = t.clone();
         sig_n.push(TRUE);
@@ -217,7 +261,10 @@ impl C<'_> {
         }
     }
 
-    fn is_nan(&mut self, f: F, x: &[L]) -> L {
+    fn is_nan_arg(&mut self, arg: usize, f: F, x: &[L]) -> L {
+        if !self.flags[arg].0 {
+            return FALSE;
+        }
         let t: Bits = x[..f.p - 1].to_vec();
         let e: Bits = x[f.p - 1..f.p - 1 + f.eb].to_vec();
         let e_ones = self.g.and_all(&e);
@@ -344,7 +391,7 @@ impl C<'_> {
     }
 
     fn fadd(&mut self, f: F, rm: RoundingMode, a: &[L], b: &[L]) -> Bits {
-        let (x, y) = (self.unpack(f, a), self.unpack(f, b));
+        let (x, y) = (self.unpack_arg(0, f, a), self.unpack_arg(1, f, b));
         let fin = self.add_finite(f, rm, &x, &y);
         // Special cases, the software's order read backwards (later ones overridden first).
         let mut r = fin;
@@ -369,7 +416,7 @@ impl C<'_> {
     }
 
     fn fmul(&mut self, f: F, rm: RoundingMode, a: &[L], b: &[L]) -> Bits {
-        let (x, y) = (self.unpack(f, a), self.unpack(f, b));
+        let (x, y) = (self.unpack_arg(0, f, a), self.unpack_arg(1, f, b));
         let sign = self.g.xor(x.sign, y.sign);
         let prod = blast::mul_carry_save(
             self.g,
@@ -392,7 +439,7 @@ impl C<'_> {
     }
 
     fn fdiv(&mut self, f: F, rm: RoundingMode, a: &[L], b: &[L]) -> Bits {
-        let (x, y) = (self.unpack(f, a), self.unpack(f, b));
+        let (x, y) = (self.unpack_arg(0, f, a), self.unpack_arg(1, f, b));
         let sign = self.g.xor(x.sign, y.sign);
         // (mx · 2^(p+2)) / my for normalized p-bit mx, my in [2^(p-1), 2^p):
         // quotient fits in p + 3 bits and each restoring step needs only p + 1 bits.
@@ -461,7 +508,7 @@ impl C<'_> {
     }
 
     fn fsqrt(&mut self, f: F, rm: RoundingMode, a: &[L]) -> Bits {
-        let x = self.unpack(f, a);
+        let x = self.unpack_arg(0, f, a);
         // An even exponent: m = sig · 2 when exp is odd.
         let odd = x.exp[0];
         let sig1 = Self::zext(&x.sig, f.p + 1);
@@ -505,7 +552,11 @@ impl C<'_> {
     }
 
     fn ffma(&mut self, f: F, rm: RoundingMode, a: &[L], b: &[L], c: &[L]) -> Bits {
-        let (x, y, z) = (self.unpack(f, a), self.unpack(f, b), self.unpack(f, c));
+        let (x, y, z) = (
+            self.unpack_arg(0, f, a),
+            self.unpack_arg(1, f, b),
+            self.unpack_arg(2, f, c),
+        );
         let sp = self.g.xor(x.sign, y.sign);
         let fw = 2 * f.p + 6;
         let mp = blast::mul_carry_save(
@@ -562,14 +613,17 @@ impl C<'_> {
         let dsign = self.g.mux(x_ge, sx, sy);
         let s = self.mux(same, &sum, &dsel);
         let sign = self.g.mux(same, sx, dsign);
-        let finite = self.round(f, rm, sign, &s, &base, FALSE);
+        // Share a single `round` between the finite sum and the `z == 0` product-only path.
+        let mp_ext = Self::zext(&mp, fw + 1);
+        let r_sign = self.g.mux(z.zero, sp, sign);
+        let r_mag = self.mux(z.zero, &mp_ext, &s);
+        let r_exp = self.mux(z.zero, &ep, &base);
+        let rounded = self.round(f, rm, r_sign, &r_mag, &r_exp, FALSE);
         let zero_sum = self.is_zero(&s);
+        let zero_fin = self.and(zero_sum, z.zero ^ 1);
         let rtn = if rm == RoundingMode::Rtn { TRUE } else { FALSE };
         let zr = Self::zero(f, rtn);
-        let mut r = self.mux(zero_sum, &zr, &finite);
-        // The addend zero (and the product not): the product rounded alone.
-        let prod_only = self.round(f, rm, sp, &mp, &ep, FALSE);
-        r = self.mux(z.zero, &prod_only, &r);
+        let mut r = self.mux(zero_fin, &zr, &rounded);
         // A zero product: exactly c + (±0).
         let zero_prod = self.or(x.zero, y.zero);
         let zc_same = self.g.xnor(z.sign, sp);
@@ -604,39 +658,69 @@ impl C<'_> {
         self.round(f, RoundingMode::Rne, sign, mag, exp, FALSE)
     }
 
-    fn frem(&mut self, f: F, a: &[L], b: &[L]) -> Result<Bits, Error> {
-        let (x, y) = (self.unpack(f, a), self.unpack(f, b));
-        let steps = ((1usize << f.eb) + 2 * f.p) as u64;
-        if steps * (f.p as u64) > 1 << 20 {
-            return Err(Error::Unsupported(
-                "the remainder of so wide an exponent range".into(),
-            ));
+    /// `(a * b) mod two_my` where `a, b` are `w_mod = f.p + 1` bits (`< two_my`) and
+    /// `two_my` is `pw = f.p + 2` bits with `two_my[f.p] == 1` (so `2^p <= two_my < 2^(p+1)`).
+    fn mod_mul_2my(&mut self, a: &[L], b: &[L], neg_two_my: &[L], w_mod: usize) -> Bits {
+        let pw = w_mod + 1;
+        let prod =
+            blast::mul_carry_save(self.g, &Self::zext(a, 2 * w_mod), &Self::zext(b, 2 * w_mod));
+        let mut rem = Self::zext(&prod[w_mod..], pw);
+        let (diff0, ge0) = blast::add_carry(self.g, &rem, neg_two_my, TRUE);
+        rem = self.mux(ge0, &diff0, &rem);
+        for bit in (0..w_mod).rev() {
+            let mut next = Vec::with_capacity(pw);
+            next.push(prod[bit]);
+            next.extend_from_slice(&rem[..pw - 1]);
+            let (diff, ge) = blast::add_carry(self.g, &next, neg_two_my, TRUE);
+            rem = self.mux(ge, &diff, &next);
         }
+        rem[..w_mod].to_vec()
+    }
+
+    fn frem(&mut self, f: F, a: &[L], b: &[L]) -> Result<Bits, Error> {
+        let (x, y) = (self.unpack_arg(0, f, a), self.unpack_arg(1, f, b));
         let pw = f.p + 2;
+        let w_mod = f.p + 1;
         let my = Self::zext(&y.sig, pw);
         let two_my = {
             let mut v = vec![FALSE];
             v.extend_from_slice(&y.sig);
             Self::zext(&v, pw)
         };
-        // d = ex − ey ≥ 0: (mx · 2^d) mod 2my by repeated doubling.
+        let neg_two_my = blast::not(self.g, &two_my);
+        // d = ex − ey ≥ 0: (mx · 2^d) mod 2my.
         let d_s = self.sub(&x.exp, &y.exp);
         let max_d = (1usize << f.eb) + 2 * f.p;
         let d = self.clamp(&d_s, max_d);
-        let mut r = Self::zext(&x.sig, pw);
-        // mx < 2my (both p-bit normalized, mx < 2^p ≤ 2my): already reduced.
-        for i in 0..max_d {
-            // Active while i < d.
-            let ik = blast::small(d.len(), i as u64);
-            let active = blast::ult(self.g, &ik, &d);
-            let mut dbl = vec![FALSE];
-            dbl.extend_from_slice(&r[..pw - 1]);
-            let ge = blast::ult(self.g, &dbl, &two_my) ^ 1;
-            let sub = self.sub(&dbl, &two_my);
-            let red = self.mux(ge, &sub, &dbl);
-            r = self.mux(active, &red, &r);
-        }
-        let r2 = r;
+        let r2 = if max_d > 2 * (d.len() + 1) * f.p {
+            // MSB-first binary exponentiation: `p2 = 2^d mod 2my`, then `(mx * p2) mod 2my`.
+            let mut p2 = blast::small(w_mod, 1);
+            for &dbit in d.iter().rev() {
+                p2 = self.mod_mul_2my(&p2, &p2, &neg_two_my, w_mod);
+                let mut dbl = Vec::with_capacity(pw);
+                dbl.push(FALSE);
+                dbl.extend_from_slice(&p2);
+                let (diff, ge) = blast::add_carry(self.g, &dbl, &neg_two_my, TRUE);
+                let red = self.mux(ge, &diff, &dbl);
+                p2 = self.mux(dbit, &red[..w_mod], &p2);
+            }
+            let mx_w = Self::zext(&x.sig, w_mod);
+            let res = self.mod_mul_2my(&mx_w, &p2, &neg_two_my, w_mod);
+            Self::zext(&res, pw)
+        } else {
+            // Small exponent range: repeated doubling is smaller than modular squaring.
+            let mut r = Self::zext(&x.sig, pw);
+            for i in 0..max_d {
+                let ik = blast::small(d.len(), i as u64);
+                let active = blast::ult(self.g, &ik, &d);
+                let mut dbl = vec![FALSE];
+                dbl.extend_from_slice(&r[..pw - 1]);
+                let (sub, ge) = blast::add_carry(self.g, &dbl, &neg_two_my, TRUE);
+                let red = self.mux(ge, &sub, &dbl);
+                r = self.mux(active, &red, &r);
+            }
+            r
+        };
         let odd = blast::ult(self.g, &r2, &my) ^ 1;
         let r2m = self.sub(&r2, &my);
         let rr = self.mux(odd, &r2m, &r2);
@@ -650,19 +734,22 @@ impl C<'_> {
         let mag = self.mux(down, &mdown, &rr);
         let sign = self.g.xor(x.sign, down);
         let mag_zero = self.is_zero(&mag);
-        let ex_r = self.exact(f, sign, &mag, &y.exp);
-        let zx = Self::zero(f, x.sign);
-        let r_ge = self.mux(mag_zero, &zx, &ex_r);
         // ex < ey: ey − ex ≥ 2 gives a; ey = ex + 1 compares mx with my.
         let k1 = self.k(1);
         let ex1 = self.add(&x.exp, &k1);
         let adjacent = blast::eq(self.g, &ex1, &y.exp);
         let mx_gt = blast::ult(self.g, &my, &Self::zext(&x.sig, pw));
         let two_minus = self.sub(&two_my, &Self::zext(&x.sig, pw));
-        let flip = self.exact(f, x.sign ^ 1, &two_minus, &x.exp);
-        let adj_r = self.mux(mx_gt, &flip, a);
-        let less_r = self.mux(adjacent, &adj_r, a);
         let ex_lt = self.slt(&x.exp, &y.exp);
+        // Share a single `exact` (`round`) call between the `ex >= ey` and `ex < ey` paths.
+        let pk_sign = self.g.mux(ex_lt, x.sign ^ 1, sign);
+        let pk_mag = self.mux(ex_lt, &two_minus, &mag);
+        let pk_exp = self.mux(ex_lt, &x.exp, &y.exp);
+        let packed = self.exact(f, pk_sign, &pk_mag, &pk_exp);
+        let zx = Self::zero(f, x.sign);
+        let r_ge = self.mux(mag_zero, &zx, &packed);
+        let adj_r = self.mux(mx_gt, &packed, a);
+        let less_r = self.mux(adjacent, &adj_r, a);
         let mut res = self.mux(ex_lt, &less_r, &r_ge);
         // Specials: zero a or infinite b give a; NaNs, infinite a or zero b give NaN.
         let keep_a = self.or(x.zero, y.inf);
@@ -675,7 +762,7 @@ impl C<'_> {
     }
 
     fn fround(&mut self, f: F, rm: RoundingMode, a: &[L]) -> Bits {
-        let x = self.unpack(f, a);
+        let x = self.unpack_arg(0, f, a);
         // d = −exp; the integer part and the round and sticky bits below it.
         let zero_e = self.k(0);
         let d_s = self.sub(&zero_e, &x.exp);
@@ -724,7 +811,7 @@ impl C<'_> {
     }
 
     fn fminmax(&mut self, f: F, a: &[L], b: &[L], max: bool) -> Bits {
-        let (na, nb) = (self.is_nan(f, a), self.is_nan(f, b));
+        let (na, nb) = (self.is_nan_arg(0, f, a), self.is_nan_arg(1, f, b));
         let pick_b = if max {
             self.total_lt(f, a, b)
         } else {
@@ -739,10 +826,18 @@ impl C<'_> {
     }
 
     fn fcmp(&mut self, f: F, op: FpOp, a: &[L], b: &[L]) -> L {
-        let (na, nb) = (self.is_nan(f, a), self.is_nan(f, b));
+        let (na, nb) = (self.is_nan_arg(0, f, a), self.is_nan_arg(1, f, b));
         let unordered = self.or(na, nb);
-        let za = self.is_zero(&a[..f.w - 1]);
-        let zb = self.is_zero(&b[..f.w - 1]);
+        let za = if self.flags[0].2 {
+            self.is_zero(&a[..f.w - 1])
+        } else {
+            FALSE
+        };
+        let zb = if self.flags[1].2 {
+            self.is_zero(&b[..f.w - 1])
+        } else {
+            FALSE
+        };
         let both_zero = self.and(za, zb);
         let same = blast::eq(self.g, a, b);
         let eq = self.or(same, both_zero);
@@ -757,7 +852,7 @@ impl C<'_> {
     }
 
     fn fconvert(&mut self, from: F, to: F, rm: RoundingMode, a: &[L]) -> Bits {
-        let x = self.unpack(from, a);
+        let x = self.unpack_arg(0, from, a);
         let mut r = self.round(to, rm, x.sign, &x.sig, &x.exp, FALSE);
         let z = Self::zero(to, x.sign);
         r = self.mux(x.zero, &z, &r);
@@ -783,7 +878,7 @@ impl C<'_> {
     }
 
     fn int_of(&mut self, f: F, rm: RoundingMode, a: &[L], n: usize, signed: bool) -> Bits {
-        let x = self.unpack(f, a);
+        let x = self.unpack_arg(0, f, a);
         let cap = n + 1;
         // exp ≥ 0: sig · 2^exp, huge when bits(sig) + exp > cap (bits(sig) = p).
         let zero_e = self.k(0);
@@ -854,14 +949,33 @@ pub(super) fn blast(b: &mut Blaster<'_>, i: u32, kids: &[Bits]) -> Result<Bits, 
     let d =
         b.cx.fp_desc(i)
             .ok_or_else(|| Error::Unsupported("an operation the prover does not know".into()))?;
-    circuit(&mut b.g, d, kids)
+    let mut flags = [(true, true, true); 3];
+    if b.hardwire_declared && !matches!(d.op, FpOp::FromSInt(_) | FpOp::FromUInt(_)) {
+        for (k, c) in b.cx.node(i).children().enumerate().take(3) {
+            if let Some((fmt, fl)) = b.cx.cached_fp(c)
+                && fmt == d.format
+            {
+                flags[k] = crate::facts::fp::may_be_floats(fmt, &fl);
+            }
+        }
+    }
+    circuit_with_flags(&mut b.g, d, kids, flags)
 }
 
 /// The circuit of the operation `d` over its operands' bits.
 pub(crate) fn circuit(g: &mut Aig, d: crate::fp::node::Desc, kids: &[Bits]) -> Result<Bits, Error> {
+    circuit_with_flags(g, d, kids, [(true, true, true); 3])
+}
+
+fn circuit_with_flags(
+    g: &mut Aig,
+    d: crate::fp::node::Desc,
+    kids: &[Bits],
+    flags: [(bool, bool, bool); 3],
+) -> Result<Bits, Error> {
     let f = F::of(d.format);
-    let ew = f.eb + 14 + (usize::BITS - (4 * f.p + 16).leading_zeros()) as usize;
-    let mut c = C { g, ew };
+    let ew = ew_for(f);
+    let mut c = C { g, ew, flags };
     Ok(match d.op {
         FpOp::Add(rm) => c.fadd(f, rm, &kids[0], &kids[1]),
         FpOp::Mul(rm) => c.fmul(f, rm, &kids[0], &kids[1]),
@@ -875,20 +989,20 @@ pub(crate) fn circuit(g: &mut Aig, d: crate::fp::node::Desc, kids: &[Bits]) -> R
         FpOp::Eq | FpOp::Lt | FpOp::Le => vec![c.fcmp(f, d.op, &kids[0], &kids[1])],
         FpOp::Convert { to, rm } => {
             let t = F::of(to);
-            let ew = ew.max(t.eb + 14 + (usize::BITS - (4 * t.p + 16).leading_zeros()) as usize);
-            let mut c = C { g: c.g, ew };
+            let ew = ew.max(ew_for(t));
+            let mut c = C { g: c.g, ew, flags };
             c.fconvert(f, t, rm, &kids[0])
         }
         FpOp::FromSInt(rm) | FpOp::FromUInt(rm) => {
             let n = kids[0].len();
-            let ew = ew.max((usize::BITS - n.leading_zeros()) as usize + 4 + f.eb + 8);
-            let mut c = C { g: c.g, ew };
+            let ew = ew.max((usize::BITS - n.leading_zeros()) as usize + 4);
+            let mut c = C { g: c.g, ew, flags };
             c.of_int(f, rm, &kids[0], matches!(d.op, FpOp::FromSInt(_)))
         }
         FpOp::ToSInt(rm, w) | FpOp::ToUInt(rm, w) => {
             let n = usize::from(w.bits());
-            let ew = ew.max((usize::BITS - n.leading_zeros()) as usize + 4 + f.eb + 8);
-            let mut c = C { g: c.g, ew };
+            let ew = ew.max((usize::BITS - n.leading_zeros()) as usize + 4);
+            let mut c = C { g: c.g, ew, flags };
             c.int_of(f, rm, &kids[0], n, matches!(d.op, FpOp::ToSInt(..)))
         }
     })

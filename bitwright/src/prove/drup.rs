@@ -74,6 +74,18 @@ impl Db {
         let i = self.clauses.len();
         self.index.entry(c.clone()).or_default().push(i);
         if c.len() >= 2 {
+            // Place up to two non-false literals at indices 0 and 1 so watches stay valid
+            // without wiping level-0 assignments.
+            let mut placed = 0usize;
+            for k in 0..c.len() {
+                if self.val(c[k]) != V::F {
+                    c.swap(placed, k);
+                    placed += 1;
+                    if placed == 2 {
+                        break;
+                    }
+                }
+            }
             self.watches[(!c[0]).0 as usize].push(i);
             self.watches[(!c[1]).0 as usize].push(i);
         } else {
@@ -82,6 +94,43 @@ impl Db {
         self.clauses.push(c);
         self.alive.push(true);
         i
+    }
+
+    /// Incrementally propagates a newly added clause at level 0 without calling [`reset_top`].
+    fn propagate_added(&mut self, i: usize) {
+        if self.top_conflict.is_some() {
+            return;
+        }
+        let len = self.clauses[i].len();
+        if len == 0 {
+            self.top_conflict = Some(i);
+            return;
+        }
+        let first = self.clauses[i][0];
+        if len == 1 {
+            match self.val(first) {
+                V::T => {}
+                V::F => self.top_conflict = Some(i),
+                V::U => {
+                    self.set(first, Some(i));
+                    self.top_conflict = self.propagate();
+                }
+            }
+            return;
+        }
+        // `add` placed all non-false literals at indices 0..2 first.
+        let second = self.clauses[i][1];
+        if self.val(second) != V::F {
+            return;
+        }
+        match self.val(first) {
+            V::T => {}
+            V::F => self.top_conflict = Some(i),
+            V::U => {
+                self.set(first, Some(i));
+                self.top_conflict = self.propagate();
+            }
+        }
     }
 
     /// Propagates from `qhead`: the clause that became false, on a conflict.
@@ -310,15 +359,7 @@ fn check_steps(
                     return Ok(());
                 }
                 let i = db.add(c.clone());
-                if c.len() == 1 || db.clauses[i].len() == 1 {
-                    db.reset_top();
-                } else if db.top_conflict.is_none() {
-                    // The new clause may propagate at level 0.
-                    let (a, b) = (db.clauses[i][0], db.clauses[i][1]);
-                    if db.val(a) == V::F || db.val(b) == V::F {
-                        db.reset_top();
-                    }
-                }
+                db.propagate_added(i);
             }
             Step::Delete(c) => {
                 let mut key = c.clone();

@@ -43,7 +43,7 @@ type Poly = Rc<[Mono]>;
 /// The most monomials of a product: a circuit with a node over it is left to the search. The
 /// polynomials of the carries of an addition double at every bit, so this stops them a few
 /// thousand products in, where the allowance alone would be spent whole.
-const MAX_TERMS: usize = 1024;
+const MAX_TERMS: usize = 4096;
 
 /// The allowance was spent, or a polynomial is over [`MAX_TERMS`].
 struct Over;
@@ -104,9 +104,12 @@ pub struct Algebra {
 /// The polynomials of a graph's nodes, over its inputs.
 struct Ring<'g> {
     g: &'g Aig,
-    /// Each monomial's inputs (their nodes), in increasing order.
-    monomials: Vec<Box<[u32]>>,
-    index: HashMap<Box<[u32]>, Mono, BuildHasherDefault<Mix>>,
+    /// Flat arena holding all monomial input variable lists without per-monomial heap boxes.
+    pool: Vec<u32>,
+    /// `(offset, len)` into [`pool`](Self::pool) for each monomial (`0` is the empty constant `1`).
+    spans: Vec<(u32, u32)>,
+    /// Hash buckets from hashed input list to monomial id.
+    index: HashMap<u64, Vec<Mono>, BuildHasherDefault<Mix>>,
     /// The inputs of the monomial being formed.
     scratch: Vec<u32>,
     /// The polynomial of each node whose polynomial was needed.
@@ -129,16 +132,51 @@ enum Shape {
 
 impl<'g> Ring<'g> {
     fn new(g: &'g Aig, allowance: u64) -> Ring<'g> {
-        let one: Box<[u32]> = Box::new([]);
+        let mut index: HashMap<u64, Vec<Mono>, BuildHasherDefault<Mix>> = HashMap::default();
+        index.insert(Self::hash_slice(&[]), vec![0]);
         Ring {
             g,
-            monomials: vec![one.clone()],
-            index: HashMap::from_iter([(one, 0)]),
+            pool: Vec::new(),
+            spans: vec![(0, 0)],
+            index,
             scratch: Vec::new(),
             polys: HashMap::new(),
             left: allowance,
             products: 0,
         }
+    }
+
+    #[inline]
+    fn hash_slice(xs: &[u32]) -> u64 {
+        let mut h = Mix(0);
+        h.write_u64(xs.len() as u64);
+        for &v in xs {
+            h.write_u64(u64::from(v));
+        }
+        h.finish()
+    }
+
+    #[inline]
+    fn mono_slice(&self, m: Mono) -> &[u32] {
+        let (off, len) = self.spans[m as usize];
+        &self.pool[off as usize..(off + len) as usize]
+    }
+
+    fn intern(&mut self, xs: &[u32]) -> Mono {
+        let h = Self::hash_slice(xs);
+        if let Some(bucket) = self.index.get(&h) {
+            for &m in bucket {
+                if self.mono_slice(m) == xs {
+                    return m;
+                }
+            }
+        }
+        let m = self.spans.len() as Mono;
+        let off = self.pool.len() as u32;
+        self.pool.extend_from_slice(xs);
+        self.spans.push((off, xs.len() as u32));
+        self.index.entry(h).or_default().push(m);
+        m
     }
 
     fn shape(&self, n: usize) -> Shape {
@@ -203,9 +241,12 @@ impl<'g> Ring<'g> {
         if b == 0 {
             return a;
         }
-        let (x, y) = (&self.monomials[a as usize], &self.monomials[b as usize]);
-        let u = &mut self.scratch;
+        let (ao, al) = self.spans[a as usize];
+        let (bo, bl) = self.spans[b as usize];
+        let mut u = core::mem::take(&mut self.scratch);
         u.clear();
+        let x = &self.pool[ao as usize..(ao + al) as usize];
+        let y = &self.pool[bo as usize..(bo + bl) as usize];
         let (mut i, mut j) = (0, 0);
         while i < x.len() && j < y.len() {
             match x[i].cmp(&y[j]) {
@@ -226,13 +267,8 @@ impl<'g> Ring<'g> {
         }
         u.extend_from_slice(&x[i..]);
         u.extend_from_slice(&y[j..]);
-        if let Some(&m) = self.index.get(u.as_slice()) {
-            return m;
-        }
-        let u: Box<[u32]> = u.as_slice().into();
-        let m = self.monomials.len() as Mono;
-        self.monomials.push(u.clone());
-        self.index.insert(u, m);
+        let m = self.intern(&u);
+        self.scratch = u;
         m
     }
 
@@ -299,10 +335,7 @@ impl<'g> Ring<'g> {
                 continue;
             }
             if self.g.is_input(i) {
-                let m = self.monomials.len() as Mono;
-                let var: Box<[u32]> = Box::new([n]);
-                self.monomials.push(var.clone());
-                self.index.insert(var, m);
+                let m = self.intern(&[n]);
                 self.polys.insert(n, Rc::from([m]));
                 continue;
             }
@@ -342,9 +375,9 @@ impl<'g> Ring<'g> {
     fn witness(&self, p: &[Mono]) -> Vec<u32> {
         let least = p
             .iter()
-            .min_by_key(|&&m| (self.monomials[m as usize].len(), m))
+            .min_by_key(|&&m| (self.spans[m as usize].1, m))
             .expect("a polynomial that is not zero");
-        self.monomials[*least as usize].to_vec()
+        self.mono_slice(*least).to_vec()
     }
 }
 
@@ -373,18 +406,21 @@ fn conjuncts(g: &Aig, goal: L) -> Vec<L> {
 pub(super) fn decide(g: &Aig, goal: L, constraints: &[L], allowance: u64) -> (Verdict, Algebra) {
     let mut ring = Ring::new(g, allowance);
     let verdict = (|| -> Result<Verdict, Over> {
-        // Where the constraints hold: the product of their polynomials is 1.
-        let mut held: Poly = Rc::from([0]);
-        for &c in constraints {
-            let p = ring.poly(c)?;
-            held = ring.mul(&held, &p)?;
-        }
-        // The goal fails where one of its conjuncts does. Each is asked alone: the
-        // polynomial of a conjunction that does not hold may be large where those of its
-        // conjuncts are not.
+        // Check each goal conjunct first so non-GF(2) constraints never abort a pure-GF(2)
+        // unconditionally valid goal; for non-trivial conjuncts, multiply constraints
+        // incrementally and stop as soon as the product vanishes.
         for c in conjuncts(g, goal) {
-            let p = ring.poly(c ^ 1)?;
-            let fails = ring.mul(&held, &p)?;
+            let mut fails = ring.poly(c ^ 1)?;
+            if fails.is_empty() {
+                continue;
+            }
+            for &con in constraints {
+                let pc = ring.poly(con)?;
+                fails = ring.mul(&fails, &pc)?;
+                if fails.is_empty() {
+                    break;
+                }
+            }
             if !fails.is_empty() {
                 return Ok(Verdict::Fails(ring.witness(&fails)));
             }
@@ -396,7 +432,7 @@ pub(super) fn decide(g: &Aig, goal: L, constraints: &[L], allowance: u64) -> (Ve
         ran: true,
         decided: !matches!(verdict, Verdict::Unknown),
         products: ring.products,
-        monomials: ring.monomials.len() as u64 - 1,
+        monomials: ring.spans.len() as u64 - 1,
     };
     (verdict, stats)
 }

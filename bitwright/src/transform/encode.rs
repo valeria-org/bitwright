@@ -36,9 +36,13 @@ pub(crate) enum Choices<'a> {
     Symbols(u64),
     /// These values, in allocation order (missing ones are 0).
     Fixed(&'a [BitVec]),
+    /// All-ones values (useful for `undef & x => x`).
+    Ones,
     /// Another encoding's choices, where this one makes a choice of the same purpose about
-    /// the same expression (else 0): the source copying the target where they compute alike.
-    Mirror(&'a HashMap<ChoiceKey, Expr>),
+    /// the same expression (else `fallback` when its width matches, else 0): the source
+    /// copying the target where they compute alike or matching unkeyed `undef`/`freeze`
+    /// choices directly to a symbolic expression.
+    Mirror(&'a HashMap<ChoiceKey, Expr>, Option<Expr>),
 }
 
 /// What a choice is about: its purpose and the expression it decides something of. Two
@@ -204,9 +208,13 @@ impl<'a> Enc<'a> {
                 Some(v) if v.width() == width => self.cx.constant(v)?,
                 _ => self.cx.zero(width)?,
             },
-            Choices::Mirror(map) => match key.and_then(|k| map.get(&k)) {
+            Choices::Ones => self.cx.constant(&BitVec::ones(width))?,
+            Choices::Mirror(map, fallback) => match key.and_then(|k| map.get(&k)) {
                 Some(&e) if self.cx.width(e)? == width => e,
-                _ => self.cx.zero(width)?,
+                _ => match fallback {
+                    Some(e) if self.cx.width(e)? == width => e,
+                    _ => self.cx.zero(width)?,
+                },
             },
         };
         self.keyed.push((key, e));
@@ -557,6 +565,33 @@ impl<'a> Enc<'a> {
             CFun::Ctz => self.cx.un(UnOp::Ctz, a[0])?,
             CFun::Popcount => self.cx.un(UnOp::Popcnt, a[0])?,
         })
+    }
+
+    /// Evaluates a precondition predicate node with explicit polarity so syntactic
+    /// over-approximations (`hasOneUse`, `isConstant` => `PFun::True`) stay sound under
+    /// negation (`!isConstant` over-approximates to `true`, never vacuously `false`).
+    fn pre_val(&mut self, n: NodeId, positive: bool) -> Result<Expr, Error> {
+        let Node::Pred(p, args) = self.t.node(n) else {
+            return Ok(self.val(n)?.0);
+        };
+        match *p {
+            PFun::True => Ok(if positive { self.tru } else { self.fls }),
+            PFun::And => {
+                let a = self.pre_val(args[0], positive)?;
+                let b = self.pre_val(args[1], positive)?;
+                self.and(a, b)
+            }
+            PFun::Or => {
+                let a = self.pre_val(args[0], positive)?;
+                let b = self.pre_val(args[1], positive)?;
+                self.or(a, b)
+            }
+            PFun::Not => {
+                let a = self.pre_val(args[0], !positive)?;
+                self.not(a)
+            }
+            other => self.pred(other, args),
+        }
     }
 
     fn pred(&mut self, p: PFun, args: &[NodeId]) -> Result<Expr, Error> {
@@ -1299,6 +1334,19 @@ impl<'a> Enc<'a> {
                         r = self.cx.select(either, nanc, r)?;
                     }
                     Intrinsic::MinNum | Intrinsic::MaxNum => {
+                        // Opposite-signed zeros (`minnum/maxnum(+0.0, -0.0)`): LLVM leaves the
+                        // sign of the returned zero unspecified.
+                        let za = self.test(f, FpTest::Zero, a[0])?;
+                        let zb = self.test(f, FpTest::Zero, a[1])?;
+                        let both_z = self.and(za, zb)?;
+                        let (sa_bit, sb_bit) = (self.msb(a[0])?, self.msb(a[1])?);
+                        let diff_s = self.ne(sa_bit, sb_bit)?;
+                        let mixed_z = self.and(both_z, diff_s)?;
+                        let zc = self.choice(1, Some((Purpose::ZeroSign, r)))?;
+                        let neg_z = self.fconst(&f.zero(true))?;
+                        let pos_z = self.fconst(&f.zero(false))?;
+                        let chosen_z = self.cx.select(zc, neg_z, pos_z)?;
+                        r = self.cx.select(mixed_z, chosen_z, r)?;
                         // A signaling NaN may give a NaN instead of the other operand.
                         let sa = self.snan(f, a[0])?;
                         let sb = self.snan(f, a[1])?;
@@ -1437,7 +1485,7 @@ impl<'a> Enc<'a> {
             self.memo.insert(n, (v, p));
         }
         let pre = match self.t.pre {
-            Some(p) if with_pre => self.val(p)?.0,
+            Some(p) if with_pre => self.pre_val(p, true)?,
             _ => self.tru,
         };
         let nb = body.blocks.len();
@@ -1453,16 +1501,40 @@ impl<'a> Enc<'a> {
             }
             r
         };
+        let mut block_mem: Vec<Option<crate::memory::Version>> = vec![None; nb];
+        let init_mem = self.mem.as_ref().map(|&(_, v)| v);
+        if let Some(v) = init_mem {
+            block_mem[0] = Some(v);
+        }
+        let mut ret_mem: Option<crate::memory::Version> = None;
         let mut result: Option<(Expr, Expr)> = None;
         for &b in &order {
             if b != 0 {
                 let mut r = self.fls;
-                for (&(_, to), &c) in &taken {
+                let mut incoming_mem: Vec<(Expr, crate::memory::Version)> = Vec::new();
+                for (&(from, to), &c) in &taken {
                     if to == b {
                         r = self.or(r, c)?;
+                        if reachable[from]
+                            && let Some(v) = block_mem[from]
+                        {
+                            incoming_mem.push((c, v));
+                        }
                     }
                 }
                 reach[b] = r;
+                if let Some((m, ver)) = &mut self.mem {
+                    let mut merged: Option<crate::memory::Version> = None;
+                    for (c, v) in incoming_mem {
+                        merged = Some(match merged {
+                            None => v,
+                            Some(prev) => m.merge(self.cx, c, v, prev)?,
+                        });
+                    }
+                    *ver = merged.or(init_mem).expect("init_mem exists");
+                }
+            } else if let (Some((_, ver)), Some(init)) = (&mut self.mem, init_mem) {
+                *ver = init;
             }
             self.reach = reach[b];
             let block = &body.blocks[b];
@@ -1478,9 +1550,18 @@ impl<'a> Enc<'a> {
                     self.val(i)?;
                 }
             }
+            if let Some(&(_, ver)) = self.mem.as_ref() {
+                block_mem[b] = Some(ver);
+            }
             match &block.term {
                 Term::None => {}
                 Term::Ret(v) => {
+                    if let Some((m, ver)) = &mut self.mem {
+                        ret_mem = Some(match ret_mem {
+                            None => *ver,
+                            Some(prev) => m.merge(self.cx, self.reach, *ver, prev)?,
+                        });
+                    }
                     if let Some(v) = v {
                         let (x, returned) = self.val(*v)?;
                         // A `returned` parameter: returning anything but that argument (both
@@ -1555,6 +1636,9 @@ impl<'a> Enc<'a> {
                 }
                 Term::Unreachable => self.add_ub(self.tru)?,
             }
+        }
+        if let (Some((_, ver)), Some(rm)) = (&mut self.mem, ret_mem) {
+            *ver = rm;
         }
         if let Some(root) = body.root {
             self.reach = self.tru;

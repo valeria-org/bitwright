@@ -69,6 +69,15 @@ struct Region {
     cells: Vec<BitVec>,
 }
 
+/// Snapshot of a [`Memory`]'s mutable store/read journals for scope rollback.
+#[cfg_attr(not(feature = "smtlib"), allow(dead_code))]
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct MemoryMark {
+    stores: usize,
+    reads: usize,
+    next_read: usize,
+}
+
 /// A memory (see the [module](self) documentation).
 #[derive(Clone)]
 pub struct Memory {
@@ -251,8 +260,8 @@ impl Memory {
         }
     }
 
-    /// The cells of a value, in address order.
-    fn cells_of(&self, cx: &mut Context, value: Expr) -> Result<Vec<Expr>, Error> {
+    /// The cells of a value, in address order under `endian`.
+    fn cells_of(&self, cx: &mut Context, value: Expr, endian: Endian) -> Result<Vec<Expr>, Error> {
         let w = cx.width(value)?.bits();
         let c = self.cell.bits();
         if w % c != 0 {
@@ -264,7 +273,7 @@ impl Memory {
         let mut out = Vec::with_capacity(n as usize);
         for k in 0..n {
             // Little-endian: cell k holds bits [k·c, (k + 1)·c).
-            let lo = match self.endian {
+            let lo = match endian {
                 Endian::Little => k * c,
                 Endian::Big => (n - 1 - k) * c,
             };
@@ -275,6 +284,23 @@ impl Memory {
             });
         }
         Ok(out)
+    }
+
+    #[cfg_attr(not(feature = "smtlib"), allow(dead_code))]
+    pub(crate) fn mark(&self) -> MemoryMark {
+        MemoryMark {
+            stores: self.stores.len(),
+            reads: self.reads.len(),
+            next_read: self.next_read,
+        }
+    }
+
+    #[cfg_attr(not(feature = "smtlib"), allow(dead_code))]
+    pub(crate) fn restore(&mut self, at: MemoryMark) {
+        self.stores.truncate(at.stores);
+        self.reads.truncate(at.reads);
+        self.next_read = at.next_read;
+        self.cache.clear();
     }
 
     fn push_cell(&mut self, parent: Version, addr: Expr, cell: Expr) -> Version {
@@ -315,9 +341,21 @@ impl Memory {
         addr: Expr,
         value: Expr,
     ) -> Result<Version, Error> {
+        self.store_endian(cx, at, addr, value, self.endian)
+    }
+
+    /// Like [`store`](Self::store), using an explicit byte/cell `endian` order for this access.
+    pub fn store_endian(
+        &mut self,
+        cx: &mut Context,
+        at: Version,
+        addr: Expr,
+        value: Expr,
+        endian: Endian,
+    ) -> Result<Version, Error> {
         self.check_version(at)?;
         self.check_addr(cx, addr)?;
-        let cells = self.cells_of(cx, value)?;
+        let cells = self.cells_of(cx, value, endian)?;
         let mut v = at;
         for (k, cell) in cells.into_iter().enumerate() {
             let a = self.offset(cx, addr, k as u64)?;
@@ -529,6 +567,18 @@ impl Memory {
         addr: Expr,
         cells: u16,
     ) -> Result<Expr, Error> {
+        self.load_endian(cx, at, addr, cells, self.endian)
+    }
+
+    /// Like [`load`](Self::load), using an explicit byte/cell `endian` order for this access.
+    pub fn load_endian(
+        &mut self,
+        cx: &mut Context,
+        at: Version,
+        addr: Expr,
+        cells: u16,
+        endian: Endian,
+    ) -> Result<Expr, Error> {
         self.check_version(at)?;
         self.check_addr(cx, addr)?;
         if cells == 0 {
@@ -543,11 +593,12 @@ impl Memory {
             let a = self.offset(cx, addr, u64::from(k))?;
             parts.push(self.cell_at(cx, at, a)?);
         }
-        // Least significant first; adjacent pieces of one value merge back into it.
-        if self.endian == Endian::Big {
+        // Least significant first; adjacent pieces of one value merge back into it, and
+        // descending byte runs coalesce directly into a `bswap`.
+        if endian == Endian::Big {
             parts.reverse();
         }
-        let mut runs: Vec<(Expr, u16, u16)> = Vec::new();
+        let mut runs: Vec<(Expr, u16, u16, bool)> = Vec::new();
         for p in parts {
             let w = cx.width(p)?.bits();
             let (src, lo) = match cx.view(p)? {
@@ -555,17 +606,31 @@ impl Memory {
                 _ => (p, 0),
             };
             match runs.last_mut() {
-                Some((s, l, n)) if *s == src && *l + *n == lo => *n += w,
-                _ => runs.push((src, lo, w)),
+                Some((s, l, n, false)) if *s == src && *l + *n == lo => *n += w,
+                Some((s, l, n, rev))
+                    if self.cell == Width::W8
+                        && w == 8
+                        && (*rev || *n == 8)
+                        && *s == src
+                        && lo + 8 == *l =>
+                {
+                    *l = lo;
+                    *n += 8;
+                    *rev = true;
+                }
+                _ => runs.push((src, lo, w, false)),
             }
         }
         let mut v: Option<Expr> = None;
-        for (src, lo, n) in runs {
-            let piece = if lo == 0 && n == cx.width(src)?.bits() {
+        for (src, lo, n, rev) in runs {
+            let mut piece = if lo == 0 && n == cx.width(src)?.bits() {
                 src
             } else {
                 cx.extract(src, lo, Width::new(n)?)?
             };
+            if rev {
+                piece = cx.un(crate::UnOp::Bswap, piece)?;
+            }
             v = Some(match v {
                 None => piece,
                 Some(low) => cx.concat(piece, low)?,
@@ -712,15 +777,24 @@ impl Memory {
                     };
                     if let Some(t) = target {
                         let f = cx.facts(*atom)?;
-                        if !f.urange().contains(&t)
-                            || !BitVec::bin_unchecked(BinOp::And, &f.known().known_zero(), &t)
-                                .is_zero()
-                            || BitVec::bin_unchecked(BinOp::And, &f.known().known_one(), &t)
-                                != f.known().known_one()
-                        {
+                        if !f.contains(&t) {
                             return Ok(Some(false));
                         }
                     }
+                }
+                // Multi-term / scaled-index interval & known-bits disjointness:
+                // fold `konst + sum coeff_i * atom_i` via exact `Facts` transfers.
+                let mut acc = crate::facts::Facts::constant(&konst);
+                for (atom, coeff) in &terms {
+                    let fa = cx.facts(*atom)?;
+                    let fc = crate::facts::Facts::constant(coeff);
+                    let prod = crate::facts::Facts::apply_bin(BinOp::Mul, &fc, &fa)
+                        .unwrap_or_else(|_| crate::facts::Facts::top(w));
+                    acc = crate::facts::Facts::apply_bin(BinOp::Add, &acc, &prod)
+                        .unwrap_or_else(|_| crate::facts::Facts::top(w));
+                }
+                if !acc.contains(&BitVec::zero(w)) {
+                    return Ok(Some(false));
                 }
             }
         }
@@ -866,19 +940,49 @@ impl Memory {
         let bits = (usize::BITS - (n.max(2) - 1).leading_zeros()) as u16;
         let cells: Vec<BitVec> = self.regions[r].cells.clone();
         let zero = BitVec::zero(self.cell);
-        // Level 0: the cells (padded); each level selects on one offset bit.
-        let mut level: Vec<Expr> = Vec::with_capacity(1 << bits);
-        for k in 0..(1usize << bits) {
-            level.push(cx.constant(cells.get(k).unwrap_or(&zero))?);
+        let off_facts = cx.facts(off)?;
+        // Level 0: reachable in-bounds cells (`None` for padding or indices excluded by `Facts`).
+        let mut level: Vec<Option<Expr>> = Vec::with_capacity(1 << bits);
+        for (k, cell) in cells.iter().enumerate().take(1usize << bits) {
+            if off_facts.contains(&BitVec::wrapping_from_u64(self.addr, k as u64)) {
+                level.push(Some(cx.constant(cell)?));
+            } else {
+                level.push(None);
+            }
         }
+        level.resize(1usize << bits, None);
         for b in 0..bits {
-            let bit = cx.bit(off, b)?;
-            level = level
-                .chunks(2)
-                .map(|p| cx.select(bit, p[1], p[0]))
-                .collect::<Result<_, _>>()?;
+            let known_bit = off_facts.known().bit(b);
+            let mut bit_expr: Option<Expr> = None;
+            let mut next = Vec::with_capacity(level.len() / 2);
+            for p in level.chunks(2) {
+                let merged = match (known_bit, p[0], p[1]) {
+                    (Some(false), lo, _) => lo,
+                    (Some(true), _, hi) => hi,
+                    (None, Some(lo), None) => Some(lo),
+                    (None, None, Some(hi)) => Some(hi),
+                    (None, None, None) => None,
+                    (None, Some(lo), Some(hi)) if lo == hi => Some(lo),
+                    (None, Some(lo), Some(hi)) => {
+                        let bit = match bit_expr {
+                            Some(e) => e,
+                            None => {
+                                let e = cx.bit(off, b)?;
+                                bit_expr = Some(e);
+                                e
+                            }
+                        };
+                        Some(cx.select(bit, hi, lo)?)
+                    }
+                };
+                next.push(merged);
+            }
+            level = next;
         }
-        Ok(level[0])
+        match level[0] {
+            Some(e) => Ok(e),
+            None => cx.constant(&zero),
+        }
     }
 
     /// An unknown cell at `a`: the cell an earlier read at an equal address got, else a fresh

@@ -437,7 +437,25 @@ impl Splitter<'_> {
             let Some(els) = self.side(cx, node, size, guard, false)? else {
                 break;
             };
-            if then == els && cx.as_const(then)?.is_none() {
+            if then == els {
+                // Both branches simplified to the exact same term: if it shrank (or is constant),
+                // collapse the whole split to `Case::Leaf(then)`; otherwise skip this no-op guard.
+                if then == node {
+                    continue;
+                }
+                let is_const = cx.as_const(then)?.is_some();
+                if is_const
+                    || self
+                        .size_within(cx, then, size.saturating_sub(1))?
+                        .is_some()
+                {
+                    return Ok(Some(Cut {
+                        guard,
+                        then,
+                        els,
+                        constants: if is_const { 2 } else { 1 },
+                    }));
+                }
                 continue;
             }
             let constants =

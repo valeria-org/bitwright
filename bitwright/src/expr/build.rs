@@ -184,10 +184,15 @@ impl Context {
             UnOp::Bswap if n.op == OpCode::Bswap || w == 8 => {
                 return Ok(if w == 8 { a } else { n.a });
             }
+            UnOp::Bswap if n.op == OpCode::Not => {
+                let inner = self.c_un(UnOp::Bswap, n.a)?;
+                return self.c_un(UnOp::Not, inner);
+            }
             UnOp::BitRev if n.op == OpCode::BitRev || w == 1 => {
                 return Ok(if w == 1 { a } else { n.a });
             }
             UnOp::Popcnt if w == 1 => return Ok(a),
+            UnOp::Popcnt if n.op == OpCode::Bswap => return self.c_un(UnOp::Popcnt, n.a),
             _ => {}
         }
         self.mk(Node::new(OpCode::from_un(op), w, a, 0, 0))
@@ -215,6 +220,13 @@ impl Context {
         } else {
             (a, b)
         };
+        if matches!(op, BinOp::And | BinOp::Or)
+            && self.node(a).op == OpCode::Bswap
+            && self.node(b).op == OpCode::Bswap
+        {
+            let inner = self.c_bin(op, self.node(a).a, self.node(b).a)?;
+            return self.c_un(UnOp::Bswap, inner);
+        }
         match op {
             BinOp::Sub => {
                 if a == b {

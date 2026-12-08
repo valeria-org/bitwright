@@ -745,7 +745,13 @@ fn compiler_bounds_deep_dags_and_skips_wide_and_float_operations() {
     let a = cx.symbol("a", Width::W32).unwrap();
     let b = cx.symbol("b", Width::W32).unwrap();
     let eq = cx.fp_cmp(format, crate::fp::FpCmpOp::Eq, a, b).unwrap();
-    assert!(Program::compile(&mut cx, eq.index(), &[], None).is_none());
+    assert!(Program::compile(&mut cx, eq.index(), &[], None).is_some());
+    // Wide (> 64-bit) floating-point operations still fall back off the 64-bit word sampler.
+    let f128 = crate::fp::FpFormat::F128;
+    let wa = cx.symbol("wa", Width::W128).unwrap();
+    let wb = cx.symbol("wb", Width::W128).unwrap();
+    let weq = cx.fp_cmp(f128, crate::fp::FpCmpOp::Eq, wa, wb).unwrap();
+    assert!(Program::compile(&mut cx, weq.index(), &[], None).is_none());
 }
 
 #[test]

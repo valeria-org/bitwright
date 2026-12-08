@@ -284,6 +284,26 @@ fn known(r: &mut Runner<'_, '_>, cx: &mut Context, m: &Model) -> Result<(Known, 
                     kn.le[i][j] = true;
                 }
             }
+            if let Some(a) = r.assumptions {
+                let (ai, aj) = (m.atoms[i], m.atoms[j]);
+                let ((ri, rli), (rj, rlj)) = (a.store.env.find(ai), a.store.env.find(aj));
+                if ri == rj {
+                    kn.le[i][j] = true;
+                    fin = fin.and(Fin::relying(rli | rlj));
+                } else if m.signed.is_some()
+                    && let Some((worlds, rel)) = a.store.env.relation(ai, aj)
+                {
+                    if crate::facts::constraint::worlds::decide(worlds, lt_op) == Some(true) {
+                        kn.lt[i][j] = true;
+                        kn.le[i][j] = true;
+                        fin = fin.and(Fin::relying(rel));
+                    } else if crate::facts::constraint::worlds::decide(worlds, le_op) == Some(true)
+                    {
+                        kn.le[i][j] = true;
+                        fin = fin.and(Fin::relying(rel));
+                    }
+                }
+            }
         }
     }
     let pos = |n: u32| m.atoms.iter().position(|&a| a == n);
@@ -296,11 +316,16 @@ fn known(r: &mut Runner<'_, '_>, cx: &mut Context, m: &Model) -> Result<(Known, 
         };
         match node.op {
             // Bounded by an operand, unsigned.
-            OpCode::And | OpCode::LShr | OpCode::URem if !signed => {
+            OpCode::And | OpCode::LShr | OpCode::URem | OpCode::Pext | OpCode::UMulHi
+                if !signed =>
+            {
                 below(pos(node.a), &mut kn);
-                if node.op == OpCode::And {
+                if matches!(node.op, OpCode::And | OpCode::Pext | OpCode::UMulHi) {
                     below(pos(node.b), &mut kn);
                 }
+            }
+            OpCode::Pdep if !signed => {
+                below(pos(node.b), &mut kn);
             }
             OpCode::UDiv if !signed => {
                 let (f, ff) = facts(r, cx, node.b)?;
@@ -576,6 +601,14 @@ enum Found {
     Atom(u32),
     /// The minimum (`false`) or maximum (`true`) of two atoms.
     Extreme(bool, u32, u32),
+    /// Outer extreme (`outer_max`) of `a` with inner extreme (`inner_max`) of `(b, c)`.
+    Extreme3 {
+        outer_max: bool,
+        inner_max: bool,
+        a: u32,
+        b: u32,
+        c: u32,
+    },
     /// A part of the formula (a node below it).
     Part(u32),
 }
@@ -613,7 +646,18 @@ pub(super) fn decide(
     };
     // Worth deciding: several comparisons, or selects between terms (a lone comparison of two
     // atoms is the compares pass's, unless their order is known).
-    if m.atoms.len() < 2 || (m.comparisons < 2 && m.selects == 0 && !related(cx, &m)) {
+    let assumed_rel = r.assumptions.is_some_and(|a| {
+        (0..m.atoms.len()).any(|i| {
+            (i + 1..m.atoms.len()).any(|j| {
+                let (ai, aj) = (m.atoms[i], m.atoms[j]);
+                a.store.env.find(ai).0 == a.store.env.find(aj).0
+                    || a.store.env.relation(ai, aj).is_some()
+            })
+        })
+    });
+    if m.atoms.len() < 2
+        || (m.comparisons < 2 && m.selects == 0 && !assumed_rel && !related(cx, &m))
+    {
         return Ok(None);
     }
     let (kn, fin) = known(r, cx, &m)?;
@@ -744,6 +788,60 @@ pub(super) fn decide(
                 }
             }
         }
+        if found.is_none() && m.signed.is_some() && m.selects >= 3 && k >= 3 {
+            'three: for i in 0..k {
+                for j in 0..k {
+                    if j == i {
+                        continue;
+                    }
+                    for l in j + 1..k {
+                        if l == i {
+                            continue;
+                        }
+                        if pick(&|rk| rk[i].min(rk[j].max(rk[l]))) {
+                            found = Some(Found::Extreme3 {
+                                outer_max: false,
+                                inner_max: true,
+                                a: m.atoms[i],
+                                b: m.atoms[j],
+                                c: m.atoms[l],
+                            });
+                            break 'three;
+                        }
+                        if pick(&|rk| rk[i].max(rk[j].min(rk[l]))) {
+                            found = Some(Found::Extreme3 {
+                                outer_max: true,
+                                inner_max: false,
+                                a: m.atoms[i],
+                                b: m.atoms[j],
+                                c: m.atoms[l],
+                            });
+                            break 'three;
+                        }
+                        if i < j && pick(&|rk| rk[i].min(rk[j].min(rk[l]))) {
+                            found = Some(Found::Extreme3 {
+                                outer_max: false,
+                                inner_max: false,
+                                a: m.atoms[i],
+                                b: m.atoms[j],
+                                c: m.atoms[l],
+                            });
+                            break 'three;
+                        }
+                        if i < j && pick(&|rk| rk[i].max(rk[j].max(rk[l]))) {
+                            found = Some(Found::Extreme3 {
+                                outer_max: true,
+                                inner_max: true,
+                                a: m.atoms[i],
+                                b: m.atoms[j],
+                                c: m.atoms[l],
+                            });
+                            break 'three;
+                        }
+                    }
+                }
+            }
+        }
         found
     };
     let found = match (found, part) {
@@ -763,6 +861,20 @@ pub(super) fn decide(
             let c = r.build(cx, |cx| cx.c_cmp(lt, a, b))?;
             let (t, f) = if max { (b, a) } else { (a, b) };
             r.build(cx, |cx| cx.c_select(c, t, f))?
+        }
+        Found::Extreme3 {
+            outer_max,
+            inner_max,
+            a,
+            b,
+            c,
+        } => {
+            let c_in = r.build(cx, |cx| cx.c_cmp(lt, b, c))?;
+            let (ti, fi) = if inner_max { (c, b) } else { (b, c) };
+            let inner = r.build(cx, |cx| cx.c_select(c_in, ti, fi))?;
+            let c_out = r.build(cx, |cx| cx.c_cmp(lt, a, inner))?;
+            let (to, fo) = if outer_max { (inner, a) } else { (a, inner) };
+            r.build(cx, |cx| cx.c_select(c_out, to, fo))?
         }
     };
     let mut atoms = m.atoms.clone();
@@ -812,12 +924,28 @@ fn may_simplify(m: &Model, root: usize, sample: &[(&[u8], u32)]) -> bool {
                     .any(|neg| agrees(&|_, b| u8::from(((b >> bi) & 1 == 1) != neg)))
             })
     } else {
-        // An atom, or the lesser or greater of two.
+        // An atom, or the lesser or greater of two, or a 3-atom clamp/min/max.
         (0..k).any(|i| agrees(&|rk, _| rk[i]))
             || (m.signed.is_some()
                 && (0..k).any(|i| {
                     (i + 1..k).any(|j| {
                         agrees(&|rk, _| rk[i].min(rk[j])) || agrees(&|rk, _| rk[i].max(rk[j]))
+                    })
+                }))
+            || (m.signed.is_some()
+                && m.selects >= 3
+                && k >= 3
+                && (0..k).any(|i| {
+                    (0..k).any(|j| {
+                        j != i
+                            && (j + 1..k).any(|l| {
+                                l != i
+                                    && (agrees(&|rk, _| rk[i].min(rk[j].max(rk[l])))
+                                        || agrees(&|rk, _| rk[i].max(rk[j].min(rk[l])))
+                                        || (i < j
+                                            && (agrees(&|rk, _| rk[i].min(rk[j].min(rk[l])))
+                                                || agrees(&|rk, _| rk[i].max(rk[j].max(rk[l]))))))
+                            })
                     })
                 }))
     }
@@ -830,7 +958,8 @@ fn related(cx: &Context, m: &Model) -> bool {
     m.atoms.iter().any(|&a| {
         let node = cx.node(a);
         let direct = match node.op {
-            OpCode::And | OpCode::Or => has(node.a) || has(node.b),
+            OpCode::And | OpCode::Or | OpCode::Pext | OpCode::UMulHi => has(node.a) || has(node.b),
+            OpCode::Pdep => has(node.b),
             OpCode::LShr | OpCode::URem | OpCode::UDiv | OpCode::AShr => {
                 has(node.a)
                     || m.atoms.iter().any(|&b| {

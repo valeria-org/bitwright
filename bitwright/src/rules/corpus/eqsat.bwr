@@ -103,6 +103,48 @@ group eqsat.cancel {
     // the e-graph, where nothing canonicalizes.)
     #[allow(BW0402, BW0407)]
     rule add_zero<W>(x: W) { x + 0 => x }
+
+    #[allow(BW0402, BW0407)]
+    rule sub_self<W>(x: W) { x - x => 0 }
+
+    #[allow(BW0402, BW0407)]
+    rule sub_zero<W>(x: W) { x - 0 => x }
+
+    #[allow(BW0402, BW0407)]
+    rule zero_sub<W>(x: W) { 0 - x => -x }
+
+    #[allow(BW0402, BW0407)]
+    rule xor_self<W>(x: W) { x ^ x => 0 }
+
+    #[allow(BW0402, BW0407)]
+    rule xor_zero<W>(x: W) { x ^ 0 => x }
+
+    #[allow(BW0402, BW0407)]
+    rule and_self<W>(x: W) { x & x => x }
+
+    #[allow(BW0402, BW0407)]
+    rule and_zero<W>(x: W) { x & 0 => 0 }
+
+    #[allow(BW0402, BW0407)]
+    rule and_ones<W>(x: W) { x & ones => x }
+
+    #[allow(BW0402, BW0407)]
+    rule or_self<W>(x: W) { x | x => x }
+
+    #[allow(BW0402, BW0407)]
+    rule or_zero<W>(x: W) { x | 0 => x }
+
+    #[allow(BW0402, BW0407)]
+    rule or_ones<W>(x: W) { x | ones => ones }
+
+    #[allow(BW0402, BW0407)]
+    rule and_not_self<W>(x: W) { x & ~x => 0 }
+
+    #[allow(BW0402, BW0407)]
+    rule or_not_self<W>(x: W) { x | ~x => ones }
+
+    #[allow(BW0402, BW0407)]
+    rule xor_not_self<W>(x: W) { x ^ ~x => ones }
 }
 
 // Extended mixed-width cast, shift, select, and Facts-guarded equations (`Fragment::extended`).
@@ -177,6 +219,24 @@ group eqsat.shifts {
 
     #[example("rotl(p ^ q, r)" => "rotl(p, r) ^ rotl(q, r)")]
     identity rotl_xor<W>(x: W, y: W, s: W) { rotl(x ^ y, s) <=> rotl(x, s) ^ rotl(y, s) }
+
+    #[example("rotr(p ^ q, r)" => "rotr(p, r) ^ rotr(q, r)")]
+    identity rotr_xor<W>(x: W, y: W, s: W) { rotr(x ^ y, s) <=> rotr(x, s) ^ rotr(y, s) }
+
+    #[allow(BW0402, BW0407)]
+    rule shl_zero<W>(x: W) { x << 0 => x }
+
+    #[allow(BW0402, BW0407)]
+    rule lshr_zero<W>(x: W) { x >>u 0 => x }
+
+    #[allow(BW0402, BW0407)]
+    rule ashr_zero<W>(x: W) { x >>s 0 => x }
+
+    #[allow(BW0402, BW0407)]
+    rule rotl_zero<W>(x: W) { rotl(x, 0) => x }
+
+    #[allow(BW0402, BW0407)]
+    rule rotr_zero<W>(x: W) { rotr(x, 0) => x }
 }
 
 group eqsat.select {
@@ -195,8 +255,75 @@ group eqsat.select {
         select(c, x, y) & z <=> select(c, x & z, y & z)
     }
 
+    #[example("select(c:1, p, q) | r" => "select(c:1, p | r, q | r)")]
+    identity select_or<W>(c: 1, x: W, y: W, z: W) {
+        select(c, x, y) | z <=> select(c, x | z, y | z)
+    }
+
+    #[example("select(c:1, p, q) * r" => "select(c:1, p * r, q * r)")]
+    identity select_mul<W>(c: 1, x: W, y: W, z: W) {
+        select(c, x, y) * z <=> select(c, x * z, y * z)
+    }
+
+    #[allow(BW0402, BW0407)]
+    identity select_not_cond<W>(c: 1, x: W, y: W) {
+        select(~c, x, y) <=> select(c, y, x)
+    }
+
     #[allow(BW0402, BW0407)]
     rule select_same<W>(c: 1, x: W) { select(c, x, x) => x }
+}
+
+group eqsat.cmp {
+    #[allow(BW0402, BW0407)]
+    identity not_eq<W>(x: W, y: W) { ~(x == y) <=> x != y }
+
+    #[allow(BW0402, BW0407)]
+    identity not_ult<W>(x: W, y: W) { ~(x <u y) <=> y <=u x }
+
+    #[allow(BW0402, BW0407)]
+    identity not_slt<W>(x: W, y: W) { ~(x <s y) <=> y <=s x }
+
+    #[example("(p + r) == (q + r)" => "p == q")]
+    rule eq_add_cancel<W>(x: W, y: W, z: W) { (x + z) == (y + z) => x == y }
+
+    #[example("(p ^ r) == (q ^ r)" => "p == q")]
+    rule eq_xor_cancel<W>(x: W, y: W, z: W) { (x ^ z) == (y ^ z) => x == y }
+
+    #[allow(BW0402, BW0407)]
+    rule eq_self<W>(x: W) { x == x => 1 }
+
+    #[allow(BW0402, BW0407)]
+    rule ult_self<W>(x: W) { x <u x => 0 }
+}
+
+group eqsat.bitops {
+    #[example("bitrev(p ^ q)" => "bitrev(p) ^ bitrev(q)")]
+    identity bitrev_xor<W>(x: W, y: W) { bitrev(x ^ y) <=> bitrev(x) ^ bitrev(y) }
+
+    #[example("bitrev(p & q)" => "bitrev(p) & bitrev(q)")]
+    identity bitrev_and<W>(x: W, y: W) { bitrev(x & y) <=> bitrev(x) & bitrev(y) }
+
+    #[example("bitrev(p | q)" => "bitrev(p) | bitrev(q)")]
+    identity bitrev_or<W>(x: W, y: W) { bitrev(x | y) <=> bitrev(x) | bitrev(y) }
+
+    #[allow(BW0402, BW0407)]
+    rule bitrev_bitrev<W>(x: W) { bitrev(bitrev(x)) => x }
+
+    #[example("popcnt(bitrev(p))" => "popcnt(p)")]
+    rule popcnt_bitrev<W>(x: W) { popcnt(bitrev(x)) => popcnt(x) }
+
+    #[example("clz(bitrev(p))" => "ctz(p)")]
+    rule clz_bitrev<W>(x: W) { clz(bitrev(x)) => ctz(x) }
+
+    #[example("ctz(bitrev(p))" => "clz(p)")]
+    rule ctz_bitrev<W>(x: W) { ctz(bitrev(x)) => clz(x) }
+
+    #[example("popcnt(rotl(p, q))" => "popcnt(p)")]
+    rule popcnt_rotl<W>(x: W, s: W) { popcnt(rotl(x, s)) => popcnt(x) }
+
+    #[example("popcnt(rotr(p, q))" => "popcnt(p)")]
+    rule popcnt_rotr<W>(x: W, s: W) { popcnt(rotr(x, s)) => popcnt(x) }
 }
 
 group eqsat.facts {

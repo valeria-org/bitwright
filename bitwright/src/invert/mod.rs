@@ -1471,6 +1471,8 @@ fn gf2_root_op(op: OpCode) -> bool {
             | OpCode::Not
             | OpCode::And
             | OpCode::Or
+            | OpCode::Add
+            | OpCode::Sub
             | OpCode::Shl
             | OpCode::LShr
             | OpCode::AShr
@@ -1478,6 +1480,8 @@ fn gf2_root_op(op: OpCode) -> bool {
             | OpCode::RotR
             | OpCode::Bswap
             | OpCode::BitRev
+            | OpCode::Pdep
+            | OpCode::Pext
             | OpCode::Extract
             | OpCode::Zext
             | OpCode::Sext

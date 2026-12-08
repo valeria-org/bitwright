@@ -75,7 +75,7 @@ fn shift_srange(s: &SRange, c: &BitVec) -> Option<SRange> {
 
 /// Facts of `v + c` for every value `v` of `f` (ranges only where they do not wrap; known low
 /// bits where the carry chain is known).
-fn plus_const(f: &Facts, c: &BitVec) -> Facts {
+pub(crate) fn plus_const(f: &Facts, c: &BitVec) -> Facts {
     let w = f.width();
     let k = known_low_run(&f.known).min(u32::from(w.bits()));
     let low = low_mask(w, k);
@@ -110,7 +110,17 @@ fn negated(f: &Facts) -> Facts {
         )
         .unwrap_or(URange::full(w))
     };
-    Facts::reduce(known, u, SRange::full(w)).unwrap_or_else(|| Facts::top(w))
+    // -v reverses a signed interval not containing smin.
+    let s = if f.srange.lo() != BitVec::smin(w) {
+        SRange::new(
+            BitVec::un_unchecked(UnOp::Neg, &f.srange.hi()),
+            BitVec::un_unchecked(UnOp::Neg, &f.srange.lo()),
+        )
+        .unwrap_or(SRange::full(w))
+    } else {
+        SRange::full(w)
+    };
+    Facts::reduce(known, u, s).unwrap_or_else(|| Facts::top(w))
 }
 
 /// The inverse of an odd `c` modulo `2^W`.
@@ -147,6 +157,19 @@ fn small_count(c: &Facts, w: Width) -> Option<u32> {
     (v < u64::from(w.bits())).then_some(v as u32)
 }
 
+/// Preserves `!= 0` and `!= ones` across any bijection fixing `0` and `ones`.
+fn bijection_extremes(r: &Facts, mut f: Facts) -> Option<Facts> {
+    let w = r.width();
+    if !r.contains(&BitVec::zero(w)) {
+        f = f.meet(&in_urange(BitVec::one(w), BitVec::ones(w))?)?;
+    }
+    if !r.contains(&BitVec::ones(w)) {
+        let below_ones = sub(&BitVec::ones(w), &BitVec::one(w));
+        f = f.meet(&in_urange(BitVec::zero(w), below_ones)?)?;
+    }
+    Some(f)
+}
+
 fn unary(op: UnOp, r: &Facts, x: &Facts) -> Operands {
     let w = x.width();
     let bits = u32::from(w.bits());
@@ -158,15 +181,34 @@ fn unary(op: UnOp, r: &Facts, x: &Facts) -> Operands {
             Some(Facts::reduce(known, u, s)?)
         }
         UnOp::Neg => Some(negated(r)),
-        UnOp::Bswap | UnOp::BitRev => permute(&r.known, |m| BitVec::un_unchecked(op, m)),
+        UnOp::Bswap | UnOp::BitRev => {
+            let f = permute(&r.known, |m| BitVec::un_unchecked(op, m))?;
+            Some(bijection_extremes(r, f)?)
+        }
         UnOp::Popcnt | UnOp::Clz | UnOp::Ctz => {
-            // The count lies in [lo, hi] (and is at most W).
+            // The count lies in `[0, W]`; any lower bound strictly above `W` is infeasible.
+            if r.urange.lo().to_u64().is_none_or(|v| v > u64::from(bits)) {
+                return None;
+            }
             let cap = |v: BitVec| v.to_u64().map_or(bits, |v| v.min(u64::from(bits)) as u32);
             let (lo, hi) = (cap(r.urange.lo()), cap(r.urange.hi()));
             let nonzero = in_urange(BitVec::one(w), BitVec::ones(w))?;
             let mut f = Facts::top(w);
             match op {
                 UnOp::Popcnt => {
+                    let k1 = super::known::count_ones(&x.known.known_one());
+                    let max_ones = bits - super::known::count_ones(&x.known.known_zero());
+                    if k1 > hi || max_ones < lo {
+                        return None;
+                    }
+                    if k1 == hi {
+                        let unk = x.known.unknown_mask();
+                        f = f.meet(&from_masks(unk, BitVec::zero(w))?)?;
+                    }
+                    if max_ones == lo {
+                        let unk = x.known.unknown_mask();
+                        f = f.meet(&from_masks(BitVec::zero(w), unk)?)?;
+                    }
                     if hi == 0 {
                         f = f.meet(&Facts::constant(&BitVec::zero(w)))?;
                     }
@@ -242,23 +284,194 @@ fn binary_left(op: BinOp, r: &Facts, x: &Facts, y: &Facts) -> Option<Option<Fact
             Some(c) => plus_const(r, &c),
             None => low_bits_of(r, y, add),
         }),
-        BinOp::Mul => match y.as_constant() {
-            Some(c) if c.bit(0) == Some(true) => Some(div_odd(r, &c)),
-            _ => None,
-        },
-        BinOp::Shl => small_count(y, w).and_then(|k| {
-            let keep = low_mask(w, u32::from(w.bits()) - k);
-            from_masks(
-                bv_and(&bv_lshr(&r.known.known_zero(), k), &keep),
-                bv_and(&bv_lshr(&r.known.known_one(), k), &keep),
-            )
-        }),
-        BinOp::LShr | BinOp::AShr => small_count(y, w).and_then(|k| {
-            from_masks(
-                bv_shl(&r.known.known_zero(), k),
-                bv_shl(&r.known.known_one(), k),
-            )
-        }),
+        BinOp::Mul => {
+            let mut learned: Option<Facts> = None;
+            if !r.contains(&BitVec::zero(w)) {
+                learned = Some(in_urange(BitVec::one(w), BitVec::ones(w))?);
+            }
+            if let Some(c) = y.as_constant() {
+                if c.is_zero() {
+                    if !r.contains(&BitVec::zero(w)) {
+                        return None;
+                    }
+                } else if c.bit(0) == Some(true) {
+                    let g = div_odd(r, &c);
+                    learned = Some(match learned {
+                        Some(f) => f.meet(&g)?,
+                        None => g,
+                    });
+                } else {
+                    // `c = odd * 2^tz`: low `tz` bits of `r` must be zero, and the remaining
+                    // `W - tz` known bits invert through `odd`.
+                    let bits = u32::from(w.bits());
+                    let tz = super::known::trailing_zeros(&c);
+                    let r =
+                        r.meet_known(&KnownBits::from_masks(low_mask(w, tz), BitVec::zero(w)))?;
+                    let keep = low_mask(w, bits - tz);
+                    let shifted = Facts::from_known(KnownBits::from_masks(
+                        bv_and(&bv_lshr(&r.known.known_zero(), tz), &keep),
+                        bv_and(&bv_lshr(&r.known.known_one(), tz), &keep),
+                    ));
+                    let odd = bv_lshr(&c, tz);
+                    let g = div_odd(&shifted, &odd);
+                    learned = Some(match learned {
+                        Some(f) => f.meet(&g)?,
+                        None => g,
+                    });
+                }
+            }
+            learned
+        }
+        BinOp::UDiv => {
+            if let Some(d) = y.as_constant() {
+                if d.is_zero() {
+                    if !r.contains(&BitVec::ones(w)) {
+                        return None;
+                    }
+                    None
+                } else {
+                    // `floor(x / d) ∈ [rlo, rhi]` iff `rlo * d <= x <= rhi * d + (d - 1)`.
+                    if !BitVec::bin_unchecked(BinOp::UMulHi, &r.urange.lo(), &d).is_zero() {
+                        return None;
+                    }
+                    let lo = mul(&r.urange.lo(), &d);
+                    let hi = if !BitVec::bin_unchecked(BinOp::UMulHi, &r.urange.hi(), &d).is_zero()
+                    {
+                        BitVec::ones(w)
+                    } else {
+                        let prod = mul(&r.urange.hi(), &d);
+                        let dm1 = sub(&d, &BitVec::one(w));
+                        let sum = add(&prod, &dm1);
+                        if ult(&sum, &prod) {
+                            BitVec::ones(w)
+                        } else {
+                            sum
+                        }
+                    };
+                    let mut f = in_urange(lo, hi)?;
+                    if super::known::count_ones(&d) == 1 {
+                        let k = super::known::trailing_zeros(&d);
+                        let r =
+                            r.meet_known(&KnownBits::from_masks(high_mask(w, k), BitVec::zero(w)))?;
+                        let kb = from_masks(
+                            bv_shl(&r.known.known_zero(), k),
+                            bv_shl(&r.known.known_one(), k),
+                        )?;
+                        f = f.meet(&kb)?;
+                    }
+                    Some(f)
+                }
+            } else {
+                None
+            }
+        }
+        BinOp::URem => {
+            if let Some(d) = y.as_constant() {
+                if d.is_zero() {
+                    Some(*r)
+                } else {
+                    if ule(&d, &r.urange.lo()) {
+                        return None;
+                    }
+                    if super::known::count_ones(&d) == 1 {
+                        let mask = sub(&d, &BitVec::one(w));
+                        let r =
+                            r.meet_known(&KnownBits::from_masks(bv_not(&mask), BitVec::zero(w)))?;
+                        from_masks(
+                            bv_and(&r.known.known_zero(), &mask),
+                            bv_and(&r.known.known_one(), &mask),
+                        )
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        }
+        BinOp::Shl => {
+            if let Some(k) = small_count(y, w) {
+                let bits = u32::from(w.bits());
+                let r = r.meet_known(&KnownBits::from_masks(low_mask(w, k), BitVec::zero(w)))?;
+                let keep = low_mask(w, bits - k);
+                let mut f = from_masks(
+                    bv_and(&bv_lshr(&r.known.known_zero(), k), &keep),
+                    bv_and(&bv_lshr(&r.known.known_one(), k), &keep),
+                )?;
+                // When `x` is already known not to lose high bits, `x << k` is monotone.
+                if bv_lshr(&x.urange.hi(), bits - k).is_zero() {
+                    let u = in_urange(bv_lshr(&r.urange.lo(), k), bv_lshr(&r.urange.hi(), k))?;
+                    f = f.meet(&u)?;
+                }
+                Some(f)
+            } else if y.as_constant().is_some() {
+                if !r.contains(&BitVec::zero(w)) {
+                    return None;
+                }
+                None
+            } else {
+                None
+            }
+        }
+        BinOp::LShr => {
+            if let Some(k) = small_count(y, w) {
+                let r = r.meet_known(&KnownBits::from_masks(high_mask(w, k), BitVec::zero(w)))?;
+                let kb = from_masks(
+                    bv_shl(&r.known.known_zero(), k),
+                    bv_shl(&r.known.known_one(), k),
+                )?;
+                let lo = bv_shl(&r.urange.lo(), k);
+                let hi = bv_or(&bv_shl(&r.urange.hi(), k), &low_mask(w, k));
+                Some(kb.meet(&in_urange(lo, hi)?)?)
+            } else if y.as_constant().is_some() {
+                if !r.contains(&BitVec::zero(w)) {
+                    return None;
+                }
+                None
+            } else {
+                None
+            }
+        }
+        BinOp::AShr => {
+            if let Some(k) = small_count(y, w) {
+                let kc = BitVec::wrapping_from_u64(w, u64::from(k));
+                let valid_s = in_srange(
+                    BitVec::bin_unchecked(BinOp::AShr, &BitVec::smin(w), &kc),
+                    BitVec::bin_unchecked(BinOp::AShr, &BitVec::smax(w), &kc),
+                )?;
+                let r = r.meet(&valid_s)?;
+                let sign_mask = high_mask(w, k + 1);
+                let any_one = !bv_and(&r.known.known_one(), &sign_mask).is_zero();
+                let any_zero = !bv_and(&r.known.known_zero(), &sign_mask).is_zero();
+                if any_one && any_zero {
+                    return None;
+                }
+                let mut kz = bv_shl(&r.known.known_zero(), k);
+                let mut ko = bv_shl(&r.known.known_one(), k);
+                if any_zero {
+                    kz = bv_or(&kz, &BitVec::smin(w));
+                }
+                if any_one {
+                    ko = bv_or(&ko, &BitVec::smin(w));
+                }
+                let kb = from_masks(kz, ko)?;
+                let slo = bv_shl(&r.srange.lo(), k);
+                let shi = bv_or(&bv_shl(&r.srange.hi(), k), &low_mask(w, k));
+                Some(kb.meet(&in_srange(slo, shi)?)?)
+            } else if y.as_constant().is_some() {
+                // `x >>s c` for `c >= W` is `0` when `x >=s 0` and `ones` when `x <s 0`.
+                let has_zero = r.contains(&BitVec::zero(w));
+                let has_ones = r.contains(&BitVec::ones(w));
+                match (has_zero, has_ones) {
+                    (false, false) => return None,
+                    (true, false) => from_masks(BitVec::smin(w), BitVec::zero(w)),
+                    (false, true) => from_masks(BitVec::zero(w), BitVec::smin(w)),
+                    (true, true) => None,
+                }
+            } else {
+                None
+            }
+        }
         BinOp::RotL | BinOp::RotR => match y.as_constant() {
             Some(c) => {
                 let inverse = if op == BinOp::RotL {
@@ -266,9 +479,10 @@ fn binary_left(op: BinOp, r: &Facts, x: &Facts, y: &Facts) -> Option<Option<Fact
                 } else {
                     BinOp::RotL
                 };
-                permute(&r.known, |m| BitVec::bin_unchecked(inverse, m, &c))
+                let f = permute(&r.known, |m| BitVec::bin_unchecked(inverse, m, &c))?;
+                Some(bijection_extremes(r, f)?)
             }
-            None => None,
+            None => Some(bijection_extremes(r, Facts::top(w))?),
         },
         BinOp::Pdep => {
             if !bv_and(&r.known.known_one(), &y.known.known_zero()).is_zero() {

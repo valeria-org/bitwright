@@ -7,8 +7,8 @@
 //! continues from there. Fact queries never create expression nodes.
 
 mod backward;
-mod constraint;
-mod fp;
+pub(crate) mod constraint;
+pub(crate) mod fp;
 pub(crate) mod known;
 mod narrow;
 mod range;
@@ -559,31 +559,52 @@ impl Packed {
 }
 
 /// Facts and the constraints they rely on per node, packed: the overlays of facts under
-/// assumptions.
+/// assumptions, plus a sparse non-lossy floating-point sidecar.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct FactMap(IdMap<u32, (Packed, Reliance)>);
+pub(crate) struct FactMap {
+    bv: IdMap<u32, (Packed, Reliance)>,
+    fp: IdMap<u32, (crate::fp::FpFormat, fp::Floats, Reliance)>,
+}
 
 impl FactMap {
     /// The entry of node `i`, of width `w`.
     pub(crate) fn get(&self, i: u32, w: Width) -> Option<(Facts, Reliance)> {
-        self.0.get(&i).map(|(p, r)| (p.get(w), *r))
+        self.bv.get(&i).map(|(p, r)| (p.get(w), *r))
+    }
+
+    pub(crate) fn get_fp(&self, i: u32) -> Option<(crate::fp::FpFormat, fp::Floats, Reliance)> {
+        self.fp.get(&i).copied()
     }
 
     pub(crate) fn contains_key(&self, i: u32) -> bool {
-        self.0.contains_key(&i)
+        self.bv.contains_key(&i)
     }
 
     pub(crate) fn insert(&mut self, i: u32, (f, r): (Facts, Reliance)) {
-        self.0.insert(i, (Packed::new(&f), r));
+        self.bv.insert(i, (Packed::new(&f), r));
+    }
+
+    pub(crate) fn insert_fp(
+        &mut self,
+        i: u32,
+        fmt: crate::fp::FpFormat,
+        fl: fp::Floats,
+        r: Reliance,
+    ) {
+        self.fp.insert(i, (fmt, fl, r));
     }
 
     pub(crate) fn clear(&mut self) {
-        self.0.clear();
+        self.bv.clear();
+        self.fp.clear();
     }
 
     /// Drops the entries of nodes `n` and above.
     pub(crate) fn retain_below(&mut self, n: u32) {
-        self.0.retain(|&k, _| k < n);
+        self.bv.retain(|&k, _| k < n);
+        if !self.fp.is_empty() {
+            self.fp.retain(|&k, _| k < n);
+        }
     }
 }
 
@@ -599,6 +620,8 @@ struct BaseFacts {
     slot: Vec<u32>,
     narrow: Vec<[u64; 7]>,
     wide: Vec<Facts>,
+    /// Sparse non-lossy floating-point sidecar for FP nodes (empty when there are no FP nodes).
+    fp: IdMap<u32, (crate::fp::FpFormat, fp::Floats)>,
     /// The nodes with an entry.
     live: usize,
 }
@@ -615,6 +638,14 @@ impl BaseFacts {
             return Some(self.wide[k]);
         }
         Some(from_words(w, &self.narrow[k]))
+    }
+
+    fn get_fp(&self, i: u32) -> Option<(crate::fp::FpFormat, fp::Floats)> {
+        self.fp.get(&i).copied()
+    }
+
+    fn insert_fp(&mut self, i: u32, fmt: crate::fp::FpFormat, fl: fp::Floats) {
+        self.fp.insert(i, (fmt, fl));
     }
 
     /// The known-zero and known-one words of node `i`, of width at most 64.
@@ -679,6 +710,7 @@ impl BaseFacts {
         self.slot.clear();
         self.narrow.clear();
         self.wide.clear();
+        self.fp.clear();
         self.live = 0;
     }
 
@@ -686,6 +718,9 @@ impl BaseFacts {
     /// are left behind in the tables, which are packed again (`width_of` a node's width) once
     /// more than half of their entries belong to no node.
     fn truncate(&mut self, len: usize, width_of: impl Fn(u32) -> Width) {
+        if !self.fp.is_empty() {
+            self.fp.retain(|&k, _| (k as usize) < len);
+        }
         if len >= self.slot.len() {
             return;
         }
@@ -799,7 +834,12 @@ impl Context {
     }
 
     /// Runs the transfer function of node `i` over facts of its children taken from `get`.
-    fn transfer_node(&self, i: u32, get: impl Fn(u32) -> Facts) -> Facts {
+    fn transfer_node_with_fp(
+        &self,
+        i: u32,
+        get: impl Fn(u32) -> Facts,
+        get_fp: impl Fn(u32) -> Option<(crate::fp::FpFormat, fp::Floats)>,
+    ) -> (Facts, Option<(crate::fp::FpFormat, fp::Floats)>) {
         let op = self.top_of(i);
         let n = self.node(i);
         let mut kids = [Facts::top(Width::W1); 3];
@@ -809,7 +849,107 @@ impl Context {
             k += 1;
         }
         let refs: [&Facts; 3] = [&kids[0], &kids[1], &kids[2]];
-        self.transfer_at(i, &op, &refs[..k])
+        self.transfer_at_with_fp(i, &op, &refs[..k], &get_fp)
+    }
+
+    /// [`Self::transfer_at`] augmented with non-lossy FP summary sidecar propagation.
+    fn transfer_at_with_fp(
+        &self,
+        i: u32,
+        op: &TOp,
+        args: &[&Facts],
+        get_fp: &dyn Fn(u32) -> Option<(crate::fp::FpFormat, fp::Floats)>,
+    ) -> (Facts, Option<(crate::fp::FpFormat, fp::Floats)>) {
+        let n = self.node(i);
+        if let TOp::Fp(d) = *op {
+            let mut fp_args = [None; 3];
+            for (k, c) in n.children().enumerate() {
+                if let Some((fmt, fl)) = get_fp(c)
+                    && fmt == d.format
+                {
+                    fp_args[k] = Some(fl);
+                }
+            }
+            return fp::transfer_floats(&d, args, &fp_args[..args.len()], n.a == n.b);
+        }
+        let mut bv = self.transfer_at(i, op, args);
+        let mut side = None;
+        let w = self.width_of(i);
+        match n.op {
+            OpCode::Xor if args.len() == 2 => {
+                let smin = BitVec::smin(w);
+                let other = if self.const_val(n.a).as_ref() == Some(&smin) {
+                    Some(n.b)
+                } else if self.const_val(n.b).as_ref() == Some(&smin) {
+                    Some(n.a)
+                } else {
+                    None
+                };
+                if let Some(u) = other
+                    && let Some((fmt, fl)) = get_fp(u)
+                    && fmt.width() == w
+                {
+                    side = Some((fmt, fp::Floats::negated(fmt, fl)));
+                }
+            }
+            OpCode::And if args.len() == 2 => {
+                let smax = BitVec::smax(w);
+                let other = if self.const_val(n.a).as_ref() == Some(&smax) {
+                    Some(n.b)
+                } else if self.const_val(n.b).as_ref() == Some(&smax) {
+                    Some(n.a)
+                } else {
+                    None
+                };
+                if let Some(u) = other
+                    && let Some((fmt, fl)) = get_fp(u)
+                    && fmt.width() == w
+                {
+                    side = Some((fmt, fp::Floats::abs_val(fmt, fl)));
+                }
+            }
+            OpCode::Select if args.len() == 3 => {
+                let f1 = get_fp(n.b);
+                let f2 = get_fp(n.c);
+                let joined = match (f1, f2) {
+                    (Some((fmt1, fl1)), Some((fmt2, fl2))) if fmt1 == fmt2 => {
+                        Some((fmt1, fp::Floats::join(fmt1, fl1, fl2)))
+                    }
+                    (Some((fmt, fl)), None) => {
+                        let dec = fp::decode(fmt, args[2]);
+                        Some((fmt, fp::Floats::join(fmt, fl, dec)))
+                    }
+                    (None, Some((fmt, fl))) => {
+                        let dec = fp::decode(fmt, args[1]);
+                        Some((fmt, fp::Floats::join(fmt, dec, fl)))
+                    }
+                    _ => None,
+                };
+                if let Some((fmt, fl)) = joined
+                    && fmt.width() == w
+                {
+                    side = Some((fmt, fl));
+                }
+            }
+            OpCode::Eq | OpCode::Ne if args.len() == 2 => {
+                let pair = match (self.const_val(n.a), self.const_val(n.b)) {
+                    (Some(c), None) => Some((n.b, c)),
+                    (None, Some(c)) => Some((n.a, c)),
+                    _ => None,
+                };
+                if let Some((u, c)) = pair
+                    && let Some((fmt, fl)) = get_fp(u)
+                    && fmt.width() == c.width()
+                    && !fp::Floats::contains(fmt, &fl, &c)
+                {
+                    let eq = false;
+                    let ans = if n.op == OpCode::Eq { eq } else { !eq };
+                    bv = Facts::constant(&BitVec::from_bool(ans));
+                }
+            }
+            _ => {}
+        }
+        (bv, side)
     }
 
     /// The facts of node `i` (whose operator is `op`) from its operands' facts: the transfer
@@ -859,6 +999,9 @@ impl Context {
                 f = f.meet(&g).unwrap_or(f);
             }
             if let Some(g) = self.nonzero_select_bound(i, args) {
+                f = f.meet(&g).unwrap_or(f);
+            }
+            if let Some(g) = self.abs_and_sat_bound(i, args) {
                 f = f.meet(&g).unwrap_or(f);
             }
             return f;
@@ -1049,6 +1192,137 @@ impl Context {
             Some(refined_nz) => zero_arg.hull(&refined_nz),
             None => *zero_arg,
         })
+    }
+
+    /// Tightens `abs(x)` (`select(x <s 0, -x, x)` and signed-zero variants), `usub_sat(x, y)`
+    /// (`select(x <u y, 0, x - y)`), and `uadd_sat(x, y)` (`select(x + y <u x, ones, x + y)`).
+    fn abs_and_sat_bound(&self, i: u32, args: &[&Facts]) -> Option<Facts> {
+        if args.len() != 3 {
+            return None;
+        }
+        let n = self.node(i);
+        let c = self.node(n.a);
+        let op = c.op.as_cmp()?;
+        let w = self.width_of(i);
+        let is_zero = |id: u32| self.const_val(id).is_some_and(|v| v.is_zero());
+        let is_ones = |id: u32| self.const_val(id).is_some_and(|v| v.is_ones());
+        let is_neg_of = |neg_id: u32, x_id: u32| {
+            let nn = self.node(neg_id);
+            (nn.op == OpCode::Neg && nn.a == x_id)
+                || (nn.op == OpCode::Sub && is_zero(nn.a) && nn.b == x_id)
+        };
+        // 1. `abs(x)`: `select(x <s 0 | x <=s 0, -x, x)` or `select(0 <s x | 0 <=s x, x, -x)`.
+        let abs_x = if is_neg_of(n.b, n.c)
+            && matches!(op, CmpOp::Slt | CmpOp::Sle)
+            && c.a == n.c
+            && is_zero(c.b)
+        {
+            Some(args[2])
+        } else if is_neg_of(n.c, n.b)
+            && matches!(op, CmpOp::Slt | CmpOp::Sle)
+            && is_zero(c.a)
+            && c.b == n.b
+        {
+            Some(args[1])
+        } else {
+            None
+        };
+        if let Some(xf) = abs_x {
+            let zero = BitVec::zero(w);
+            let smin = BitVec::smin(w);
+            let (slo, shi) = (xf.srange.lo(), xf.srange.hi());
+            let neg = |v: &BitVec| BitVec::un_unchecked(crate::ops::UnOp::Neg, v);
+            if slo == smin {
+                if shi == smin {
+                    return Some(Facts::constant(&smin));
+                }
+                let lo = if slt(&shi, &zero) { neg(&shi) } else { zero };
+                return Facts::reduce(
+                    KnownBits::unknown(w),
+                    URange::new(lo, smin)?,
+                    SRange::full(w),
+                );
+            }
+            let (lo, hi) = if !slo.msb() {
+                (slo, shi)
+            } else if sle(&shi, &zero) {
+                (neg(&shi), neg(&slo))
+            } else {
+                let nslo = neg(&slo);
+                (zero, if ult(&nslo, &shi) { shi } else { nslo })
+            };
+            return Facts::reduce(
+                KnownBits::unknown(w),
+                URange::new(lo, hi)?,
+                SRange::new(lo, hi)?,
+            );
+        }
+        let base_facts = |id: u32| -> Option<Facts> {
+            self.const_val(id)
+                .map(|v| Facts::constant(&v))
+                .or_else(|| self.cached_facts(id))
+        };
+        // 2. `usub_sat(x, y)`: `select(x <u= y, 0, x - y)` or `select(y <u= x, x - y, 0)`.
+        let usub = if is_zero(n.b) && self.node(n.c).op == OpCode::Sub {
+            let sub = self.node(n.c);
+            (matches!(op, CmpOp::Ult | CmpOp::Ule) && c.a == sub.a && c.b == sub.b)
+                .then_some((sub.a, sub.b))
+        } else if is_zero(n.c) && self.node(n.b).op == OpCode::Sub {
+            let sub = self.node(n.b);
+            (matches!(op, CmpOp::Ult | CmpOp::Ule) && c.a == sub.b && c.b == sub.a)
+                .then_some((sub.a, sub.b))
+        } else {
+            None
+        };
+        if let Some((x_id, y_id)) = usub {
+            let (xf, yf) = (base_facts(x_id)?, base_facts(y_id)?);
+            let sat = |a: &BitVec, b: &BitVec| {
+                if ult(a, b) {
+                    BitVec::zero(w)
+                } else {
+                    BitVec::bin_unchecked(crate::ops::BinOp::Sub, a, b)
+                }
+            };
+            let lo = sat(&xf.urange.lo(), &yf.urange.hi());
+            let hi = sat(&xf.urange.hi(), &yf.urange.lo());
+            return Facts::reduce(KnownBits::unknown(w), URange::new(lo, hi)?, SRange::full(w));
+        }
+        // 3. `uadd_sat(x, y)`: `select(x + y <u x, ones, x + y)` or `select(x <=u x + y, x + y, ones)`,
+        // and `~x <u y` / `y <=u ~x` forms.
+        let is_not_of = |not_id: u32, id: u32| {
+            let nn = self.node(not_id);
+            nn.op == OpCode::Not && nn.a == id
+        };
+        let uadd = if is_ones(n.b) && self.node(n.c).op == OpCode::Add {
+            let add_id = n.c;
+            let add = self.node(add_id);
+            let matches_ovf = op == CmpOp::Ult
+                && ((c.a == add_id && (c.b == add.a || c.b == add.b))
+                    || (is_not_of(c.a, add.a) && c.b == add.b)
+                    || (is_not_of(c.a, add.b) && c.b == add.a));
+            matches_ovf.then_some((add.a, add.b))
+        } else if is_ones(n.c) && self.node(n.b).op == OpCode::Add {
+            let add_id = n.b;
+            let add = self.node(add_id);
+            let matches_no_ovf = op == CmpOp::Ule
+                && (((c.a == add.a || c.a == add.b) && c.b == add_id)
+                    || (c.a == add.b && is_not_of(c.b, add.a))
+                    || (c.a == add.a && is_not_of(c.b, add.b)));
+            matches_no_ovf.then_some((add.a, add.b))
+        } else {
+            None
+        };
+        if let Some((x_id, y_id)) = uadd {
+            let (xf, yf) = (base_facts(x_id)?, base_facts(y_id)?);
+            let sat = |a: &BitVec, b: &BitVec| {
+                let s = BitVec::bin_unchecked(crate::ops::BinOp::Add, a, b);
+                if ult(&s, a) { BitVec::ones(w) } else { s }
+            };
+            let lo = sat(&xf.urange.lo(), &yf.urange.lo());
+            let hi = sat(&xf.urange.hi(), &yf.urange.hi());
+            return Facts::reduce(KnownBits::unknown(w), URange::new(lo, hi)?, SRange::full(w));
+        }
+        None
     }
 
     /// Canonical `(base_node, bit0_flipped)` parity of `x`'s least significant bit, peeling
@@ -1351,11 +1625,18 @@ impl Context {
                     self.facts.capped += 1;
                     return false;
                 }
-                let f = self.transfer_node(i, |c| {
-                    self.cached_facts(c)
-                        .expect("operands' facts are computed first")
-                });
+                let (f, fp_side) = self.transfer_node_with_fp(
+                    i,
+                    |c| {
+                        self.cached_facts(c)
+                            .expect("operands' facts are computed first")
+                    },
+                    |c| self.cached_fp(c),
+                );
                 self.facts.base.insert(i, f);
+                if let Some((fmt, fl)) = fp_side {
+                    self.facts.base.insert_fp(i, fmt, fl);
+                }
                 done += 1;
                 self.facts.work += 1;
             }
@@ -1367,6 +1648,51 @@ impl Context {
     /// The cached base facts of node `i`.
     fn cached_facts(&self, i: u32) -> Option<Facts> {
         self.facts.base.get(i, self.width_of(i))
+    }
+
+    /// The cached non-lossy base FP summary of node `i`, if any.
+    pub(crate) fn cached_fp(&self, i: u32) -> Option<(crate::fp::FpFormat, fp::Floats)> {
+        self.facts.base.get_fp(i)
+    }
+
+    /// Non-lossy `(may_nan, may_inf, may_zero)` for node `i` in format `f` (using the FP sidecar
+    /// when cached, else decoding `fx`), together with any assumption reliance used beyond base.
+    pub(crate) fn fp_may_be_at(
+        &self,
+        i: u32,
+        f: crate::fp::FpFormat,
+        fx: &Facts,
+        a: Option<&Assumptions>,
+    ) -> ((bool, bool, bool), Reliance) {
+        let mut fl = fp::decode(f, fx);
+        if let Some((fmt, side)) = self.facts.base.get_fp(i)
+            && fmt == f
+            && let Some(m) = fp::Floats::meet(f, fl, side)
+        {
+            fl = m;
+        }
+        let mut rel = Reliance::NONE;
+        if let Some(a) = a {
+            if let Some((fmt, side, r)) = a.store.env.fp_assumed.get(&i).copied()
+                && fmt == f
+                && let Some(m) = fp::Floats::meet(f, fl, side)
+                && m != fl
+            {
+                fl = m;
+                rel |= r;
+            }
+            if let Some(key) = &self.facts.overlay_key
+                && Arc::ptr_eq(&key.store, &a.store)
+                && let Some((fmt, side, r)) = self.facts.overlay.get_fp(i)
+                && fmt == f
+                && let Some(m) = fp::Floats::meet(f, fl, side)
+                && m != fl
+            {
+                fl = m;
+                rel |= r;
+            }
+        }
+        (fp::may_be_floats(f, &fl), rel)
     }
 
     /// Facts about `e`. If the per-query work cap (`ContextConfig::fact_work`) is reached,
@@ -1597,7 +1923,27 @@ impl Context {
         for &i in &order {
             let n = self.node(i);
             let ordering = n.op.as_cmp().and_then(|_| env.relation(n.a, n.b));
+            let fp_ordering = self.fp_desc(i).and_then(|d| {
+                matches!(
+                    d.op,
+                    crate::fp::FpOp::Eq | crate::fp::FpOp::Lt | crate::fp::FpOp::Le
+                )
+                .then(|| env.fp_relation(n.a, n.b, d.format).map(|r| (d.op, r)))
+                .flatten()
+            });
+            let offset_cmp = match n.op.as_cmp() {
+                Some(op @ (CmpOp::Eq | CmpOp::Ne)) if !env.offset_rels.is_empty() => {
+                    let w = self.width_of(n.a);
+                    let (ba, oa, ra) = env.offset_of(n.a, w);
+                    let (bb, ob, rb) = env.offset_of(n.b, w);
+                    let r = ra | rb;
+                    (ba == bb && !r.is_none())
+                        .then_some((if op == CmpOp::Eq { oa == ob } else { oa != ob }, r))
+                }
+                _ => None,
+            };
             let mut kids = [(Facts::top(Width::W1), Reliance::NONE); 3];
+            let mut kids_fp: [Option<(crate::fp::FpFormat, fp::Floats, Reliance)>; 3] = [None; 3];
             for (k, c) in n.children().enumerate() {
                 // Operands below `min` depend on no assumption: base facts.
                 kids[k] = match overlay.get(c, self.width_of(c)) {
@@ -1607,19 +1953,37 @@ impl Context {
                         None => return Ok(top(self)),
                     },
                 };
+                kids_fp[k] = overlay
+                    .get_fp(c)
+                    .or_else(|| env.fp_assumed.get(&c).copied())
+                    .or_else(|| {
+                        self.facts
+                            .base
+                            .get_fp(c)
+                            .map(|(fmt, fl)| (fmt, fl, Reliance::NONE))
+                    });
             }
             let (rep, rep_rel) = env.find(i);
             let const_eq = env.const_diff(self, i);
             let tainted = env.assumed.contains_key(&i)
                 || (rep != i && env.assumed.contains_key(&rep))
+                || env.fp_assumed.contains_key(&i)
                 || ordering.is_some()
+                || fp_ordering.is_some()
+                || offset_cmp.is_some()
                 || const_eq.is_some()
-                || kids[..n.op.arity()].iter().any(|(_, r)| !r.is_none());
+                || kids[..n.op.arity()].iter().any(|(_, r)| !r.is_none())
+                || kids_fp[..n.op.arity()]
+                    .iter()
+                    .any(|o| o.is_some_and(|(_, _, r)| !r.is_none()));
             if !tainted {
                 let Some(f) = base(self, i) else {
                     return Ok(top(self));
                 };
                 overlay.insert(i, f);
+                if let Some((fmt, fl)) = self.facts.base.get_fp(i) {
+                    overlay.insert_fp(i, fmt, fl, Reliance::NONE);
+                }
                 continue;
             }
             if left(self) == 0 {
@@ -1631,8 +1995,23 @@ impl Context {
             for (_, r) in &kids[..n.op.arity()] {
                 rel |= *r;
             }
+            for o in &kids_fp[..n.op.arity()] {
+                if let Some((_, _, r)) = *o {
+                    rel |= r;
+                }
+            }
             let refs: [&Facts; 3] = [&kids[0].0, &kids[1].0, &kids[2].0];
-            let mut f = self.transfer_at(i, &self.top_of(i), &refs[..n.op.arity()]);
+            let child_ids = [n.a, n.b, n.c];
+            let arity = n.op.arity();
+            let (mut f, mut fp_side) =
+                self.transfer_at_with_fp(i, &self.top_of(i), &refs[..arity], &|c| {
+                    for idx in 0..arity {
+                        if child_ids[idx] == c {
+                            return kids_fp[idx].map(|(fmt, fl, _)| (fmt, fl));
+                        }
+                    }
+                    None
+                });
             if let (Some(op), Some((m, r))) = (n.op.as_cmp(), ordering)
                 && let Some(v) = constraint::worlds::decide(m, op)
             {
@@ -1641,6 +2020,22 @@ impl Context {
                     return Err(rel | r);
                 }
                 // The ordering alone decides it: what the operands' facts rely on is not needed.
+                f = Facts::constant(&v);
+                rel = r;
+            } else if let Some((fop, (m, r))) = fp_ordering
+                && let Some(v) = constraint::fp_worlds::decide(m, fop)
+            {
+                let v = BitVec::from_bool(v);
+                if !f.contains(&v) {
+                    return Err(rel | r);
+                }
+                f = Facts::constant(&v);
+                rel = r;
+            } else if let Some((v, r)) = offset_cmp {
+                let v = BitVec::from_bool(v);
+                if !f.contains(&v) {
+                    return Err(rel | r);
+                }
                 f = Facts::constant(&v);
                 rel = r;
             }
@@ -1658,7 +2053,20 @@ impl Context {
                 rel |= rep_rel | *r;
                 f = f.meet(a).ok_or(rel)?;
             }
+            if let Some(&(fmt, fl_a, r_a)) = env.fp_assumed.get(&i) {
+                rel |= r_a;
+                let merged = match fp_side {
+                    Some((fmt2, fl2)) if fmt2 == fmt => {
+                        fp::Floats::meet(fmt, fl2, fl_a).ok_or(rel)?
+                    }
+                    _ => fl_a,
+                };
+                fp_side = Some((fmt, merged));
+            }
             overlay.insert(i, (f, rel));
+            if let Some((fmt, fl)) = fp_side {
+                overlay.insert_fp(i, fmt, fl, rel);
+            }
         }
         Ok(match overlay.get(root, self.width_of(root)) {
             Some(f) => f,
@@ -1772,12 +2180,13 @@ impl Context {
             if let Some((v, r)) = self.assumed_order(a, op, x, y) {
                 return Ok(proof(Truth::from_opt(Some(v)), r));
             }
-            if op == CmpOp::Eq {
+            if matches!(op, CmpOp::Eq | CmpOp::Ne) {
                 let w = self.width_of(x);
                 let (bx, ox, rx) = a.store.env.offset_of(x, w);
                 let (by, oy, ry) = a.store.env.offset_of(y, w);
                 if bx == by && !(rx | ry).is_none() {
-                    return Ok(proof(Truth::from_opt(Some(ox == oy)), rx | ry));
+                    let ans = if op == CmpOp::Eq { ox == oy } else { ox != oy };
+                    return Ok(proof(Truth::from_opt(Some(ans)), rx | ry));
                 }
             }
         }

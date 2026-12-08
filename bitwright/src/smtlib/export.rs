@@ -114,6 +114,59 @@ const RESERVED: &[&str] = &[
     "bvsle",
     "bvsgt",
     "bvsge",
+    // Arrays, Ints, and FloatingPoint theory symbols.
+    "Array",
+    "select",
+    "store",
+    "Int",
+    "Real",
+    "FloatingPoint",
+    "Float16",
+    "Float32",
+    "Float64",
+    "Float128",
+    "RoundingMode",
+    "RNE",
+    "RNA",
+    "RTP",
+    "RTN",
+    "RTZ",
+    "roundNearestTiesToEven",
+    "roundNearestTiesToAway",
+    "roundTowardPositive",
+    "roundTowardNegative",
+    "roundTowardZero",
+    "fp",
+    "to_fp",
+    "to_fp_unsigned",
+    "fp.abs",
+    "fp.neg",
+    "fp.add",
+    "fp.sub",
+    "fp.mul",
+    "fp.div",
+    "fp.fma",
+    "fp.sqrt",
+    "fp.rem",
+    "fp.roundToIntegral",
+    "fp.min",
+    "fp.max",
+    "fp.leq",
+    "fp.lt",
+    "fp.geq",
+    "fp.gt",
+    "fp.eq",
+    "fp.isNormal",
+    "fp.isSubnormal",
+    "fp.isZero",
+    "fp.isInfinite",
+    "fp.isNaN",
+    "fp.isNegative",
+    "fp.isPositive",
+    "fp.to_ubv",
+    "fp.to_sbv",
+    "fp.to_real",
+    "fp.to_ieee_bv",
 ];
 
 /// Whether `s` can be written as `|s|`, read back unchanged, and mean a fresh symbol.
@@ -160,6 +213,12 @@ pub(crate) struct App<'a> {
     pub(crate) lo: u32,
     /// A floating-point node's operation.
     pub(crate) fp: Option<crate::fp::node::Desc>,
+    /// Per-operand floating-point format when that operand was emitted directly as a native
+    /// `(_ FloatingPoint eb sb)` term instead of a bit-vector.
+    pub(crate) arg_fp: &'a [Option<crate::fp::FpFormat>],
+    /// When set, the node's own definition is emitted directly as a native `FloatingPoint`
+    /// term of this format (skipping the BV proxy variable and NaN assertion).
+    pub(crate) pure_fp: Option<crate::fp::FpFormat>,
 }
 
 /// The SMT-LIB term for `op` applied as `app` describes. Operators without a QF_BV counterpart
@@ -465,10 +524,72 @@ pub(crate) fn emit(cx: &mut Context, roots: &[Expr]) -> Result<String, Error> {
     let order = cx.post_order_ids(&ids);
     let mut out = String::new();
     let name = |i: u32| format!("n{i}");
+    // Identify intermediate FP-producing nodes whose every consumer is an FP node reading
+    // that exact format: those stay in native `(_ FloatingPoint eb sb)` without BV proxy vars.
+    let fp_out_format = |cx: &Context, id: u32| -> Option<crate::fp::FpFormat> {
+        let d = cx.fp_desc(id)?;
+        match d.op {
+            crate::fp::FpOp::Add(_)
+            | crate::fp::FpOp::Mul(_)
+            | crate::fp::FpOp::Div(_)
+            | crate::fp::FpOp::Fma(_)
+            | crate::fp::FpOp::Sqrt(_)
+            | crate::fp::FpOp::Rem
+            | crate::fp::FpOp::RoundToIntegral(_)
+            | crate::fp::FpOp::FromSInt(_)
+            | crate::fp::FpOp::FromUInt(_) => Some(d.format),
+            crate::fp::FpOp::Convert { to, .. } => Some(to),
+            crate::fp::FpOp::Min
+            | crate::fp::FpOp::Max
+            | crate::fp::FpOp::Eq
+            | crate::fp::FpOp::Lt
+            | crate::fp::FpOp::Le
+            | crate::fp::FpOp::ToSInt(..)
+            | crate::fp::FpOp::ToUInt(..) => None,
+        }
+    };
+    let mut pure_fp: crate::hash::IdMap<u32, crate::fp::FpFormat> = Default::default();
+    let mut blocked_fp: crate::hash::IdMap<u32, ()> = Default::default();
+    for &r in &ids {
+        blocked_fp.insert(r, ());
+    }
+    for &i in &order {
+        let n = cx.node(i);
+        let parent_fp_in = cx.fp_desc(i).and_then(|d| match d.op {
+            crate::fp::FpOp::Add(_)
+            | crate::fp::FpOp::Mul(_)
+            | crate::fp::FpOp::Div(_)
+            | crate::fp::FpOp::Fma(_)
+            | crate::fp::FpOp::Sqrt(_)
+            | crate::fp::FpOp::Rem
+            | crate::fp::FpOp::RoundToIntegral(_)
+            | crate::fp::FpOp::Eq
+            | crate::fp::FpOp::Lt
+            | crate::fp::FpOp::Le
+            | crate::fp::FpOp::Convert { .. }
+            | crate::fp::FpOp::ToSInt(..)
+            | crate::fp::FpOp::ToUInt(..) => Some(d.format),
+            _ => None,
+        });
+        for c in n.children() {
+            let compatible = parent_fp_in.is_some() && fp_out_format(cx, c) == parent_fp_in;
+            if !compatible {
+                blocked_fp.insert(c, ());
+            }
+        }
+    }
+    for &i in &order {
+        if !blocked_fp.contains_key(&i)
+            && let Some(fmt) = fp_out_format(cx, i)
+        {
+            pure_fp.insert(i, fmt);
+        }
+    }
     // Uninterpreted functions declared for extension outputs without an SMT-LIB definition.
     let mut declared: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for &i in &order {
         let n = cx.node(i);
+        let node_pure_fp = pure_fp.get(&i).copied();
         let body = match n.op {
             op if op.as_ext().is_some() => {
                 let (_, k) = op.as_ext().unwrap_or((1, 0));
@@ -544,6 +665,8 @@ pub(crate) fn emit(cx: &mut Context, roots: &[Expr]) -> Result<String, Error> {
                 let kids: Vec<u32> = n.children().collect();
                 let args: Vec<String> = kids.iter().map(|&k| name(k)).collect();
                 let arg_w: Vec<u16> = kids.iter().map(|&k| cx.wid(k)).collect();
+                let arg_fp: Vec<Option<crate::fp::FpFormat>> =
+                    kids.iter().map(|&k| pure_fp.get(&k).copied()).collect();
                 let tag = name(i);
                 let lo = if op == OpCode::Extract { n.b } else { 0 };
                 term(
@@ -556,11 +679,24 @@ pub(crate) fn emit(cx: &mut Context, roots: &[Expr]) -> Result<String, Error> {
                         arg_w: &arg_w,
                         lo,
                         fp: cx.fp_desc(i),
+                        arg_fp: &arg_fp,
+                        pure_fp: node_pure_fp,
                     },
                 )?
             }
         };
-        writeln!(out, "(define-fun {} () {} {body})", name(i), sort(n.width)).ok();
+        if let Some(fmt) = node_pure_fp {
+            writeln!(
+                out,
+                "(define-fun {} () (_ FloatingPoint {} {}) {body})",
+                name(i),
+                fmt.eb(),
+                fmt.sb()
+            )
+            .ok();
+        } else {
+            writeln!(out, "(define-fun {} () {} {body})", name(i), sort(n.width)).ok();
+        }
     }
     for (k, &r) in ids.iter().enumerate() {
         writeln!(

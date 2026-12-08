@@ -50,7 +50,7 @@ impl<'a, 's> State<'a, 's> {
 
     /// Whether an application is of integers.
     pub(super) fn int_case(&self, op: &str, args: &[(u32, Val)]) -> bool {
-        matches!(op, "bv2nat" | "ubv_to_int" | "sbv_to_int")
+        matches!(op, "bv2nat" | "bv2int" | "ubv_to_int" | "sbv_to_int")
             || args.iter().any(|&(_, v)| matches!(v, Val::Int(_)))
     }
 
@@ -76,7 +76,7 @@ impl<'a, 's> State<'a, 's> {
                 Err(sx.err(id, "wrong number of operands"))
             }
         };
-        if matches!(op, "bv2nat" | "ubv_to_int" | "sbv_to_int") {
+        if matches!(op, "bv2nat" | "bv2int" | "ubv_to_int" | "sbv_to_int") {
             arity(args.len() == 1)?;
             let x = self.bv(sx, args[0].0, args[0].1)?;
             let w = u32::from(self.cx.width(x)?.bits());
@@ -111,20 +111,21 @@ impl<'a, 's> State<'a, 's> {
                     let x = widen(self.cx, xs[0], w)?;
                     return Ok(Val::Int(self.cx.un(UnOp::Neg, x)?));
                 }
-                let mut acc = xs[0];
-                for &x in &xs[1..] {
-                    let (wa, wx) = (width(self, acc)?, width(self, x)?);
-                    // A sum or difference has a bit more than the wider; a product, both.
-                    let w = bits(if op == "*" { wa + wx } else { wa.max(wx) + 1 })?;
-                    let (a, b) = (widen(self.cx, acc, w)?, widen(self.cx, x, w)?);
-                    let bin = match op {
-                        "+" => BinOp::Add,
-                        "-" => BinOp::Sub,
-                        _ => BinOp::Mul,
-                    };
-                    acc = self.cx.bin(bin, a, b)?;
+                let bin = match op {
+                    "+" => BinOp::Add,
+                    "-" => BinOp::Sub,
+                    _ => BinOp::Mul,
+                };
+                if op == "-" {
+                    // Left-associative `x0 - x1 - ... - xk == x0 - (x1 + ... + xk)`,
+                    // reducing the subtrahends in a balanced tree (`+ceil(log2 k)` bits).
+                    let sub_sum = self.reduce_int_tree(&xs[1..], BinOp::Add)?;
+                    let (wa, wb) = (width(self, xs[0])?, width(self, sub_sum)?);
+                    let w = bits(wa.max(wb) + 1)?;
+                    let (a, b) = (widen(self.cx, xs[0], w)?, widen(self.cx, sub_sum, w)?);
+                    return Ok(Val::Int(self.cx.bin(BinOp::Sub, a, b)?));
                 }
-                Ok(Val::Int(acc))
+                Ok(Val::Int(self.reduce_int_tree(&xs, bin)?))
             }
             "abs" => {
                 arity(xs.len() == 1)?;
@@ -157,6 +158,24 @@ impl<'a, 's> State<'a, 's> {
                 let raised = self.cx.bin(BinOp::Add, r0, magnitude)?;
                 let r = self.cx.select(low, raised, r0)?;
                 if op == "mod" {
+                    // `0 <= r < |c|`, so `r` fits as a signed non-negative integer in
+                    // `bits_needed(|c| - 1) + 1` bits (preventing width bloat across chains).
+                    let mag = if c.msb() {
+                        let cw = bits(u32::from(c.width().bits()) + 1)?;
+                        let cs = c.sext(cw).unwrap_or(c);
+                        BitVec::un_unchecked(UnOp::Neg, &cs)
+                    } else {
+                        c
+                    };
+                    let max_r = BitVec::bin_unchecked(BinOp::Sub, &mag, &BitVec::one(mag.width()));
+                    let used = (max_r.limbs().iter().rposition(|&l| l != 0))
+                        .map_or(0, |k| 64 * k as u32 + 64 - max_r.limbs()[k].leading_zeros());
+                    let narrow_w = bits((used + 1).min(u32::from(w.bits())))?;
+                    let r = if narrow_w < w {
+                        self.cx.extract(r, 0, narrow_w)?
+                    } else {
+                        r
+                    };
                     return Ok(Val::Int(r));
                 }
                 let exact = self.cx.bin(BinOp::Sub, a, r)?;
@@ -198,6 +217,36 @@ impl<'a, 's> State<'a, 's> {
         }
     }
 
+    /// Balanced-tree reduction for associative `+` / `*` so `N` terms widen by `ceil(log2 N)`
+    /// bits instead of `N` bits.
+    fn reduce_int_tree(&mut self, xs: &[Expr], bin: BinOp) -> Result<Expr, Error> {
+        let mut cur: Vec<Expr> = xs.to_vec();
+        while cur.len() > 1 {
+            let mut next = Vec::with_capacity(cur.len().div_ceil(2));
+            let mut i = 0;
+            while i + 1 < cur.len() {
+                let (a, b) = (cur[i], cur[i + 1]);
+                let (wa, wb) = (
+                    u32::from(self.cx.width(a)?.bits()),
+                    u32::from(self.cx.width(b)?.bits()),
+                );
+                let w = bits(if bin == BinOp::Mul {
+                    wa + wb
+                } else {
+                    wa.max(wb) + 1
+                })?;
+                let (a, b) = (widen(self.cx, a, w)?, widen(self.cx, b, w)?);
+                next.push(self.cx.bin(bin, a, b)?);
+                i += 2;
+            }
+            if i < cur.len() {
+                next.push(cur[i]);
+            }
+            cur = next;
+        }
+        Ok(cur[0])
+    }
+
     /// `((_ int2bv n) i)`: the low `n` bits of the integer.
     pub(super) fn int_to_bv(&mut self, i: Expr, n: u32) -> Result<Val, Error> {
         let to = bits(n)?;
@@ -207,6 +256,27 @@ impl<'a, 's> State<'a, 's> {
         } else {
             self.cx.sext(i, to)?
         }))
+    }
+
+    /// `((_ divisible n) i)`: whether integer `i` is divisible by non-negative numeral `n`.
+    pub(super) fn int_divisible(&mut self, i: Expr, n: u32) -> Result<Val, Error> {
+        let wi = self.cx.width(i)?;
+        let zero = self.cx.constant(&BitVec::zero(wi))?;
+        if n == 0 {
+            return Ok(Val::Bool(self.cx.cmp(CmpOpExt::Eq, i, zero)?));
+        }
+        if n == 1 {
+            return Ok(Val::Bool(self.cx.bool(true)?));
+        }
+        let cn_bits = (32 - n.leading_zeros()).max(1) + 1;
+        let w = bits(u32::from(wi.bits()).max(cn_bits) + 1)?;
+        let a = widen(self.cx, i, w)?;
+        let b = self
+            .cx
+            .constant(&BitVec::wrapping_from_u64(w, u64::from(n)))?;
+        let r0 = self.cx.bin(BinOp::SRem, a, b)?;
+        let z = self.cx.constant(&BitVec::zero(w))?;
+        Ok(Val::Bool(self.cx.cmp(CmpOpExt::Eq, r0, z)?))
     }
 }
 

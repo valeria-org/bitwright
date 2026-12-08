@@ -68,6 +68,66 @@ fn bits_of(
         let n = cx.node(i);
         match n.op {
             OpCode::Extract => stack.push((n.a, n.b as u16 + b)),
+            OpCode::Zext => {
+                if b < cx.wid(n.a) {
+                    stack.push((n.a, b));
+                }
+            }
+            OpCode::Sext => {
+                let wa = cx.wid(n.a);
+                stack.push((n.a, b.min(wa - 1)));
+            }
+            OpCode::Concat => {
+                let wlo = cx.wid(n.b);
+                if b < wlo {
+                    stack.push((n.b, b));
+                } else {
+                    stack.push((n.a, b - wlo));
+                }
+            }
+            OpCode::Bswap => {
+                let bytes = n.width / 8;
+                let src_byte = bytes - 1 - b / 8;
+                stack.push((n.a, src_byte * 8 + (b % 8)));
+            }
+            OpCode::BitRev => stack.push((n.a, n.width - 1 - b)),
+            OpCode::Shl | OpCode::LShr | OpCode::AShr | OpCode::RotL | OpCode::RotR
+                if cx.is_const(n.b) =>
+            {
+                let Some(cnt) = cx.const_val(n.b) else {
+                    out.push((i, b));
+                    continue;
+                };
+                let w = u32::from(n.width);
+                match n.op {
+                    OpCode::Shl => {
+                        let s = cnt.to_u64().map_or(w, |v| (v as u32).min(w));
+                        if u32::from(b) >= s {
+                            stack.push((n.a, (u32::from(b) - s) as u16));
+                        }
+                    }
+                    OpCode::LShr => {
+                        let s = cnt.to_u64().map_or(w, |v| (v as u32).min(w));
+                        if u32::from(b) + s < w {
+                            stack.push((n.a, (u32::from(b) + s) as u16));
+                        }
+                    }
+                    OpCode::AShr => {
+                        let s = cnt.to_u64().map_or(w, |v| (v as u32).min(w));
+                        stack.push((n.a, ((u32::from(b) + s).min(w - 1)) as u16));
+                    }
+                    OpCode::RotL | OpCode::RotR => {
+                        let s = crate::expr::count_mod(&cnt, n.width) as u32;
+                        let src = if n.op == OpCode::RotL {
+                            (u32::from(b) + w - s) % w
+                        } else {
+                            (u32::from(b) + s) % w
+                        };
+                        stack.push((n.a, src as u16));
+                    }
+                    _ => unreachable!(),
+                }
+            }
             OpCode::Xor | OpCode::Not | OpCode::And | OpCode::Or | OpCode::Const => {
                 let form = full(r, cx, i)?;
                 let (konst, terms, f) = form.parts();
@@ -116,8 +176,40 @@ fn full(r: &mut Runner<'_, '_>, cx: &mut Context, i: u32) -> Result<Form, Stop> 
     Ok(whole.unwrap_or(form))
 }
 
-/// The products of the select `s` under the mask `mask`, added to `out`; `false` (and nothing
-/// added) when it is to stay an atom.
+/// Detects a branchless constant-time mask gate `mask_of(c) & v` (`sext(c) & v`, `(-zext(c)) & v`,
+/// or `(x >>s (W - 1)) & v`), returning `(cond_node, cond_bit, value_node)`.
+fn branchless_gate(cx: &Context, id: u32) -> Option<(u32, u16, u32)> {
+    let n = cx.node(id);
+    if n.op != OpCode::And || n.width < 2 {
+        return None;
+    }
+    let w = n.width;
+    for (m_id, v_id) in [(n.a, n.b), (n.b, n.a)] {
+        let mn = cx.node(m_id);
+        match mn.op {
+            OpCode::Sext if cx.wid(mn.a) == 1 => return Some((mn.a, 0, v_id)),
+            OpCode::Neg => {
+                let zn = cx.node(mn.a);
+                if zn.op == OpCode::Zext && cx.wid(zn.a) == 1 {
+                    return Some((zn.a, 0, v_id));
+                }
+            }
+            OpCode::AShr
+                if cx
+                    .const_val(mn.b)
+                    .and_then(|c| c.to_u64())
+                    .is_some_and(|k| k >= u64::from(w - 1)) =>
+            {
+                return Some((mn.a, w - 1, v_id));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The products of a `select` or branchless mask gate `s` under `mask`, added to `out`;
+/// `false` (and nothing added) when it is to stay an atom.
 fn products_of(
     r: &mut Runner<'_, '_>,
     cx: &mut Context,
@@ -127,6 +219,35 @@ fn products_of(
     fin: &mut Fin,
 ) -> Result<bool, Stop> {
     let n = cx.node(s);
+    if n.op == OpCode::And {
+        let Some((cond_node, cond_bit, val_node)) = branchless_gate(cx, s) else {
+            return Ok(false);
+        };
+        let mut f = Fin::FINAL;
+        let Some(gate) = bits_of(r, cx, cond_node, cond_bit, &mut f)? else {
+            return Ok(false);
+        };
+        let val = xor::form_of(r, cx, val_node)?;
+        let (vk, vt, vf) = val.parts();
+        let values = vt.len() + usize::from(!vk.is_zero());
+        if gate.len() * values > MAX_PRODUCTS {
+            return Ok(false);
+        }
+        *fin = fin.and(f).and(vf);
+        let mut push = |p: Product, m: &BitVec| {
+            let m = bv_and(m, mask);
+            if !m.is_zero() {
+                out.push((p, m));
+            }
+        };
+        for &g in &gate {
+            push((ONE, g), vk);
+            for (v, m) in vt {
+                push((*v, g), m);
+            }
+        }
+        return Ok(true);
+    }
     let mut f = Fin::FINAL;
     let Some(gate) = bits_of(r, cx, n.a, 0, &mut f)? else {
         return Ok(false);
@@ -178,10 +299,19 @@ fn gate_node(r: &mut Runner<'_, '_>, cx: &mut Context, gate: &[Bit]) -> Result<u
     Ok(acc)
 }
 
-/// Whether a select is among the terms of the xor form of `n`, taken apart however long it
-/// is: asked before any whole form is read, so that an xor without one costs what it did.
+/// Whether a select or branchless mask gate is among the terms of the xor form of `n`, taken
+/// apart however long it is: asked before any whole form is read, so that an xor without one
+/// costs what it did.
 fn reads_select(r: &mut Runner<'_, '_>, cx: &Context, n: u32) -> bool {
-    if cx.meta[n as usize].ops & (1u128 << (OpCode::Select as u8)) == 0 {
+    let ops = cx.meta[n as usize].ops;
+    let has_sel = ops & (1u128 << (OpCode::Select as u8)) != 0;
+    let has_branchless = (ops & (1u128 << (OpCode::And as u8)) != 0)
+        && (ops
+            & ((1u128 << (OpCode::Sext as u8))
+                | (1u128 << (OpCode::Neg as u8))
+                | (1u128 << (OpCode::AShr as u8)))
+            != 0);
+    if !has_sel && !has_branchless {
         return false;
     }
     let mut stack = vec![n];
@@ -193,6 +323,10 @@ fn reads_select(r: &mut Runner<'_, '_>, cx: &Context, n: u32) -> bool {
         let node = cx.node(i);
         let below: &[u32] = match node.op {
             OpCode::Select => {
+                r.gated.insert(i, true);
+                continue;
+            }
+            OpCode::And if branchless_gate(cx, i).is_some() => {
                 r.gated.insert(i, true);
                 continue;
             }
@@ -228,7 +362,7 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<O
     let (konst, terms, mut fin) = form.parts();
     let selects = terms
         .iter()
-        .filter(|t| cx.node(t.0).op == OpCode::Select)
+        .filter(|t| cx.node(t.0).op == OpCode::Select || branchless_gate(cx, t.0).is_some())
         .count();
     if selects == 0 || terms.len() < 2 {
         return Ok(None);
@@ -241,7 +375,9 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<O
     }
     for (a, m) in terms {
         r.meter.charge(Counter::PassWork, 1)?;
-        if cx.node(*a).op == OpCode::Select && products_of(r, cx, *a, m, &mut products, &mut fin)? {
+        if (cx.node(*a).op == OpCode::Select || branchless_gate(cx, *a).is_some())
+            && products_of(r, cx, *a, m, &mut products, &mut fin)?
+        {
             read += 1;
         } else {
             products.push(((*a, TRUE), *m));

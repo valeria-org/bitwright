@@ -1407,9 +1407,12 @@ fn rotation(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, St
             return finish(r, cx, PassKind::Bitwise, n, e, before, &[x, b], gb);
         }
     }
-    // Both counts below the width.
+    // Both counts below the width. When `a == 0` and `b == 0`, `(x << 0) | (x >>u 0) == x`,
+    // whereas `(x << 0) ^ (x >>u 0) == 0 != rotl(x, 0)`. For `Xor`, require at least one count to
+    // be proved nonzero so the two halves are strictly disjoint.
     let bits = w.trailing_zeros() as u16;
     let mut fin = Fin::FINAL;
+    let mut any_nonzero = false;
     for count in [a, b] {
         let (f, g) = super::facts(r, cx, count)?;
         fin = fin.and(g);
@@ -1417,6 +1420,12 @@ fn rotation(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, St
         if !below {
             return Ok(Step::Normal(fin));
         }
+        if f.is_some_and(|f| !f.urange.lo().is_zero() || !f.known.known_one().is_zero()) {
+            any_nonzero = true;
+        }
+    }
+    if node.op == OpCode::Xor && !any_nonzero {
+        return Ok(Step::Normal(fin));
     }
     // And their sum nothing at the low bits.
     let mut sum = Low::default();

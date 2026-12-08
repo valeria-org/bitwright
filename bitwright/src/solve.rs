@@ -1452,6 +1452,18 @@ impl Solver {
                 Status::Unknown(why) => Values::Unknown(why),
             });
         }
+        match self.facts_from_assertions(cx, expr, assumptions)? {
+            None => return Ok(Values::Exact(Vec::new())),
+            Some(f) if f.as_constant().is_some() => {
+                let c = f.as_constant().unwrap();
+                return Ok(match self.check_within(cx, assumptions, deadline)? {
+                    Status::Unsat => Values::Exact(Vec::new()),
+                    Status::Sat => Values::Exact(vec![c]),
+                    Status::Unknown(why) => Values::Unknown(why),
+                });
+            }
+            Some(_) => {}
+        }
         if self.cfg.hensel && deadline.is_none_or(|d| d.clock.now_ticks() < d.at) {
             let mut all_preds = Vec::with_capacity(self.assertions.len() + assumptions.len());
             all_preds.extend_from_slice(&self.assertions);
@@ -1591,6 +1603,35 @@ impl Solver {
         self.optimize_signed(cx, expr, true, assumptions, deadline, None)
     }
 
+    /// Builds an `Assumptions` overlay from the current assertions and `assumptions` (bounded
+    /// to avoid excessive work on huge assertion sets) and returns `expr`'s tightened facts, or
+    /// `None` if the assertions are already provably infeasible.
+    fn facts_from_assertions(
+        &self,
+        cx: &mut Context,
+        expr: Expr,
+        assumptions: &[Expr],
+    ) -> Result<Option<Facts>, Error> {
+        let total = self.assertions.len() + assumptions.len();
+        if total == 0 || total > 256 {
+            return Ok(Some(cx.facts(expr)?));
+        }
+        let mut a = crate::Assumptions::new();
+        for &p in self.assertions.iter().chain(assumptions.iter()) {
+            a.assume_true(cx, p)?;
+            if a.is_infeasible() {
+                return Ok(None);
+            }
+        }
+        if a.is_infeasible() {
+            return Ok(None);
+        }
+        match cx.facts_with(expr, &a)? {
+            Some(f) => Ok(Some(f)),
+            None => Ok(None),
+        }
+    }
+
     fn optimize_unsigned(
         &mut self,
         cx: &mut Context,
@@ -1618,6 +1659,9 @@ impl Solver {
                 Status::Unknown(why) => Optimum::Unknown(why),
             });
         }
+        let Some(facts) = self.facts_from_assertions(cx, expr, assumptions)? else {
+            return Ok(Optimum::Unsat);
+        };
         match self.check_within(cx, assumptions, deadline)? {
             Status::Unsat => return Ok(Optimum::Unsat),
             Status::Unknown(why) => return Ok(Optimum::Unknown(why)),
@@ -1634,7 +1678,6 @@ impl Solver {
         let mut best_model = self.model.clone();
         let mut best_last = self.last.clone();
 
-        let facts = cx.facts(expr)?;
         let bound = if maximize {
             facts.urange().hi()
         } else {
@@ -1647,6 +1690,8 @@ impl Solver {
 
         let mut active: Vec<Expr> = Vec::with_capacity(assumptions.len() + usize::from(w.bits()));
         active.extend_from_slice(assumptions);
+        // High bits already fixed above the current `bit` position.
+        let mut prefix = BitVec::zero(w);
 
         for bit in (0..w.bits()).rev() {
             let bit_one = cx.extract(expr, bit, Width::W1)?;
@@ -1656,17 +1701,40 @@ impl Solver {
             } else {
                 (bit_zero, bit_one)
             };
+            let bit_mask = crate::facts::known::bv_shl(&BitVec::one(w), u32::from(bit));
             if (best_val.bit(bit) == Some(true)) == maximize {
                 active.push(prefer);
+                if maximize {
+                    prefix = crate::facts::known::bv_or(&prefix, &bit_mask);
+                }
                 continue;
             }
-            let impossible = if maximize {
+            let mut impossible = if maximize {
                 kb.known_zero().bit(bit) == Some(true)
             } else {
                 kb.known_one().bit(bit) == Some(true)
             };
+            // Prefix-bound pruning: skip SAT whenever the preferred bit would violate `bound`
+            // given the already-committed high prefix bits.
+            if !impossible {
+                if maximize {
+                    let cand_lo = crate::facts::known::bv_or(&prefix, &bit_mask);
+                    if BitVec::cmp_unchecked(crate::CmpOp::Ult, &bound, &cand_lo) {
+                        impossible = true;
+                    }
+                } else {
+                    let low_ones = crate::facts::known::low_mask(w, u32::from(bit));
+                    let cand_hi = crate::facts::known::bv_or(&prefix, &low_ones);
+                    if BitVec::cmp_unchecked(crate::CmpOp::Ult, &cand_hi, &bound) {
+                        impossible = true;
+                    }
+                }
+            }
             if impossible {
                 active.push(fallback);
+                if !maximize {
+                    prefix = crate::facts::known::bv_or(&prefix, &bit_mask);
+                }
                 continue;
             }
             active.push(prefer);
@@ -1686,6 +1754,9 @@ impl Solver {
                     if let (Some(bl), Some(nl)) = (&mut best_last, &self.last) {
                         bl.by = bl.by.max(nl.by);
                     }
+                    if maximize {
+                        prefix = crate::facts::known::bv_or(&prefix, &bit_mask);
+                    }
                     if best_val == bound {
                         break;
                     }
@@ -1693,6 +1764,9 @@ impl Solver {
                 Status::Unsat => {
                     if let Some(slot) = active.last_mut() {
                         *slot = fallback;
+                    }
+                    if !maximize {
+                        prefix = crate::facts::known::bv_or(&prefix, &bit_mask);
                     }
                 }
                 Status::Unknown(why) => {
@@ -1763,7 +1837,9 @@ impl Solver {
                 return Err(Error::Unsupported("an assumption must be 1 bit".into()));
             }
         }
-        let base = cx.facts(expr)?;
+        let Some(base) = self.facts_from_assertions(cx, expr, assumptions)? else {
+            return Ok(None);
+        };
         if base.as_constant().is_some() || cx.as_const(expr)?.is_some() {
             return Ok(match self.check_within(cx, assumptions, deadline)? {
                 Status::Unsat => None,
@@ -1852,7 +1928,6 @@ impl Solver {
         let mut probe_assumptions: Vec<Expr> = Vec::with_capacity(assumptions.len() + 1);
         probe_assumptions.extend_from_slice(assumptions);
 
-        let mut probed = 0u32;
         for k in 0..w.bits() {
             if prelim.known().known().bit(k) == Some(true) {
                 continue;
@@ -1862,10 +1937,9 @@ impl Solver {
             if s0 && s1 {
                 continue;
             }
-            if probed >= 64 {
+            if deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
                 break;
             }
-            probed += 1;
 
             let bit_one = cx.extract(expr, k, Width::W1)?;
             let test_lit = if s0 {
@@ -2466,8 +2540,8 @@ impl Solver {
             return Ok(None);
         }
 
-        // Passed quartet check: probe single-bit flips from `samples[0]` if `total_in_bits <= 64`.
-        if total_in_bits <= 64
+        // Passed quartet check: probe single-bit flips from `samples[0]` if `total_in_bits <= 128`.
+        if total_in_bits <= 128
             && let Some(base) = samples.first().map(|(ins, _)| ins.clone())
         {
             for (i, &w) in widths.iter().enumerate() {
@@ -2488,7 +2562,7 @@ impl Solver {
             }
         }
 
-        let max_cegis = total_in_bits.min(64) + 2;
+        let max_cegis = total_in_bits + 2;
         for _ in 0..max_cegis {
             if deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
                 return Ok(None);
@@ -3303,6 +3377,23 @@ fn solve_equations(cx: &mut Context, es: &[Expr]) -> Result<Solved, Error> {
             solutions.push(Solution { key, equals });
         }
         if solutions.len() == prev_solved {
+            if kept.len() >= 2 && solutions.len() < SOLVED_SYMBOLS {
+                match eliminate_coupled_systems(cx, &kept)? {
+                    CoupledResult::Unsat => {
+                        return Ok((
+                            vec![cx.bool(false)?],
+                            solutions.into_iter().map(|s| (s.key, s.equals)).collect(),
+                        ));
+                    }
+                    CoupledResult::Derived(derived) if !derived.is_empty() => {
+                        let mut next = derived;
+                        next.extend(kept);
+                        current = next;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             current = kept;
             break;
         }
@@ -3316,6 +3407,429 @@ fn solve_equations(cx: &mut Context, es: &[Expr]) -> Result<Solved, Error> {
         current,
         solutions.into_iter().map(|s| (s.key, s.equals)).collect(),
     ))
+}
+
+enum CoupledResult {
+    None,
+    Unsat,
+    Derived(Vec<Expr>),
+}
+
+/// Eliminates coupled GF(2) XOR and `Z/2^wZ` affine linear equation subsystems via Gaussian
+/// elimination, returning either `Unsat` or derived single-variable equalities `sym == expr`
+/// that feed back into `solve_equations`.
+fn eliminate_coupled_systems(cx: &mut Context, eqs: &[Expr]) -> Result<CoupledResult, Error> {
+    if let r @ (CoupledResult::Unsat | CoupledResult::Derived(_)) = eliminate_xor_system(cx, eqs)? {
+        return Ok(r);
+    }
+    eliminate_modular_linear_system(cx, eqs)
+}
+
+/// Collects `XOR(sym_i) ^ k` from an expression tree over `Xor`/`Not`/`Const`/`Sym`.
+fn collect_xor_terms(
+    cx: &Context,
+    e: Expr,
+    out: &mut Vec<(Expr, SymbolId)>,
+    rhs: &mut BitVec,
+    depth: u8,
+) -> Result<bool, Error> {
+    if depth == 0 {
+        return Ok(false);
+    }
+    match cx.view(e)? {
+        crate::View::Const(c) => {
+            *rhs = crate::facts::known::bv_xor(rhs, &c);
+            Ok(true)
+        }
+        crate::View::Sym(id) => {
+            if let Some(pos) = out.iter().position(|&(_, sid)| sid == id) {
+                out.swap_remove(pos);
+            } else {
+                out.push((e, id));
+            }
+            Ok(true)
+        }
+        crate::View::Un(UnOp::Not, a) => {
+            let ones = BitVec::ones(rhs.width());
+            *rhs = crate::facts::known::bv_xor(rhs, &ones);
+            collect_xor_terms(cx, a, out, rhs, depth - 1)
+        }
+        crate::View::Bin(BinOp::Xor, a, b) => Ok(collect_xor_terms(cx, a, out, rhs, depth - 1)?
+            && collect_xor_terms(cx, b, out, rhs, depth - 1)?),
+        _ => Ok(false),
+    }
+}
+
+fn eliminate_xor_system(cx: &mut Context, eqs: &[Expr]) -> Result<CoupledResult, Error> {
+    const MAX_VARS: usize = 64;
+    const MAX_EQS: usize = 128;
+    type XorEq = (Vec<(Expr, SymbolId)>, BitVec);
+    // Group pure-XOR equalities by width.
+    let mut by_width: HashMap<Width, Vec<XorEq>> = HashMap::new();
+    for &p in eqs {
+        let crate::View::Cmp(crate::CmpOp::Eq, a, b) = cx.view(p)? else {
+            continue;
+        };
+        let w = cx.width(a)?;
+        let mut vars = Vec::new();
+        let mut rhs = BitVec::zero(w);
+        if collect_xor_terms(cx, a, &mut vars, &mut rhs, 32)?
+            && collect_xor_terms(cx, b, &mut vars, &mut rhs, 32)?
+            && vars.len() >= 2
+        {
+            let entry = by_width.entry(w).or_default();
+            if entry.len() < MAX_EQS {
+                entry.push((vars, rhs));
+            }
+        }
+    }
+    let mut derived = Vec::new();
+    for (w, rows_raw) in by_width {
+        if rows_raw.len() < 2 {
+            continue;
+        }
+        let mut syms: Vec<(Expr, SymbolId)> = Vec::new();
+        let mut rows: Vec<(u64, BitVec)> = Vec::new();
+        let mut overflowed = false;
+        for (vars, rhs) in rows_raw {
+            let mut mask = 0u64;
+            for (se, sid) in vars {
+                let col = if let Some(pos) = syms.iter().position(|&(_, s)| s == sid) {
+                    pos
+                } else if syms.len() < MAX_VARS {
+                    syms.push((se, sid));
+                    syms.len() - 1
+                } else {
+                    overflowed = true;
+                    break;
+                };
+                mask ^= 1u64 << col;
+            }
+            if overflowed {
+                break;
+            }
+            rows.push((mask, rhs));
+        }
+        if overflowed || rows.len() < 2 {
+            continue;
+        }
+        // Full GF(2) RREF over `rows`.
+        let mut pivot_row = 0usize;
+        let mut pivot_cols: Vec<(usize, usize)> = Vec::new();
+        for col in 0..syms.len() {
+            let bit = 1u64 << col;
+            let Some(found) = (pivot_row..rows.len()).find(|&r| rows[r].0 & bit != 0) else {
+                continue;
+            };
+            rows.swap(pivot_row, found);
+            let (pmask, prhs) = rows[pivot_row];
+            for (r, row) in rows.iter_mut().enumerate() {
+                if r != pivot_row && (row.0 & bit != 0) {
+                    row.0 ^= pmask;
+                    row.1 = crate::facts::known::bv_xor(&row.1, &prhs);
+                }
+            }
+            pivot_cols.push((pivot_row, col));
+            pivot_row += 1;
+            if pivot_row == rows.len() {
+                break;
+            }
+        }
+        for &(mask, rhs) in &rows {
+            if mask == 0 && !rhs.is_zero() {
+                return Ok(CoupledResult::Unsat);
+            }
+        }
+        for (r, pcol) in pivot_cols {
+            let (mask, rhs) = rows[r];
+            let free = mask & !(1u64 << pcol);
+            // Emit derived isolation whenever RREF simplified the row (unique value or pivot).
+            let mut acc = cx.constant(&rhs)?;
+            let mut m = free;
+            while m != 0 {
+                let c = m.trailing_zeros() as usize;
+                acc = cx.bin(BinOp::Xor, acc, syms[c].0)?;
+                m &= m - 1;
+            }
+            let _ = w;
+            derived.push(cx.cmp(crate::CmpOpExt::Eq, syms[pcol].0, acc)?);
+        }
+    }
+    if derived.is_empty() {
+        Ok(CoupledResult::None)
+    } else {
+        Ok(CoupledResult::Derived(derived))
+    }
+}
+
+/// Collects `sum(c_i * sym_i) + konst` over `Add`/`Sub`/`Neg`/`Not`/`Mul(const)`/`Shl(const)`.
+fn collect_linear_terms(
+    cx: &Context,
+    e: Expr,
+    scale: BitVec,
+    terms: &mut Vec<(Expr, SymbolId, BitVec)>,
+    konst: &mut BitVec,
+    depth: u8,
+) -> Result<bool, Error> {
+    if depth == 0 {
+        return Ok(false);
+    }
+    let w = scale.width();
+    match cx.view(e)? {
+        crate::View::Const(c) => {
+            let prod = BitVec::bin_unchecked(BinOp::Mul, &scale, &c);
+            *konst = BitVec::bin_unchecked(BinOp::Add, konst, &prod);
+            Ok(true)
+        }
+        crate::View::Sym(id) => {
+            if let Some(slot) = terms.iter_mut().find(|(_, sid, _)| *sid == id) {
+                slot.2 = BitVec::bin_unchecked(BinOp::Add, &slot.2, &scale);
+            } else {
+                terms.push((e, id, scale));
+            }
+            Ok(true)
+        }
+        crate::View::Un(UnOp::Neg, a) => {
+            let neg_s = BitVec::un_unchecked(UnOp::Neg, &scale);
+            collect_linear_terms(cx, a, neg_s, terms, konst, depth - 1)
+        }
+        crate::View::Un(UnOp::Not, a) => {
+            // `~a = -a - 1`
+            let neg_s = BitVec::un_unchecked(UnOp::Neg, &scale);
+            *konst = BitVec::bin_unchecked(BinOp::Sub, konst, &scale);
+            collect_linear_terms(cx, a, neg_s, terms, konst, depth - 1)
+        }
+        crate::View::Bin(BinOp::Add, a, b) => {
+            Ok(collect_linear_terms(cx, a, scale, terms, konst, depth - 1)?
+                && collect_linear_terms(cx, b, scale, terms, konst, depth - 1)?)
+        }
+        crate::View::Bin(BinOp::Sub, a, b) => {
+            let neg_s = BitVec::un_unchecked(UnOp::Neg, &scale);
+            Ok(collect_linear_terms(cx, a, scale, terms, konst, depth - 1)?
+                && collect_linear_terms(cx, b, neg_s, terms, konst, depth - 1)?)
+        }
+        crate::View::Bin(BinOp::Mul, a, b) => match (cx.as_const(a)?, cx.as_const(b)?) {
+            (Some(c), None) => {
+                let sc = BitVec::bin_unchecked(BinOp::Mul, &scale, &c);
+                collect_linear_terms(cx, b, sc, terms, konst, depth - 1)
+            }
+            (None, Some(c)) => {
+                let sc = BitVec::bin_unchecked(BinOp::Mul, &scale, &c);
+                collect_linear_terms(cx, a, sc, terms, konst, depth - 1)
+            }
+            _ => Ok(false),
+        },
+        crate::View::Bin(BinOp::Shl, a, b) => {
+            let Some(k) = cx.as_const(b)?.and_then(|c| c.to_u64()) else {
+                return Ok(false);
+            };
+            if k >= u64::from(w.bits()) {
+                return Ok(true);
+            }
+            let shifted = crate::facts::known::bv_shl(&scale, k as u32);
+            collect_linear_terms(cx, a, shifted, terms, konst, depth - 1)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn ctz_bv(v: &BitVec) -> u32 {
+    if v.is_zero() {
+        return u32::from(v.width().bits());
+    }
+    BitVec::un_unchecked(UnOp::Ctz, v)
+        .to_u64()
+        .unwrap_or(u64::from(v.width().bits())) as u32
+}
+
+fn eliminate_modular_linear_system(cx: &mut Context, eqs: &[Expr]) -> Result<CoupledResult, Error> {
+    const MAX_VARS: usize = 32;
+    const MAX_EQS: usize = 64;
+    type ModEq = (Vec<(Expr, SymbolId, BitVec)>, BitVec);
+    let mut by_width: HashMap<Width, Vec<ModEq>> = HashMap::new();
+    for &p in eqs {
+        let crate::View::Cmp(crate::CmpOp::Eq, a, b) = cx.view(p)? else {
+            continue;
+        };
+        let w = cx.width(a)?;
+        if w == Width::W1 {
+            continue;
+        }
+        let one = BitVec::one(w);
+        let neg_one = BitVec::ones(w);
+        let mut terms = Vec::new();
+        let mut konst = BitVec::zero(w);
+        if collect_linear_terms(cx, a, one, &mut terms, &mut konst, 32)?
+            && collect_linear_terms(cx, b, neg_one, &mut terms, &mut konst, 32)?
+        {
+            terms.retain(|(_, _, c)| !c.is_zero());
+            if terms.len() >= 2 {
+                // `sum(c_i * x_i) + konst == 0  <=>  sum(c_i * x_i) == -konst`.
+                let rhs = BitVec::un_unchecked(UnOp::Neg, &konst);
+                let entry = by_width.entry(w).or_default();
+                if entry.len() < MAX_EQS {
+                    entry.push((terms, rhs));
+                }
+            }
+        }
+    }
+    let mut derived = Vec::new();
+    for (w, rows_raw) in by_width {
+        if rows_raw.len() < 2 {
+            continue;
+        }
+        let mut syms: Vec<(Expr, SymbolId)> = Vec::new();
+        let mut overflowed = false;
+        for (terms, _) in &rows_raw {
+            for &(se, sid, _) in terms {
+                if !syms.iter().any(|&(_, s)| s == sid) {
+                    if syms.len() >= MAX_VARS {
+                        overflowed = true;
+                        break;
+                    }
+                    syms.push((se, sid));
+                }
+            }
+            if overflowed {
+                break;
+            }
+        }
+        if overflowed || syms.len() < 2 {
+            continue;
+        }
+        let ncols = syms.len();
+        let mut mat: Vec<(Vec<BitVec>, BitVec)> = Vec::with_capacity(rows_raw.len());
+        for (terms, rhs) in rows_raw {
+            let mut coeffs = vec![BitVec::zero(w); ncols];
+            for (_, sid, c) in terms {
+                let col = syms.iter().position(|&(_, s)| s == sid).unwrap();
+                coeffs[col] = BitVec::bin_unchecked(BinOp::Add, &coeffs[col], &c);
+            }
+            mat.push((coeffs, rhs));
+        }
+        let nrows = mat.len();
+        let mut unit_pivots: Vec<(usize, usize)> = Vec::new();
+        let mut r = 0usize;
+        while r < nrows {
+            // Choose the `(row >= r, col)` entry with smallest 2-adic valuation `ctz(c)`.
+            let mut best: Option<(usize, usize, u32)> = None;
+            for (ri, (coeffs, _)) in mat.iter().enumerate().skip(r) {
+                for (ci, c) in coeffs.iter().enumerate() {
+                    if c.is_zero() {
+                        continue;
+                    }
+                    let tz = ctz_bv(c);
+                    if best.is_none_or(|(_, _, btz)| tz < btz) {
+                        best = Some((ri, ci, tz));
+                        if tz == 0 {
+                            break;
+                        }
+                    }
+                }
+                if best.is_some_and(|(_, _, tz)| tz == 0) {
+                    break;
+                }
+            }
+            let Some((piv_r, piv_c, tz)) = best else {
+                break;
+            };
+            mat.swap(r, piv_r);
+            if tz == 0 {
+                let Some(inv) = odd_inverse(&mat[r].0[piv_c]) else {
+                    break;
+                };
+                for c in &mut mat[r].0 {
+                    *c = BitVec::bin_unchecked(BinOp::Mul, c, &inv);
+                }
+                mat[r].1 = BitVec::bin_unchecked(BinOp::Mul, &mat[r].1, &inv);
+                let (piv_row, piv_rhs) = (mat[r].0.clone(), mat[r].1);
+                for (i, (coeffs, rhs)) in mat.iter_mut().enumerate() {
+                    if i == r || coeffs[piv_c].is_zero() {
+                        continue;
+                    }
+                    let f = coeffs[piv_c];
+                    for (cj, pj) in coeffs.iter_mut().zip(&piv_row) {
+                        let sub = BitVec::bin_unchecked(BinOp::Mul, &f, pj);
+                        *cj = BitVec::bin_unchecked(BinOp::Sub, cj, &sub);
+                    }
+                    let sub_r = BitVec::bin_unchecked(BinOp::Mul, &f, &piv_rhs);
+                    *rhs = BitVec::bin_unchecked(BinOp::Sub, rhs, &sub_r);
+                }
+                unit_pivots.push((r, piv_c));
+            } else {
+                // Every nonzero entry in rows `r..` has valuation >= `tz`.
+                let low_mask = crate::facts::known::low_mask(w, tz);
+                if !crate::facts::known::bv_and(&mat[r].1, &low_mask).is_zero() {
+                    return Ok(CoupledResult::Unsat);
+                }
+                let odd_part = crate::facts::known::bv_lshr(&mat[r].0[piv_c], tz);
+                let Some(u_inv) = odd_inverse(&odd_part) else {
+                    break;
+                };
+                let (piv_row, piv_rhs) = (mat[r].0.clone(), mat[r].1);
+                for (coeffs, rhs) in mat.iter_mut().skip(r + 1) {
+                    if coeffs[piv_c].is_zero() {
+                        continue;
+                    }
+                    let d = crate::facts::known::bv_lshr(&coeffs[piv_c], tz);
+                    let q = BitVec::bin_unchecked(BinOp::Mul, &d, &u_inv);
+                    for (cj, pj) in coeffs.iter_mut().zip(&piv_row) {
+                        let sub = BitVec::bin_unchecked(BinOp::Mul, &q, pj);
+                        *cj = BitVec::bin_unchecked(BinOp::Sub, cj, &sub);
+                    }
+                    let sub_r = BitVec::bin_unchecked(BinOp::Mul, &q, &piv_rhs);
+                    *rhs = BitVec::bin_unchecked(BinOp::Sub, rhs, &sub_r);
+                }
+            }
+            r += 1;
+        }
+        // Check for contradictions across all rows.
+        for (coeffs, rhs) in &mat {
+            let min_tz = coeffs
+                .iter()
+                .filter(|c| !c.is_zero())
+                .map(ctz_bv)
+                .min()
+                .unwrap_or(u32::from(w.bits()));
+            if min_tz >= u32::from(w.bits()) {
+                if !rhs.is_zero() {
+                    return Ok(CoupledResult::Unsat);
+                }
+            } else if min_tz > 0 {
+                let low_mask = crate::facts::known::low_mask(w, min_tz);
+                if !crate::facts::known::bv_and(rhs, &low_mask).is_zero() {
+                    return Ok(CoupledResult::Unsat);
+                }
+            }
+        }
+        // Emit every unit-pivot row as `sym_p == rhs - sum_{j != p} c_j * sym_j`.
+        for (row_idx, pcol) in unit_pivots {
+            let (ref coeffs, rhs) = mat[row_idx];
+            if coeffs[pcol] != BitVec::one(w) {
+                continue;
+            }
+            let mut acc = cx.constant(&rhs)?;
+            for (j, &c) in coeffs.iter().enumerate() {
+                if j == pcol || c.is_zero() {
+                    continue;
+                }
+                let neg_c = BitVec::un_unchecked(UnOp::Neg, &c);
+                let term = if neg_c == BitVec::one(w) {
+                    syms[j].0
+                } else {
+                    let kc = cx.constant(&neg_c)?;
+                    cx.bin(BinOp::Mul, kc, syms[j].0)?
+                };
+                acc = cx.bin(BinOp::Add, acc, term)?;
+            }
+            derived.push(cx.cmp(crate::CmpOpExt::Eq, syms[pcol].0, acc)?);
+        }
+    }
+    if derived.is_empty() {
+        Ok(CoupledResult::None)
+    } else {
+        Ok(CoupledResult::Derived(derived))
+    }
 }
 
 fn split_concat_eq(cx: &mut Context, p: Expr) -> Result<Option<(Expr, Expr)>, Error> {
@@ -3739,10 +4253,46 @@ fn eval_in_map(
 /// value drawn from its name's place and the try's number (zero, all ones, one, a small
 /// number or any value), projected onto any declared known bits, the same for the same question.
 fn probe(cx: &mut Context, es: &[Expr], tries: u32) -> Result<Option<Model>, Error> {
+    let mut fp_formats: crate::hash::IdMap<crate::SymbolId, crate::fp::FpFormat> =
+        Default::default();
+    for e in cx.post_order(es)? {
+        let id = e.index();
+        if let Some(d) = cx.fp_desc(id)
+            && !matches!(
+                d.op,
+                crate::fp::FpOp::FromSInt(_) | crate::fp::FpOp::FromUInt(_)
+            )
+        {
+            let fw = d.format.width().bits();
+            for c in cx.node(id).children() {
+                let cn = cx.node(c);
+                let sym_node = if cn.op == crate::expr::OpCode::Sym {
+                    Some(c)
+                } else if matches!(cn.op, crate::expr::OpCode::Xor | crate::expr::OpCode::And)
+                    && cx.node(cn.a).op == crate::expr::OpCode::Sym
+                    && cx.const_val(cn.b).is_some()
+                {
+                    Some(cn.a)
+                } else {
+                    None
+                };
+                if let Some(s) = sym_node
+                    && cx.wid(s) == fw
+                    && let Ok(Some(sid)) = cx.symbol_id(cx.handle(s))
+                {
+                    fp_formats.entry(sid).or_insert(d.format);
+                }
+            }
+        }
+    }
     let mut symbols = Vec::new();
     for sym in cx.symbols_in(es)? {
         if let (Some(k), Some(w)) = (cx.symbol_key(sym).cloned(), cx.symbol_width(sym)) {
-            symbols.push((k, w));
+            let specials = fp_formats
+                .get(&sym)
+                .copied()
+                .map(crate::fp::FpFormat::special_values);
+            symbols.push((k, w, specials));
         }
     }
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -3754,17 +4304,31 @@ fn probe(cx: &mut Context, es: &[Expr], tries: u32) -> Result<Option<Model>, Err
         z ^ (z >> 31)
     };
     for t in 0..tries {
-        let model: Model = (symbols.iter())
-            .map(|(k, w)| {
+        let model: Model = (symbols.iter().enumerate())
+            .map(|(si, (k, w, specials))| {
                 let r = next();
-                let v = match if t == 0 { 1 } else { r % 6 } {
-                    0 => BitVec::zero(*w),
-                    1 => BitVec::ones(*w),
-                    2 => BitVec::wrapping_from_u64(*w, 1),
-                    3 => BitVec::wrapping_from_u64(*w, next() % 256),
-                    _ => {
-                        let limbs: [u64; 8] = core::array::from_fn(|_| next());
-                        BitVec::wrapping_from_limbs(*w, &limbs)
+                let v = if let Some(sp) = specials
+                    && !sp.is_empty()
+                    && (t > 0 && (t <= 2 * sp.len() as u32 || r.is_multiple_of(2)))
+                {
+                    let n = sp.len();
+                    if t <= n as u32 {
+                        sp[(t as usize - 1) % n]
+                    } else if t <= 2 * n as u32 {
+                        sp[((t as usize - 1 - n) + si * 3) % n]
+                    } else {
+                        sp[(r as usize / 2) % n]
+                    }
+                } else {
+                    match if t == 0 { 1 } else { r % 6 } {
+                        0 => BitVec::zero(*w),
+                        1 => BitVec::ones(*w),
+                        2 => BitVec::wrapping_from_u64(*w, 1),
+                        3 => BitVec::wrapping_from_u64(*w, next() % 256),
+                        _ => {
+                            let limbs: [u64; 8] = core::array::from_fn(|_| next());
+                            BitVec::wrapping_from_limbs(*w, &limbs)
+                        }
                     }
                 };
                 (k.clone(), fit_declared(cx, k, v))
@@ -3795,40 +4359,92 @@ fn abstracted(
     deadline: Option<Deadline<'_>>,
 ) -> Result<Result<Option<prove::IncrementalAnswer>, Unknown>, Error> {
     use crate::View;
-    let mut hard: Vec<(Expr, BinOp, Expr, Expr)> = Vec::new();
+    enum Hard {
+        Bin(Expr, BinOp, Expr, Expr),
+        Fp(Expr, crate::fp::node::Desc, Vec<Expr>),
+    }
+    let mut hard: Vec<Hard> = Vec::new();
     for e in cx.post_order(es)? {
-        if let View::Bin(
-            op @ (BinOp::Mul
-            | BinOp::UMulHi
-            | BinOp::SMulHi
-            | BinOp::UDiv
-            | BinOp::URem
-            | BinOp::SDiv
-            | BinOp::SRem),
-            a,
-            b,
-        ) = cx.view(e)?
-            && cx.width(e)?.bits() >= 16
-            && cx.as_const(a)?.is_none()
-            && cx.as_const(b)?.is_none()
-        {
-            hard.push((e, op, a, b));
+        match cx.view(e)? {
+            View::Bin(
+                op @ (BinOp::Mul
+                | BinOp::UMulHi
+                | BinOp::SMulHi
+                | BinOp::UDiv
+                | BinOp::URem
+                | BinOp::SDiv
+                | BinOp::SRem),
+                a,
+                b,
+            ) if cx.width(e)?.bits() >= 16
+                && cx.as_const(a)?.is_none()
+                && cx.as_const(b)?.is_none() =>
+            {
+                hard.push(Hard::Bin(e, op, a, b));
+            }
+            View::Fp { op, format, args }
+                if matches!(
+                    op,
+                    crate::fp::FpOp::Mul(_)
+                        | crate::fp::FpOp::Div(_)
+                        | crate::fp::FpOp::Fma(_)
+                        | crate::fp::FpOp::Sqrt(_)
+                        | crate::fp::FpOp::Rem
+                ) && format.width().bits() >= 16 =>
+            {
+                let mut nonconst = 0usize;
+                for &a in args.as_slice() {
+                    if cx.as_const(a)?.is_none() {
+                        nonconst += 1;
+                    }
+                }
+                let heavy = match op {
+                    crate::fp::FpOp::Sqrt(_) => nonconst >= 1,
+                    crate::fp::FpOp::Div(_) | crate::fp::FpOp::Rem
+                        if format.width().bits() >= 32 =>
+                    {
+                        nonconst >= 1
+                    }
+                    _ => nonconst >= 2,
+                };
+                if heavy {
+                    hard.push(Hard::Fp(
+                        e,
+                        crate::fp::node::Desc { op, format },
+                        args.as_slice().to_vec(),
+                    ));
+                }
+            }
+            _ => {}
         }
     }
     if hard.is_empty() {
         return Ok(Ok(None));
     }
     let mut map = Vec::with_capacity(hard.len());
-    for &(e, ..) in &hard {
+    for h in &hard {
+        let e = match *h {
+            Hard::Bin(e, ..) | Hard::Fp(e, ..) => e,
+        };
         let w = cx.width(e)?;
         map.push((e, cx.fresh_symbol(w)?));
     }
     let asked = cx.substitute(es, &map)?;
     // Each unknown is what its operator makes of its operands, as abstracted.
     let mut definitions = Vec::with_capacity(hard.len());
-    for (k, &(_, op, a, b)) in hard.iter().enumerate() {
-        let ab = cx.substitute(&[a, b], &map)?;
-        let made = cx.bin(op, ab[0], ab[1])?;
+    for (k, h) in hard.iter().enumerate() {
+        let made = match h {
+            Hard::Bin(_, op, a, b) => {
+                let ab = cx.substitute(&[*a, *b], &map)?;
+                cx.bin(*op, ab[0], ab[1])?
+            }
+            Hard::Fp(_, d, args) => {
+                let sub = cx.substitute(args, &map)?;
+                let ids: Vec<u32> = sub.iter().map(|e| e.index()).collect();
+                let id = cx.c_fp(*d, &ids)?;
+                cx.handle(id)
+            }
+        };
         definitions.push(cx.cmp(crate::CmpOpExt::Eq, map[k].1, made)?);
     }
     let search: Box<dyn prove::Backend> = match backend {
@@ -4683,6 +5299,100 @@ fn isolate_from_eq_keeping(
                 rhs = cx.extract(rhs, 0, w_in)?;
                 lhs = u;
             }
+            View::Ext { op, output, args } => {
+                let Some(reg) = cx.registry.clone() else {
+                    return Ok(None);
+                };
+                let Some(ext_op) = reg.op_at(op.raw()) else {
+                    return Ok(None);
+                };
+                let slice = args.as_slice();
+                let mut target_arg: Option<usize> = None;
+                for (idx, &arg_e) in slice.iter().enumerate() {
+                    if free(cx, arg_e)?.is_some() {
+                        target_arg = Some(idx);
+                        break;
+                    }
+                }
+                if target_arg.is_none() {
+                    let movable: Vec<usize> = (0..slice.len())
+                        .filter(|&idx| only_forbidden(cx, slice[idx]).is_ok_and(|f| !f))
+                        .collect();
+                    if let [only] = movable[..] {
+                        target_arg = Some(only);
+                    }
+                }
+                let Some(arg_idx) = target_arg else {
+                    return Ok(None);
+                };
+                if let Some(inv_decl) = ext_op.inverse(output, arg_idx as u8)
+                    && let Some(inv_id) = reg.id(inv_decl.op.as_ref())
+                {
+                    let mut inv_args = Vec::with_capacity(inv_decl.args.len());
+                    let mut ok = true;
+                    for &ia in &inv_decl.args {
+                        match ia {
+                            crate::ext::InverseArg::Output => inv_args.push(rhs),
+                            crate::ext::InverseArg::Arg(pos) => {
+                                if let Some(&ae) = slice.get(usize::from(pos)) {
+                                    inv_args.push(ae);
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if ok
+                        && cx.width(slice[arg_idx])? == cx.width(lhs)?
+                        && let Ok(undone) =
+                            cx.ext_output(inv_id, usize::from(inv_decl.output), &inv_args)
+                    {
+                        rhs = undone;
+                        lhs = slice[arg_idx];
+                        continue;
+                    }
+                }
+                if let Some(rhs_bv) = cx.as_const(rhs)? {
+                    let mut const_args = Vec::with_capacity(slice.len());
+                    let mut kbs = Vec::with_capacity(slice.len());
+                    let mut all_other_const = true;
+                    for (idx, &arg_e) in slice.iter().enumerate() {
+                        let aw = cx.width(arg_e)?;
+                        if idx == arg_idx {
+                            const_args.push(BitVec::zero(aw));
+                            kbs.push(crate::facts::KnownBits::unknown(aw));
+                        } else if let Some(cv) = cx.as_const(arg_e)? {
+                            const_args.push(cv);
+                            kbs.push(crate::facts::KnownBits::constant(&cv));
+                        } else {
+                            all_other_const = false;
+                            break;
+                        }
+                    }
+                    if all_other_const
+                        && ext_op.invertible(output, arg_idx as u8, &kbs)
+                            == crate::ext::Invertible::Bijective
+                        && let Some(pre) =
+                            ext_op.invert(output, arg_idx as u8, &const_args, &rhs_bv)
+                    {
+                        const_args[arg_idx] = pre;
+                        if let Ok(sig) = ext_op
+                            .signature(&const_args.iter().map(BitVec::width).collect::<Vec<_>>())
+                        {
+                            let mut check_out: Vec<BitVec> =
+                                sig.outputs().map(|(_, w)| BitVec::zero(w)).collect();
+                            ext_op.eval(&const_args, &mut check_out);
+                            if check_out.get(usize::from(output)) == Some(&rhs_bv) {
+                                rhs = cx.constant(&pre)?;
+                                lhs = slice[arg_idx];
+                                continue;
+                            }
+                        }
+                    }
+                }
+                return Ok(None);
+            }
             _ => return Ok(None),
         }
     }
@@ -5176,23 +5886,30 @@ fn observational_enumerate(
                 .map(|(ins, _)| cast_bv_to(&ins[i], tw).to_u64().unwrap_or(0) & mask)
                 .collect(),
         );
-        if proxies.len() == 1 && pw.bits() > tw.bits() {
-            let hi_w = Width::new((pw.bits() - tw.bits()).min(tw.bits()))?;
-            let hi_e = cx.extract(p, tw.bits(), hi_w)?;
-            leaf_exprs.push(cast_expr_to(cx, hi_e, tw)?);
-            var_rows.push(
-                samples
-                    .iter()
-                    .map(|(ins, _)| {
-                        ins[i]
-                            .extract(tw.bits(), hi_w)
-                            .ok()
-                            .and_then(|b| cast_bv_to(&b, tw).to_u64())
-                            .unwrap_or(0)
-                            & mask
-                    })
-                    .collect(),
-            );
+        // Preserve upper chunks of wider inputs (instead of dropping bits above `tw`).
+        if pw.bits() > tw.bits() {
+            let mut lo = tw.bits();
+            let mut chunks = 0usize;
+            while lo < pw.bits() && chunks < 8 && leaf_exprs.len() < 12 {
+                let hi_w = Width::new((pw.bits() - lo).min(tw.bits()))?;
+                let hi_e = cx.extract(p, lo, hi_w)?;
+                leaf_exprs.push(cast_expr_to(cx, hi_e, tw)?);
+                var_rows.push(
+                    samples
+                        .iter()
+                        .map(|(ins, _)| {
+                            ins[i]
+                                .extract(lo, hi_w)
+                                .ok()
+                                .and_then(|b| cast_bv_to(&b, tw).to_u64())
+                                .unwrap_or(0)
+                                & mask
+                        })
+                        .collect(),
+                );
+                lo = lo.saturating_add(tw.bits());
+                chunks += 1;
+            }
         }
     }
 

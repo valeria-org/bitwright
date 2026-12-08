@@ -261,6 +261,11 @@ pub struct Strategy {
     /// (a devirtualizer's 784-node question, proved in 0.13 s from the conjunction form, was
     /// not proved in 10,000,000 propagations from the basis form).
     pub basis_sums: bool,
+    /// Whether guarded branches (`select`, 1-bit `and`, `zext(c) * t`) are specialized with
+    /// facts fixed by their guards at the end of each rewrite round when doing so strictly
+    /// shrinks the DAG. Enabled in [`Strategy::standard`], [`Strategy::decompile`], and
+    /// [`Strategy::deobfuscate`]; off in [`Strategy::new`] and [`Strategy::compile`].
+    pub context_push: bool,
     /// The solver steps from which the MBA phase keeps a fragment with no simpler form from
     /// the questions above it. 2^16 by default: a larger sum is then asked whole and solved,
     /// where a lower bound keeps it as its parts. A host whose phase budget is small next to
@@ -286,8 +291,15 @@ impl Strategy {
             words_proved: false,
             whole_first: true,
             basis_sums: true,
+            context_push: false,
             kept_steps: KEPT_STEPS,
         }
+    }
+
+    /// Sets [`context_push`](Self::context_push).
+    pub fn with_context_push(mut self, yes: bool) -> Strategy {
+        self.context_push = yes;
+        self
     }
 
     /// Sets [`kept_steps`](Self::kept_steps).
@@ -347,6 +359,7 @@ impl Strategy {
                 core(),
             ],
         )
+        .with_context_push(true)
     }
 
     /// The standard strategy plus the deobfuscation passes (divisions by constants, carry
@@ -383,6 +396,7 @@ impl Strategy {
                 core(),
             ],
         )
+        .with_context_push(true)
     }
 
     /// For a decompiler or a lifter's everyday output, not obfuscated code: the standard
@@ -419,6 +433,7 @@ impl Strategy {
                 core(),
             ],
         )
+        .with_context_push(true)
     }
 
     /// For a compiler, which simplifies every value of every function: the standard phases
@@ -910,6 +925,9 @@ impl EngineBuilder {
                 combine(combine(id, 0x7368_6172), sharing),
                 u64::from(strategy.max_region),
             );
+        }
+        if strategy.context_push {
+            id = combine(id, 0x6374_7870);
         }
         for phase in &strategy.phases {
             match phase {
@@ -2922,6 +2940,48 @@ impl Engine {
             .clone()
     }
 
+    /// The built-in corpus under [`Strategy::compile`], with default verification.
+    pub fn compile() -> Engine {
+        static COMPILE: OnceLock<Engine> = OnceLock::new();
+        COMPILE
+            .get_or_init(|| {
+                Engine::builder()
+                    .builtin()
+                    .strategy(Strategy::compile())
+                    .build()
+                    .unwrap_or_else(|e| panic!("the built-in engine does not link: {e}"))
+            })
+            .clone()
+    }
+
+    /// The built-in corpus under [`Strategy::decompile`], with default verification.
+    pub fn decompile() -> Engine {
+        static DECOMPILE: OnceLock<Engine> = OnceLock::new();
+        DECOMPILE
+            .get_or_init(|| {
+                Engine::builder()
+                    .builtin()
+                    .strategy(Strategy::decompile())
+                    .build()
+                    .unwrap_or_else(|e| panic!("the built-in engine does not link: {e}"))
+            })
+            .clone()
+    }
+
+    /// The built-in corpus under [`Strategy::deobfuscate`], with default verification.
+    pub fn deobfuscate() -> Engine {
+        static DEOBFUSCATE: OnceLock<Engine> = OnceLock::new();
+        DEOBFUSCATE
+            .get_or_init(|| {
+                Engine::builder()
+                    .builtin()
+                    .strategy(Strategy::deobfuscate())
+                    .build()
+                    .unwrap_or_else(|e| panic!("the built-in engine does not link: {e}"))
+            })
+            .clone()
+    }
+
     /// A builder.
     pub fn builder() -> EngineBuilder {
         EngineBuilder::default()
@@ -3390,16 +3450,24 @@ impl Runner<'_, '_> {
         self.mba.kept.clear();
         self.demanded.dedup_runs = 0;
         self.demanded.dedup_tried = None;
-        // with the MBA phase's noise forms, the root is read with what its
-        // conditions fix put into the operands they guard first (see `pass::push_context`):
-        // a case table's noise folds once its selector's bits are constants, and the budget is
-        // spent on what is left. At most doubling the root; a budget keeps the root as it is.
+        // Guarded branch specialization (`pass::push_context`): under MBA `noise_forms`, allow up
+        // to doubling so case-table noise folds before MBA spends budget; otherwise, when
+        // `strategy.context_push` (or `opaque_sweep`) is enabled, commit only when strictly smaller.
         #[cfg(feature = "mba")]
-        if inner
+        let noise_forms = inner
             .phases
             .iter()
-            .any(|p| matches!(p, PhaseImpl::Mba(c) if c.noise_forms))
-        {
+            .any(|p| matches!(p, PhaseImpl::Mba(c) if c.noise_forms));
+        #[cfg(not(feature = "mba"))]
+        let noise_forms = false;
+        #[cfg(feature = "mba")]
+        let opaque_sweep = inner
+            .phases
+            .iter()
+            .any(|p| matches!(p, PhaseImpl::Mba(c) if c.opaque_sweep));
+        #[cfg(not(feature = "mba"))]
+        let opaque_sweep = false;
+        if noise_forms {
             let own = match cx.dag_size(&[cx.handle(cur)], 1 << 22) {
                 Ok(crate::expr::Bounded::Exact(n)) => n,
                 _ => 0,
@@ -3412,11 +3480,7 @@ impl Runner<'_, '_> {
                 Ok(None) | Err(Stop::Exhausted(_)) => {}
                 Err(stop) => return Err((cur, fin, stop)),
             }
-        } else if inner
-            .phases
-            .iter()
-            .any(|p| matches!(p, PhaseImpl::Mba(c) if c.opaque_sweep))
-        {
+        } else if opaque_sweep {
             cur = self
                 .push_shrinking_context(cx, cur)
                 .map_err(|stop| (cur, fin, stop))?;
@@ -3643,7 +3707,6 @@ impl Runner<'_, '_> {
 
     /// Specializes guarded branches (`select`, 1-bit `and`, `zext(c) * t`) via
     /// [`pass::push_context`], committing only when the DAG strictly shrinks.
-    #[cfg(feature = "mba")]
     fn push_shrinking_context(&mut self, cx: &mut Context, cur: u32) -> Result<u32, Stop> {
         let own = match cx.dag_size(&[cx.handle(cur)], 1 << 16) {
             Ok(crate::expr::Bounded::Exact(n)) if n > 1 => n,
@@ -4089,6 +4152,11 @@ impl Runner<'_, '_> {
                     }
                     Err(stop) => return Err((cur, fin, stop)),
                 }
+            }
+            if inner.strategy.context_push && !cx.is_const(cur) {
+                cur = self
+                    .push_shrinking_context(cx, cur)
+                    .map_err(|stop| (cur, fin, stop))?;
             }
             round = round.saturating_add(1);
             let same = cur == start;

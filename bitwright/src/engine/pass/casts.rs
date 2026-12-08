@@ -651,6 +651,24 @@ fn narrow(
                     stop(r, cx, st)?
                 }
             }
+            OpCode::Bswap if lo.is_multiple_of(8) && n.is_multiple_of(8) => {
+                let src_lo = w - lo - n;
+                let inner = narrow(r, cx, st, node.a, src_lo, n)?;
+                if n == 8 {
+                    inner
+                } else {
+                    r.build(cx, |cx| cx.c_un(UnOp::Bswap, inner))?
+                }
+            }
+            OpCode::BitRev => {
+                let src_lo = w - lo - n;
+                let inner = narrow(r, cx, st, node.a, src_lo, n)?;
+                if n == 1 {
+                    inner
+                } else {
+                    r.build(cx, |cx| cx.c_un(UnOp::BitRev, inner))?
+                }
+            }
             OpCode::Extract => narrow(r, cx, st, node.a, node.b as u16 + lo, n)?,
             _ => stop(r, cx, st)?,
         }
@@ -2126,6 +2144,31 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
     }
     if node.op == OpCode::Select {
         return hoisted(r, cx, n);
+    }
+    if node.op == OpCode::Ctz {
+        let arg = cx.node(node.a);
+        if arg.op == OpCode::Zext {
+            let (f, fin) = super::facts(r, cx, arg.a)?;
+            if f.is_some_and(|f| !f.urange().lo().is_zero()) {
+                let before = cx.len() as u32;
+                let e = r.build(cx, |cx| {
+                    let c = cx.c_un(UnOp::Ctz, arg.a)?;
+                    cx.c_zext(c, node.width)
+                })?;
+                return super::finish_with(
+                    r,
+                    cx,
+                    PassKind::Casts,
+                    n,
+                    e,
+                    before,
+                    &[arg.a],
+                    fin,
+                    true,
+                );
+            }
+        }
+        return Ok(Step::Normal(Fin::FINAL));
     }
     if node.op == OpCode::Popcnt {
         let arg = cx.node(node.a);

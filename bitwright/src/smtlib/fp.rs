@@ -79,26 +79,38 @@ pub(crate) fn term(out: &mut String, d: &Desc, app: &App<'_>) -> Result<String, 
             .map(String::as_str)
             .ok_or_else(|| Error::Contract(format!("{:?} is missing an operand", d.op)))
     };
-    let x = |k: usize| arg(k).map(|a| to_fp(f, a));
+    let x = |k: usize| {
+        arg(k).map(|a| {
+            if app.arg_fp.get(k).copied().flatten() == Some(f) {
+                a.to_string()
+            } else {
+                to_fp(f, a)
+            }
+        })
+    };
     let rm = rm_name(d.op.rounding_mode().unwrap_or(RoundingMode::Rne));
     let tag = app.tag;
     let one_bit = |c: &str| format!("(ite {c} #b1 #b0)");
     let nan = literal(&f.nan());
-    Ok(match d.op {
-        FpOp::Add(_) => bits_of(out, tag, f, &format!("(fp.add {rm} {} {})", x(0)?, x(1)?)),
-        FpOp::Mul(_) => bits_of(out, tag, f, &format!("(fp.mul {rm} {} {})", x(0)?, x(1)?)),
-        FpOp::Div(_) => bits_of(out, tag, f, &format!("(fp.div {rm} {} {})", x(0)?, x(1)?)),
-        FpOp::Fma(_) => bits_of(
-            out,
-            tag,
-            f,
-            &format!("(fp.fma {rm} {} {} {})", x(0)?, x(1)?, x(2)?),
-        ),
-        FpOp::Sqrt(_) => bits_of(out, tag, f, &format!("(fp.sqrt {rm} {})", x(0)?)),
-        FpOp::Rem => bits_of(out, tag, f, &format!("(fp.rem {} {})", x(0)?, x(1)?)),
-        FpOp::RoundToIntegral(_) => {
-            bits_of(out, tag, f, &format!("(fp.roundToIntegral {rm} {})", x(0)?))
+    let emit_fp = |out: &mut String, out_f: FpFormat, fp_term: String| -> String {
+        if app.pure_fp == Some(out_f) {
+            fp_term
+        } else {
+            bits_of(out, tag, out_f, &fp_term)
         }
+    };
+    Ok(match d.op {
+        FpOp::Add(_) => emit_fp(out, f, format!("(fp.add {rm} {} {})", x(0)?, x(1)?)),
+        FpOp::Mul(_) => emit_fp(out, f, format!("(fp.mul {rm} {} {})", x(0)?, x(1)?)),
+        FpOp::Div(_) => emit_fp(out, f, format!("(fp.div {rm} {} {})", x(0)?, x(1)?)),
+        FpOp::Fma(_) => emit_fp(
+            out,
+            f,
+            format!("(fp.fma {rm} {} {} {})", x(0)?, x(1)?, x(2)?),
+        ),
+        FpOp::Sqrt(_) => emit_fp(out, f, format!("(fp.sqrt {rm} {})", x(0)?)),
+        FpOp::Rem => emit_fp(out, f, format!("(fp.rem {} {})", x(0)?, x(1)?)),
+        FpOp::RoundToIntegral(_) => emit_fp(out, f, format!("(fp.roundToIntegral {rm} {})", x(0)?)),
         FpOp::Min | FpOp::Max => {
             // An operand's own pattern: a NaN one is skipped, −0 is below +0.
             let (a, b) = (arg(0)?, arg(1)?);
@@ -117,23 +129,20 @@ pub(crate) fn term(out: &mut String, d: &Desc, app: &App<'_>) -> Result<String, 
         FpOp::Eq => one_bit(&format!("(fp.eq {} {})", x(0)?, x(1)?)),
         FpOp::Lt => one_bit(&format!("(fp.lt {} {})", x(0)?, x(1)?)),
         FpOp::Le => one_bit(&format!("(fp.leq {} {})", x(0)?, x(1)?)),
-        FpOp::Convert { to, .. } => bits_of(
+        FpOp::Convert { to, .. } => emit_fp(
             out,
-            tag,
             to,
-            &format!("((_ to_fp {} {}) {rm} {})", to.eb(), to.sb(), x(0)?),
+            format!("((_ to_fp {} {}) {rm} {})", to.eb(), to.sb(), x(0)?),
         ),
-        FpOp::FromSInt(_) => bits_of(
+        FpOp::FromSInt(_) => emit_fp(
             out,
-            tag,
             f,
-            &format!("((_ to_fp {} {}) {rm} {})", f.eb(), f.sb(), arg(0)?),
+            format!("((_ to_fp {} {}) {rm} {})", f.eb(), f.sb(), arg(0)?),
         ),
-        FpOp::FromUInt(_) => bits_of(
+        FpOp::FromUInt(_) => emit_fp(
             out,
-            tag,
             f,
-            &format!(
+            format!(
                 "((_ to_fp_unsigned {} {}) {rm} {})",
                 f.eb(),
                 f.sb(),

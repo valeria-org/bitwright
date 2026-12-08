@@ -145,8 +145,8 @@ impl<'a, 's> State<'a, 's> {
         })
     }
 
-    /// `a + b + carry` (the carry one bit), limb by limb with the carry between.
-    fn wide_add(&mut self, a: &Wide, b: &Wide, carry: Expr) -> Result<Wide, Error> {
+    /// `a + b + carry` (the carry one bit), returning `(sum, carry_out)`.
+    fn wide_add_carry(&mut self, a: &Wide, b: &Wide, carry: Expr) -> Result<(Wide, Expr), Error> {
         let mut carry = carry;
         let mut limbs = Vec::with_capacity(a.limbs.len());
         for (&x, &y) in a.limbs.iter().zip(&b.limbs) {
@@ -162,10 +162,18 @@ impl<'a, 's> State<'a, 's> {
             limbs.push(self.cx.extract(s, 0, w)?);
             carry = self.cx.extract(s, w.bits(), Width::W1)?;
         }
-        Ok(Wide {
-            limbs,
-            bits: a.bits,
-        })
+        Ok((
+            Wide {
+                limbs,
+                bits: a.bits,
+            },
+            carry,
+        ))
+    }
+
+    /// `a + b + carry` (the carry one bit), limb by limb with the carry between.
+    fn wide_add(&mut self, a: &Wide, b: &Wide, carry: Expr) -> Result<Wide, Error> {
+        Ok(self.wide_add_carry(a, b, carry)?.0)
     }
 
     fn wide_sub(&mut self, a: &Wide, b: &Wide) -> Result<Wide, Error> {
@@ -241,9 +249,13 @@ impl<'a, 's> State<'a, 's> {
         }
     }
 
-    /// `a` shifted by `by` (a value of the same width): a stage for each bit of an amount
-    /// below the width, and all `fill` for an amount at or above it.
+    /// `a` shifted by `by` (a value of the same width): constant fast path, else a stage for
+    /// each bit of an amount below the width and all `fill` for an amount at or above it.
     fn wide_shift(&mut self, a: &Wide, by: &Wide, left: bool, fill: &Wide) -> Result<Wide, Error> {
+        // Constant shift amount fast path: avoids `log2(bits)` stages of muxes and comparator.
+        if let Some(k) = self.wide_const_u32_clamped(by, a.bits)? {
+            return self.wide_shift_by(a, k, left, fill);
+        }
         let mut acc = a.clone();
         let stages = 32 - (a.bits - 1).leading_zeros();
         for s in 0..stages {
@@ -254,6 +266,149 @@ impl<'a, 's> State<'a, 's> {
         let n = self.wide_constant(&[u64::from(a.bits)], a.bits)?;
         let within = self.wide_ult(by, &n)?;
         self.wide_ite(within, &acc, fill)
+    }
+
+    /// If every limb of `v` is constant, returns its value clamped to `cap`.
+    fn wide_const_u32_clamped(&self, v: &Wide, cap: u32) -> Result<Option<u32>, Error> {
+        let mut lo_val: Option<u32> = None;
+        for (idx, &limb) in v.limbs.iter().enumerate() {
+            let Some(c) = self.cx.as_const(limb)? else {
+                return Ok(None);
+            };
+            if idx == 0 {
+                let Some(u) = c.to_u64() else {
+                    lo_val = Some(cap);
+                    continue;
+                };
+                lo_val = Some(u.min(u64::from(cap)) as u32);
+            } else if !c.is_zero() {
+                lo_val = Some(cap);
+            }
+        }
+        Ok(lo_val)
+    }
+
+    /// Full `2 * a.bits` unsigned product `(lo, hi)`, each `a.bits` wide.
+    fn wide_mul_full(&mut self, a: &Wide, b: &Wide) -> Result<(Wide, Wide), Error> {
+        let bits = a.bits;
+        let mut lo = self.wide_fill(false, bits)?;
+        let mut hi = self.wide_fill(false, bits)?;
+        let zero = self.cx.bool(false)?;
+        let double = width(2 * LIMB)?;
+        for (i, &al) in a.limbs.iter().enumerate() {
+            for (j, &bl) in b.limbs.iter().enumerate() {
+                let at = LIMB * (i + j) as u32;
+                let (x, y) = (self.cx.zext(al, double)?, self.cx.zext(bl, double)?);
+                let p = self.cx.bin(BinOp::Mul, x, y)?;
+                let mut carry = zero;
+                if at < bits {
+                    let mut pieces = Vec::new();
+                    if at > 0 {
+                        pieces.extend(self.wide_fill(false, at)?.limbs);
+                    }
+                    pieces.push(p);
+                    let have = at + 2 * LIMB;
+                    if have < bits {
+                        pieces.extend(self.wide_fill(false, bits - have)?.limbs);
+                    }
+                    let term_lo = self.wide_slice(&pieces, 0, bits)?;
+                    let (new_lo, c) = self.wide_add_carry(&lo, &term_lo, zero)?;
+                    lo = new_lo;
+                    carry = c;
+                }
+                if at + 2 * LIMB > bits {
+                    let mut pieces = Vec::new();
+                    let skip = bits.saturating_sub(at);
+                    let hi_at = at.saturating_sub(bits);
+                    if hi_at > 0 {
+                        pieces.extend(self.wide_fill(false, hi_at)?.limbs);
+                    }
+                    let take_p = 2 * LIMB - skip;
+                    if take_p > 0 {
+                        pieces.push(self.cx.extract(p, skip as u16, width(take_p)?)?);
+                    }
+                    let have = hi_at + take_p;
+                    if have < bits {
+                        pieces.extend(self.wide_fill(false, bits - have)?.limbs);
+                    }
+                    let term_hi = self.wide_slice(&pieces, 0, bits)?;
+                    hi = self.wide_add(&hi, &term_hi, carry)?;
+                } else if carry != zero {
+                    let zero_w = self.wide_fill(false, bits)?;
+                    hi = self.wide_add(&hi, &zero_w, carry)?;
+                }
+            }
+        }
+        Ok((lo, hi))
+    }
+
+    /// `smin` of width `bits`: sign bit 1, all other bits 0.
+    fn wide_smin(&mut self, bits: u32) -> Result<Wide, Error> {
+        let mut w = self.wide_fill(false, bits)?;
+        let last = w.limbs.len() - 1;
+        let lw = self.cx.width(w.limbs[last])?;
+        w.limbs[last] = self.cx.constant(&BitVec::smin(lw))?;
+        Ok(w)
+    }
+
+    /// SMT-LIB overflow predicates for wide bit-vectors.
+    fn wide_overflow(&mut self, op: &str, a: &Wide, b: &Wide) -> Result<Expr, Error> {
+        let bits = a.bits;
+        let zero = self.cx.bool(false)?;
+        match op {
+            "bvuaddo" => Ok(self.wide_add_carry(a, b, zero)?.1),
+            "bvusubo" => self.wide_ult(a, b),
+            "bvsaddo" => {
+                let sum = self.wide_add(a, b, zero)?;
+                let (sa, sb, ss) = (
+                    self.wide_sign(a)?,
+                    self.wide_sign(b)?,
+                    self.wide_sign(&sum)?,
+                );
+                let x = self.cx.bin(BinOp::Xor, sa, ss)?;
+                let y = self.cx.bin(BinOp::Xor, sb, ss)?;
+                self.cx.bin(BinOp::And, x, y)
+            }
+            "bvssubo" => {
+                let diff = self.wide_sub(a, b)?;
+                let (sa, sb, sd) = (
+                    self.wide_sign(a)?,
+                    self.wide_sign(b)?,
+                    self.wide_sign(&diff)?,
+                );
+                let x = self.cx.bin(BinOp::Xor, sa, sb)?;
+                let y = self.cx.bin(BinOp::Xor, sa, sd)?;
+                self.cx.bin(BinOp::And, x, y)
+            }
+            "bvumulo" => {
+                let (_, hi) = self.wide_mul_full(a, b)?;
+                let z = self.wide_fill(false, bits)?;
+                let eq = self.wide_eq(&hi, &z)?;
+                self.cx.un(UnOp::Not, eq)
+            }
+            "bvsmulo" => {
+                let (lo, mut hi) = self.wide_mul_full(a, b)?;
+                let (sa, sb) = (self.wide_sign(a)?, self.wide_sign(b)?);
+                let z = self.wide_fill(false, bits)?;
+                let sub_b = self.wide_ite(sa, b, &z)?;
+                let sub_a = self.wide_ite(sb, a, &z)?;
+                hi = self.wide_sub(&hi, &sub_b)?;
+                hi = self.wide_sub(&hi, &sub_a)?;
+                let slo = self.wide_sign(&lo)?;
+                let ones = self.wide_fill(true, bits)?;
+                let ext = self.wide_ite(slo, &ones, &z)?;
+                let eq = self.wide_eq(&hi, &ext)?;
+                self.cx.un(UnOp::Not, eq)
+            }
+            _ => {
+                // `bvsdivo`: `a == smin && b == -1`.
+                let smin = self.wide_smin(bits)?;
+                let ones = self.wide_fill(true, bits)?;
+                let eq_a = self.wide_eq(a, &smin)?;
+                let eq_b = self.wide_eq(b, &ones)?;
+                self.cx.bin(BinOp::And, eq_a, eq_b)
+            }
+        }
     }
 
     /// `a * b`: each pair of limbs whose product reaches below the width, added in place.
@@ -289,7 +444,15 @@ impl<'a, 's> State<'a, 's> {
     /// `a / b` and `a % b`, unsigned, by the schoolbook: a bit of the quotient at a time, the
     /// divisor taken from the remainder where it fits. For a divisor of zero the quotient is
     /// all ones and the remainder is `a`, as SMT-LIB has them, with nothing said apart.
+    /// Cached per `(a, b)` so `bvudiv` and `bvurem` (or `bvsdiv` and `bvsrem`) share one circuit.
     fn wide_divide(&mut self, a: &Wide, b: &Wide) -> Result<(Wide, Wide), Error> {
+        let key = (
+            a.limbs.iter().map(|e| e.index()).collect::<Vec<_>>(),
+            b.limbs.iter().map(|e| e.index()).collect::<Vec<_>>(),
+        );
+        if let Some(cached) = self.env.wide_div_cache.get(&key) {
+            return Ok(cached.clone());
+        }
         let n = a.bits;
         // One bit more: the remainder shifted up by a bit may reach twice the divisor.
         let zero = self.cx.bool(false)?;
@@ -311,6 +474,9 @@ impl<'a, 's> State<'a, 's> {
         quotient.reverse();
         let quotient = self.wide_slice(&quotient, 0, n)?;
         let rest = self.wide_extract(&rest, 0, n)?;
+        self.env
+            .wide_div_cache
+            .insert(key, (quotient.clone(), rest.clone()));
         Ok((quotient, rest))
     }
 
@@ -514,6 +680,15 @@ impl<'a, 's> State<'a, 's> {
                     Val::Bool(acc)
                 });
             }
+            "bvnego" => {
+                arity(1)?;
+                let smin = self.wide_smin(bits)?;
+                return Ok(Val::Bool(self.wide_eq(&xs[0], &smin)?));
+            }
+            "bvuaddo" | "bvsaddo" | "bvusubo" | "bvssubo" | "bvumulo" | "bvsmulo" | "bvsdivo" => {
+                arity(2)?;
+                return Ok(Val::Bool(self.wide_overflow(op, &xs[0], &xs[1])?));
+            }
             "bvult" | "bvule" | "bvugt" | "bvuge" | "bvslt" | "bvsle" | "bvsgt" | "bvsge" => {
                 arity(2)?;
                 let (mut a, mut b) = (xs[0].clone(), xs[1].clone());
@@ -584,11 +759,11 @@ impl<'a, 's> State<'a, 's> {
                 if w.saturating_mul(k) > MAX_WIDE {
                     return Err(too_wide());
                 }
-                let mut acc = x.clone();
-                for _ in 1..k {
-                    acc = self.wide_concat(&acc, &x)?;
+                let mut pieces = Vec::with_capacity(x.limbs.len() * k as usize);
+                for _ in 0..k {
+                    pieces.extend_from_slice(&x.limbs);
                 }
-                acc
+                self.wide_slice(&pieces, 0, w * k)?
             }
             ("rotate_left" | "rotate_right", &[k]) => {
                 // A rotation left by `k` is one right by the width less `k`.

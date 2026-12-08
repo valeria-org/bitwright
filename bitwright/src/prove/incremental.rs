@@ -289,16 +289,40 @@ impl<B: Backend> Incremental<B> {
                     if vals.iter().all(|v| !v.is_zero()) {
                         return Ok(Answer::Sat(full_env));
                     }
-                    if uf_refinements >= 64
-                        || !refine_ext_calls(
-                            &self.ext_calls,
-                            &self.cnf,
-                            &mut self.solver,
-                            cx,
-                            &full_env,
-                            &model,
-                        )?
-                    {
+                    // Prefer refining `ext_calls` reachable from `predicates`, falling back to
+                    // all tracked calls when an unexpanded op came from inside an expanded op.
+                    let active_nodes: IdMap<u32, ()> = cx
+                        .post_order_ids(&ids)
+                        .into_iter()
+                        .map(|id| (id, ()))
+                        .collect();
+                    let active_ext: Vec<ExtCall> = self
+                        .ext_calls
+                        .iter()
+                        .filter(|c| active_nodes.contains_key(&c.node))
+                        .cloned()
+                        .collect();
+                    let refined = if uf_refinements < 64 {
+                        let r = if !active_ext.is_empty() {
+                            refine_ext_calls(&active_ext, &self.cnf, &mut self.solver, cx, &model)?
+                        } else {
+                            false
+                        };
+                        if r {
+                            true
+                        } else {
+                            refine_ext_calls(
+                                &self.ext_calls,
+                                &self.cnf,
+                                &mut self.solver,
+                                cx,
+                                &model,
+                            )?
+                        }
+                    } else {
+                        false
+                    };
+                    if !refined {
                         return Ok(Answer::Unknown(Unknown::Unsupported(
                             "an extension operation has no expansion to reason about".into(),
                         )));

@@ -3,7 +3,10 @@
 
 use super::{Config, Model, SampleMode, sample, small_sample};
 use crate::{
-    Assumptions, BinOp, BitVec, CmpOp, Context, SymbolKey, UnOp, Width, expr::OpCode, hash::IdMap,
+    Assumptions, BinOp, BitVec, CmpOp, Context, SymbolKey, UnOp, Width,
+    expr::OpCode,
+    fp::{FpFormat, FpOp, RoundingMode, node::Desc as FpDesc},
+    hash::IdMap,
 };
 
 const MAX_NODES: usize = 4096;
@@ -93,6 +96,7 @@ enum Op {
     Select(usize, usize, usize),
     MixerRound(usize, u64),
     MixerUnround(usize, u64),
+    Fp(FpDesc, [usize; 3], u8, u16),
 }
 
 struct Instruction {
@@ -107,6 +111,7 @@ struct Symbol {
     ones: u64,
     free: u64,
     unknown: Vec<(u16, u32)>,
+    fp_format: Option<FpFormat>,
 }
 
 struct Program {
@@ -374,6 +379,7 @@ impl Program {
                         ones,
                         free: mask(width) & !(ones | zeros),
                         unknown: Vec::new(),
+                        fp_format: None,
                     });
                     Op::Symbol(slot)
                 }
@@ -402,6 +408,40 @@ impl Program {
                             }
                             _ => return None,
                         }
+                    } else if let Some(d) = cx.fp_desc(id) {
+                        let mut arg_slots = [0usize; 3];
+                        let mut arity = 0u8;
+                        let mut in0_w = 0u16;
+                        for c in node.children() {
+                            if arity == 0 {
+                                in0_w = cx.wid(c);
+                            }
+                            arg_slots[usize::from(arity)] = slots[&c];
+                            arity += 1;
+                        }
+                        if !matches!(d.op, FpOp::FromSInt(_) | FpOp::FromUInt(_)) {
+                            let fw = d.format.width().bits();
+                            for &aslot in &arg_slots[..usize::from(arity)] {
+                                let base = match ops[aslot].op {
+                                    Op::Symbol(s) => Some(s),
+                                    Op::Binary(BinOp::Xor | BinOp::And, a, b) => {
+                                        match (&ops[a].op, &ops[b].op) {
+                                            (Op::Symbol(s), Op::Constant(_))
+                                            | (Op::Constant(_), Op::Symbol(s)) => Some(*s),
+                                            _ => None,
+                                        }
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(s) = base
+                                    && symbols[s].width.bits() == fw
+                                    && symbols[s].fp_format.is_none()
+                                {
+                                    symbols[s].fp_format = Some(d.format);
+                                }
+                            }
+                        }
+                        Op::Fp(d, arg_slots, arity, in0_w)
                     } else {
                         Op::Compare(
                             other.as_cmp()?,
@@ -791,9 +831,68 @@ impl Program {
                 Op::Select(c, t, e) => values[if values[c] != 0 { t } else { e }],
                 Op::MixerRound(a, key) => super::mixer::eval_round(values[a], key),
                 Op::MixerUnround(a, key) => super::mixer::invert_round(values[a], key).unwrap_or(0),
+                Op::Fp(d, args, arity, in0_w) => {
+                    let av = [values[args[0]], values[args[1]], values[args[2]]];
+                    eval_fp_u64(d, av, arity, in0_w)
+                }
             } & instruction.mask;
         }
     }
+}
+
+pub(super) fn eval_fp_u64(d: FpDesc, args: [u64; 3], arity: u8, in0_w: u16) -> u64 {
+    let f = d.format;
+    // Fast native IEEE-754 hardware path for RNE binary32 / binary64 arithmetic & comparisons.
+    if f == FpFormat::F32 {
+        let nan_bits = u64::from(0x7fc0_0000u32);
+        let a = f32::from_bits(args[0] as u32);
+        let b = f32::from_bits(args[1] as u32);
+        let pack = |v: f32| {
+            if v.is_nan() {
+                nan_bits
+            } else {
+                u64::from(v.to_bits())
+            }
+        };
+        match d.op {
+            FpOp::Add(RoundingMode::Rne) => return pack(a + b),
+            FpOp::Mul(RoundingMode::Rne) => return pack(a * b),
+            FpOp::Div(RoundingMode::Rne) => return pack(a / b),
+            FpOp::Sqrt(RoundingMode::Rne) => return pack(a.sqrt()),
+            FpOp::Eq => return u64::from(a == b),
+            FpOp::Lt => return u64::from(a < b),
+            FpOp::Le => return u64::from(a <= b),
+            _ => {}
+        }
+    } else if f == FpFormat::F64 {
+        let nan_bits = 0x7ff8_0000_0000_0000u64;
+        let a = f64::from_bits(args[0]);
+        let b = f64::from_bits(args[1]);
+        let pack = |v: f64| if v.is_nan() { nan_bits } else { v.to_bits() };
+        match d.op {
+            FpOp::Add(RoundingMode::Rne) => return pack(a + b),
+            FpOp::Mul(RoundingMode::Rne) => return pack(a * b),
+            FpOp::Div(RoundingMode::Rne) => return pack(a / b),
+            FpOp::Sqrt(RoundingMode::Rne) => return pack(a.sqrt()),
+            FpOp::Eq => return u64::from(a == b),
+            FpOp::Lt => return u64::from(a < b),
+            FpOp::Le => return u64::from(a <= b),
+            _ => {}
+        }
+    }
+    let fw = f.width();
+    let mut bvs = [BitVec::zero(Width::W1); 3];
+    for (k, slot) in bvs.iter_mut().take(usize::from(arity)).enumerate() {
+        let w = if k == 0 && matches!(d.op, FpOp::FromSInt(_) | FpOp::FromUInt(_)) {
+            Width::new(in0_w).unwrap_or(fw)
+        } else {
+            fw
+        };
+        *slot = BitVec::wrapping_from_u64(w, args[k]);
+    }
+    crate::fp::eval(&d, &bvs[..usize::from(arity)])
+        .to_u64()
+        .unwrap_or(0)
 }
 
 fn binary(op: BinOp, a: u64, b: u64, w: u16) -> u64 {
@@ -988,6 +1087,9 @@ fn analyze_small_cones(
                     stack.extend([a, b]);
                 }
                 Op::Select(c, t, e) => stack.extend([c, t, e]),
+                Op::Fp(_, args, arity, _) => {
+                    stack.extend_from_slice(&args[..usize::from(arity)]);
+                }
             }
         }
         if too_big {
@@ -1087,6 +1189,11 @@ fn analyze_small_cones(
                     add_dem(t, m);
                     add_dem(e, m);
                 }
+                Op::Fp(_, args, arity, _) => {
+                    for &a in &args[..usize::from(arity)] {
+                        add_dem(a, p.ops[a].mask);
+                    }
+                }
             }
         }
 
@@ -1183,6 +1290,10 @@ fn analyze_small_cones(
                     Op::MixerRound(a, key) => super::mixer::eval_round(vals[a], key),
                     Op::MixerUnround(a, key) => {
                         super::mixer::invert_round(vals[a], key).unwrap_or(0)
+                    }
+                    Op::Fp(d, args, arity, in0_w) => {
+                        let av = [vals[args[0]], vals[args[1]], vals[args[2]]];
+                        eval_fp_u64(d, av, arity, in0_w)
                     }
                 } & ins.mask;
             }
@@ -1318,6 +1429,36 @@ fn sample_compiled(
                     && bit + 1 == s.width.bits()
                 {
                     inputs[wire as usize] ^= 0b1100;
+                }
+            }
+            // Seed lanes 8..40 with IEEE-754 special values (zeros, ±1, ±2, ±0.5, ±∞, qNaN,
+            // sNaN, subnormals, min_normal, max_finite) for symbols feeding FP ops.
+            if program.symbols.iter().any(|s| s.fp_format.is_some()) {
+                for (si, s) in program.symbols.iter().enumerate() {
+                    let Some(fmt) = s.fp_format else { continue };
+                    let specials: Vec<u64> = fmt
+                        .special_values()
+                        .into_iter()
+                        .filter_map(|v| v.to_u64())
+                        .collect();
+                    if specials.is_empty() {
+                        continue;
+                    }
+                    let n = specials.len();
+                    for &(bit, wire) in &s.unknown {
+                        let word = &mut inputs[wire as usize];
+                        for lane in 8u32..40 {
+                            let idx = match lane {
+                                8..26 => (lane as usize - 8) % n,
+                                _ => {
+                                    // Pairwise mixes across distinct symbols (e.g. -0.0 vs +0.0, ∞ vs 0).
+                                    ((lane as usize - 26) * (si + 1) + si * 7) % n
+                                }
+                            };
+                            let val_bit = (specials[idx] >> bit) & 1;
+                            *word = (*word & !(1u64 << lane)) | (val_bit << lane);
+                        }
+                    }
                 }
             }
             // A selector can take its fallback when *all* words are at their signed

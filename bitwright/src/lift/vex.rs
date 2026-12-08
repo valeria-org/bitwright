@@ -121,6 +121,7 @@ impl State<'_> {
         // LDle:I32(addr)
         if rhs.starts_with("LDle:") || rhs.starts_with("LDbe:") {
             let big = rhs.starts_with("LDbe");
+            let endian = if big { Endian::Big } else { Endian::Little };
             let (ty, a) = args(&rhs[5..]).ok_or_else(|| at_line(line, "LD(…)"))?;
             let bits = type_bits(ty).ok_or_else(|| at_line(line, format!("type {ty}")))?;
             let addr = self.atom(line, a.first().copied().unwrap_or(""), Some(64))?;
@@ -128,7 +129,7 @@ impl State<'_> {
             self.mem(abits, big)?;
             let cx = &mut *self.cx;
             let (m, v) = self.mem.as_mut().expect("made");
-            return m.load(cx, *v, addr, bits.div_ceil(8));
+            return m.load_endian(cx, *v, addr, bits.div_ceil(8), endian);
         }
         let Some((name, a)) = args(rhs) else {
             return self.atom(line, rhs, want);
@@ -181,8 +182,13 @@ impl State<'_> {
             let to: u16 = to.parse().map_err(|_| at_line(line, name))?;
             let to_w = Width::new(to)?;
             if kind == "hl" {
-                let hi = self.atom(line, a[0], Some(from / 2))?;
-                let lo = self.atom(line, a[1], Some(from / 2))?;
+                if a.len() < 2 || u32::from(from) * 2 != u32::from(to) {
+                    return Err(at_line(line, format!("the operation {name}")));
+                }
+                let hi = self.atom(line, a[0], Some(from))?;
+                let hi = self.fit(hi, from)?;
+                let lo = self.atom(line, a[1], Some(from))?;
+                let lo = self.fit(lo, from)?;
                 return self.cx.concat(hi, lo);
             }
             let x = self.atom(line, a[0], Some(from))?;
@@ -340,13 +346,14 @@ impl State<'_> {
         }
         if lhs.starts_with("STle(") || lhs.starts_with("STbe(") {
             let big = lhs.starts_with("STbe");
+            let endian = if big { Endian::Big } else { Endian::Little };
             let addr = self.atom(line, &lhs[5..lhs.len() - 1], Some(64))?;
             let v = self.atom(line, rhs, None)?;
             let abits = self.cx.width(addr)?.bits();
             self.mem(abits, big)?;
             let cx = &mut *self.cx;
             let (m, ver) = self.mem.as_mut().expect("made");
-            *ver = m.store(cx, *ver, addr, v)?;
+            *ver = m.store_endian(cx, *ver, addr, v, endian)?;
             self.stores.push((addr, v));
             return Ok(true);
         }

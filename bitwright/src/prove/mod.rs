@@ -1214,8 +1214,26 @@ impl<'c> Blaster<'c> {
                     blast::sum_csa(g, &terms, cin_bits)
                 }
             };
+        // Single-parent `Popcnt(x)` consumed exclusively by `Extract(0, 1)` blasts directly as a
+        // carry-free `(W - 1)`-gate balanced XOR parity tree instead of a full adder tree.
+        let mut parity_skip: IdMap<u32, ()> = IdMap::default();
+        for &u in &order {
+            let un = self.cx.node(u);
+            if un.op == OpCode::Extract
+                && un.b == 0
+                && un.width == 1
+                && !self.bits.contains_key(&un.a)
+                && self.cx.node(un.a).op == OpCode::Popcnt
+                && fanout.get(&un.a).copied().unwrap_or(0) == 1
+            {
+                parity_skip.insert(un.a, ());
+            }
+        }
         for i in order {
-            if self.bits.contains_key(&i) || sum_interior.contains_key(&i) {
+            if self.bits.contains_key(&i)
+                || sum_interior.contains_key(&i)
+                || parity_skip.contains_key(&i)
+            {
                 continue;
             }
             if self.g.len() > self.max_nodes {
@@ -1308,9 +1326,18 @@ impl<'c> Blaster<'c> {
                 out
             }
             OpCode::Extract => {
-                let a = &self.bits[&n.a];
                 let lo = n.b as usize;
-                a[lo..lo + w].to_vec()
+                if lo == 0
+                    && w == 1
+                    && !self.bits.contains_key(&n.a)
+                    && self.cx.node(n.a).op == OpCode::Popcnt
+                {
+                    let src = self.cx.node(n.a).a;
+                    vec![parity(g, &self.bits[&src])]
+                } else {
+                    let a = &self.bits[&n.a];
+                    a[lo..lo + w].to_vec()
+                }
             }
             OpCode::Concat => {
                 let mut out = Vec::with_capacity(w);
@@ -1419,7 +1446,56 @@ impl<'c> Blaster<'c> {
         }
         let w = usize::from(n.width);
         let arg_bits: Vec<Bits> = arg_ids.iter().map(|&c| self.bits[&c].clone()).collect();
-        let out_bits: Bits = (0..w).map(|_| self.g.input()).collect();
+        // Hardwire any known output bits from `ExtOp::known_bits` directly to AIG constants.
+        let arg_kbs: Vec<crate::facts::KnownBits> = arg_ids
+            .iter()
+            .zip(&arg_bits)
+            .map(|(&cid, bits)| {
+                let cw = self.cx.width_of(cid);
+                let mut z_limbs = [0u64; 8];
+                let mut o_limbs = [0u64; 8];
+                for (j, &l) in bits.iter().enumerate() {
+                    if l == aig::FALSE {
+                        z_limbs[j / 64] |= 1 << (j % 64);
+                    } else if l == aig::TRUE {
+                        o_limbs[j / 64] |= 1 << (j % 64);
+                    }
+                }
+                let from_bits = crate::facts::KnownBits::from_masks(
+                    BitVec::wrapping_from_limbs(cw, &z_limbs),
+                    BitVec::wrapping_from_limbs(cw, &o_limbs),
+                );
+                if self.hardwire_declared
+                    && let Ok(f) = self.cx.facts(self.cx.handle(cid))
+                {
+                    from_bits.meet(&f.known()).unwrap_or(from_bits)
+                } else {
+                    from_bits
+                }
+            })
+            .collect();
+        let arg_widths: Vec<Width> = arg_kbs.iter().map(|kb| kb.width()).collect();
+        let out_kb = op.signature(&arg_widths).ok().and_then(|sig| {
+            let mut outs: Vec<crate::facts::KnownBits> = sig
+                .outputs()
+                .map(|(_, ow)| crate::facts::KnownBits::unknown(ow))
+                .collect();
+            op.known_bits(&arg_kbs, &mut outs);
+            outs.get(k).copied()
+        });
+        let out_bits: Bits = (0..w)
+            .map(|j| {
+                if let Some(kb) = out_kb {
+                    if kb.known_zero().bit(j as u16) == Some(true) {
+                        return aig::FALSE;
+                    }
+                    if kb.known_one().bit(j as u16) == Some(true) {
+                        return aig::TRUE;
+                    }
+                }
+                self.g.input()
+            })
+            .collect();
         for idx in 0..self.ext_calls.len() {
             let same_sig = self.ext_calls[idx].aux == n.aux
                 && usize::from(self.ext_calls[idx].output) == k
@@ -2589,7 +2665,54 @@ impl Question {
                         {
                             out.end = res.end;
                         } else {
-                            if out.end != crate::engine::End::Completed {
+                            // Also try `a ^ b` when either side is rooted in a bitwise/GF(2)/
+                            // permutation/select op so GF(2) and gated-XOR passes see both sides
+                            // without an intervening `Sub`.
+                            let gf2_like = |op: OpCode| {
+                                matches!(
+                                    op,
+                                    OpCode::Xor
+                                        | OpCode::Not
+                                        | OpCode::And
+                                        | OpCode::Or
+                                        | OpCode::Shl
+                                        | OpCode::LShr
+                                        | OpCode::AShr
+                                        | OpCode::RotL
+                                        | OpCode::RotR
+                                        | OpCode::Bswap
+                                        | OpCode::BitRev
+                                        | OpCode::Pdep
+                                        | OpCode::Pext
+                                        | OpCode::Extract
+                                        | OpCode::Concat
+                                        | OpCode::Zext
+                                        | OpCode::Sext
+                                        | OpCode::Select
+                                )
+                            };
+                            if gf2_like(cx.node(eq.a).op) || gf2_like(cx.node(eq.b).op) {
+                                let xdiff = cx.c_bin(crate::BinOp::Xor, eq.a, eq.b)?;
+                                let run = crate::engine::Run::default()
+                                    .with_per_call(cfg.simplify_budget)
+                                    .with_allowance(&mut allowance);
+                                let run = match env.deadline {
+                                    Some(d) => run.with_deadline(d),
+                                    None => run,
+                                };
+                                let xres = engine.run(cx, &[cx.handle(xdiff)], run)?.roots[0];
+                                let xred = cx.id(xres.expr)?;
+                                if let Some(v) = cx.const_val(xred) {
+                                    if v.is_zero() {
+                                        proved = true;
+                                        s = cx.mk_const_u64(1, 1)?;
+                                        out = xres;
+                                    } else {
+                                        s = cx.mk_const_u64(1, 0)?;
+                                    }
+                                }
+                            }
+                            if !proved && out.end != crate::engine::End::Completed {
                                 let run = crate::engine::Run::default()
                                     .with_per_call(cfg.simplify_budget)
                                     .with_allowance(&mut allowance);
@@ -2621,7 +2744,7 @@ impl Question {
                                 let mut attempts = 0usize;
                                 for sum in nodes {
                                     let sn = cx.node(sum);
-                                    if sn.op != OpCode::Add || sn.width > 64 {
+                                    if sn.op != OpCode::Add || sn.width > 512 {
                                         continue;
                                     }
                                     let shifted = cx.node(sn.a);
@@ -2632,20 +2755,20 @@ impl Question {
                                     else {
                                         continue;
                                     };
-                                    let Some(c) = cx.const_val(sn.b).and_then(|v| v.to_u64())
-                                    else {
+                                    let Some(c) = cx.const_val(sn.b) else {
                                         continue;
                                     };
                                     if k == 0
                                         || k >= u64::from(sn.width)
-                                        || c.trailing_zeros() < k as u32
+                                        || crate::facts::known::trailing_zeros(&c) < k as u32
                                     {
                                         continue;
                                     }
                                     let w = cx.width_of(shifted.a);
                                     let fresh = cx.fresh_symbol(w)?;
                                     let y = cx.id(fresh)?;
-                                    let bias = cx.mk_const_u64(sn.width, c >> k)?;
+                                    let bias =
+                                        cx.mk_const(&crate::facts::known::bv_lshr(&c, k as u32))?;
                                     let original = cx.c_bin(crate::BinOp::Sub, y, bias)?;
                                     let rebased = cx.c_bin(crate::BinOp::Shl, y, shifted.b)?;
                                     let unshifted = cx.c_bin(crate::BinOp::Sub, rebased, sn.b)?;
@@ -3580,7 +3703,7 @@ impl Question {
                             "an extension operation has no expansion to reason about".into(),
                         ));
                     }
-                    if !refine_ext_calls(&s.ext_calls, &s.cnf, &mut s.solver, cx, &ce, &model)? {
+                    if !refine_ext_calls(&s.ext_calls, &s.cnf, &mut s.solver, cx, &model)? {
                         break Outcome::Unknown(Unknown::Unsupported(
                             "an extension operation has no expansion to reason about".into(),
                         ));
@@ -4008,34 +4131,56 @@ impl Question {
 }
 
 /// Adds universally valid point-evaluation clauses `(args == model_args) => (out == eval(model_args))`
-/// for every unexpanded extension output whose SAT assignment in `model` disagrees with `cx.eval`
-/// at `env_model`. Returns whether at least one refining clause was added.
+/// (and backward preimage clauses via `ExtOp::invert` for injective/bijective ops) for every
+/// unexpanded extension output whose SAT assignment in `model` disagrees with evaluating the
+/// operation directly on `model_args`. Evaluating directly on `model_args` (rather than via
+/// `cx.eval` on the whole expression) keeps forward lemmas sound when unexpanded extension calls
+/// are nested inside one another. Returns whether at least one refining clause was added.
 pub(crate) fn refine_ext_calls<S: Backend + ?Sized>(
     calls: &[ExtCall],
     cnf: &Cnf,
     solver: &mut S,
     cx: &mut Context,
-    env_model: &Model,
     model: &[bool],
 ) -> Result<bool, Error> {
-    let mut env: std::collections::HashMap<SymbolKey, BitVec> =
-        std::collections::HashMap::with_capacity(env_model.len());
-    for (k, v) in env_model {
-        env.entry(k.clone()).or_insert(*v);
-    }
-    let exprs: Vec<Expr> = calls.iter().map(|c| cx.handle(c.node)).collect();
-    let true_outs = cx.eval(&exprs, &env)?;
+    let Some(reg) = cx.registry.clone() else {
+        return Ok(false);
+    };
     let mut added = false;
-    for (call, true_out) in calls.iter().zip(&true_outs) {
-        let mut differs = false;
+    for call in calls {
+        let Some(ext_op) = reg.op_at(call.aux) else {
+            continue;
+        };
+        let model_args: Vec<BitVec> = call
+            .args
+            .iter()
+            .zip(&call.arg_bits)
+            .map(|(&aid, ab)| {
+                let aw = cx.width_of(aid);
+                let mut limbs = [0u64; 8];
+                for (j, &al) in ab.iter().enumerate() {
+                    if cnf.value(al, model) {
+                        limbs[j / 64] |= 1 << (j % 64);
+                    }
+                }
+                BitVec::wrapping_from_limbs(aw, &limbs)
+            })
+            .collect();
+        let Ok(outs) = crate::ext::run_eval(ext_op, &model_args) else {
+            continue;
+        };
+        let Some(&true_out) = outs.get(usize::from(call.output)) else {
+            continue;
+        };
+        let mut model_out_limbs = [0u64; 8];
         for (j, &ol) in call.out_bits.iter().enumerate() {
-            let want = true_out.bit(j as u16) == Some(true);
-            if cnf.value(ol, model) != want {
-                differs = true;
-                break;
+            if cnf.value(ol, model) {
+                model_out_limbs[j / 64] |= 1 << (j % 64);
             }
         }
-        if !differs {
+        let out_w = cx.width_of(call.node);
+        let model_out = BitVec::wrapping_from_limbs(out_w, &model_out_limbs);
+        if model_out == true_out {
             continue;
         }
         let mut clause_prefix: Vec<Lit> = Vec::new();
@@ -4058,23 +4203,119 @@ pub(crate) fn refine_ext_calls<S: Backend + ?Sized>(
                 break;
             }
         }
-        if unmapped {
-            continue;
+        if !unmapped {
+            for (j, &ol) in call.out_bits.iter().enumerate() {
+                let want = true_out.bit(j as u16) == Some(true);
+                if ol <= aig::TRUE {
+                    if (ol == aig::TRUE) != want {
+                        solver.add_clause(&clause_prefix);
+                        added = true;
+                    }
+                    continue;
+                }
+                let Some(olit) = cnf.mapped_lit(ol) else {
+                    continue;
+                };
+                let concl = if want { olit } else { !olit };
+                let mut clause = clause_prefix.clone();
+                if !clause.contains(&concl) {
+                    clause.push(concl);
+                    solver.add_clause(&clause);
+                    added = true;
+                }
+            }
         }
-        for (j, &ol) in call.out_bits.iter().enumerate() {
-            if ol <= aig::TRUE {
+        // Also emit backward inversion lemmas via `ExtOp::invert` when the op is injective or
+        // bijective in argument `m`: `(out == model_out /\ other_args == model_other) => arg[m] == inv`.
+        for m in 0..call.args.len() {
+            let kbs: Vec<crate::facts::KnownBits> = call
+                .args
+                .iter()
+                .enumerate()
+                .map(|(j, &aid)| {
+                    let aw = cx.width_of(aid);
+                    if j == m {
+                        crate::facts::KnownBits::unknown(aw)
+                    } else {
+                        crate::facts::KnownBits::constant(&model_args[j])
+                    }
+                })
+                .collect();
+            if ext_op.invertible(call.output, m as u8, &kbs) == crate::ext::Invertible::No {
                 continue;
             }
-            let Some(olit) = cnf.mapped_lit(ol) else {
+            let Some(pre) = ext_op.invert(call.output, m as u8, &model_args, &model_out) else {
                 continue;
             };
-            let want = true_out.bit(j as u16) == Some(true);
-            let concl = if want { olit } else { !olit };
-            let mut clause = clause_prefix.clone();
-            if !clause.contains(&concl) {
-                clause.push(concl);
-                solver.add_clause(&clause);
-                added = true;
+            if pre.width() != cx.width_of(call.args[m]) {
+                continue;
+            }
+            // Verify the claimed preimage by evaluating `ext_op`.
+            let mut check_args = model_args.clone();
+            check_args[m] = pre;
+            let verified = crate::ext::run_eval(ext_op, &check_args)
+                .is_ok_and(|outs| outs.get(usize::from(call.output)) == Some(&model_out));
+            if !verified {
+                continue;
+            }
+            // Build premise: `(out == model_out) /\ (other_args == model_other)`.
+            let mut back_prefix: Vec<Lit> = Vec::new();
+            let mut ok = true;
+            for &ol in &call.out_bits {
+                if ol <= aig::TRUE {
+                    continue;
+                }
+                let Some(lit) = cnf.mapped_lit(ol) else {
+                    ok = false;
+                    break;
+                };
+                let neg_val = if cnf.value(ol, model) { !lit } else { lit };
+                if !back_prefix.contains(&neg_val) {
+                    back_prefix.push(neg_val);
+                }
+            }
+            if ok {
+                'outer: for (j, ab) in call.arg_bits.iter().enumerate() {
+                    if j == m {
+                        continue;
+                    }
+                    for &al in ab {
+                        if al <= aig::TRUE {
+                            continue;
+                        }
+                        let Some(lit) = cnf.mapped_lit(al) else {
+                            ok = false;
+                            break 'outer;
+                        };
+                        let neg_val = if cnf.value(al, model) { !lit } else { lit };
+                        if !back_prefix.contains(&neg_val) {
+                            back_prefix.push(neg_val);
+                        }
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            for (j, &al) in call.arg_bits[m].iter().enumerate() {
+                let want = pre.bit(j as u16) == Some(true);
+                if al <= aig::TRUE {
+                    if (al == aig::TRUE) != want {
+                        solver.add_clause(&back_prefix);
+                        added = true;
+                    }
+                    continue;
+                }
+                let Some(alit) = cnf.mapped_lit(al) else {
+                    continue;
+                };
+                let concl = if want { alit } else { !alit };
+                let mut clause = back_prefix.clone();
+                if !clause.contains(&concl) {
+                    clause.push(concl);
+                    solver.add_clause(&clause);
+                    added = true;
+                }
             }
         }
     }

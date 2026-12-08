@@ -468,7 +468,6 @@ pub(super) fn step(
 
 /// `root` with what its conditions fix put into the operands they guard (see
 /// `context::push`), within `max_new` new nodes.
-#[cfg(feature = "mba")]
 pub(super) fn push_context(
     r: &mut Runner<'_, '_>,
     cx: &mut Context,

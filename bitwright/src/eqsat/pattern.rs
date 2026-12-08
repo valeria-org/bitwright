@@ -549,6 +549,25 @@ struct MatchState {
 
 pub(crate) type MatchFn<'a> = &'a mut dyn FnMut(&mut EGraph, &[u16], &[ClassId]) -> bool;
 
+/// Top-level operator tag for side `dir` of `id`, used to skip irrelevant e-classes during
+/// op-indexed e-matching. Returns `None` when the pattern root is a variable or let-binding.
+pub(crate) fn root_op_tag(id: &Identity, dir: usize) -> Option<super::egraph::OpTag> {
+    use super::egraph::OpTag;
+    let p = &id.sides[dir];
+    match &p.nodes[p.root as usize].op {
+        POp::Var(_) | POp::Let(_) => None,
+        POp::Lit(_) => Some(OpTag::Const),
+        POp::Un(u, _) => Some(OpTag::Un(*u)),
+        POp::Bin(b, _, _) => Some(OpTag::Bin(*b)),
+        POp::Cmp(c, _, _) => Some(OpTag::Cmp(*c)),
+        POp::Zext(_) => Some(OpTag::Zext),
+        POp::Sext(_) => Some(OpTag::Sext),
+        POp::Extract { .. } => Some(OpTag::Extract),
+        POp::Concat(_, _) => Some(OpTag::Concat),
+        POp::Select(_, _, _) => Some(OpTag::Select),
+    }
+}
+
 /// Every match of side `dir` of `id` at class `c`, except those `skip` names; at most `limit`
 /// more are appended, and the search stops as soon as it has them.
 #[allow(clippy::too_many_arguments)]
@@ -748,7 +767,13 @@ fn seq(
                 .collect();
             let comm = matches!(
                 op,
-                BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor
+                BinOp::Add
+                    | BinOp::Mul
+                    | BinOp::UMulHi
+                    | BinOp::SMulHi
+                    | BinOp::And
+                    | BinOp::Or
+                    | BinOp::Xor
             );
             for n in candidates {
                 let orders = [(n.kids[0], n.kids[1]), (n.kids[1], n.kids[0])];

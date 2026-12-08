@@ -18,10 +18,10 @@ use crate::ops::{BinOp, UnOp};
 use crate::{BitVec, Width};
 
 /// Maximum interior GF(2) nodes in one analyzed region.
-const MAX_NODES: usize = 64;
+const MAX_NODES: usize = 256;
 
 /// Maximum distinct non-constant leaf atoms in one analyzed region.
-const MAX_ATOMS: usize = 8;
+const MAX_ATOMS: usize = 12;
 
 /// Fast per-node summary cached for the call so ordinary expressions without bit movement or
 /// with too many atoms exit in `O(1)` without allocating.
@@ -42,8 +42,20 @@ fn atom_bit(id: u32) -> u64 {
     1u64 << (id.wrapping_mul(0x9E37_79B9) >> 26)
 }
 
+/// Returns the source operand `x` when `node` is `trunc<1>(popcnt(x))` (exact GF(2) parity).
+#[inline]
+fn popcnt_parity_src(cx: &Context, node: &Node) -> Option<u32> {
+    if node.op == OpCode::Extract && node.b == 0 && node.width == 1 {
+        let child = cx.node(node.a);
+        if child.op == OpCode::Popcnt && child.width > 0 && child.width <= gf2::MAX_BITS {
+            return Some(child.a);
+        }
+    }
+    None
+}
+
 /// Whether `node` (at `id`) is a valid interior GF(2)-affine operator (masks and shift counts
-/// must be constants).
+/// must be constants; disjoint `Or`/`Add` are also affine).
 fn interior_op(cx: &Context, node: &Node) -> bool {
     if node.width == 0 || node.width > gf2::MAX_BITS {
         return false;
@@ -57,8 +69,12 @@ fn interior_op(cx: &Context, node: &Node) -> bool {
         | OpCode::Zext
         | OpCode::Sext
         | OpCode::Concat => true,
-        OpCode::Add | OpCode::Sub | OpCode::Neg => node.width == 1,
-        OpCode::And | OpCode::Or => cx.is_const(node.a) || cx.is_const(node.b),
+        OpCode::Add => node.width == 1 || gf2::disjoint_pair(cx, node.a, node.b),
+        OpCode::Sub | OpCode::Neg => node.width == 1,
+        OpCode::And => cx.is_const(node.a) || cx.is_const(node.b),
+        OpCode::Or => {
+            cx.is_const(node.a) || cx.is_const(node.b) || gf2::disjoint_pair(cx, node.a, node.b)
+        }
         OpCode::Shl
         | OpCode::LShr
         | OpCode::AShr
@@ -90,8 +106,16 @@ fn moves_bits(op: OpCode) -> bool {
     )
 }
 
-/// Varying children of an interior GF(2) node (excludes constant shift counts and masks).
-fn varying_children<'a>(cx: &'a Context, node: &'a Node) -> impl Iterator<Item = u32> + 'a {
+/// Varying children of an interior GF(2) node (excludes constant shift counts and masks, and
+/// looks through `trunc<1>(popcnt(x))` directly to `x`).
+fn varying_children(cx: &Context, node: &Node) -> impl Iterator<Item = u32> {
+    let mut kids = [None; 3];
+    if let Some(src) = popcnt_parity_src(cx, node) {
+        if !cx.is_const(src) {
+            kids[0] = Some(src);
+        }
+        return kids.into_iter().flatten();
+    }
     let counted = matches!(
         node.op,
         OpCode::Shl
@@ -102,8 +126,14 @@ fn varying_children<'a>(cx: &'a Context, node: &'a Node) -> impl Iterator<Item =
             | OpCode::Pdep
             | OpCode::Pext
     );
-    node.children()
-        .filter(move |&c| !(counted && c == node.b) && !cx.is_const(c))
+    let mut len = 0;
+    for c in node.children() {
+        if !(counted && c == node.b) && !cx.is_const(c) {
+            kids[len] = Some(c);
+            len += 1;
+        }
+    }
+    kids.into_iter().flatten()
 }
 
 /// Whether `n` can be the root of a worthwhile GF(2) region (called from `xor::step`).
@@ -112,6 +142,9 @@ pub(super) fn can_root(cx: &Context, n: u32) -> bool {
     let node = cx.node(n);
     if !interior_op(cx, &node) {
         return false;
+    }
+    if popcnt_parity_src(cx, &node).is_some() {
+        return true;
     }
     // Bare cast of an atom (`zext(x)`, `extract(x)`) is already canonical unless its operand is
     // itself an interior GF(2) op.
@@ -174,7 +207,9 @@ fn summary_of(r: &mut Runner<'_, '_>, cx: &Context, n: u32) -> Summary {
         }
         let mut bloom = 0u64;
         let mut ops = 1u16;
-        let mut moves = moves_bits(node.op);
+        let mut moves = moves_bits(node.op)
+            || (matches!(node.op, OpCode::Add | OpCode::Or)
+                && gf2::disjoint_pair(cx, node.a, node.b));
         for c in varying_children(cx, &node) {
             let cs = r.gf2.summaries[c as usize];
             bloom |= cs.bloom;
@@ -193,12 +228,12 @@ fn summary_of(r: &mut Runner<'_, '_>, cx: &Context, n: u32) -> Summary {
 }
 
 /// Collects the leaf `atoms` (sorted in canonical `cx.order`) and topological interior `nodes`
-/// below `n` when within `[1..=MAX_ATOMS]` atoms and `[2..=MAX_NODES]` interior nodes.
-fn collect_region(cx: &Context, n: u32) -> Option<(Vec<u32>, Vec<u32>)> {
+/// below `roots` when within `[1..=MAX_ATOMS]` atoms and `[min_nodes..=MAX_NODES]` interior nodes.
+fn collect_roots(cx: &Context, roots: &[u32], min_nodes: usize) -> Option<(Vec<u32>, Vec<u32>)> {
     let mut atoms: Vec<u32> = Vec::new();
     let mut nodes: Vec<u32> = Vec::new();
     let mut seen: crate::hash::IdMap<u32, u8> = crate::hash::IdMap::default();
-    let mut stack: Vec<(u32, bool)> = vec![(n, false)];
+    let mut stack: Vec<(u32, bool)> = roots.iter().rev().map(|&r| (r, false)).collect();
     let mut moves = false;
     while let Some((i, expanded)) = stack.pop() {
         if expanded {
@@ -228,7 +263,9 @@ fn collect_region(cx: &Context, n: u32) -> Option<(Vec<u32>, Vec<u32>)> {
         if nodes.len() >= MAX_NODES {
             return None;
         }
-        moves |= moves_bits(node.op);
+        moves |= moves_bits(node.op)
+            || (matches!(node.op, OpCode::Add | OpCode::Or)
+                && gf2::disjoint_pair(cx, node.a, node.b));
         seen.insert(i, 1);
         stack.push((i, true));
         for c in varying_children(cx, &node) {
@@ -237,11 +274,57 @@ fn collect_region(cx: &Context, n: u32) -> Option<(Vec<u32>, Vec<u32>)> {
             }
         }
     }
-    if !moves || atoms.is_empty() || nodes.len() < 2 || nodes.len() > MAX_NODES {
+    if !moves || atoms.is_empty() || nodes.len() < min_nodes || nodes.len() > MAX_NODES {
         return None;
     }
     atoms.sort_by(|a, b| cx.order(*a, *b));
     Some((atoms, nodes))
+}
+
+fn collect_region(cx: &Context, n: u32) -> Option<(Vec<u32>, Vec<u32>)> {
+    collect_roots(cx, &[n], 2)
+}
+
+/// Decides `a == b` (`Some(true)`) or `a != b` (`Some(false)`) when `a` and `b` share a
+/// GF(2)-affine region whose per-atom linear matrices match identically.
+pub(super) fn equal(
+    r: &mut Runner<'_, '_>,
+    cx: &Context,
+    a: u32,
+    b: u32,
+) -> Result<Option<bool>, Stop> {
+    let w = cx.wid(a);
+    if w == 0 || w > gf2::MAX_BITS {
+        return Ok(None);
+    }
+    let sa = summary_of(r, cx, a);
+    let sb = summary_of(r, cx, b);
+    if !(sa.moves || sb.moves)
+        || sa.ops.saturating_add(sb.ops) == 0
+        || (sa.bloom | sb.bloom).count_ones() as usize > MAX_ATOMS
+    {
+        return Ok(None);
+    }
+    let Some((atoms, nodes)) = collect_roots(cx, &[a, b], 1) else {
+        return Ok(None);
+    };
+    r.meter.charge(
+        Counter::PassWork,
+        (nodes.len() * atoms.len().max(1) * 3) as u64,
+    )?;
+    let Some((fa, fb)) = gf2::affine_pair(cx, &atoms, &nodes, a, b) else {
+        return Ok(None);
+    };
+    let same_mats = fa.mats.iter().zip(&fb.mats).all(|(ma, mb)| match (ma, mb) {
+        (None, None) => true,
+        (Some(ra), Some(rb)) => ra == rb,
+        (Some(rows), None) | (None, Some(rows)) => rows.iter().all(row_is_zero),
+    });
+    if same_mats {
+        Ok(Some(fa.konst == fb.konst))
+    } else {
+        Ok(None)
+    }
 }
 
 // ----- matrix planning & compact emission -------------------------------------------------------

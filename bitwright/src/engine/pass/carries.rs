@@ -889,8 +889,8 @@ struct CsaTerm {
     shift: u16,
 }
 
-const MAX_CSA_INITIAL: usize = 32;
-const MAX_CSA_BAG: usize = 64;
+const MAX_CSA_INITIAL: usize = 128;
+const MAX_CSA_BAG: usize = 256;
 
 fn are_const_complements(cx: &Context, a: u32, b: u32) -> bool {
     if cx.are_bitwise_complements(a, b) {
@@ -1155,7 +1155,7 @@ fn push_csa_term(
             continue;
         }
         steps += 1;
-        if steps > 64 {
+        if steps > 256 {
             bag.push(CsaTerm {
                 sign: sg,
                 expr: cur,
@@ -1299,7 +1299,7 @@ fn step_csa(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Option<S
     r.meter.charge(Counter::PassWork, bag.len() as u64)?;
 
     let mut reduced = 0usize;
-    for _ in 0..32 {
+    for _ in 0..128 {
         normalize_csa_bag(&mut bag, bits);
         let mut matched = None;
         'search: for i in 0..bag.len() {

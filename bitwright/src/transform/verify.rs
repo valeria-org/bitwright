@@ -712,12 +712,20 @@ impl Search<'_> {
                 mirror.entry(k).or_insert(e);
             }
         }
-        if !src0.choices.is_empty() && !mirror.is_empty() {
-            let src_m =
-                Enc::new(&mut cx, t, ty, &leaves, Choices::Mirror(&mirror))?.body(&t.src, true)?;
-            let phi_m = refines(&mut cx, &src_m, &tgt)?;
-            let n = cx.un(UnOp::Not, phi_m)?;
-            base = cx.bin(BinOp::And, base, n)?;
+        if !src0.choices.is_empty() {
+            // Try all-ones (`undef & x => x`), mirroring target choices, and matching unkeyed
+            // `undef`/`freeze` directly to the target return value (`undef => x`, `freeze(poison) => x`).
+            let candidates = [
+                Some(Choices::Ones),
+                (!mirror.is_empty()).then_some(Choices::Mirror(&mirror, None)),
+                tgt.result.map(|(v, _)| Choices::Mirror(&mirror, Some(v))),
+            ];
+            for choice in candidates.into_iter().flatten() {
+                let src_m = Enc::new(&mut cx, t, ty, &leaves, choice)?.body(&t.src, true)?;
+                let phi_m = refines(&mut cx, &src_m, &tgt)?;
+                let n = cx.un(UnOp::Not, phi_m)?;
+                base = cx.bin(BinOp::And, base, n)?;
+            }
         }
         Ok(Search {
             cx,

@@ -308,7 +308,13 @@ fn fact_holds(
             let eb = u32::try_from(eb.eval(widths)).ok()?;
             let w = u32::from(fx.width().bits());
             let f = crate::fp::FpFormat::new(eb, w.checked_sub(eb)?).ok()?;
-            let (nan, inf, zero) = crate::facts::fp_may_be(f, &fx);
+            let (nan, inf, zero) = if let Some(node) = bound(rule, b, *x) {
+                let (flags, rel) = cx.fp_may_be_at(node, f, &fx, env.assumptions);
+                env.rel |= rel;
+                flags
+            } else {
+                crate::facts::fp_may_be(f, &fx)
+            };
             match p {
                 FactPred::FpNotNan => !nan,
                 FactPred::FpFinite => !nan && !inf,

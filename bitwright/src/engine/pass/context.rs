@@ -486,6 +486,33 @@ fn fixes(cx: &Context, c: u32, want: bool, out: &mut GuardFacts, depth: u32) {
                 }
             }
         }
+        OpCode::FEq if want => {
+            out.bits.push(Fact {
+                x: c,
+                mask: BitVec::one(Width::W1),
+                value: BitVec::from_bool(true),
+            });
+            if let Some(d) = cx.fp_desc(c) {
+                let f = d.format;
+                let pair = match (cx.const_val(n.a), cx.const_val(n.b)) {
+                    (None, Some(k)) => Some((n.a, k)),
+                    (Some(k), None) => Some((n.b, k)),
+                    _ => None,
+                };
+                if let Some((x, k)) = pair {
+                    let w = f.width();
+                    if f.test(crate::fp::FpTest::Nan, &k) == Ok(true) {
+                        out.conflict = true;
+                    } else if f.test(crate::fp::FpTest::Zero, &k) == Ok(true) {
+                        // `fp.eq(x, ±0.0)` pins every magnitude bit of `x` to zero.
+                        masked(cx, x, BitVec::smax(w), BitVec::zero(w), out, depth + 1);
+                    } else {
+                        // Every nonzero non-NaN IEEE value has a unique bit encoding.
+                        masked(cx, x, BitVec::ones(w), k, out, depth + 1);
+                    }
+                }
+            }
+        }
         _ => out.bits.push(Fact {
             x: c,
             mask: BitVec::one(Width::W1),
@@ -1279,6 +1306,12 @@ pub(super) fn push(cx: &mut Context, root: u32, max_new: u32) -> Result<Option<u
     const MAX_SPINE: usize = 128;
     let start = cx.len() as u32;
     let order = cx.post_order_ids(&[root]);
+    if !order.iter().any(|&id| {
+        let nd = cx.node(id);
+        nd.op == OpCode::Select || (nd.op == OpCode::And && nd.width == 1) || nd.op == OpCode::Mul
+    }) {
+        return Ok(None);
+    }
     let mut and_uses: IdMap<u32, u32> = IdMap::default();
     let mut and_child_of_and: IdMap<u32, ()> = IdMap::default();
     if cx.node(root).op == OpCode::And && cx.wid(root) == 1 {

@@ -34,10 +34,10 @@ use crate::ops::{BinOp, CmpOp};
 use crate::{BitVec, Width};
 
 /// The widest input and result.
-const MAX_WIDTH: u16 = 64;
+const MAX_WIDTH: u16 = 128;
 
-/// The widest node inside a sequence (a 64-bit division multiplies in 128 bits).
-const MAX_INNER: u16 = 128;
+/// The widest node inside a sequence (a 128-bit division multiplies in 256 bits).
+const MAX_INNER: u16 = 256;
 
 /// The most nodes of a sequence (constants included).
 const MAX_NODES: u32 = 32;
@@ -53,11 +53,11 @@ const MAX_EVALS: u32 = 16;
 const SPLIT_VALUES: i128 = 4;
 
 /// The most bits of an affine floor's denominator.
-const MAX_DEN: u32 = 300;
+const MAX_DEN: u32 = 250;
 
-/// The most significant bits of a coefficient: with an input below `2^64`, `a·n + b` stays
-/// below `2^506`, inside [`Int`]'s 511 bits (reduced, coefficients are below `2^128·2^300`).
-const MAX_BITS: u32 = 440;
+/// The most significant bits of a coefficient: with an input below `2^128`, `a·n + b` stays
+/// below `2^509`, inside [`Int`]'s 511 bits.
+const MAX_BITS: u32 = 380;
 
 // ----- exact integers --------------------------------------------------------------------------
 
@@ -245,6 +245,9 @@ impl Aff {
     /// modulo `2^w·c` (adding `2^w·c·(i·n + j)` to `a·n + b` adds a multiple of `2^w` to the
     /// floor).
     fn reduced(&self, w: u16) -> Aff {
+        if self.c.bits() + u32::from(w) >= 509 {
+            return self.clone();
+        }
         let m = self.c.shl(u32::from(w));
         Aff {
             a: self.a.centered(&m),
@@ -309,6 +312,9 @@ enum Why {
 /// The first input of `[lo, hi]` at which `m` is at least `bound` (`m` monotone, below `bound`
 /// at one end and not at the other): the split between the two.
 fn crossing(m: &Aff, bound: &Int, lo: &Int, hi: &Int) -> Result<Int, Why> {
+    if bound.bits() + m.c.bits() >= 509 {
+        return Err(Why::Fail);
+    }
     // m(n) >= B iff a·n + b >= B·c.
     let t = bound.mul(&m.c).sub(&m.b);
     let s = if m.a.is_neg() {

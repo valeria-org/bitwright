@@ -213,6 +213,43 @@ impl FpFormat {
         frames!(self, S => store::<S>(self.width(), soft::zero::<S>(&self.fmt(), negative)))
     }
 
+    /// Representative IEEE corner encodings for this format (`±0`, `±1`, `±2`, `±0.5`, `±∞`,
+    /// canonical quiet NaN, signaling NaN, `±min_subnormal`, `±min_normal`, `±max_finite`).
+    #[cfg(feature = "prove")]
+    pub(crate) fn special_values(self) -> Vec<BitVec> {
+        let w = self.width();
+        let sign = BitVec::smin(w);
+        let one_u = BitVec::one(w);
+        let neg = |v: &BitVec| BitVec::bin_unchecked(crate::BinOp::Xor, v, &sign);
+        let p_zero = self.zero(false);
+        let n_zero = self.zero(true);
+        let p_inf = self.inf(false);
+        let n_inf = self.inf(true);
+        let qnan = self.nan();
+        let snan = BitVec::bin_unchecked(crate::BinOp::Or, &p_inf, &one_u);
+        let p_sub = one_u;
+        let n_sub = neg(&p_sub);
+        let shift = BitVec::wrapping_from_u64(w, u64::from(self.sb() - 1));
+        let p_norm = BitVec::bin_unchecked(crate::BinOp::Shl, &one_u, &shift);
+        let n_norm = neg(&p_norm);
+        let p_max = BitVec::bin_unchecked(crate::BinOp::Sub, &p_inf, &one_u);
+        let n_max = neg(&p_max);
+        let p_one = self.from_uint(RoundingMode::Rne, &BitVec::one(Width::W8));
+        let n_one = neg(&p_one);
+        let p_two = self.from_uint(RoundingMode::Rne, &BitVec::wrapping_from_u64(Width::W8, 2));
+        let n_two = neg(&p_two);
+        let mut out = vec![
+            p_zero, n_zero, p_one, n_one, p_two, n_two, p_inf, n_inf, qnan, snan, p_sub, n_sub,
+            p_norm, n_norm, p_max, n_max,
+        ];
+        if let Ok(p_half) = self.div(RoundingMode::Rne, &p_one, &p_two) {
+            let n_half = neg(&p_half);
+            out.push(p_half);
+            out.push(n_half);
+        }
+        out
+    }
+
     /// The format's masks, when an encoding fits a machine word (the classification and
     /// comparison fast paths).
     fn word(self) -> Option<Word> {

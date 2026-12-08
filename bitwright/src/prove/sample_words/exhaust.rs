@@ -4,7 +4,8 @@
 //! per-instruction dispatch is paid once per block and the lane loops vectorize. The first
 //! failing assignment in enumeration order is reported, independently of the thread count.
 
-use super::{Op, Program, Symbol, binary, signed};
+use super::{Op, Program, Symbol, binary, eval_fp_u64, signed};
+use crate::fp::node::Desc as FpDesc;
 use crate::{CmpOp, UnOp};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -52,6 +53,7 @@ enum Step {
     Select(Src, Src, Src),
     MixerRound(Src, u64),
     MixerUnround(Src, u64),
+    Fp(FpDesc, [Src; 3], u8, u16),
 }
 
 struct Plan {
@@ -106,6 +108,9 @@ impl Plan {
                     Op::Select(c, t, e) => Step::Select(src(c), src(t), src(e)),
                     Op::MixerRound(a, key) => Step::MixerRound(src(a), key),
                     Op::MixerUnround(a, key) => Step::MixerUnround(src(a), key),
+                    Op::Fp(d, args, arity, in0_w) => {
+                        Step::Fp(d, [src(args[0]), src(args[1]), src(args[2])], arity, in0_w)
+                    }
                 };
                 (step, instruction.width, instruction.mask)
             })
@@ -218,6 +223,16 @@ impl Plan {
                     unary(out, done, *a, m, |x| {
                         crate::prove::mixer::invert_round(x, k).unwrap_or(0)
                     });
+                }
+                Step::Fp(d, args, arity, in0_w) => {
+                    for (j, o) in out.iter_mut().enumerate() {
+                        let av = [
+                            get(done, args[0], j),
+                            get(done, args[1], j),
+                            get(done, args[2], j),
+                        ];
+                        *o = eval_fp_u64(*d, av, *arity, *in0_w) & m;
+                    }
                 }
             }
         }

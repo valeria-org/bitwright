@@ -229,6 +229,12 @@ fn disjoint_operands(cx: &Context, a: u32, b: u32, is_atom: &dyn Fn(u32) -> bool
         .is_ones()
 }
 
+/// Pure structural disjointness check used by the GF(2) pass to admit disjoint `Or`/`Add`
+/// (`a & b == 0`) as interior GF(2)-affine operations.
+pub(crate) fn disjoint_pair(cx: &Context, a: u32, b: u32) -> bool {
+    disjoint_operands(cx, a, b, &|_| false)
+}
+
 /// For each node in `nodes` (between `hole` and some root, in topological order), the matrix of
 /// its output bits over the bits of `hole` (`1..=512` bits), or `None` if an operation is not
 /// affine over GF(2) in `hole` (given constant masks and shift counts).
@@ -334,12 +340,13 @@ pub(crate) struct Affine {
     pub(crate) mats: Vec<Option<Rows>>,
 }
 
-/// Computes the exact GF(2)-affine decomposition of `nodes.last()` over `atoms` (`1..=512` bits
-/// each), where `nodes` is in topological order and every child outside `nodes` is either in
-/// `atoms` or a constant.
-pub(crate) fn affine(cx: &Context, atoms: &[u32], nodes: &[u32]) -> Option<Affine> {
+type AffineTable = (IdMap<u32, BitVec>, IdMap<u32, Vec<Option<Rows>>>);
+
+/// Evaluates exact GF(2)-affine forms for every node in `nodes` (in topological order) over
+/// `atoms` (`1..=512` bits each), where every child outside `nodes` is in `atoms` or a constant.
+fn affine_table(cx: &Context, atoms: &[u32], nodes: &[u32]) -> Option<AffineTable> {
     let k_atoms = atoms.len();
-    if k_atoms == 0 || nodes.is_empty() {
+    if k_atoms == 0 {
         return None;
     }
     for &a in atoms {
@@ -364,6 +371,44 @@ pub(crate) fn affine(cx: &Context, atoms: &[u32], nodes: &[u32]) -> Option<Affin
         let w = usize::from(n.width);
         if w == 0 || w > usize::from(MAX_BITS) {
             return None;
+        }
+        // Special case: `trunc<1>(popcnt(x))` is the exact GF(2) parity `XOR_k x[k]` even though
+        // `popcnt(x)` itself is non-linear and skipped from `nodes`.
+        if n.op == OpCode::Extract
+            && n.b == 0
+            && w == 1
+            && cx.node(n.a).op == OpCode::Popcnt
+            && !mats.contains_key(&n.a)
+        {
+            let child = cx.node(n.a);
+            let src = child.a;
+            let src_w = usize::from(cx.wid(src));
+            if src_w == 0 || src_w > usize::from(MAX_BITS) {
+                return None;
+            }
+            if let std::collections::hash_map::Entry::Vacant(e) = mats.entry(src) {
+                let cv = cx.const_val(src)?;
+                vals.insert(src, cv);
+                e.insert(vec![None; k_atoms]);
+            }
+            let parity_bit = crate::facts::known::count_ones(&vals[&src]) & 1;
+            let kv = BitVec::wrapping_from_u64(crate::Width::W1, u64::from(parity_bit));
+            let mut cur: Vec<Option<Rows>> = vec![None; k_atoms];
+            let ma = &mats[&src];
+            for m in 0..k_atoms {
+                if let Some(ra) = &ma[m] {
+                    let mut parity = ZERO_ROW;
+                    for r in ra.iter().take(src_w) {
+                        parity = row_xor(&parity, r);
+                    }
+                    if !row_is_zero(&parity) {
+                        cur[m] = Some(vec![parity]);
+                    }
+                }
+            }
+            vals.insert(i, kv);
+            mats.insert(i, cur);
+            continue;
         }
         for c in n.children() {
             if mats.contains_key(&c) {
@@ -538,11 +583,46 @@ pub(crate) fn affine(cx: &Context, atoms: &[u32], nodes: &[u32]) -> Option<Affin
         vals.insert(i, kv);
         mats.insert(i, cur);
     }
+    Some((vals, mats))
+}
+
+/// Computes the exact GF(2)-affine decomposition of `nodes.last()` over `atoms` (`1..=512` bits
+/// each), where `nodes` is in topological order and every child outside `nodes` is either in
+/// `atoms` or a constant.
+pub(crate) fn affine(cx: &Context, atoms: &[u32], nodes: &[u32]) -> Option<Affine> {
     let root = *nodes.last()?;
+    let (mut vals, mut mats) = affine_table(cx, atoms, nodes)?;
     Some(Affine {
         konst: vals.remove(&root)?,
         mats: mats.remove(&root)?,
     })
+}
+
+/// Computes the exact GF(2)-affine decompositions of a pair of roots `(a, b)` over a shared
+/// topological region `(atoms, nodes)`.
+pub(crate) fn affine_pair(
+    cx: &Context,
+    atoms: &[u32],
+    nodes: &[u32],
+    a: u32,
+    b: u32,
+) -> Option<(Affine, Affine)> {
+    let (vals, mats) = affine_table(cx, atoms, nodes)?;
+    let fetch = |id: u32| -> Option<Affine> {
+        if let (Some(&konst), Some(m)) = (vals.get(&id), mats.get(&id)) {
+            Some(Affine {
+                konst,
+                mats: m.clone(),
+            })
+        } else {
+            let konst = cx.const_val(id)?;
+            Some(Affine {
+                konst,
+                mats: vec![None; atoms.len()],
+            })
+        }
+    };
+    Some((fetch(a)?, fetch(b)?))
 }
 
 /// Whether `rows` has column rank `wv` (`1 <= wv <= 512`).

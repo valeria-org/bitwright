@@ -50,14 +50,12 @@ pub fn lean_theorem(
     if predicates.is_empty() {
         return Err(unsupported("nothing to state"));
     }
-    let mut size = 0u32;
     for &p in predicates {
         if cx.width(p)?.bits() != 1 {
             return Err(unsupported("a predicate is not 1 bit"));
         }
-        size = size.saturating_add(cx.tree_size(p)?);
     }
-    if size > MAX_TREE {
+    if !matches!(cx.dag_size(predicates, MAX_TREE)?, crate::Bounded::Exact(_)) {
         return Err(unsupported("the statement is too large to write out"));
     }
     let names = symbol_names(cx, predicates)?;
@@ -71,12 +69,16 @@ pub fn lean_theorem(
         let _ = write!(out, " ({ident} : BitVec {w})");
     }
     write_declared_hypotheses(&mut out, &names);
-    out.push_str(" :\n    ¬ (");
-    for (k, &p) in predicates.iter().enumerate() {
+    let (lets, rendered) = render_roots(cx, predicates, &names)?;
+    out.push_str(" :\n    ");
+    for (var, rhs) in &lets {
+        let _ = write!(out, "let {var} := {rhs}\n    ");
+    }
+    out.push_str("¬ (");
+    for (k, t) in rendered.iter().enumerate() {
         if k > 0 {
             out.push_str(" ∧\n      ");
         }
-        let t = term(cx, p, &names)?;
         let _ = write!(out, "{t} = 1#1");
     }
     out.push_str(") := by\n  bv_decide\n");
@@ -92,7 +94,7 @@ pub(crate) fn lean_equation(
     b: Expr,
 ) -> Result<String, Error> {
     let unsupported = |what: &str| Error::Unsupported(format!("no Lean theorem: {what}"));
-    if cx.tree_size(a)?.saturating_add(cx.tree_size(b)?) > MAX_TREE {
+    if !matches!(cx.dag_size(&[a, b], MAX_TREE)?, crate::Bounded::Exact(_)) {
         return Err(unsupported("the statement is too large to write out"));
     }
     let names = symbol_names(cx, &[a, b])?;
@@ -102,8 +104,16 @@ pub(crate) fn lean_equation(
         let _ = write!(out, " ({ident} : BitVec {w})");
     }
     write_declared_hypotheses(&mut out, &names);
-    let (x, y) = (term(cx, a, &names)?, term(cx, b, &names)?);
-    let _ = write!(out, " :\n    {x} = {y} := by\n  bv_decide\n");
+    let (lets, rendered) = render_roots(cx, &[a, b], &names)?;
+    out.push_str(" :\n    ");
+    for (var, rhs) in &lets {
+        let _ = write!(out, "let {var} := {rhs}\n    ");
+    }
+    let _ = write!(
+        out,
+        "{} = {} := by\n  bv_decide\n",
+        rendered[0], rendered[1]
+    );
     Ok(out)
 }
 
@@ -186,11 +196,94 @@ fn symbol_names(cx: &mut Context, es: &[Expr]) -> Result<Vec<NamedSym>, Error> {
     Ok(names)
 }
 
+type RenderedRoots = (Vec<(String, String)>, Vec<String>);
+
+/// Renders `roots` as Lean 4 terms, introducing `let` bindings for shared non-leaf DAG nodes
+/// and operands duplicated by bit-level expansions so DAG size stays linear.
+fn render_roots(
+    cx: &mut Context,
+    roots: &[Expr],
+    names: &[NamedSym],
+) -> Result<RenderedRoots, Error> {
+    let order = cx.post_order(roots)?;
+    let mut uses: crate::hash::IdMap<u32, u32> = Default::default();
+    let mut force_let: crate::hash::IdMap<u32, ()> = Default::default();
+    for &r in roots {
+        *uses.entry(r.index()).or_default() += 1;
+    }
+    for &e in &order {
+        let id = e.index();
+        let nd = cx.node(id);
+        let duplicates_arg = matches!(
+            nd.op,
+            crate::expr::OpCode::Popcnt
+                | crate::expr::OpCode::Clz
+                | crate::expr::OpCode::Ctz
+                | crate::expr::OpCode::Bswap
+                | crate::expr::OpCode::BitRev
+                | crate::expr::OpCode::RotL
+                | crate::expr::OpCode::RotR
+        );
+        for c in nd.children() {
+            *uses.entry(c).or_default() += 1;
+            if duplicates_arg
+                && !matches!(
+                    cx.node(c).op,
+                    crate::expr::OpCode::Const | crate::expr::OpCode::Sym
+                )
+            {
+                force_let.insert(c, ());
+            }
+        }
+    }
+    let mut let_names: crate::hash::IdMap<u32, String> = Default::default();
+    let mut lets: Vec<(String, String)> = Vec::new();
+    let mut next_let = 0usize;
+    let pick_let = |k: &mut usize| -> String {
+        let mut candidate = format!("t{}", *k);
+        *k += 1;
+        while names.iter().any(|(_, n, _, _)| *n == candidate) {
+            candidate.push('\'');
+        }
+        candidate
+    };
+    for &e in &order {
+        let id = e.index();
+        let is_leaf = matches!(
+            cx.node(id).op,
+            crate::expr::OpCode::Const | crate::expr::OpCode::Sym
+        );
+        if is_leaf {
+            continue;
+        }
+        let u = uses.get(&id).copied().unwrap_or(0);
+        if u > 1 || force_let.contains_key(&id) {
+            let rhs = term_with(cx, e, names, &let_names, false)?;
+            let var = pick_let(&mut next_let);
+            lets.push((var.clone(), rhs));
+            let_names.insert(id, var);
+        }
+    }
+    let mut rendered = Vec::with_capacity(roots.len());
+    for &r in roots {
+        rendered.push(term_with(cx, r, names, &let_names, true)?);
+    }
+    Ok((lets, rendered))
+}
+
 /// `e` as a Lean term of type `BitVec w`, fully parenthesized where it is not atomic.
-fn term(cx: &Context, e: Expr, names: &[NamedSym]) -> Result<String, Error> {
+fn term_with(
+    cx: &mut Context,
+    e: Expr,
+    names: &[NamedSym],
+    let_names: &crate::hash::IdMap<u32, String>,
+    allow_let_ref: bool,
+) -> Result<String, Error> {
+    if allow_let_ref && let Some(v) = let_names.get(&e.index()) {
+        return Ok(v.clone());
+    }
     let unsupported = |what: &str| Error::Unsupported(format!("no Lean theorem: {what}"));
     let w = cx.width(e)?.bits();
-    let t = |x: Expr| term(cx, x, names);
     Ok(match cx.view(e)? {
         View::Const(v) => bv_decimal(&v),
         View::Sym(id) => {
@@ -201,34 +294,117 @@ fn term(cx: &Context, e: Expr, names: &[NamedSym]) -> Result<String, Error> {
                 .map(|(_, n, _, _)| n.clone())
                 .ok_or_else(|| unsupported("a symbol not listed"))?
         }
-        View::Un(op, a) => match op {
-            UnOp::Not => format!("(~~~{})", t(a)?),
-            UnOp::Neg => format!("(-{})", t(a)?),
-            _ => return Err(unsupported("a bit count, byte swap or bit reversal")),
-        },
-        View::Bin(op @ (BinOp::RotL | BinOp::RotR), a, b) => {
-            // By a constant: Lean's rotations take a number.
-            let Some(v) = cx.as_const(b)? else {
-                return Err(unsupported("a rotation by a variable"));
-            };
-            let m = u128::from(w);
-            let mut rem = 0u128;
-            for &limb in v.limbs().iter().rev() {
-                rem = ((rem << 64) | u128::from(limb)) % m;
+        View::Un(op, a) => {
+            let x = term_with(cx, a, names, let_names, true)?;
+            match op {
+                UnOp::Not => format!("(~~~{x})"),
+                UnOp::Neg => format!("(-{x})"),
+                UnOp::Popcnt => {
+                    if w == 1 {
+                        x
+                    } else {
+                        let mut acc =
+                            format!("(BitVec.zeroExtend {w} (BitVec.extractLsb' 0 1 {x}))");
+                        for i in 1..w {
+                            acc = format!(
+                                "({acc} + (BitVec.zeroExtend {w} (BitVec.extractLsb' {i} 1 {x})))"
+                            );
+                        }
+                        acc
+                    }
+                }
+                UnOp::Clz => {
+                    let mut acc = format!("{w}#{w}");
+                    for i in (0..w).rev() {
+                        let bit = w - 1 - i;
+                        acc = format!(
+                            "(if (BitVec.extractLsb' {bit} 1 {x}) = 1#1 then {i}#{w} else {acc})"
+                        );
+                    }
+                    acc
+                }
+                UnOp::Ctz => {
+                    let mut acc = format!("{w}#{w}");
+                    for i in (0..w).rev() {
+                        acc = format!(
+                            "(if (BitVec.extractLsb' {i} 1 {x}) = 1#1 then {i}#{w} else {acc})"
+                        );
+                    }
+                    acc
+                }
+                UnOp::Bswap => {
+                    let bytes = w / 8;
+                    if bytes <= 1 {
+                        x
+                    } else {
+                        let mut acc = format!("(BitVec.extractLsb' 0 8 {x})");
+                        for b in 1..bytes {
+                            let lo = b * 8;
+                            acc = format!("({acc} ++ (BitVec.extractLsb' {lo} 8 {x}))");
+                        }
+                        acc
+                    }
+                }
+                UnOp::BitRev => {
+                    if w == 1 {
+                        x
+                    } else {
+                        let mut acc = format!("(BitVec.extractLsb' 0 1 {x})");
+                        for i in 1..w {
+                            acc = format!("({acc} ++ (BitVec.extractLsb' {i} 1 {x}))");
+                        }
+                        acc
+                    }
+                }
             }
-            let f = if op == BinOp::RotL {
-                "rotateLeft"
+        }
+        View::Bin(op @ (BinOp::RotL | BinOp::RotR), a, b) => {
+            let x = term_with(cx, a, names, let_names, true)?;
+            if let Some(v) = cx.as_const(b)? {
+                let m = u128::from(w);
+                let mut rem = 0u128;
+                for &limb in v.limbs().iter().rev() {
+                    rem = ((rem << 64) | u128::from(limb)) % m;
+                }
+                let f = if op == BinOp::RotL {
+                    "rotateLeft"
+                } else {
+                    "rotateRight"
+                };
+                format!("(BitVec.{f} {x} {rem})")
+            } else if w == 1 {
+                x
             } else {
-                "rotateRight"
-            };
-            format!("(BitVec.{f} {} {rem})", t(a)?)
+                let y = term_with(cx, b, names, let_names, true)?;
+                let (s1, s2) = if op == BinOp::RotL {
+                    ("<<<", ">>>")
+                } else {
+                    (">>>", "<<<")
+                };
+                format!(
+                    "(({x} {s1} ({y} % {w}#{w})) ||| ({x} {s2} (({w}#{w} - ({y} % {w}#{w})) % {w}#{w})))"
+                )
+            }
         }
         View::Bin(op, a, b) => {
-            let (x, y) = (t(a)?, t(b)?);
+            let x = term_with(cx, a, names, let_names, true)?;
+            let y = term_with(cx, b, names, let_names, true)?;
             match op {
                 BinOp::Add => format!("({x} + {y})"),
                 BinOp::Sub => format!("({x} - {y})"),
                 BinOp::Mul => format!("({x} * {y})"),
+                BinOp::UMulHi => {
+                    let w2 = u32::from(w) * 2;
+                    format!(
+                        "(BitVec.extractLsb' {w} {w} ((BitVec.zeroExtend {w2} {x}) * (BitVec.zeroExtend {w2} {y})))"
+                    )
+                }
+                BinOp::SMulHi => {
+                    let w2 = u32::from(w) * 2;
+                    format!(
+                        "(BitVec.extractLsb' {w} {w} ((BitVec.signExtend {w2} {x}) * (BitVec.signExtend {w2} {y})))"
+                    )
+                }
                 BinOp::And => format!("({x} &&& {y})"),
                 BinOp::Or => format!("({x} ||| {y})"),
                 BinOp::Xor => format!("({x} ^^^ {y})"),
@@ -241,14 +417,13 @@ fn term(cx: &Context, e: Expr, names: &[NamedSym]) -> Result<String, Error> {
                 BinOp::LShr => format!("({x} >>> {y})"),
                 BinOp::AShr => format!("(BitVec.sshiftRight' {x} {y})"),
                 _ => {
-                    return Err(unsupported(
-                        "the high half of a product, or a bit deposit or extract",
-                    ));
+                    return Err(unsupported("a bit deposit or extract"));
                 }
             }
         }
         View::Cmp(op, a, b) => {
-            let (x, y) = (t(a)?, t(b)?);
+            let x = term_with(cx, a, names, let_names, true)?;
+            let y = term_with(cx, b, names, let_names, true)?;
             let p = match op {
                 CmpOp::Eq => format!("{x} == {y}"),
                 CmpOp::Ne => format!("{x} != {y}"),
@@ -259,13 +434,47 @@ fn term(cx: &Context, e: Expr, names: &[NamedSym]) -> Result<String, Error> {
             };
             format!("(BitVec.ofBool ({p}))")
         }
-        View::Zext(a) => format!("(BitVec.zeroExtend {w} {})", t(a)?),
-        View::Sext(a) => format!("(BitVec.signExtend {w} {})", t(a)?),
-        View::Extract { lo, src } => format!("(BitVec.extractLsb' {lo} {w} {})", t(src)?),
-        View::Concat { hi, lo } => format!("({} ++ {})", t(hi)?, t(lo)?),
-        View::Select { cond, then, els } => {
-            format!("(if {} = 1#1 then {} else {})", t(cond)?, t(then)?, t(els)?)
+        View::Zext(a) => format!(
+            "(BitVec.zeroExtend {w} {})",
+            term_with(cx, a, names, let_names, true)?
+        ),
+        View::Sext(a) => format!(
+            "(BitVec.signExtend {w} {})",
+            term_with(cx, a, names, let_names, true)?
+        ),
+        View::Extract { lo, src } => format!(
+            "(BitVec.extractLsb' {lo} {w} {})",
+            term_with(cx, src, names, let_names, true)?
+        ),
+        View::Concat { hi, lo } => {
+            let x = term_with(cx, hi, names, let_names, true)?;
+            let y = term_with(cx, lo, names, let_names, true)?;
+            format!("({x} ++ {y})")
         }
-        _ => return Err(unsupported("floating point or an extension operation")),
+        View::Select { cond, then, els } => {
+            let c = term_with(cx, cond, names, let_names, true)?;
+            let t = term_with(cx, then, names, let_names, true)?;
+            let f = term_with(cx, els, names, let_names, true)?;
+            format!("(if {c} = 1#1 then {t} else {f})")
+        }
+        View::Ext { op, output, args } => {
+            let reg = cx
+                .registry
+                .clone()
+                .ok_or_else(|| unsupported("an extension operation"))?;
+            let ext_op = reg
+                .op_at(op.raw())
+                .ok_or_else(|| unsupported("an extension operation"))?;
+            if let Some(expanded) = ext_op.expand(cx, args.as_slice()) {
+                let outs = expanded?;
+                let out_e = *outs
+                    .get(usize::from(output))
+                    .ok_or_else(|| unsupported("an extension operation"))?;
+                term_with(cx, out_e, names, let_names, true)?
+            } else {
+                return Err(unsupported("an unexpanded extension operation"));
+            }
+        }
+        _ => return Err(unsupported("floating point")),
     })
 }

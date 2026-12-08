@@ -156,6 +156,122 @@ pub(crate) mod worlds {
             None
         }
     }
+
+    /// Whether `m` decides at least one comparison operator (strictly tighter than just sign-sharing).
+    pub(crate) const fn is_order(m: u8) -> bool {
+        decide(m, CmpOp::Eq).is_some()
+            || decide(m, CmpOp::Ult).is_some()
+            || decide(m, CmpOp::Ule).is_some()
+            || decide(m, CmpOp::Slt).is_some()
+            || decide(m, CmpOp::Sle).is_some()
+    }
+
+    /// Relational composition of `(x, y) ∈ a` and `(y, z) ∈ b`, yielding possible worlds for `(x, z)`.
+    pub(crate) const fn compose(a: u8, b: u8) -> u8 {
+        const SAME_SIGN: u8 = LT_LT | EQ | GT_GT;
+        const TABLE: [[u8; 5]; 5] = [
+            // LT_LT ∘ [LT_LT, LT_GT, GT_LT, GT_GT, EQ]
+            [LT_LT, LT_GT, GT_LT, SAME_SIGN, LT_LT],
+            // LT_GT ∘ [LT_LT, LT_GT, GT_LT, GT_GT, EQ]
+            [LT_GT, 0, SAME_SIGN, LT_GT, LT_GT],
+            // GT_LT ∘ [LT_LT, LT_GT, GT_LT, GT_GT, EQ]
+            [GT_LT, SAME_SIGN, 0, GT_LT, GT_LT],
+            // GT_GT ∘ [LT_LT, LT_GT, GT_LT, GT_GT, EQ]
+            [SAME_SIGN, LT_GT, GT_LT, GT_GT, GT_GT],
+            // EQ ∘ [LT_LT, LT_GT, GT_LT, GT_GT, EQ]
+            [LT_LT, LT_GT, GT_LT, GT_GT, EQ],
+        ];
+        let mut out = 0u8;
+        let mut i = 0;
+        while i < 5 {
+            if (a >> i) & 1 != 0 {
+                let mut j = 0;
+                while j < 5 {
+                    if (b >> j) & 1 != 0 {
+                        out |= TABLE[i][j];
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+}
+
+/// IEEE-754 floating-point orderings between two values of the same format: `<`, `==`, `>`, or
+/// unordered (at least one NaN). Note `EQ` means `fp.eq` (`+0.0 == -0.0`), not bit equality.
+pub(crate) mod fp_worlds {
+    use crate::fp::FpOp;
+
+    const LT: u8 = 1;
+    const EQ: u8 = 2;
+    const GT: u8 = 4;
+    const UNORD: u8 = 8;
+    pub(crate) const ALL: u8 = 15;
+
+    pub(crate) const fn holding(op: FpOp, holds: bool) -> u8 {
+        let m = match op {
+            FpOp::Eq => EQ,
+            FpOp::Lt => LT,
+            FpOp::Le => LT | EQ,
+            _ => ALL,
+        };
+        if holds { m } else { ALL & !m }
+    }
+
+    pub(crate) const fn swap(m: u8) -> u8 {
+        (m & (EQ | UNORD)) | ((m & LT) << 2) | ((m & GT) >> 2)
+    }
+
+    pub(crate) const fn decide(m: u8, op: FpOp) -> Option<bool> {
+        let h = holding(op, true);
+        if m & !h == 0 {
+            Some(true)
+        } else if m & h == 0 {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) const fn is_order(m: u8) -> bool {
+        decide(m, FpOp::Eq).is_some()
+            || decide(m, FpOp::Lt).is_some()
+            || decide(m, FpOp::Le).is_some()
+            || decide(swap(m), FpOp::Lt).is_some()
+            || decide(swap(m), FpOp::Le).is_some()
+    }
+
+    /// Relational composition of `(a, b) ∈ x` and `(b, c) ∈ y` for IEEE floats.
+    pub(crate) const fn compose(x: u8, y: u8) -> u8 {
+        if (x & UNORD) != 0 || (y & UNORD) != 0 {
+            return ALL;
+        }
+        const TABLE: [[u8; 3]; 3] = [
+            // LT ∘ [LT, EQ, GT]
+            [LT, LT, LT | EQ | GT],
+            // EQ ∘ [LT, EQ, GT]
+            [LT, EQ, GT],
+            // GT ∘ [LT, EQ, GT]
+            [LT | EQ | GT, GT, GT],
+        ];
+        let mut out = 0u8;
+        let mut i = 0;
+        while i < 3 {
+            if (x >> i) & 1 != 0 {
+                let mut j = 0;
+                while j < 3 {
+                    if (y >> j) & 1 != 0 {
+                        out |= TABLE[i][j];
+                    }
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        out
+    }
 }
 
 /// An assumed ordering of two expressions (`a` has the lower index): the worlds left, and the
@@ -328,8 +444,11 @@ impl Assumptions {
                 overlay: FactMap::default(),
                 changed: Vec::new(),
                 steps: STEPS,
+                closure_steps: 512,
                 store,
                 work: Vec::new(),
+                rel_queue: Vec::new(),
+                draining_rels: false,
             };
             p.work.push((n, facts, Reliance::of(id)));
             if p.drain(cx)? {
@@ -535,6 +654,11 @@ pub(crate) struct Env {
     /// Assumed modular-offset relations `(member, base, offset, rel)` (`member == base + offset`)
     /// with `base < member` and non-zero `offset`.
     pub(crate) offset_rels: Vec<(u32, u32, BitVec, Reliance)>,
+    /// Non-lossy floating-point summary sidecar for nodes with assumed FP constraints (retaining
+    /// finite bounds alongside possible NaN without BV hull corruption).
+    pub(crate) fp_assumed: IdMap<u32, (crate::fp::FpFormat, super::fp::Floats, Reliance)>,
+    /// Assumed IEEE-754 orderings between two classes of format `f`, keyed by `(lo, hi, f)` (`lo < hi`).
+    pub(crate) fp_relations: IdMap<(u32, u32, crate::fp::FpFormat), (u8, Reliance)>,
 }
 
 impl Default for Env {
@@ -547,6 +671,8 @@ impl Default for Env {
             members: IdMap::default(),
             slice_rels: Vec::new(),
             offset_rels: Vec::new(),
+            fp_assumed: IdMap::default(),
+            fp_relations: IdMap::default(),
             min: u32::MAX,
             infeasible: None,
         }
@@ -559,6 +685,31 @@ impl Env {
             && self.relations.is_empty()
             && self.root.is_empty()
             && self.offset_rels.is_empty()
+            && self.fp_assumed.is_empty()
+            && self.fp_relations.is_empty()
+    }
+
+    /// The IEEE-754 worlds left for `(a, b)` in format `f`, and what they rely on.
+    pub(crate) fn fp_relation(
+        &self,
+        a: u32,
+        b: u32,
+        f: crate::fp::FpFormat,
+    ) -> Option<(u8, Reliance)> {
+        if self.fp_relations.is_empty() {
+            return None;
+        }
+        let ((ra, xa), (rb, xb)) = (self.find(a), self.find(b));
+        if ra == rb {
+            return None;
+        }
+        let (m, r) = if ra < rb {
+            *self.fp_relations.get(&(ra, rb, f))?
+        } else {
+            let (m, r) = *self.fp_relations.get(&(rb, ra, f))?;
+            (fp_worlds::swap(m), r)
+        };
+        Some((m, r | xa | xb))
     }
 
     /// The representative of `a`'s equality class, and what the equality rests on.
@@ -710,9 +861,14 @@ struct Propagation<'p> {
     /// Nodes whose facts or orderings changed since the last sweep.
     changed: Vec<u32>,
     steps: u32,
+    /// Separate budget for transitive ordering closure so it cannot starve backward steps.
+    closure_steps: u32,
     store: &'p mut Store,
     /// Pending requirements: node, facts it must satisfy, and what they rely on.
     work: Vec<(u32, Facts, Reliance)>,
+    /// Queued ordering updates `(a, b, worlds, rel)` drained iteratively by [`narrow`].
+    rel_queue: Vec<(u32, u32, u8, Reliance)>,
+    draining_rels: bool,
 }
 
 impl Propagation<'_> {
@@ -786,6 +942,192 @@ impl Propagation<'_> {
         self.store.env.min = self.store.env.min.min(n);
         self.invalidate_from(n);
         self.changed.push(n);
+        if !self.store.env.offset_rels.is_empty() {
+            let (rep, rep_rel) = self.store.env.find(n);
+            let mut pushed = Vec::new();
+            for (hi, lo, off, orel) in &self.store.env.offset_rels {
+                if off.width() != f.width() {
+                    continue;
+                }
+                if *lo == rep || *lo == n {
+                    pushed.push((
+                        *hi,
+                        super::backward::plus_const(&f, off),
+                        rel | rep_rel | *orel,
+                    ));
+                } else if *hi == rep || *hi == n {
+                    let neg_off = BitVec::un_unchecked(crate::ops::UnOp::Neg, off);
+                    pushed.push((
+                        *lo,
+                        super::backward::plus_const(&f, &neg_off),
+                        rel | rep_rel | *orel,
+                    ));
+                }
+            }
+            self.work.extend(pushed);
+        }
+        // Intersect any non-lossy FP sidecar for `n` with refined BV facts: learning `!nan`
+        // immediately recovers finite bounds previously hidden by NaN-hull collapse.
+        if let Some(&(fmt, fl, frel)) = self.store.env.fp_assumed.get(&n) {
+            let dec = super::fp::decode(fmt, &f);
+            match super::fp::Floats::meet(fmt, fl, dec) {
+                None => self.infeasible(rel | frel),
+                Some(merged) => {
+                    if merged != fl {
+                        self.store
+                            .env
+                            .fp_assumed
+                            .insert(n, (fmt, merged, rel | frel));
+                    }
+                    let enc = super::fp::encode_any_nan(fmt, merged);
+                    if f.meet(&enc).is_some_and(|m| m != f) {
+                        self.work.push((n, enc, rel | frel));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Records a non-lossy FP summary constraint for node `n`. `false` if infeasible.
+    fn record_fp(
+        &mut self,
+        n: u32,
+        fmt: crate::fp::FpFormat,
+        fl: super::fp::Floats,
+        rel: Reliance,
+    ) -> bool {
+        let (merged, all_rel) = match self.store.env.fp_assumed.get(&n).copied() {
+            Some((old_fmt, old_fl, old_rel)) if old_fmt == fmt => {
+                let Some(m) = super::fp::Floats::meet(fmt, old_fl, fl) else {
+                    self.infeasible(rel | old_rel);
+                    return false;
+                };
+                if m == old_fl {
+                    return true;
+                }
+                (m, rel | old_rel)
+            }
+            _ => (fl, rel),
+        };
+        self.store.env.fp_assumed.insert(n, (fmt, merged, all_rel));
+        self.store.env.min = self.store.env.min.min(n);
+        self.invalidate_from(n);
+        self.changed.push(n);
+        true
+    }
+
+    /// Records an IEEE-754 ordering relation between `a` and `b` in format `f` and closes
+    /// transitive consequences (`fp.lt(a, b) && fp.lt(b, c) => fp.lt(a, c)`). `false` if infeasible.
+    fn relate_fp(
+        &mut self,
+        f: crate::fp::FpFormat,
+        op: crate::fp::FpOp,
+        a: u32,
+        b: u32,
+        holds: bool,
+        rel: Reliance,
+    ) -> bool {
+        self.narrow_fp(f, a, b, fp_worlds::holding(op, holds), rel)
+    }
+
+    fn narrow_fp(
+        &mut self,
+        f: crate::fp::FpFormat,
+        a: u32,
+        b: u32,
+        m_init: u8,
+        rel: Reliance,
+    ) -> bool {
+        let mut queue = vec![(a, b, m_init, rel)];
+        while let Some((qa, qb, qm, qrel)) = queue.pop() {
+            let ((ra, xa), (rb, xb)) = (self.store.env.find(qa), self.store.env.find(qb));
+            let qrel = qrel | xa | xb;
+            if ra == rb {
+                let diag = qm & (fp_worlds::holding(crate::fp::FpOp::Eq, true) | 8);
+                if diag == 0 {
+                    self.infeasible(qrel);
+                    return false;
+                }
+                continue;
+            }
+            let (lo, hi, m) = if ra < rb {
+                (ra, rb, qm)
+            } else {
+                (rb, ra, fp_worlds::swap(qm))
+            };
+            let (old, old_rel) = self
+                .store
+                .env
+                .fp_relations
+                .get(&(lo, hi, f))
+                .copied()
+                .unwrap_or((fp_worlds::ALL, Reliance::NONE));
+            let new = old & m;
+            if new == 0 {
+                self.infeasible(qrel | old_rel);
+                return false;
+            }
+            if new == old {
+                continue;
+            }
+            let all_rel = qrel | old_rel;
+            self.store.env.min = self.store.env.min.min(lo);
+            self.invalidate_from(lo);
+            self.mark_classes(lo, hi);
+            self.store
+                .env
+                .fp_relations
+                .insert((lo, hi, f), (new, all_rel));
+            if self.closure_steps > 0 && self.store.env.fp_relations.len() <= 128 {
+                let mut derived = Vec::new();
+                for (&(ea, eb, ef), &(em, erel)) in &self.store.env.fp_relations {
+                    if ef != f || (ea, eb) == (lo, hi) {
+                        continue;
+                    }
+                    let (u, v, dm) = if ea == hi {
+                        (lo, eb, fp_worlds::compose(new, em))
+                    } else if eb == hi {
+                        (lo, ea, fp_worlds::compose(new, fp_worlds::swap(em)))
+                    } else if eb == lo {
+                        (ea, hi, fp_worlds::compose(em, new))
+                    } else if ea == lo {
+                        (eb, hi, fp_worlds::compose(fp_worlds::swap(em), new))
+                    } else {
+                        continue;
+                    };
+                    if dm == fp_worlds::ALL {
+                        continue;
+                    }
+                    if u == v {
+                        if (dm & (fp_worlds::holding(crate::fp::FpOp::Eq, true) | 8)) == 0 {
+                            self.infeasible(all_rel | erel);
+                            return false;
+                        }
+                        continue;
+                    }
+                    let (ul, uh, dmo) = if u < v {
+                        (u, v, dm)
+                    } else {
+                        (v, u, fp_worlds::swap(dm))
+                    };
+                    if let Some(&(ex, _)) = self.store.env.fp_relations.get(&(ul, uh, f)) {
+                        if (ex & dmo) != ex {
+                            derived.push((ul, uh, dmo, all_rel | erel));
+                        }
+                    } else if fp_worlds::is_order(dmo) {
+                        derived.push((ul, uh, dmo, all_rel | erel));
+                    }
+                }
+                for item in derived {
+                    if self.closure_steps == 0 {
+                        break;
+                    }
+                    self.closure_steps -= 1;
+                    queue.push(item);
+                }
+            }
+        }
+        true
     }
 
     /// Drops the cached facts that can depend on node `n`: those of `n` and above (operands
@@ -821,9 +1163,70 @@ impl Propagation<'_> {
         }
         let op = cx.top_of(n);
         let refs: [&Facts; 3] = [&facts[0], &facts[1], &facts[2]];
-        let Some(out) = backward(&op, &r, &refs[..arity]) else {
-            self.infeasible(all);
-            return Ok(false);
+        let out = if let super::transfer::TOp::Fp(d) = op {
+            let r_fp = self
+                .overlay
+                .get_fp(n)
+                .map(|(fmt, fl, _)| (fmt, fl))
+                .or_else(|| {
+                    self.store
+                        .env
+                        .fp_assumed
+                        .get(&n)
+                        .map(|&(fmt, fl, _)| (fmt, fl))
+                })
+                .or_else(|| cx.cached_fp(n))
+                .filter(|(fmt, _)| match d.op {
+                    crate::fp::FpOp::Convert { to, .. } => *fmt == to,
+                    _ => *fmt == d.format,
+                })
+                .map(|(_, fl)| fl);
+            let mut arg_fp = [None; 3];
+            for (k, &c) in kids.iter().enumerate() {
+                if let Some((fmt, fl, frel)) = self.overlay.get_fp(c)
+                    && fmt == d.format
+                {
+                    arg_fp[k] = Some(fl);
+                    all |= frel;
+                } else if let Some(&(fmt, fl, frel)) = self.store.env.fp_assumed.get(&c)
+                    && fmt == d.format
+                {
+                    arg_fp[k] = Some(fl);
+                    all |= frel;
+                } else if let Some((fmt, fl)) = cx.cached_fp(c)
+                    && fmt == d.format
+                {
+                    arg_fp[k] = Some(fl);
+                }
+            }
+            let Some((bv_out, fp_out)) =
+                super::fp::backward_floats(d, &r, r_fp, &refs[..arity], &arg_fp[..arity])
+            else {
+                self.infeasible(all);
+                return Ok(false);
+            };
+            if matches!(
+                d.op,
+                crate::fp::FpOp::Eq | crate::fp::FpOp::Lt | crate::fp::FpOp::Le
+            ) && let Some(v) = r.as_constant()
+                && !self.relate_fp(d.format, d.op, kids[0], kids[1], !v.is_zero(), all)
+            {
+                return Ok(false);
+            }
+            for (k, f_opt) in fp_out.iter().enumerate().take(arity) {
+                if let Some((fmt, fl)) = *f_opt
+                    && !self.record_fp(kids[k], fmt, fl, all)
+                {
+                    return Ok(false);
+                }
+            }
+            bv_out
+        } else {
+            let Some(out) = backward(&op, &r, &refs[..arity]) else {
+                self.infeasible(all);
+                return Ok(false);
+            };
+            out
         };
         if let (Some(cmp), Some(v)) = (node.op.as_cmp(), r.as_constant()) {
             let holds = !v.is_zero();
@@ -922,8 +1325,46 @@ impl Propagation<'_> {
     }
 
     /// Narrows the orderings between the classes `lo < hi` to `m`, merging them if only
-    /// equality is left. `false` if nothing is left.
+    /// equality is left, and closing transitive implications iteratively. `false` if infeasible.
     fn narrow(&mut self, lo: u32, hi: u32, m: u8, rel: Reliance) -> bool {
+        self.rel_queue.push((lo, hi, m, rel));
+        if self.draining_rels {
+            return self.store.infeasible.is_none();
+        }
+        self.draining_rels = true;
+        while let Some((qa, qb, qm, qrel)) = self.rel_queue.pop() {
+            if self.store.infeasible.is_some() {
+                self.rel_queue.clear();
+                self.draining_rels = false;
+                return false;
+            }
+            let ((ra, xa), (rb, xb)) = (self.store.env.find(qa), self.store.env.find(qb));
+            let qrel = qrel | xa | xb;
+            if ra == rb {
+                if qm & worlds::holding(CmpOp::Eq) == 0 {
+                    self.infeasible(qrel);
+                    self.rel_queue.clear();
+                    self.draining_rels = false;
+                    return false;
+                }
+                continue;
+            }
+            let (ul, uh, um) = if ra < rb {
+                (ra, rb, qm)
+            } else {
+                (rb, ra, worlds::swap(qm))
+            };
+            if !self.narrow_one(ul, uh, um, qrel) {
+                self.rel_queue.clear();
+                self.draining_rels = false;
+                return false;
+            }
+        }
+        self.draining_rels = false;
+        self.store.infeasible.is_none()
+    }
+
+    fn narrow_one(&mut self, lo: u32, hi: u32, m: u8, rel: Reliance) -> bool {
         let (old, old_rel) = self
             .store
             .env
@@ -949,6 +1390,55 @@ impl Propagation<'_> {
             return self.merge(lo, hi, rel);
         }
         self.store.env.relations.insert((lo, hi), (new, rel));
+        if self.closure_steps > 0 && self.store.env.relations.len() <= 128 {
+            let mut derived = Vec::new();
+            for (&(ea, eb), &(em, erel)) in &self.store.env.relations {
+                if (ea, eb) == (lo, hi) {
+                    continue;
+                }
+                let (u, v, dm) = if ea == hi {
+                    (lo, eb, worlds::compose(new, em))
+                } else if eb == hi {
+                    (lo, ea, worlds::compose(new, worlds::swap(em)))
+                } else if eb == lo {
+                    (ea, hi, worlds::compose(em, new))
+                } else if ea == lo {
+                    (eb, hi, worlds::compose(worlds::swap(em), new))
+                } else {
+                    continue;
+                };
+                if u == v {
+                    if dm & worlds::holding(CmpOp::Eq) == 0 {
+                        self.infeasible(rel | erel);
+                        return false;
+                    }
+                    continue;
+                }
+                if dm == 0 {
+                    self.infeasible(rel | erel);
+                    return false;
+                }
+                let (ul, uh, dmo) = if u < v {
+                    (u, v, dm)
+                } else {
+                    (v, u, worlds::swap(dm))
+                };
+                if let Some(&(ex, _)) = self.store.env.relations.get(&(ul, uh)) {
+                    if (ex & dmo) != ex {
+                        derived.push((ul, uh, dmo, rel | erel));
+                    }
+                } else if worlds::is_order(dmo) {
+                    derived.push((ul, uh, dmo, rel | erel));
+                }
+            }
+            for item in derived {
+                if self.closure_steps == 0 {
+                    break;
+                }
+                self.closure_steps -= 1;
+                self.rel_queue.push(item);
+            }
+        }
         true
     }
 
@@ -1092,6 +1582,15 @@ impl Propagation<'_> {
             }
         }
         self.store.env.offset_rels.push((hi, lo, hi_off, all));
+        if let Some(&(f_lo, r_lo)) = self.store.env.assumed.get(&lo) {
+            self.work
+                .push((hi, super::backward::plus_const(&f_lo, &hi_off), all | r_lo));
+        }
+        if let Some(&(f_hi, r_hi)) = self.store.env.assumed.get(&hi) {
+            let neg_off = BitVec::un_unchecked(UnOp::Neg, &hi_off);
+            self.work
+                .push((lo, super::backward::plus_const(&f_hi, &neg_off), all | r_hi));
+        }
         true
     }
 
@@ -1146,6 +1645,80 @@ impl Propagation<'_> {
             };
             if !ok {
                 return false;
+            }
+        }
+        // Rekey modular-offset relations referencing `hi` onto `lo`.
+        let mut rekey_offsets = Vec::new();
+        let mut kept_offsets = Vec::with_capacity(self.store.env.offset_rels.len());
+        for entry in self.store.env.offset_rels.drain(..) {
+            if entry.0 == hi || entry.1 == hi {
+                rekey_offsets.push(entry);
+            } else {
+                kept_offsets.push(entry);
+            }
+        }
+        self.store.env.offset_rels = kept_offsets;
+        for (m, b, off, r) in rekey_offsets {
+            let m = if m == hi { lo } else { m };
+            let b = if b == hi { lo } else { b };
+            if !self.add_offset_rel(m, b, off, r | rel) {
+                return false;
+            }
+        }
+        // Rekey projected bit-slice congruences referencing `hi` onto `lo`.
+        let old_slices = core::mem::take(&mut self.store.env.slice_rels);
+        let mut kept_slices = Vec::with_capacity(old_slices.len());
+        for (mut sh, mut sl, mask, xor_diff, mut r) in old_slices {
+            if sh == hi {
+                sh = lo;
+                r |= rel;
+            }
+            if sl == hi {
+                sl = lo;
+                r |= rel;
+            }
+            if sh == sl {
+                if !xor_diff.is_zero() {
+                    self.infeasible(r);
+                    return false;
+                }
+                continue;
+            }
+            if sh < sl {
+                core::mem::swap(&mut sh, &mut sl);
+            }
+            if !kept_slices
+                .iter()
+                .any(|(h, l, m, x, _)| *h == sh && *l == sl && *m == mask && *x == xor_diff)
+            {
+                kept_slices.push((sh, sl, mask, xor_diff, r));
+            }
+        }
+        self.store.env.slice_rels = kept_slices;
+        // Rekey FP ordering relations referencing `hi` onto `lo`.
+        if !self.store.env.fp_relations.is_empty() {
+            type FpRelEntry = ((u32, u32, crate::fp::FpFormat), (u8, Reliance));
+            let mut rekey_fp: Vec<FpRelEntry> = self
+                .store
+                .env
+                .fp_relations
+                .iter()
+                .filter(|((a, b, _), _)| *a == hi || *b == hi)
+                .map(|(&k, &v)| (k, v))
+                .collect();
+            rekey_fp.sort_unstable_by_key(|&(k, _)| (k.0, k.1));
+            for &(k, _) in &rekey_fp {
+                self.store.env.fp_relations.remove(&k);
+            }
+            for ((a, b, f), (m, r)) in rekey_fp {
+                let (other, m) = if a == hi {
+                    (b, m)
+                } else {
+                    (a, fp_worlds::swap(m))
+                };
+                if !self.narrow_fp(f, lo, other, m, r | rel) {
+                    return false;
+                }
             }
         }
         true

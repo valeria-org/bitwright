@@ -161,8 +161,21 @@ fn factor_plans_are_exact_modular_identities_and_bounded() {
             assert!(work * 10 <= constant_work(key, 64) * 9);
             selected += 1;
         }
-        for width in [1, 8, 31, 32, 63, 65, 129, 512] {
+        for width in [1, 8, 31, 65, 129, 512] {
             assert!(constant_factors(&small(width, key)).is_none());
+        }
+        for width in [32usize, 48, 63] {
+            let mask = u64::MAX >> (64 - width);
+            let k = key & mask;
+            if let Some((first, second, correction)) = constant_factors(&small(width, k)) {
+                assert_eq!(
+                    first
+                        .wrapping_mul(second)
+                        .wrapping_add_signed(i64::from(correction))
+                        & mask,
+                    k
+                );
+            }
         }
     }
     assert!(selected >= 4);
@@ -188,9 +201,11 @@ fn factor_data_guards_reject_narrow_and_repeated_literals() {
     assert!(factorable_data(&repeated));
     repeated[0] = TRUE;
     assert!(!factorable_data(&repeated));
-    for width in [0, 1, 32, 63, 65, 129] {
+    for width in [0, 1, 31, 65, 129] {
         assert!(!factorable_data(&small(width, 1)));
     }
+    let inputs32: Bits = (0..32).map(|_| graph.input()).collect();
+    assert!(factorable_data(&inputs32));
 }
 
 #[test]

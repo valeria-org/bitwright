@@ -1159,7 +1159,8 @@ fn emit_pair(
     Ok(None)
 }
 
-/// A set of relations of floats: false, true, one comparison, or one negated.
+/// A set of relations of floats: false, true, one comparison, or one negated, optionally
+/// narrowing to realizable states when facts prove an operand cannot be NaN.
 fn emit_floats(
     r: &mut Runner<'_, '_>,
     cx: &mut Context,
@@ -1167,26 +1168,74 @@ fn emit_floats(
     y: u32,
     f: FpFormat,
     s: u8,
-) -> Result<Option<u32>, Stop> {
+) -> Result<(Option<u32>, Fin), Stop> {
     if s == 0 {
-        return bool_const(r, cx, false).map(Some);
+        return Ok((Some(bool_const(r, cx, false)?), Fin::FINAL));
     }
     if s == FLOAT_ALL {
-        return bool_const(r, cx, true).map(Some);
+        return Ok((Some(bool_const(r, cx, true)?), Fin::FINAL));
     }
-    for not in [false, true] {
-        for op in [Kind::Eq, Kind::Lt, Kind::Le] {
-            let p = float_pred_set(op);
-            let p = if not { !p & FLOAT_ALL } else { p };
-            if p == s {
-                return float_cmp_node(r, cx, f, op, x, y, not).map(Some);
-            }
-            if float_swap(p) == s {
-                return float_cmp_node(r, cx, f, op, y, x, not).map(Some);
+    // Try an unnegated single comparison first (1 node, zero fact work).
+    for op in [Kind::Eq, Kind::Lt, Kind::Le] {
+        let p = float_pred_set(op);
+        if p == s {
+            return Ok((Some(float_cmp_node(r, cx, f, op, x, y, false)?), Fin::FINAL));
+        }
+        if float_swap(p) == s {
+            return Ok((Some(float_cmp_node(r, cx, f, op, y, x, false)?), Fin::FINAL));
+        }
+    }
+    // Check whether facts rule out NaN on either operand, exposing constants or unnegated forms
+    // (such as `!(x <f y) => y <=f x` or `(x <f y) | (x >=f y) => true`).
+    let mut real = FLOAT_ALL;
+    let mut fin = Fin::FINAL;
+    let (fx, f_fin) = super::facts(r, cx, x)?;
+    if let Some(fx) = fx {
+        let ((nan_x, _, _), rel) = cx.fp_may_be_at(x, f, &fx, r.assumptions);
+        if !nan_x {
+            real &= !X_NAN;
+            fin = fin.and(f_fin).and(Fin::relying(rel));
+        }
+    }
+    let (fy, f_fin) = super::facts(r, cx, y)?;
+    if let Some(fy) = fy {
+        let ((nan_y, _, _), rel) = cx.fp_may_be_at(y, f, &fy, r.assumptions);
+        if !nan_y {
+            real &= !Y_NAN;
+            fin = fin.and(f_fin).and(Fin::relying(rel));
+        }
+    }
+    if real != FLOAT_ALL {
+        let sr = s & real;
+        if sr == 0 {
+            return Ok((Some(bool_const(r, cx, false)?), fin));
+        }
+        if sr == real {
+            return Ok((Some(bool_const(r, cx, true)?), fin));
+        }
+        for not in [false, true] {
+            for op in [Kind::Eq, Kind::Lt, Kind::Le] {
+                let p = float_pred_set(op);
+                let p = if not { !p & FLOAT_ALL } else { p };
+                if (p & real) == sr {
+                    return Ok((Some(float_cmp_node(r, cx, f, op, x, y, not)?), fin));
+                }
+                if (float_swap(p) & real) == sr {
+                    return Ok((Some(float_cmp_node(r, cx, f, op, y, x, not)?), fin));
+                }
             }
         }
     }
-    Ok(None)
+    for op in [Kind::Eq, Kind::Lt, Kind::Le] {
+        let p = !float_pred_set(op) & FLOAT_ALL;
+        if p == s {
+            return Ok((Some(float_cmp_node(r, cx, f, op, x, y, true)?), Fin::FINAL));
+        }
+        if float_swap(p) == s {
+            return Ok((Some(float_cmp_node(r, cx, f, op, y, x, true)?), Fin::FINAL));
+        }
+    }
+    Ok((None, Fin::FINAL))
 }
 
 /// Whether [`emit_values`] writes `s` as one comparison with a constant (or a truth value).
@@ -1600,55 +1649,89 @@ fn sign_extend_sign_test(
     Ok(None)
 }
 
-/// Decides Hacker's Delight signed addition/subtraction overflow sign-bit idioms when operand
+/// Decides signed addition/subtraction overflow sign-bit idioms at any width `W >= 2` when operand
 /// signed intervals prove overflow impossible (or unconditional):
 /// - `((x ^ y) & ((x - y) ^ x)) <s 0`       (`ssub.overflow(x, y)`)
 /// - `((a ^ b) & ((~a + b) ^ b)) <s 0`      (`ssub.overflow(b, a + 1)`)
 /// - `((~(x ^ y)) & ((x + y) ^ x)) <s 0`    (`sadd.overflow(x, y)`)
+/// - `0 <=s (x ^ y) & ((x + y) ^ x) <s 0`   (LLVM `eq_signs` split-comparison form)
+/// - `((x <s 0) == (y <s 0)) & ((x + y <s 0) != (x <s 0))`
 ///
-/// and their `0 <=s ...` complements.
+/// and their `0 <=s ...` / De Morgan `|` complements.
 fn signed_overflow_sign_test(
     r: &mut Runner<'_, '_>,
     cx: &mut Context,
     n: u32,
 ) -> Result<Option<(bool, Fin)>, Stop> {
-    let node = cx.node(n);
-    let (arg, want_overflow) = match node.op {
-        OpCode::Slt if cx.const_val(node.b).is_some_and(|v| v.is_zero()) => (node.a, true),
-        OpCode::Sle if cx.const_val(node.a).is_some_and(|v| v.is_zero()) => (node.b, false),
-        _ => return Ok(None),
-    };
-    let w = cx.wid(arg);
-    if !(2..=64).contains(&w) {
-        return Ok(None);
-    }
-    let an = cx.node(arg);
-    if an.op != OpCode::And {
-        return Ok(None);
-    }
     #[derive(Copy, Clone)]
     enum Kind {
         Add(u32, u32),
         Sub(u32, u32),
         SubInc(u32, u32), // b - a - 1  (via ~a + b)
     }
-    let match_pair = |p: u32, q: u32| -> Option<Kind> {
-        let pn = cx.node(p);
-        let qn = cx.node(q);
-        if qn.op != OpCode::Xor {
-            return None;
-        }
-        if pn.op == OpCode::Xor {
-            let (u, v) = (pn.a, pn.b);
-            for (sum_or_diff, partner) in [(qn.a, qn.b), (qn.b, qn.a)] {
-                let other = if partner == u {
-                    v
-                } else if partner == v {
-                    u
+    let is_zero = |id: u32| cx.const_val(id).is_some_and(|v| v.is_zero());
+    let sign_lt_zero = |id: u32| -> Option<u32> {
+        let nd = cx.node(id);
+        (nd.op == OpCode::Slt && is_zero(nd.b)).then_some(nd.a)
+    };
+    // Recognizes sign-parity comparisons between two equal-width values:
+    // `(a, b, diff)` where `diff == true` means `(a <s 0) != (b <s 0)` and `false` means `==`.
+    let sign_xor_test = |id: u32| -> Option<(u32, u32, bool)> {
+        let nd = cx.node(id);
+        match nd.op {
+            OpCode::Slt if is_zero(nd.b) => {
+                let an = cx.node(nd.a);
+                if an.op == OpCode::Xor {
+                    Some((an.a, an.b, true))
+                } else if an.op == OpCode::Not && cx.node(an.a).op == OpCode::Xor {
+                    let xn = cx.node(an.a);
+                    Some((xn.a, xn.b, false))
                 } else {
-                    continue;
-                };
-                let sn = cx.node(sum_or_diff);
+                    None
+                }
+            }
+            OpCode::Sle if is_zero(nd.a) => {
+                let bn = cx.node(nd.b);
+                if bn.op == OpCode::Xor {
+                    Some((bn.a, bn.b, false))
+                } else if bn.op == OpCode::Not && cx.node(bn.a).op == OpCode::Xor {
+                    let xn = cx.node(bn.a);
+                    Some((xn.a, xn.b, true))
+                } else {
+                    None
+                }
+            }
+            OpCode::Eq | OpCode::Ne | OpCode::Xor if nd.width == 1 => {
+                let (a, b) = (sign_lt_zero(nd.a)?, sign_lt_zero(nd.b)?);
+                if cx.wid(a) != cx.wid(b) {
+                    return None;
+                }
+                Some((a, b, nd.op != OpCode::Eq))
+            }
+            _ => None,
+        }
+    };
+    // Matches `partner` against `(u, v)` and checks whether `sum_or_diff` is `u+v`, `u-v`, or `~other+partner`.
+    let match_result_xor = |same_input_signs: bool,
+                            u: u32,
+                            v: u32,
+                            a: u32,
+                            b: u32|
+     -> Option<Kind> {
+        for (sum_or_diff, partner) in [(a, b), (b, a)] {
+            let other = if partner == u {
+                v
+            } else if partner == v {
+                u
+            } else {
+                continue;
+            };
+            let sn = cx.node(sum_or_diff);
+            if same_input_signs {
+                if sn.op == OpCode::Add && ((sn.a == u && sn.b == v) || (sn.a == v && sn.b == u)) {
+                    return Some(Kind::Add(u, v));
+                }
+            } else {
                 if sn.op == OpCode::Sub && sn.a == partner && sn.b == other {
                     return Some(Kind::Sub(partner, other));
                 }
@@ -1661,56 +1744,151 @@ fn signed_overflow_sign_test(
                     }
                 }
             }
-        } else if pn.op == OpCode::Not && cx.node(pn.a).op == OpCode::Xor {
-            let xn = cx.node(pn.a);
-            let (u, v) = (xn.a, xn.b);
-            for (sum, partner) in [(qn.a, qn.b), (qn.b, qn.a)] {
-                if partner != u && partner != v {
-                    continue;
-                }
-                let sn = cx.node(sum);
-                if sn.op == OpCode::Add && ((sn.a == u && sn.b == v) || (sn.a == v && sn.b == u)) {
-                    return Some(Kind::Add(u, v));
-                }
-            }
         }
         None
     };
-    let Some(kind) = match_pair(an.a, an.b).or_else(|| match_pair(an.b, an.a)) else {
-        return Ok(None);
+    let node = cx.node(n);
+    let (kind, want_overflow) = match node.op {
+        OpCode::Slt if is_zero(node.b) => {
+            let an = cx.node(node.a);
+            if an.op != OpCode::And {
+                return Ok(None);
+            }
+            let match_pair = |p: u32, q: u32| -> Option<Kind> {
+                let pn = cx.node(p);
+                let qn = cx.node(q);
+                if qn.op != OpCode::Xor {
+                    return None;
+                }
+                if pn.op == OpCode::Xor {
+                    match_result_xor(false, pn.a, pn.b, qn.a, qn.b)
+                } else if pn.op == OpCode::Not && cx.node(pn.a).op == OpCode::Xor {
+                    let xn = cx.node(pn.a);
+                    match_result_xor(true, xn.a, xn.b, qn.a, qn.b)
+                } else {
+                    None
+                }
+            };
+            let Some(k) = match_pair(an.a, an.b).or_else(|| match_pair(an.b, an.a)) else {
+                return Ok(None);
+            };
+            (k, true)
+        }
+        OpCode::Sle if is_zero(node.a) => {
+            let an = cx.node(node.b);
+            if an.op != OpCode::And {
+                return Ok(None);
+            }
+            let match_pair = |p: u32, q: u32| -> Option<Kind> {
+                let pn = cx.node(p);
+                let qn = cx.node(q);
+                if qn.op != OpCode::Xor {
+                    return None;
+                }
+                if pn.op == OpCode::Xor {
+                    match_result_xor(false, pn.a, pn.b, qn.a, qn.b)
+                } else if pn.op == OpCode::Not && cx.node(pn.a).op == OpCode::Xor {
+                    let xn = cx.node(pn.a);
+                    match_result_xor(true, xn.a, xn.b, qn.a, qn.b)
+                } else {
+                    None
+                }
+            };
+            let Some(k) = match_pair(an.a, an.b).or_else(|| match_pair(an.b, an.a)) else {
+                return Ok(None);
+            };
+            (k, false)
+        }
+        OpCode::And | OpCode::Or if node.width == 1 => {
+            let want_ovf = node.op == OpCode::And;
+            let (Some((pa, pb, pd)), Some((qa, qb, qd))) =
+                (sign_xor_test(node.a), sign_xor_test(node.b))
+            else {
+                return Ok(None);
+            };
+            // For `And` (`want_ovf`): result comparison has `diff == true`;
+            // for `Or` (`!want_ovf`): result comparison has `diff == false` (De Morgan).
+            let try_dir = |(ia, ib, idiff): (u32, u32, bool),
+                           (ra, rb, rdiff): (u32, u32, bool)|
+             -> Option<Kind> {
+                if rdiff != want_ovf {
+                    return None;
+                }
+                // `Add` needs same input signs (`idiff == false` under `And`, `true` under `Or`).
+                let same_signs = idiff != want_ovf;
+                match_result_xor(same_signs, ia, ib, ra, rb)
+            };
+            let Some(k) =
+                try_dir((pa, pb, pd), (qa, qb, qd)).or_else(|| try_dir((qa, qb, qd), (pa, pb, pd)))
+            else {
+                return Ok(None);
+            };
+            (k, want_ovf)
+        }
+        _ => return Ok(None),
     };
     let (lhs, rhs) = match kind {
         Kind::Add(x, y) | Kind::Sub(x, y) | Kind::SubInc(x, y) => (x, y),
     };
+    let w = cx.wid(lhs);
+    if w < 2 || cx.wid(rhs) != w {
+        return Ok(None);
+    }
     let (fl, fin_l) = super::facts(r, cx, lhs)?;
     let (fr, fin_r) = super::facts(r, cx, rhs)?;
     let (Some(fl), Some(fr)) = (fl, fr) else {
         return Ok(None);
     };
-    let to_i128 = |v: &BitVec| -> Option<i128> {
-        let u = v.to_u64()?;
-        let sh = 64 - u32::from(w);
-        Some(i128::from(((u << sh) as i64) >> sh))
+    let signed_tag = |op: BinOp, x: &BitVec, y: &BitVec| -> (BitVec, i8) {
+        let res = BitVec::bin_unchecked(op, x, y);
+        let (sx, sy, sr) = (x.msb(), y.msb(), res.msb());
+        let tag = match op {
+            BinOp::Add => {
+                if !sx && !sy && sr {
+                    1
+                } else if sx && sy && !sr {
+                    -1
+                } else {
+                    0
+                }
+            }
+            BinOp::Sub => {
+                if !sx && sy && sr {
+                    1
+                } else if sx && !sy && !sr {
+                    -1
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+        (res, tag)
     };
-    let (Some(ll), Some(lh), Some(rl), Some(rh)) = (
-        to_i128(&fl.srange().lo()),
-        to_i128(&fl.srange().hi()),
-        to_i128(&fr.srange().lo()),
-        to_i128(&fr.srange().hi()),
-    ) else {
-        return Ok(None);
+    let (ll, lh) = (fl.srange().lo(), fl.srange().hi());
+    let (rl, rh) = (fr.srange().lo(), fr.srange().hi());
+    let (lt, ht): (i16, i16) = match kind {
+        Kind::Add(..) => (
+            i16::from(signed_tag(BinOp::Add, &ll, &rl).1),
+            i16::from(signed_tag(BinOp::Add, &lh, &rh).1),
+        ),
+        Kind::Sub(..) => (
+            i16::from(signed_tag(BinOp::Sub, &ll, &rh).1),
+            i16::from(signed_tag(BinOp::Sub, &lh, &rl).1),
+        ),
+        Kind::SubInc(..) => {
+            let one = BitVec::one(fl.width());
+            let (d1, t1) = signed_tag(BinOp::Sub, &ll, &rh);
+            let (_, t2) = signed_tag(BinOp::Sub, &d1, &one);
+            let (d3, t3) = signed_tag(BinOp::Sub, &lh, &rl);
+            let (_, t4) = signed_tag(BinOp::Sub, &d3, &one);
+            (i16::from(t1) + i16::from(t2), i16::from(t3) + i16::from(t4))
+        }
     };
-    let (lo, hi) = match kind {
-        Kind::Add(..) => (ll + rl, lh + rh),
-        Kind::Sub(..) => (ll - rh, lh - rl),
-        Kind::SubInc(..) => (ll - rh - 1, lh - rl - 1),
-    };
-    let smin_w = -(1i128 << (w - 1));
-    let smax_w = (1i128 << (w - 1)) - 1;
     let fin = fin_l.and(fin_r);
-    if lo >= smin_w && hi <= smax_w {
+    if lt == 0 && ht == 0 {
         Ok(Some((!want_overflow, fin)))
-    } else if lo > smax_w || hi < smin_w {
+    } else if lt != 0 && lt == ht {
         Ok(Some((want_overflow, fin)))
     } else {
         Ok(None)
@@ -2262,9 +2440,14 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
     }
     let info = info_of(r, cx, n)?;
     let before = cx.len() as u32;
+    let mut info_fin = Fin::FINAL;
     let (e, atoms) = match &info {
         Info::Pair(x, y, s) => (emit_pair(r, cx, *x, *y, *s)?, vec![*x, *y]),
-        Info::Floats(x, y, f, s) => (emit_floats(r, cx, *x, *y, *f, *s)?, vec![*x, *y]),
+        Info::Floats(x, y, f, s) => {
+            let (em, ff) = emit_floats(r, cx, *x, *y, *f, *s)?;
+            info_fin = ff;
+            (em, vec![*x, *y])
+        }
         // A set of values of `x`: emitted on the deepest term `x` is a function of where it
         // is one comparison with a constant (`sext(a) <s 5` is `a <s 5`, `zext(a) <u 5` is
         // `a <u 5`), else on `x` (`(x + 3) <u 10` stays: on `x` it is a range check). Decided
@@ -2304,6 +2487,71 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             (emit_values(r, cx, nodes[at], &set, hint)?, vec![nodes[at]])
         }
         Info::Const(v) if boolean_op(node.op) => (Some(bool_const(r, cx, *v)?), Vec::new()),
+        Info::Opaque
+            if matches!(node.op, OpCode::And | OpCode::Or | OpCode::Xor) && cx.wid(n) == 1 =>
+        {
+            // Bridge BV `Info::Pair(x, y, s)` and IEEE `Info::Floats(x, y, f, t)` when facts
+            // prove neither operand is NaN and signs/zeros align.
+            let pair_and_float = match (
+                r.compares.get(&node.a).cloned(),
+                r.compares.get(&node.b).cloned(),
+            ) {
+                (Some(Info::Pair(x, y, s)), Some(Info::Floats(x2, y2, f, t)))
+                | (Some(Info::Floats(x2, y2, f, t)), Some(Info::Pair(x, y, s)))
+                    if x == x2 && y == y2 =>
+                {
+                    Some((x, y, f, s, t))
+                }
+                _ => None,
+            };
+            if let Some((x, y, f, s, t)) = pair_and_float {
+                let (fx, fin_x) = super::facts(r, cx, x)?;
+                let (fy, fin_y) = super::facts(r, cx, y)?;
+                if let (Some(fx), Some(fy)) = (fx, fy) {
+                    let ((nan_x, _, zero_x), rel_x) = cx.fp_may_be_at(x, f, &fx, r.assumptions);
+                    let ((nan_y, _, zero_y), rel_y) = cx.fp_may_be_at(y, f, &fy, r.assumptions);
+                    if !nan_x && !nan_y {
+                        let both_nonneg =
+                            !fx.known().maybe_one().msb() && !fy.known().maybe_one().msb();
+                        let both_neg = fx.known().known_one().msb() && fy.known().known_one().msb();
+                        let pf = if both_nonneg {
+                            Some((s & 1) | (((s >> 1) & 1) << 1) | (((s >> 4) & 1) << 2))
+                        } else if both_neg {
+                            Some((s & 1) | (((s >> 4) & 1) << 1) | (((s >> 1) & 1) << 2))
+                        } else if (!zero_x || !zero_y) && s == pred_set(CmpOp::Eq) {
+                            Some(0b001)
+                        } else if (!zero_x || !zero_y) && s == pred_set(CmpOp::Ne) {
+                            Some(0b110)
+                        } else {
+                            None
+                        };
+                        if let Some(pf) = pf {
+                            let tf = t & 0b111;
+                            let combined = match node.op {
+                                OpCode::And => pf & tf,
+                                OpCode::Or => pf | tf,
+                                _ => pf ^ tf,
+                            } & 0b111;
+                            let bridge_fin = fin_x
+                                .and(fin_y)
+                                .and(Fin::relying(rel_x))
+                                .and(Fin::relying(rel_y));
+                            let (em, ff) = emit_floats(r, cx, x, y, f, combined)?;
+                            info_fin = bridge_fin.and(ff);
+                            (em, vec![x, y])
+                        } else {
+                            (None, Vec::new())
+                        }
+                    } else {
+                        (None, Vec::new())
+                    }
+                } else {
+                    (None, Vec::new())
+                }
+            } else {
+                (None, Vec::new())
+            }
+        }
         _ => (None, Vec::new()),
     };
     let e = match e {
@@ -2528,6 +2776,13 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                 let before = cx.len() as u32;
                 let c = bool_const(r, cx, same == (node.op == OpCode::Eq))?;
                 return finish(r, cx, PassKind::Compares, n, c, before, &[], fin);
+            }
+            if matches!(node.op, OpCode::Eq | OpCode::Ne)
+                && let Some(same) = super::gf2::equal(r, cx, node.a, node.b)?
+            {
+                let before = cx.len() as u32;
+                let c = bool_const(r, cx, same == (node.op == OpCode::Eq))?;
+                return finish(r, cx, PassKind::Compares, n, c, before, &[], Fin::FINAL);
             }
             if matches!(node.op, OpCode::Eq | OpCode::Ne)
                 && cx.wid(node.a) > 1
@@ -2904,7 +3159,7 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         }),
         _ => {}
     }
-    let step = finish(r, cx, PassKind::Compares, n, e, before, &atoms, Fin::FINAL)?;
+    let step = finish(r, cx, PassKind::Compares, n, e, before, &atoms, info_fin)?;
     let Step::Normal(fin) = step else {
         return Ok(step);
     };

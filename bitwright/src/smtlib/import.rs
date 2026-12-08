@@ -263,15 +263,24 @@ fn list_depth(items: usize, is_let: bool) -> usize {
     usize::from(!(is_let && items == 2))
 }
 
+/// One s-expression node stored by byte span into `Sx::src`, so parsed trees have no
+/// lifetime dependency and can be cached across `define-fun` applications without re-lexing.
+#[derive(Copy, Clone)]
+enum SpanTok {
+    Sym(usize, usize),
+    Lit(usize, usize),
+    List(u32, u32),
+}
+
 /// One top-level form: its tokens with their spans in the script. The buffers are reused from
-/// one form to the next.
+/// one form to the next, or borrowed from a cached [`ParsedFun`].
 #[derive(Default)]
 pub(super) struct Sx<'s> {
     /// The text the form was read from.
     src: &'s str,
-    nodes: Vec<(Tok<'s>, usize, usize)>,
+    nodes: std::borrow::Cow<'s, [(SpanTok, usize, usize)]>,
     /// The elements of every list, each list's contiguous.
-    kids: Vec<u32>,
+    kids: std::borrow::Cow<'s, [u32]>,
     /// While reading: the elements of the open lists read so far.
     stack: Vec<u32>,
     /// While reading: each open list's start, where its elements begin in `stack`, and its
@@ -279,13 +288,48 @@ pub(super) struct Sx<'s> {
     open: Vec<(usize, usize, usize)>,
 }
 
+/// Pre-parsed body of a parameterized `define-fun`, reused with zero re-lexing at every call.
+struct ParsedBody {
+    src: String,
+    nodes: Vec<(SpanTok, usize, usize)>,
+    kids: Vec<u32>,
+    root: u32,
+}
+
+impl ParsedBody {
+    fn parse(src: String) -> Result<Self, Error> {
+        let mut sx = Sx::default();
+        let Some(root) = sx.read(&src, &mut 0)? else {
+            return Err(syntax("the function has no body", 0, src.len()));
+        };
+        let nodes = sx.nodes.into_owned();
+        let kids = sx.kids.into_owned();
+        Ok(ParsedBody {
+            src,
+            nodes,
+            kids,
+            root,
+        })
+    }
+
+    fn as_sx(&self) -> Sx<'_> {
+        Sx {
+            src: &self.src,
+            nodes: std::borrow::Cow::Borrowed(&self.nodes),
+            kids: std::borrow::Cow::Borrowed(&self.kids),
+            stack: Vec::new(),
+            open: Vec::new(),
+        }
+    }
+}
+
 impl<'s> Sx<'s> {
     /// Reads the form at or after `*pos`, replacing the previous one: its root, or `None` at the
     /// end of the script.
     pub(super) fn read(&mut self, src: &'s str, pos: &mut usize) -> Result<Option<u32>, Error> {
         self.src = src;
-        self.nodes.clear();
-        self.kids.clear();
+        self.nodes.to_mut().clear();
+        self.kids.to_mut().clear();
         self.stack.clear();
         self.open.clear();
         while let Some((lexeme, start, end)) = lex(src, pos)? {
@@ -307,15 +351,27 @@ impl<'s> Sx<'s> {
                     let Some((list_start, base, _)) = self.open.pop() else {
                         return Err(syntax("unbalanced ')'", start, end));
                     };
-                    let first = self.kids.len() as u32;
-                    self.kids.extend_from_slice(&self.stack[base..]);
+                    let kids = self.kids.to_mut();
+                    let first = kids.len() as u32;
+                    kids.extend_from_slice(&self.stack[base..]);
                     self.stack.truncate(base);
-                    (Tok::List(first, self.kids.len() as u32), list_start, end)
+                    (SpanTok::List(first, kids.len() as u32), list_start, end)
                 }
-                Lex::Atom(tok) => (tok, start, end),
+                Lex::Atom(tok) => {
+                    let span_tok = match tok {
+                        Tok::Sym(_) if src.as_bytes().get(start) == Some(&b'|') => {
+                            SpanTok::Sym(start + 1, end - 1)
+                        }
+                        Tok::Sym(_) => SpanTok::Sym(start, end),
+                        Tok::Lit(_) => SpanTok::Lit(start, end),
+                        Tok::List(a, b) => SpanTok::List(a, b),
+                    };
+                    (span_tok, start, end)
+                }
             };
-            let id = self.nodes.len() as u32;
-            self.nodes.push(node);
+            let nodes = self.nodes.to_mut();
+            let id = nodes.len() as u32;
+            nodes.push(node);
             if self.open.is_empty() {
                 return Ok(Some(id));
             }
@@ -328,7 +384,11 @@ impl<'s> Sx<'s> {
     }
 
     pub(super) fn tok(&self, id: u32) -> Tok<'s> {
-        self.nodes[id as usize].0
+        match self.nodes[id as usize].0 {
+            SpanTok::Sym(a, b) => Tok::Sym(&self.src[a..b]),
+            SpanTok::Lit(a, b) => Tok::Lit(&self.src[a..b]),
+            SpanTok::List(a, b) => Tok::List(a, b),
+        }
     }
 
     /// The form `id` as written.
@@ -473,6 +533,14 @@ impl Val {
     }
 }
 
+#[derive(Copy, Clone)]
+enum BoundSort {
+    Bool,
+    Bv(Width),
+    Fp(FpFormat),
+    Rm,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) enum Sort {
     Bool,
@@ -540,6 +608,12 @@ pub(super) struct Env {
     /// stands for each, and its sides), and every index an array was read or written at:
     /// an equality says its sides agree at each of them.
     pub(super) arrs: Vec<Arr>,
+    /// Memoized `(arr_id, index_node_id) -> elem_expr` for derived arrays (`Arr::Ite`/`Store`),
+    /// avoiding exponential re-traversal of shared diamond `ite` chains.
+    read_cache: HashMap<(u32, u32), Expr>,
+    /// Memoized `(a_limbs, b_limbs) -> (q, r)` for wide schoolbook division so `(bvudiv a b)`
+    /// and `(bvurem a b)` share one division circuit.
+    pub(super) wide_div_cache: HashMap<(Vec<u32>, Vec<u32>), (Wide, Wide)>,
     /// Stores made on declared arrays `(array_index, new_ver, parent_ver, idx_expr, val_expr)`.
     pub(super) array_stores: Vec<(
         u32,
@@ -580,6 +654,8 @@ impl Env {
             uf_journal: Vec::new(),
             apps: Vec::new(),
             arrs: Vec::new(),
+            read_cache: HashMap::new(),
+            wide_div_cache: HashMap::new(),
             array_stores: Vec::new(),
             wides: Vec::new(),
             wide_symbols: Vec::new(),
@@ -609,6 +685,9 @@ impl Env {
             funs: self.fun_journal.len(),
             ufs: self.uf_journal.len(),
             apps: self.apps.len(),
+            arrs: self.arrs.len(),
+            array_stores: self.array_stores.len(),
+            wides: self.wides.len(),
             wide_symbols: self.wide_symbols.len(),
             array_eqs: self.array_eqs.len(),
             indices: self.indices.len(),
@@ -616,6 +695,7 @@ impl Env {
             symbols: self.out.symbols.len(),
             definitions: self.out.definitions.len(),
             arrays: self.out.arrays.len(),
+            memory_marks: self.out.arrays.iter().map(|(_, m)| m.mark()).collect(),
         }
     }
 
@@ -638,6 +718,11 @@ impl Env {
         // An application made in the scope goes with the constraints that tied its result
         // to the others (assertions of the scope): made again, it is a new one.
         self.apps.truncate(at.apps);
+        self.arrs.truncate(at.arrs);
+        self.read_cache.clear();
+        self.wide_div_cache.clear();
+        self.array_stores.truncate(at.array_stores);
+        self.wides.truncate(at.wides);
         self.wide_symbols.truncate(at.wide_symbols);
         // So does an equality of arrays, and an index: what they said of each other was
         // asserted in the scope.
@@ -648,17 +733,23 @@ impl Env {
         self.out.symbols.truncate(at.symbols);
         self.out.definitions.truncate(at.definitions);
         self.out.arrays.truncate(at.arrays);
+        for ((_, mem), &m_mark) in self.out.arrays.iter_mut().zip(&at.memory_marks) {
+            mem.restore(m_mark);
+        }
     }
 }
 
 /// A state of an [`Env`]'s declarations ([`Env::mark`]); the default is the empty one.
-#[derive(Copy, Clone, Default)]
+#[derive(Clone, Default)]
 #[cfg_attr(not(feature = "prove"), allow(dead_code))]
 pub(super) struct EnvMark {
     globals: usize,
     funs: usize,
     ufs: usize,
     apps: usize,
+    arrs: usize,
+    array_stores: usize,
+    wides: usize,
     wide_symbols: usize,
     array_eqs: usize,
     indices: usize,
@@ -666,6 +757,7 @@ pub(super) struct EnvMark {
     symbols: usize,
     definitions: usize,
     arrays: usize,
+    memory_marks: Vec<crate::memory::MemoryMark>,
 }
 
 /// An uninterpreted function: `declare-fun` with parameters.
@@ -701,12 +793,11 @@ pub(super) struct State<'a, 's> {
 /// for each value); quantifiers one in another, twice that in all.
 const QUANTIFIED_BITS: u32 = 12;
 
-/// A `define-fun` with parameters: its body is read again at each application.
+/// A `define-fun` with parameters: its body is parsed once and reused at each application.
 struct Fun {
     params: Vec<(String, Sort)>,
     result: Sort,
-    /// The body's text.
-    body: String,
+    body: ParsedBody,
 }
 
 /// The most function bodies expanded one in another (a body cannot name its own function, so
@@ -828,7 +919,7 @@ impl<'a, 's> State<'a, 's> {
                 let fun = Fun {
                     params,
                     result: self.sort(sx, args[2])?,
-                    body: sx.text(args[3]).to_string(),
+                    body: ParsedBody::parse(sx.text(args[3]).to_string())?,
                 };
                 self.env.funs.insert(name.to_string(), Rc::new(fun));
                 self.env.fun_journal.push(name.to_string());
@@ -874,7 +965,8 @@ impl<'a, 's> State<'a, 's> {
 
     /// An asserted term, or its negation's operand (`positive` false). A quantifier that
     /// only asks for a witness here (`exists` asserted, `forall` denied) binds its
-    /// variables to new symbols, whatever their sorts' sizes.
+    /// variables to new symbols, whatever their sorts' sizes — including through top-level
+    /// `not`, `and` (positive), `or`/`=>` (negative), and `let` bindings.
     fn assertion(&mut self, sx: &Sx<'s>, id: u32, positive: bool) -> Result<Expr, Error> {
         if let Some(&[head, ref args @ ..]) = sx.list(id) {
             match (sx.sym(head), args) {
@@ -882,16 +974,83 @@ impl<'a, 's> State<'a, 's> {
                     let e = self.assertion(sx, t, !positive)?;
                     return self.cx.un(UnOp::Not, e);
                 }
+                (Some("and"), args) if positive && !args.is_empty() => {
+                    let mut acc = self.assertion(sx, args[0], true)?;
+                    for &a in &args[1..] {
+                        let e = self.assertion(sx, a, true)?;
+                        acc = self.cx.bin(BinOp::And, acc, e)?;
+                    }
+                    return Ok(acc);
+                }
+                (Some("or"), args) if !positive && !args.is_empty() => {
+                    let mut acc = self.assertion(sx, args[0], false)?;
+                    for &a in &args[1..] {
+                        let e = self.assertion(sx, a, false)?;
+                        acc = self.cx.bin(BinOp::Or, acc, e)?;
+                    }
+                    return Ok(acc);
+                }
+                (Some("=>"), args) if !positive && args.len() >= 2 => {
+                    // `(=> a b c)` = `a => (b => c)` = `!a | !b | c`; under negation, premises are
+                    // positive and conclusion is negative.
+                    let mut acc = self.assertion(sx, *args.last().unwrap(), false)?;
+                    for &a in args[..args.len() - 1].iter().rev() {
+                        let p = self.assertion(sx, a, true)?;
+                        let np = self.cx.un(UnOp::Not, p)?;
+                        acc = self.cx.bin(BinOp::Or, np, acc)?;
+                    }
+                    return Ok(acc);
+                }
+                (Some("let"), &[bindings, body]) => {
+                    let Some(list) = sx.list(bindings) else {
+                        return Err(sx.err(bindings, "expected a list of bindings"));
+                    };
+                    let mut bound = Vec::with_capacity(list.len());
+                    for &b in list {
+                        let Some(&[name, term]) = sx.list(b) else {
+                            return Err(sx.err(b, "expected (name term)"));
+                        };
+                        let name = sx.name(name)?;
+                        let v = self.term(sx, term)?;
+                        bound.push((name, v));
+                    }
+                    let outer = self.scope.len();
+                    for (name, v) in bound {
+                        self.scope.bind(name, v);
+                    }
+                    let r = self.assertion(sx, body, positive);
+                    self.scope.truncate(outer);
+                    return r;
+                }
                 (Some(q @ ("exists" | "forall")), &[bindings, body])
                     if (q == "exists") == positive =>
                 {
                     let outer = self.scope.len();
                     let bound = self.bound(sx, bindings)?;
-                    for (name, sort) in bound {
+                    for (name, bsort) in bound {
                         self.env.app_count += 1;
                         let key = format!("{name}!{}", self.env.app_count);
-                        let e = self.cx.symbol(SymbolKey::from(key.as_str()), sort.1)?;
-                        self.scope.bind(name, sort.0(e));
+                        let val = match bsort {
+                            BoundSort::Bool => {
+                                Val::Bool(self.cx.symbol(SymbolKey::from(key.as_str()), Width::W1)?)
+                            }
+                            BoundSort::Bv(w) => {
+                                Val::Bv(self.cx.symbol(SymbolKey::from(key.as_str()), w)?)
+                            }
+                            BoundSort::Fp(f) => Val::Fp(
+                                self.cx.symbol(SymbolKey::from(key.as_str()), f.width())?,
+                                f,
+                            ),
+                            BoundSort::Rm => {
+                                let w3 = Width::new(3).unwrap_or(Width::W1);
+                                let e = self.cx.symbol(SymbolKey::from(key.as_str()), w3)?;
+                                let five = self.cx.constant(&BitVec::wrapping_from_u64(w3, 5))?;
+                                let in_range = self.cx.cmp(CmpOpExt::Ult, e, five)?;
+                                self.env.out.assertions.push(in_range);
+                                Val::RmVar(e)
+                            }
+                        };
+                        self.scope.bind(name, val);
                     }
                     let r = self.assertion(sx, body, positive);
                     self.scope.truncate(outer);
@@ -906,14 +1065,8 @@ impl<'a, 's> State<'a, 's> {
         }
     }
 
-    /// The variables a quantifier binds: each with what makes a value of its sort from an
-    /// expression, and its width.
-    #[allow(clippy::type_complexity)]
-    fn bound(
-        &mut self,
-        sx: &Sx<'s>,
-        bindings: u32,
-    ) -> Result<Vec<(&'s str, (Box<dyn Fn(Expr) -> Val>, Width))>, Error> {
+    /// The variables a quantifier binds and their supported finite sorts.
+    fn bound(&mut self, sx: &Sx<'s>, bindings: u32) -> Result<Vec<(&'s str, BoundSort)>, Error> {
         let Some(list) = sx.list(bindings) else {
             return Err(sx.err(bindings, "expected the bound variables"));
         };
@@ -925,24 +1078,24 @@ impl<'a, 's> State<'a, 's> {
             let Some(name) = sx.sym(name) else {
                 return Err(sx.err(name, "expected a name"));
             };
-            let made: (Box<dyn Fn(Expr) -> Val>, Width) = match self.sort(sx, sort)? {
-                Sort::Bool => (Box::new(Val::Bool), Width::W1),
-                Sort::Bv(w) => (Box::new(Val::Bv), w),
-                Sort::Fp(f) => (Box::new(move |e| Val::Fp(e, f)), f.width()),
-                Sort::Rm | Sort::Array(..) | Sort::Wide(_) | Sort::Int => {
+            let bsort = match self.sort(sx, sort)? {
+                Sort::Bool => BoundSort::Bool,
+                Sort::Bv(w) => BoundSort::Bv(w),
+                Sort::Fp(f) => BoundSort::Fp(f),
+                Sort::Rm => BoundSort::Rm,
+                Sort::Array(..) | Sort::Wide(_) | Sort::Int => {
                     return Err(Error::Unsupported(
-                        "a quantifier over rounding modes, arrays or bit-vectors above 512 bits"
-                            .into(),
+                        "a quantifier over arrays, integers, or bit-vectors above 512 bits".into(),
                     ));
                 }
             };
-            out.push((name, made));
+            out.push((name, bsort));
         }
         Ok(out)
     }
 
     /// `(forall (…) t)` or `(exists (…) t)` anywhere in a term: `t` read once for every
-    /// value of the variables, which is possible up to [`QUANTIFIED_BITS`] bits of them.
+    /// value of the variables, up to `2^QUANTIFIED_BITS` points (`RoundingMode` has 5 points).
     fn quantifier(
         &mut self,
         sx: &Sx<'s>,
@@ -954,9 +1107,23 @@ impl<'a, 's> State<'a, 's> {
             return Err(sx.err(id, "expected the bound variables and a term"));
         };
         let bound = self.bound(sx, bindings)?;
-        let bits: u32 = bound.iter().map(|(_, (_, w))| u32::from(w.bits())).sum();
-        self.readings = self.readings.saturating_mul(1u64 << bits.min(40));
-        if bits > QUANTIFIED_BITS || self.readings > 1 << (2 * QUANTIFIED_BITS) {
+        let limit = 1u64 << QUANTIFIED_BITS;
+        let mut total = 1u64;
+        for &(_, bsort) in &bound {
+            let card = match bsort {
+                BoundSort::Bool => 2u64,
+                BoundSort::Rm => 5u64,
+                BoundSort::Bv(w) => 1u64.checked_shl(u32::from(w.bits())).unwrap_or(u64::MAX),
+                BoundSort::Fp(f) => 1u64
+                    .checked_shl(u32::from(f.width().bits()))
+                    .unwrap_or(u64::MAX),
+            };
+            total = total.saturating_mul(card);
+        }
+        let prev_readings = self.readings;
+        self.readings = self.readings.saturating_mul(total);
+        if total > limit || self.readings > 1u64 << (2 * QUANTIFIED_BITS) {
+            self.readings = prev_readings;
             return Err(Error::Unsupported(format!(
                 "a quantifier over more than {QUANTIFIED_BITS} bits, other than an asserted \
                  exists or a denied forall"
@@ -964,25 +1131,47 @@ impl<'a, 's> State<'a, 's> {
         }
         let outer = self.scope.len();
         let mut acc = self.cx.bool(forall)?;
-        for point in 0..1u64 << bits {
-            let mut shift = 0;
-            for (name, (make, w)) in &bound {
-                let v = self
-                    .cx
-                    .constant(&BitVec::wrapping_from_u64(*w, point >> shift))?;
-                shift += u32::from(w.bits());
-                self.scope.bind(name, make(v));
+        for point in 0..total {
+            let mut rem = point;
+            for &(name, bsort) in &bound {
+                let val = match bsort {
+                    BoundSort::Rm => {
+                        let idx = (rem % 5) as usize;
+                        rem /= 5;
+                        Val::Rm(RoundingMode::ALL[idx])
+                    }
+                    BoundSort::Bool => {
+                        let bit = (rem & 1) != 0;
+                        rem >>= 1;
+                        Val::Bool(self.cx.bool(bit)?)
+                    }
+                    BoundSort::Bv(w) => {
+                        let bits = u32::from(w.bits());
+                        let v = self.cx.constant(&BitVec::wrapping_from_u64(w, rem))?;
+                        rem >>= bits;
+                        Val::Bv(v)
+                    }
+                    BoundSort::Fp(f) => {
+                        let w = f.width();
+                        let bits = u32::from(w.bits());
+                        let v = self.cx.constant(&BitVec::wrapping_from_u64(w, rem))?;
+                        rem >>= bits;
+                        Val::Fp(v, f)
+                    }
+                };
+                self.scope.bind(name, val);
             }
             let r = self.term_in_scope(sx, body);
             self.scope.truncate(outer);
             let Val::Bool(e) = r? else {
+                self.readings = prev_readings;
                 return Err(sx.err(body, "a quantified term must be Boolean"));
             };
             acc = self
                 .cx
                 .bin(if forall { BinOp::And } else { BinOp::Or }, acc, e)?;
         }
-        self.readings >>= bits;
+        self.readings = prev_readings;
         Ok(Val::Bool(acc))
     }
 
@@ -1058,6 +1247,36 @@ impl<'a, 's> State<'a, 's> {
                 continue;
             }
             let (other_args, other) = (self.env.apps[k].args.clone(), self.env.apps[k].result);
+            // Skip congruence whenever base `Facts` already prove some argument pair cannot match.
+            let mut provably_disjoint = false;
+            for (&x, &y) in vals.iter().zip(&other_args) {
+                match (x, y) {
+                    (Val::Bv(a) | Val::Bool(a), Val::Bv(b) | Val::Bool(b)) => {
+                        if let (Ok(fa), Ok(fb)) = (self.cx.facts(a), self.cx.facts(b))
+                            && crate::facts::decide_cmp(crate::ops::CmpOp::Eq, &fa, &fb)
+                                == Some(false)
+                        {
+                            provably_disjoint = true;
+                            break;
+                        }
+                    }
+                    (Val::Fp(a, f), Val::Fp(b, _)) => {
+                        if let (Ok(fa), Ok(fb)) = (self.cx.facts(a), self.cx.facts(b))
+                            && crate::facts::decide_cmp(crate::ops::CmpOp::Eq, &fa, &fb)
+                                == Some(false)
+                            && !(crate::facts::fp_may_be(f, &fa).0
+                                && crate::facts::fp_may_be(f, &fb).0)
+                        {
+                            provably_disjoint = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if provably_disjoint {
+                continue;
+            }
             let mut same = self.cx.bool(true)?;
             for (&x, &y) in vals.iter().zip(&other_args) {
                 let eq = self.same_value(x, y)?;
@@ -1139,11 +1358,9 @@ impl<'a, 's> State<'a, 's> {
         if self.expanding >= MAX_EXPANSION {
             return Err(sx.err(id, "function definitions nested too deeply"));
         }
-        let mut body = Sx::default();
-        let Some(root) = body.read(&fun.body, &mut 0)? else {
-            return Err(sx.err(id, "the function has no body"));
-        };
-        // The body is its own text: read in a state of its own, the parameters its scope.
+        let body = fun.body.as_sx();
+        let root = fun.body.root;
+        // The body is its own pre-parsed form: read in a state of its own, the parameters its scope.
         let mut inner = State {
             cx: &mut *self.cx,
             env: &mut *self.env,
@@ -1274,18 +1491,25 @@ impl<'a, 's> State<'a, 's> {
                 let mem = &mut self.env.out.arrays[m as usize].1;
                 Ok(mem.load(self.cx, at, i, 1)?)
             }
-            Val::Arr(k) => match self.env.arrs[k as usize] {
-                Arr::Const(_, v) => Ok(v),
-                Arr::Ite(c, x, y) => {
-                    let (x, y) = (self.read(x, i)?, self.read(y, i)?);
-                    Ok(self.cx.select(c, x, y)?)
+            Val::Arr(k) => {
+                if let Some(&cached) = self.env.read_cache.get(&(k, i.index())) {
+                    return Ok(cached);
                 }
-                Arr::Store(x, j, v) => {
-                    let here = self.cx.cmp(CmpOpExt::Eq, i, j)?;
-                    let below = self.read(x, i)?;
-                    Ok(self.cx.select(here, v, below)?)
-                }
-            },
+                let res = match self.env.arrs[k as usize] {
+                    Arr::Const(_, v) => v,
+                    Arr::Ite(c, x, y) => {
+                        let (x, y) = (self.read(x, i)?, self.read(y, i)?);
+                        self.cx.select(c, x, y)?
+                    }
+                    Arr::Store(x, j, v) => {
+                        let here = self.cx.cmp(CmpOpExt::Eq, i, j)?;
+                        let below = self.read(x, i)?;
+                        self.cx.select(here, v, below)?
+                    }
+                };
+                self.env.read_cache.insert((k, i.index()), res);
+                Ok(res)
+            }
             _ => Err(Error::Unsupported("expected an array".into())),
         }
     }
@@ -1772,6 +1996,9 @@ impl<'a, 's> State<'a, 's> {
         if let (Val::Int(i), "int2bv" | "int_to_bv", &[n]) = (v, op, nums) {
             return self.int_to_bv(i, n);
         }
+        if let (Val::Int(i), "divisible", &[n]) = (v, op, nums) {
+            return self.int_divisible(i, n);
+        }
         let x = self.bv(sx, *a, v)?;
         let w = u32::from(self.cx.width(x)?.bits());
         let e = match (op, nums) {
@@ -2133,6 +2360,18 @@ impl<'a, 's> State<'a, 's> {
                         if self.array_sort(t)? != self.array_sort(f)? {
                             return Err(sx.err(id, "ite arms of different sorts"));
                         }
+                        if t == f {
+                            return Ok(t);
+                        }
+                        if !self.env.session
+                            && let (Val::Array(m1, v1), Val::Array(m2, v2)) = (t, f)
+                            && m1 == m2
+                        {
+                            let merged = self.env.out.arrays[m1 as usize]
+                                .1
+                                .merge(self.cx, c, v1, v2)?;
+                            return Ok(Val::Array(m1, merged));
+                        }
                         self.env.arrs.push(Arr::Ite(c, t, f));
                         Ok(Val::Arr(self.env.arrs.len() as u32 - 1))
                     }
@@ -2352,13 +2591,14 @@ impl<'s> State<'_, 's> {
                     return Ok(Val::Bv(bits));
                 }
                 // SMT-LIB leaves the conversion of a NaN, an infinity or a value out of the
-                // target's range open: any value, here a symbol of this application's own.
+                // target's range open: any value, functionally congruent across equal FP inputs.
                 let signed = matches!(op, FpOp::ToSInt(..));
                 let rounded = self.cx.fp(FpOp::RoundToIntegral(rm), f, &[e])?;
                 let n = u32::from(w.bits());
                 let mut ok = {
-                    let nan = self.cx.fp_test(f, FpTest::Nan, e)?;
-                    let inf = self.cx.fp_test(f, FpTest::Infinite, e)?;
+                    // Checking `rounded` also catches finite inputs that round to `±∞`.
+                    let nan = self.cx.fp_test(f, FpTest::Nan, rounded)?;
+                    let inf = self.cx.fp_test(f, FpTest::Infinite, rounded)?;
                     let either = self.cx.bin(BinOp::Or, nan, inf)?;
                     self.cx.un(UnOp::Not, either)?
                 };
@@ -2381,8 +2621,23 @@ impl<'s> State<'_, 's> {
                     let within = self.cx.fp_cmp(f, cmp, rounded, bound)?;
                     ok = self.cx.bin(BinOp::And, ok, within)?;
                 }
-                let open = format!("{}!unspecified!{}", sx.text(id), bits.index());
-                let any = self.cx.symbol(SymbolKey::from(open.as_str()), w)?;
+                let rm_tag = match rm {
+                    RoundingMode::Rne => "rne",
+                    RoundingMode::Rna => "rna",
+                    RoundingMode::Rtp => "rtp",
+                    RoundingMode::Rtn => "rtn",
+                    RoundingMode::Rtz => "rtz",
+                };
+                let tag = if signed { "fp.to_sbv" } else { "fp.to_ubv" };
+                let uf_name = format!("!{tag}!{rm_tag}!{}.{}!{}", f.eb(), f.sb(), w.bits());
+                let uf = Uf {
+                    params: vec![Sort::Fp(f)],
+                    result: Sort::Bv(w),
+                };
+                let Val::Bv(any) = self.apply_uf(sx, id, &uf_name, &uf, &[(id, Val::Fp(e, f))])?
+                else {
+                    unreachable!("to_sbv/to_ubv unspecified UF always returns Bv")
+                };
                 Ok(Val::Bv(self.cx.select(ok, bits, any)?))
             }
             _ => Err(sx.err(id, "wrong operands of a floating-point conversion")),
@@ -2521,10 +2776,20 @@ impl<'s> State<'_, 's> {
                 Ok(Val::Bool(self.cx.fp_test(f, t, xs[0])?))
             }
             ("fp.to_ieee_bv", 1) => {
-                // Every NaN reads as the canonical one.
                 let nan = self.cx.fp_test(f, FpTest::Nan, xs[0])?;
                 let canonical = self.cx.constant(&f.nan())?;
-                Ok(Val::Bv(self.cx.select(nan, canonical, xs[0])?))
+                if self.env.session {
+                    // In a solver session, `fp.to_ieee_bv` on NaN may choose any NaN bit-pattern,
+                    // functionally congruent across all NaNs (all NaNs are equal in FloatingPoint).
+                    let key = format!("!fp.to_ieee_bv!nan!{}.{}", f.eb(), f.sb());
+                    let nan_bv = self.cx.symbol(SymbolKey::from(key.as_str()), f.width())?;
+                    let valid_nan = self.cx.fp_test(f, FpTest::Nan, nan_bv)?;
+                    let chosen_nan = self.cx.select(valid_nan, nan_bv, canonical)?;
+                    Ok(Val::Bv(self.cx.select(nan, chosen_nan, xs[0])?))
+                } else {
+                    // Outside a session, every NaN reads as the canonical one.
+                    Ok(Val::Bv(self.cx.select(nan, canonical, xs[0])?))
+                }
             }
             _ => Err(Error::Unsupported(format!(
                 "the floating-point operator {op} with {n} operand(s)"

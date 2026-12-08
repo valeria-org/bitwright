@@ -134,6 +134,14 @@ enum Map {
     Mul(u32),
     /// `v << s`.
     Shl(u32),
+    /// `udiv(v, d)` (weakly monotone: threshold inversion only).
+    UDiv(u32),
+    /// `sdiv(v, d)` (weakly monotone: threshold inversion only).
+    SDiv(u32),
+    /// `v >>u s` (weakly monotone: threshold inversion only).
+    LShr(u32),
+    /// `v >>s s` (weakly monotone: threshold inversion only).
+    AShr(u32),
     /// `zext(v)`.
     Zext,
     /// `sext(v)`.
@@ -142,6 +150,15 @@ enum Map {
     ConcatHi(u32),
     /// `concat(k, v)`.
     ConcatLo(u32),
+}
+
+impl Map {
+    fn is_weak(&self) -> bool {
+        matches!(
+            self,
+            Map::UDiv(_) | Map::SDiv(_) | Map::LShr(_) | Map::AShr(_)
+        )
+    }
 }
 
 fn bin(op: BinOp, a: &BitVec, b: &BitVec) -> BitVec {
@@ -183,6 +200,10 @@ fn map_at(cx: &Context, n: u32, pos: usize) -> Option<Map> {
         }
         (OpCode::Mul, 0 | 1) => Map::Mul(other),
         (OpCode::Shl, 0) => Map::Shl(node.b),
+        (OpCode::UDiv, 0) => Map::UDiv(node.b),
+        (OpCode::SDiv, 0) => Map::SDiv(node.b),
+        (OpCode::LShr, 0) => Map::LShr(node.b),
+        (OpCode::AShr, 0) => Map::AShr(node.b),
         (OpCode::Zext, 0) => Map::Zext,
         (OpCode::Sext, 0) => Map::Sext,
         (OpCode::Concat, 0) => Map::ConcatHi(node.b),
@@ -379,31 +400,23 @@ fn classify<O: Oracle>(
             }
             let f = dom_facts(cx, o, inner)?;
             let w = f.width();
-            let Ok(w2) = Width::new(w.bits().saturating_mul(2)) else {
-                return Ok(None);
-            };
             let kf = facts_of(cx, o, *k)?;
             match input {
                 U => {
-                    let wide = |v: &BitVec| v.zext(w2).unwrap_or_else(|_| unreachable!());
-                    let p = bin(
-                        BinOp::Mul,
-                        &wide(&f.urange().hi()),
-                        &wide(&kf.urange().hi()),
-                    );
-                    let fits = p.trunc(w).map(|t| wide(&t)) == Ok(p);
+                    let fits = bin(BinOp::UMulHi, &f.urange().hi(), &kf.urange().hi()).is_zero();
                     (fits && !kf.urange().lo().is_zero()).then_some((true, 0))
                 }
                 S => {
-                    let wide = |v: &BitVec| v.sext(w2).unwrap_or_else(|_| unreachable!());
                     let (klo, khi) = (kf.srange().lo(), kf.srange().hi());
+                    let zero = BitVec::zero(w);
+                    let ones = BitVec::ones(w);
                     let fits = [f.srange().lo(), f.srange().hi()].iter().all(|v| {
                         [klo, khi].iter().all(|k| {
-                            let p = bin(BinOp::Mul, &wide(v), &wide(k));
-                            p.trunc(w).map(|t| wide(&t)) == Ok(p)
+                            let lo = bin(BinOp::Mul, v, k);
+                            let hi = bin(BinOp::SMulHi, v, k);
+                            hi == if lo.msb() { ones } else { zero }
                         })
                     });
-                    let zero = BitVec::zero(w);
                     if !fits {
                         None
                     } else if slt(&zero, &klo) {
@@ -429,6 +442,49 @@ fn classify<O: Oracle>(
                 S => (keeps(&f.srange().lo(), BinOp::AShr) && keeps(&f.srange().hi(), BinOp::AShr))
                     .then_some((true, 0)),
             }
+        }
+        Map::UDiv(d) => {
+            if !same || input != U {
+                return Ok(None);
+            }
+            let Some(dv) = cx.const_val(*d) else {
+                return Ok(None);
+            };
+            (!dv.is_zero()).then_some((true, 0))
+        }
+        Map::SDiv(d) => {
+            if !same || input != S {
+                return Ok(None);
+            }
+            let Some(dv) = cx.const_val(*d) else {
+                return Ok(None);
+            };
+            let w = dv.width();
+            let zero = BitVec::zero(w);
+            if slt(&zero, &dv) {
+                Some((true, 0))
+            } else if slt(&dv, &zero) {
+                let f = dom_facts(cx, o, inner)?;
+                if dv != BitVec::ones(w) || f.srange().lo() != BitVec::smin(w) {
+                    Some((false, 0))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        Map::LShr(s) => {
+            if !same || input != U {
+                return Ok(None);
+            }
+            cx.const_val(*s).map(|_| (true, 0))
+        }
+        Map::AShr(s) => {
+            if !same || input != S {
+                return Ok(None);
+            }
+            cx.const_val(*s).map(|_| (true, 0))
         }
     })
 }
@@ -463,6 +519,10 @@ fn apply(cx: &Context, n: u32, map: &Map, v: &BitVec) -> Option<BitVec> {
         Map::SubFrom(a) => bin(BinOp::Sub, &arg_val(cx, a)?, v),
         Map::Mul(i) => bin(BinOp::Mul, v, &k(*i)?),
         Map::Shl(i) => bin(BinOp::Shl, v, &k(*i)?),
+        Map::UDiv(i) => bin(BinOp::UDiv, v, &k(*i)?),
+        Map::SDiv(i) => bin(BinOp::SDiv, v, &k(*i)?),
+        Map::LShr(i) => bin(BinOp::LShr, v, &k(*i)?),
+        Map::AShr(i) => bin(BinOp::AShr, v, &k(*i)?),
         Map::Zext => v.zext(cx.width_of(n)).ok()?,
         Map::Sext => v.sext(cx.width_of(n)).ok()?,
         Map::ConcatHi(i) => BitVec::concat(v, &k(*i)?).ok()?,
@@ -569,6 +629,9 @@ pub(crate) fn cancel_many<O: Oracle>(
         let Some(map0) = map_at(cx, n0, p) else {
             continue;
         };
+        if map0.is_weak() {
+            continue;
+        }
         // With a constant leaf the parameters must be constants, to evaluate the layer.
         if consts && (0..kids0.len()).any(|q| q != p && cx.const_val(kids0[q]).is_none()) {
             continue;

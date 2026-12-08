@@ -970,6 +970,50 @@ rule slt_from_flags_word<W>(a: W, b: W) where 1 < W {
 
 - `(p - q ^ ((p - q ^ p) & (p ^ q))) >>u 7` → `zext<8>(p <s q)`
 
+#### `ct_slt_mask_from_flags` — rule
+
+SF != OF as an all-ones / zero mask.
+
+```text
+rule ct_slt_mask_from_flags<W>(a: W, b: W) where 1 < W {
+        ((a - b) ^ (((a - b) ^ a) & (a ^ b))) >>s (W - 1) => sext<W>(a <s b)
+    }
+```
+
+- `(p - q ^ ((p - q ^ p) & (p ^ q))) >>s 7` → `sext<8>(p <s q)`
+
+#### `ct_ult_bit_from_sub` — rule
+
+Constant-time unsigned borrow (BoringSSL/OpenSSL `ct_lt_u`) as a 0/1 word, mask, or bit.
+
+```text
+rule ct_ult_bit_from_sub<W>(a: W, b: W) where 1 < W {
+        (a ^ ((a ^ b) | ((a - b) ^ b))) >>u (W - 1) => zext<W>(a <u b)
+    }
+```
+
+- `(p ^ ((p ^ q) | ((p - q) ^ q))) >>u 7` → `zext<8>(p <u q)`
+
+#### `ct_ult_mask_from_sub` — rule
+
+```text
+rule ct_ult_mask_from_sub<W>(a: W, b: W) where 1 < W {
+        (a ^ ((a ^ b) | ((a - b) ^ b))) >>s (W - 1) => sext<W>(a <u b)
+    }
+```
+
+- `(p ^ ((p ^ q) | ((p - q) ^ q))) >>s 7` → `sext<8>(p <u q)`
+
+#### `ct_ult_flag_bit` — rule
+
+```text
+rule ct_ult_flag_bit<W>(a: W, b: W) where 1 < W {
+        extract<W - 1, 1>(a ^ ((a ^ b) | ((a - b) ^ b))) => a <u b
+    }
+```
+
+- `extract<7, 1>(p ^ ((p ^ q) | ((p - q) ^ q)))` → `p <u q`
+
 #### `slt_from_flag_bits` — rule
 
 SF != OF as a bit.
@@ -1486,6 +1530,66 @@ rule nonzero_from_sign_union<W>(x: W) where 1 < W {
 
 - `(p | -p) >>u 7` → `zext<8>(p != 0)`
 
+#### `ct_nonzero_mask` — rule
+
+```text
+rule ct_nonzero_mask<W>(x: W) where 1 < W {
+        (x | -x) >>s (W - 1) => sext<W>(x != 0)
+    }
+```
+
+- `(p | -p) >>s 7` → `sext<8>(p != 0)`
+
+#### `ct_is_zero_bit` — rule
+
+```text
+rule ct_is_zero_bit<W>(x: W) where 1 < W {
+        (~x & (x + ones)) >>u (W - 1) => zext<W>(x == 0)
+    }
+```
+
+- `(~p & (p - 1)) >>u 7` → `zext<8>(p == 0)`
+
+#### `ct_is_zero_mask` — rule
+
+```text
+rule ct_is_zero_mask<W>(x: W) where 1 < W {
+        (~x & (x + ones)) >>s (W - 1) => sext<W>(x == 0)
+    }
+```
+
+- `(~p & (p - 1)) >>s 7` → `sext<8>(p == 0)`
+
+#### `sext_add_one` — rule
+
+```text
+rule sext_add_one<W>(c: 1) where 1 < W {
+        sext<W>(c) + 1 => zext<W>(~c)
+    }
+```
+
+- `sext<8>(p:1) + 1` → `zext<8>(~p:1)`
+
+#### `uavg_floor` — rule
+
+```text
+rule uavg_floor<W>(a: W, b: W) where 1 < W, W + 1 <= 512 {
+        (a & b) + ((a ^ b) >>u 1) => extract<1, W>(zext<W + 1>(a) + zext<W + 1>(b))
+    }
+```
+
+- `(p & q) + ((p ^ q) >>u 1)` → `extract<1, 8>(zext<9>(p) + zext<9>(q))`
+
+#### `uavg_ceil` — rule
+
+```text
+rule uavg_ceil<W>(a: W, b: W) where 1 < W, W + 1 <= 512 {
+        (a | b) - ((a ^ b) >>u 1) => extract<1, W>(zext<W + 1>(a) + zext<W + 1>(b) + 1)
+    }
+```
+
+- `(p | q) - ((p ^ q) >>u 1)` → `extract<1, 8>(zext<9>(p) + zext<9>(q) + 1)`
+
 ### core.recovery_bmi2
 
 #### `pdep_pext` — rule
@@ -1702,7 +1806,7 @@ rule pdep_pext_xor_constant<W>(x: W, c: const W, m: const W) {
     }
 ```
 
-- `pdep(pext(p, 1) ^ 1, 1)` → `(p ^ 1) & 1`
+- `pdep(pext(p, 0xa5) ^ 5, 0xa5)` → `(p ^ 0x21) & 0xa5`
 
 ### core.recovery_minmax
 
@@ -2077,6 +2181,26 @@ rule variable_shift_rotate_left<W>(x: W, s: W) {
 ```
 
 - `((p & 15) << (q & 7)) | ((p & 15) >>u (8 - (q & 7)))` → `rotl(p & 15, q & 7)`
+
+#### `variable_shift_rotate_right_xor` — rule
+
+```text
+rule variable_shift_rotate_right_xor<W>(x: W, s: W) {
+        (x >>u s) ^ (x << (W - s)) => rotr(x, s) if proves(s <u W)
+    }
+```
+
+- `((p & 15) >>u (q & 7)) ^ ((p & 15) << (8 - (q & 7)))` → `rotr(p & 15, q & 7)`
+
+#### `variable_shift_rotate_left_xor` — rule
+
+```text
+rule variable_shift_rotate_left_xor<W>(x: W, s: W) {
+        (x << s) ^ (x >>u (W - s)) => rotl(x, s) if proves(s <u W)
+    }
+```
+
+- `((p & 15) << (q & 7)) ^ ((p & 15) >>u (8 - (q & 7)))` → `rotl(p & 15, q & 7)`
 
 #### `xor_zext_lowmask` — rule
 
@@ -2590,6 +2714,66 @@ rule rotl_xor<W>(x: W, y: W, s: W) { rotl(x, s) ^ rotl(y, s) => rotl(x ^ y, s) }
 ```
 
 - `rotl(p, 3) ^ rotl(q, 3)` → `rotl(p ^ q, 3)`
+
+#### `rotr_and` — rule
+
+Likewise for right rotations.
+
+```text
+rule rotr_and<W>(x: W, y: W, s: W) { rotr(x, s) & rotr(y, s) => rotr(x & y, s) }
+```
+
+- `rotr(p, s) & rotr(q, s)` → `rotr(p & q, s)`
+
+#### `rotr_or` — rule
+
+```text
+rule rotr_or<W>(x: W, y: W, s: W) { rotr(x, s) | rotr(y, s) => rotr(x | y, s) }
+```
+
+- `rotr(p, s) | rotr(q, s)` → `rotr(p | q, s)`
+
+#### `rotr_xor` — rule
+
+```text
+rule rotr_xor<W>(x: W, y: W, s: W) { rotr(x, s) ^ rotr(y, s) => rotr(x ^ y, s) }
+```
+
+- `rotr(p, s) ^ rotr(q, s)` → `rotr(p ^ q, s)`
+
+#### `bitrev_and` — rule
+
+Bit reversal permutes bits independently, so it distributes over bitwise ops.
+
+```text
+rule bitrev_and<W>(x: W, y: W) { bitrev(x) & bitrev(y) => bitrev(x & y) }
+```
+
+- `bitrev(p) & bitrev(q)` → `bitrev(p & q)`
+
+#### `bitrev_or` — rule
+
+```text
+rule bitrev_or<W>(x: W, y: W) { bitrev(x) | bitrev(y) => bitrev(x | y) }
+```
+
+- `bitrev(p) | bitrev(q)` → `bitrev(p | q)`
+
+#### `bitrev_xor` — rule
+
+```text
+rule bitrev_xor<W>(x: W, y: W) { bitrev(x) ^ bitrev(y) => bitrev(x ^ y) }
+```
+
+- `bitrev(p) ^ bitrev(q)` → `bitrev(p ^ q)`
+
+#### `bitrev_not` — rule
+
+```text
+rule bitrev_not<W>(x: W) { bitrev(~x) => ~bitrev(x) }
+```
+
+- `bitrev(~p)` → `~bitrev(p)`
 
 #### `rotl_not` — rule
 
@@ -3164,6 +3348,61 @@ rule mask_by_decremented_bit<W>(c: 1, y: W) where 1 < W {
 
 - `(zext<8>(r:1) - 1) & q` → `select(r:1, 0, q)`
 
+#### `usub_sat_add_ult` — rule
+
+Saturating unsigned subtraction plus the subtrahend is the unsigned maximum.
+
+```text
+rule usub_sat_add_ult<W>(x: W, y: W) { select(x <u y, 0, x - y) + y => umax(x, y) }
+```
+
+- `select(p <u q, 0, p - q) + q` → `umax(p, q)`
+
+#### `usub_sat_add_ule` — rule
+
+```text
+rule usub_sat_add_ule<W>(x: W, y: W) { select(x <=u y, 0, x - y) + y => umax(x, y) }
+```
+
+- `select(p <=u q, 0, p - q) + q` → `umax(p, q)`
+
+#### `usub_sat_add_ugt` — rule
+
+```text
+rule usub_sat_add_ugt<W>(x: nonconst W, y: W) { select(y <u x, x - y, 0) + y => umax(x, y) }
+```
+
+- `select(q <u p, p - q, 0) + q` → `umax(p, q)`
+
+#### `usub_sat_add_uge` — rule
+
+```text
+rule usub_sat_add_uge<W>(x: W, y: W) { select(y <=u x, x - y, 0) + y => umax(x, y) }
+```
+
+- `select(q <=u p, p - q, 0) + q` → `umax(p, q)`
+
+#### `abs_neg` — rule
+
+`abs(-x)` and `abs(abs(x))` reduce to `abs(x)` (including at `smin`, where `-smin == smin`).
+
+```text
+rule abs_neg<W>(x: W) { select(-x <s 0, x, -x) => select(x <s 0, -x, x) }
+```
+
+- `select(-p <s 0, p, -p)` → `select(p <s 0, -p, p)`
+
+#### `abs_idempotent` — rule
+
+```text
+rule abs_idempotent<W>(x: W) {
+        select(select(x <s 0, -x, x) <s 0, -select(x <s 0, -x, x), select(x <s 0, -x, x))
+        => select(x <s 0, -x, x)
+    }
+```
+
+- `select(select(p <s 0, -p, p) <s 0, -select(p <s 0, -p, p), select(p <s 0, -p, p))` → `select(p <s 0, -p, p)`
+
 ### core.division
 
 #### `urem_self` — rule
@@ -3195,6 +3434,72 @@ rule urem_urem<W>(x: W, y: W) { urem(urem(x, y), y) => urem(x, y) }
 ```
 
 - `urem(urem(p, q), q)` → `urem(p, q)`
+
+#### `srem_srem` — rule
+
+Likewise signed.
+
+```text
+rule srem_srem<W>(x: W, y: W) { srem(srem(x, y), y) => srem(x, y) }
+```
+
+- `srem(srem(p, q), q)` → `srem(p, q)`
+
+#### `srem_neg_divisor` — rule
+
+The sign of a signed remainder follows the dividend, not the divisor.
+
+```text
+rule srem_neg_divisor<W>(x: W, y: W) { srem(x, -y) => srem(x, y) }
+```
+
+- `srem(p, -q)` → `srem(p, q)`
+
+#### `sub_udiv_mul` — rule
+
+Dividend minus quotient times divisor is the remainder (including for divisor 0).
+
+```text
+rule sub_udiv_mul<W>(x: W, y: nonconst W) { x - udiv(x, y) * y => urem(x, y) }
+```
+
+- `p - udiv(p, q) * q` → `urem(p, q)`
+
+#### `sub_sdiv_mul` — rule
+
+```text
+rule sub_sdiv_mul<W>(x: W, y: nonconst W) { x - sdiv(x, y) * y => srem(x, y) }
+```
+
+- `p - sdiv(p, q) * q` → `srem(p, q)`
+
+#### `sub_sdiv_pow2` — rule
+
+```text
+rule sub_sdiv_pow2<W>(x: W, c: const W, k: const W) {
+        x - (sdiv(x, c) << k) => srem(x, c) if is_pow2(c) && k == ctz(c)
+    }
+```
+
+- `p - (sdiv(p, 8) << 3)` → `srem(p, 8)`
+
+#### `udiv_lt` — rule
+
+When the dividend is strictly below the divisor, quotient is 0 and remainder is the dividend.
+
+```text
+rule udiv_lt<W>(x: W, y: W) { udiv(x, y) => 0 if proves(x <u y) }
+```
+
+- `udiv(p & 3, q | 8)` → `0`
+
+#### `urem_lt` — rule
+
+```text
+rule urem_lt<W>(x: W, y: nonconst W) { urem(x, y) => x if proves(x <u y) }
+```
+
+- `urem(p & 3, q | 8)` → `p & 3`
 
 #### `udiv_identity` — rule
 
@@ -3241,6 +3546,18 @@ rule sdiv_nonnegative_pow2<W>(x: W, c: const W) {
 ```
 
 - `sdiv(p >>u 1, 8)` → `p >>u 1 >>u 3`
+
+#### `srem_nonnegative_pow2` — rule
+
+Signed remainder of a nonnegative value by a positive power of two is a mask.
+
+```text
+rule srem_nonnegative_pow2<W>(x: W, c: const W) {
+        srem(x, c) => x & m if is_pow2(c) && 0 <s c && proves(0 <=s x) let m: W = c + ones
+    }
+```
+
+- `srem(p >>u 1, 8)` → `(p >>u 1) & 7`
 
 ### core.sign_tests
 
@@ -3842,6 +4159,128 @@ rule popcnt_not_or_neg<W>(x: W) { popcnt(~(x | -x)) => ctz(x) }
 
 - `popcnt(~(p | -p))` → `ctz(p)`
 
+#### `popcnt_bitrev` — rule
+
+Bit permutations preserve population count.
+
+```text
+rule popcnt_bitrev<W>(x: W) { popcnt(bitrev(x)) => popcnt(x) }
+```
+
+- `popcnt(bitrev(p))` → `popcnt(p)`
+
+#### `popcnt_rotl` — rule
+
+```text
+rule popcnt_rotl<W>(x: W, s: W) { popcnt(rotl(x, s)) => popcnt(x) }
+```
+
+- `popcnt(rotl(p, q))` → `popcnt(p)`
+
+#### `popcnt_rotr` — rule
+
+```text
+rule popcnt_rotr<W>(x: W, s: W) { popcnt(rotr(x, s)) => popcnt(x) }
+```
+
+- `popcnt(rotr(p, q))` → `popcnt(p)`
+
+#### `clz_bitrev` — rule
+
+Bit reversal swaps leading and trailing zeros.
+
+```text
+rule clz_bitrev<W>(x: W) { clz(bitrev(x)) => ctz(x) }
+```
+
+- `clz(bitrev(p))` → `ctz(p)`
+
+#### `ctz_bitrev` — rule
+
+```text
+rule ctz_bitrev<W>(x: W) { ctz(bitrev(x)) => clz(x) }
+```
+
+- `ctz(bitrev(p))` → `clz(p)`
+
+#### `ctz_neg` — rule
+
+Negation and lowest-set-bit isolation preserve trailing zeros.
+
+```text
+rule ctz_neg<W>(x: W) { ctz(-x) => ctz(x) }
+```
+
+- `ctz(-p)` → `ctz(p)`
+
+#### `ctz_lowest_bit` — rule
+
+```text
+rule ctz_lowest_bit<W>(x: W) { ctz(x & -x) => ctz(x) }
+```
+
+- `ctz(p & -p)` → `ctz(p)`
+
+#### `ctz_eq_zero` — rule
+
+Zero trailing or leading zeros tests bit 0 or the sign bit.
+
+```text
+rule ctz_eq_zero<W>(x: W) where 1 < W { ctz(x) == 0 => trunc<1>(x) }
+```
+
+- `ctz(p) == 0` → `trunc<1>(p)`
+
+#### `clz_eq_zero` — rule
+
+```text
+rule clz_eq_zero<W>(x: W) { clz(x) == 0 => x <s 0 }
+```
+
+- `clz(p) == 0` → `p <s 0`
+
+#### `pext_low_mask` — rule
+
+Contiguous-mask `pdep`/`pext` reductions to mask or shift.
+
+```text
+rule pext_low_mask<W>(x: W, m: const W) {
+        pext(x, m) => x & m if (m & (m + 1)) == 0
+    }
+```
+
+- `pext(p, 0x0f)` → `p & 0x0f`
+
+#### `pdep_low_mask` — rule
+
+```text
+rule pdep_low_mask<W>(x: W, m: const W) {
+        pdep(x, m) => x & m if (m & (m + 1)) == 0
+    }
+```
+
+- `pdep(p, 0x0f)` → `p & 0x0f`
+
+#### `pext_high_mask` — rule
+
+```text
+rule pext_high_mask<W>(x: W, m: const W) {
+        pext(x, m) => x >>u k if m != 0 && (m | (m + ones)) == ones let k: W = ctz(m)
+    }
+```
+
+- `pext(p, 0xf0)` → `p >>u 4`
+
+#### `pdep_high_mask` — rule
+
+```text
+rule pdep_high_mask<W>(x: W, m: const W) {
+        pdep(x, m) => x << k if m != 0 && (m | (m + ones)) == ones let k: W = ctz(m)
+    }
+```
+
+- `pdep(p, 0xf0)` → `p << 4`
+
 ### core.float
 
 #### `div_pow2` — rule
@@ -3923,6 +4362,54 @@ rule add_neg_zero_rne<E, S>(x: E + S) {
 ```
 
 - `fp.sub.rne.f64(fp.from_sbv.rne.f64(i:32), 0)` → `fp.from_sbv.rne.f64(i:32)`
+
+#### `add_neg_zero_rna` — rule
+
+Likewise to nearest, ties away.
+
+```text
+rule add_neg_zero_rna<E, S>(x: E + S) {
+        fp.add.rna<E, S>(x, fp.nzero<E, S>) => x if fp.not_nan<E, S>(x)
+    }
+```
+
+- `fp.sub.rna.f64(fp.from_sbv.rne.f64(i:32), 0)` → `fp.from_sbv.rne.f64(i:32)`
+
+#### `add_neg_zero_rtp` — rule
+
+Likewise toward +∞.
+
+```text
+rule add_neg_zero_rtp<E, S>(x: E + S) {
+        fp.add.rtp<E, S>(x, fp.nzero<E, S>) => x if fp.not_nan<E, S>(x)
+    }
+```
+
+- `fp.sub.rtp.f64(fp.from_sbv.rne.f64(i:32), 0)` → `fp.from_sbv.rne.f64(i:32)`
+
+#### `add_neg_zero_rtz` — rule
+
+Likewise toward 0.
+
+```text
+rule add_neg_zero_rtz<E, S>(x: E + S) {
+        fp.add.rtz<E, S>(x, fp.nzero<E, S>) => x if fp.not_nan<E, S>(x)
+    }
+```
+
+- `fp.sub.rtz.f64(fp.from_sbv.rne.f64(i:32), 0)` → `fp.from_sbv.rne.f64(i:32)`
+
+#### `add_pos_zero_rtn` — rule
+
+Toward −∞, adding +0 changes no number, a zero included (−0 + +0 is −0, +0 + +0 is +0).
+
+```text
+rule add_pos_zero_rtn<E, S>(x: E + S) {
+        fp.add.rtn<E, S>(x, fp.zero<E, S>) => x if fp.not_nan<E, S>(x)
+    }
+```
+
+- `fp.add.rtn.f64(fp.from_sbv.rne.f64(i:32), 0)` → `fp.from_sbv.rne.f64(i:32)`
 
 #### `eq_self` — rule
 
@@ -4118,6 +4605,16 @@ rule add_neg_zero_rtz<E, S>(x: E + S) { fp.add.rtz<E, S>(x, fp.nzero<E, S>) => x
 ```
 
 - `fp.add.rtz.f32(p:32, 0x80000000)` → `p:32`
+
+#### `add_pos_zero_rtn` — rule (`#[float_values]`: equal as floats, applied only on request)
+
+Toward −∞, `x + (+0)` is `x` as a float.
+
+```text
+rule add_pos_zero_rtn<E, S>(x: E + S) { fp.add.rtn<E, S>(x, fp.zero<E, S>) => x }
+```
+
+- `fp.add.rtn.f32(p:32, 0)` → `p:32`
 
 #### `min_self` — rule (`#[float_values]`: equal as floats, applied only on request)
 
@@ -4339,6 +4836,90 @@ rule mul_zero<W>(x: W) { x * 0 => 0 }
 rule add_zero<W>(x: W) { x + 0 => x }
 ```
 
+#### `sub_self` — rule
+
+```text
+rule sub_self<W>(x: W) { x - x => 0 }
+```
+
+#### `sub_zero` — rule
+
+```text
+rule sub_zero<W>(x: W) { x - 0 => x }
+```
+
+#### `zero_sub` — rule
+
+```text
+rule zero_sub<W>(x: W) { 0 - x => -x }
+```
+
+#### `xor_self` — rule
+
+```text
+rule xor_self<W>(x: W) { x ^ x => 0 }
+```
+
+#### `xor_zero` — rule
+
+```text
+rule xor_zero<W>(x: W) { x ^ 0 => x }
+```
+
+#### `and_self` — rule
+
+```text
+rule and_self<W>(x: W) { x & x => x }
+```
+
+#### `and_zero` — rule
+
+```text
+rule and_zero<W>(x: W) { x & 0 => 0 }
+```
+
+#### `and_ones` — rule
+
+```text
+rule and_ones<W>(x: W) { x & ones => x }
+```
+
+#### `or_self` — rule
+
+```text
+rule or_self<W>(x: W) { x | x => x }
+```
+
+#### `or_zero` — rule
+
+```text
+rule or_zero<W>(x: W) { x | 0 => x }
+```
+
+#### `or_ones` — rule
+
+```text
+rule or_ones<W>(x: W) { x | ones => ones }
+```
+
+#### `and_not_self` — rule
+
+```text
+rule and_not_self<W>(x: W) { x & ~x => 0 }
+```
+
+#### `or_not_self` — rule
+
+```text
+rule or_not_self<W>(x: W) { x | ~x => ones }
+```
+
+#### `xor_not_self` — rule
+
+```text
+rule xor_not_self<W>(x: W) { x ^ ~x => ones }
+```
+
 ### eqsat.casts
 
 #### `zext_and` — identity (directed and search)
@@ -4509,6 +5090,44 @@ identity rotl_xor<W>(x: W, y: W, s: W) { rotl(x ^ y, s) <=> rotl(x, s) ^ rotl(y,
 
 - `rotl(p ^ q, r)` → `rotl(p, r) ^ rotl(q, r)`
 
+#### `rotr_xor` — identity (search only)
+
+```text
+identity rotr_xor<W>(x: W, y: W, s: W) { rotr(x ^ y, s) <=> rotr(x, s) ^ rotr(y, s) }
+```
+
+- `rotr(p ^ q, r)` → `rotr(p, r) ^ rotr(q, r)`
+
+#### `shl_zero` — rule
+
+```text
+rule shl_zero<W>(x: W) { x << 0 => x }
+```
+
+#### `lshr_zero` — rule
+
+```text
+rule lshr_zero<W>(x: W) { x >>u 0 => x }
+```
+
+#### `ashr_zero` — rule
+
+```text
+rule ashr_zero<W>(x: W) { x >>s 0 => x }
+```
+
+#### `rotl_zero` — rule
+
+```text
+rule rotl_zero<W>(x: W) { rotl(x, 0) => x }
+```
+
+#### `rotr_zero` — rule
+
+```text
+rule rotr_zero<W>(x: W) { rotr(x, 0) => x }
+```
+
 ### eqsat.select
 
 #### `select_add` — identity (search only)
@@ -4541,11 +5160,159 @@ identity select_and<W>(c: 1, x: W, y: W, z: W) {
 
 - `select(c:1, p, q) & r` → `select(c:1, p & r, q & r)`
 
+#### `select_or` — identity (search only)
+
+```text
+identity select_or<W>(c: 1, x: W, y: W, z: W) {
+        select(c, x, y) | z <=> select(c, x | z, y | z)
+    }
+```
+
+- `select(c:1, p, q) | r` → `select(c:1, p | r, q | r)`
+
+#### `select_mul` — identity (search only)
+
+```text
+identity select_mul<W>(c: 1, x: W, y: W, z: W) {
+        select(c, x, y) * z <=> select(c, x * z, y * z)
+    }
+```
+
+- `select(c:1, p, q) * r` → `select(c:1, p * r, q * r)`
+
+#### `select_not_cond` — identity (directed and search)
+
+```text
+identity select_not_cond<W>(c: 1, x: W, y: W) {
+        select(~c, x, y) <=> select(c, y, x)
+    }
+```
+
 #### `select_same` — rule
 
 ```text
 rule select_same<W>(c: 1, x: W) { select(c, x, x) => x }
 ```
+
+### eqsat.cmp
+
+#### `not_eq` — identity (directed and search)
+
+```text
+identity not_eq<W>(x: W, y: W) { ~(x == y) <=> x != y }
+```
+
+#### `not_ult` — identity (directed and search)
+
+```text
+identity not_ult<W>(x: W, y: W) { ~(x <u y) <=> y <=u x }
+```
+
+#### `not_slt` — identity (directed and search)
+
+```text
+identity not_slt<W>(x: W, y: W) { ~(x <s y) <=> y <=s x }
+```
+
+#### `eq_add_cancel` — rule
+
+```text
+rule eq_add_cancel<W>(x: W, y: W, z: W) { (x + z) == (y + z) => x == y }
+```
+
+- `(p + r) == (q + r)` → `p == q`
+
+#### `eq_xor_cancel` — rule
+
+```text
+rule eq_xor_cancel<W>(x: W, y: W, z: W) { (x ^ z) == (y ^ z) => x == y }
+```
+
+- `(p ^ r) == (q ^ r)` → `p == q`
+
+#### `eq_self` — rule
+
+```text
+rule eq_self<W>(x: W) { x == x => 1 }
+```
+
+#### `ult_self` — rule
+
+```text
+rule ult_self<W>(x: W) { x <u x => 0 }
+```
+
+### eqsat.bitops
+
+#### `bitrev_xor` — identity (search only)
+
+```text
+identity bitrev_xor<W>(x: W, y: W) { bitrev(x ^ y) <=> bitrev(x) ^ bitrev(y) }
+```
+
+- `bitrev(p ^ q)` → `bitrev(p) ^ bitrev(q)`
+
+#### `bitrev_and` — identity (search only)
+
+```text
+identity bitrev_and<W>(x: W, y: W) { bitrev(x & y) <=> bitrev(x) & bitrev(y) }
+```
+
+- `bitrev(p & q)` → `bitrev(p) & bitrev(q)`
+
+#### `bitrev_or` — identity (search only)
+
+```text
+identity bitrev_or<W>(x: W, y: W) { bitrev(x | y) <=> bitrev(x) | bitrev(y) }
+```
+
+- `bitrev(p | q)` → `bitrev(p) | bitrev(q)`
+
+#### `bitrev_bitrev` — rule
+
+```text
+rule bitrev_bitrev<W>(x: W) { bitrev(bitrev(x)) => x }
+```
+
+#### `popcnt_bitrev` — rule
+
+```text
+rule popcnt_bitrev<W>(x: W) { popcnt(bitrev(x)) => popcnt(x) }
+```
+
+- `popcnt(bitrev(p))` → `popcnt(p)`
+
+#### `clz_bitrev` — rule
+
+```text
+rule clz_bitrev<W>(x: W) { clz(bitrev(x)) => ctz(x) }
+```
+
+- `clz(bitrev(p))` → `ctz(p)`
+
+#### `ctz_bitrev` — rule
+
+```text
+rule ctz_bitrev<W>(x: W) { ctz(bitrev(x)) => clz(x) }
+```
+
+- `ctz(bitrev(p))` → `clz(p)`
+
+#### `popcnt_rotl` — rule
+
+```text
+rule popcnt_rotl<W>(x: W, s: W) { popcnt(rotl(x, s)) => popcnt(x) }
+```
+
+- `popcnt(rotl(p, q))` → `popcnt(p)`
+
+#### `popcnt_rotr` — rule
+
+```text
+rule popcnt_rotr<W>(x: W, s: W) { popcnt(rotr(x, s)) => popcnt(x) }
+```
+
+- `popcnt(rotr(p, q))` → `popcnt(p)`
 
 ### eqsat.facts
 

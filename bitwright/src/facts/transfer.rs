@@ -468,36 +468,58 @@ fn unary(op: UnOp, a: &Facts) -> Facts {
             Facts::reduce(known, u, s).unwrap_or_else(|| Facts::top(w))
         }
         UnOp::Popcnt => {
-            let lo = u64::from(count_ones(&a.known.known_one()));
-            let hi = wb - u64::from(count_ones(&a.known.known_zero()));
-            from_urange(small(w, lo), small(w, hi))
+            let mut lo = u64::from(count_ones(&a.known.known_one()));
+            if !a.urange.lo().is_zero() {
+                lo = lo.max(1);
+            }
+            let hi_kb = wb - u64::from(count_ones(&a.known.known_zero()));
+            let hi_u = u64::from(max_popcnt_le(&a.urange.hi()));
+            let hi = hi_kb.min(hi_u);
+            from_urange(small(w, lo), small(w, hi.max(lo)))
         }
         UnOp::Clz => {
-            let lo = u64::from(a.known.leading_known_zeros());
+            // `clz` is antitone on unsigned integers: `x <=u y => clz(x) >= clz(y)`.
+            let lo = u64::from(a.known.leading_known_zeros())
+                .max(u64::from(leading_zeros(&a.urange.hi())));
             let one = a.known.known_one();
-            let hi = if one.is_zero() {
+            let hi_kb = if one.is_zero() {
                 wb
             } else {
                 u64::from(leading_zeros(&one))
             };
+            let hi = hi_kb.min(u64::from(leading_zeros(&a.urange.lo())));
             from_urange(small(w, lo), small(w, hi.max(lo)))
         }
         UnOp::Ctz => {
             let lo = u64::from(a.known.trailing_known_zeros());
             let one = a.known.known_one();
-            let hi = if one.is_zero() {
+            let mut hi = if one.is_zero() {
                 wb
             } else {
                 u64::from(trailing_zeros(&one))
             };
+            // A nonzero value has a set bit at or below the highest set bit of `urange.hi()`.
+            if !a.urange.lo().is_zero() {
+                let top_bit = wb - 1 - u64::from(leading_zeros(&a.urange.hi()));
+                hi = hi.min(top_bit);
+            }
             from_urange(small(w, lo), small(w, hi.max(lo)))
         }
         UnOp::Bswap | UnOp::BitRev => {
             let p = |m: &BitVec| BitVec::un_unchecked(op, m);
-            Facts::from_known(KnownBits::from_masks(
-                p(&a.known.known_zero()),
-                p(&a.known.known_one()),
-            ))
+            let known = KnownBits::from_masks(p(&a.known.known_zero()), p(&a.known.known_one()));
+            let lo = if !a.contains(&BitVec::zero(w)) {
+                BitVec::one(w)
+            } else {
+                BitVec::zero(w)
+            };
+            let hi = if !a.contains(&BitVec::ones(w)) {
+                BitVec::bin_unchecked(BinOp::Sub, &BitVec::ones(w), &BitVec::one(w))
+            } else {
+                BitVec::ones(w)
+            };
+            let u = URange::new(lo, hi).unwrap_or(URange::full(w));
+            Facts::reduce(known, u, SRange::full(w)).unwrap_or_else(|| Facts::top(w))
         }
     }
 }
@@ -702,9 +724,44 @@ fn binary(op: BinOp, a: &Facts, b: &Facts) -> Facts {
         BinOp::Mul => mul_wide(a, b),
         BinOp::UMulHi => {
             let (au, bu) = (a.urange, b.urange);
-            from_urange(bin(&au.lo(), &bu.lo()), bin(&au.hi(), &bu.hi()))
+            let mut f = from_urange(bin(&au.lo(), &bu.lo()), bin(&au.hi(), &bu.hi()));
+            // `umulhi(x, 2^k) == x >>u (W - k)`.
+            let wb = u32::from(w.bits());
+            let pow2_shift = |other: &Facts, c: Option<BitVec>| -> Option<Facts> {
+                let c = c?;
+                if count_ones(&c) == 1 {
+                    let k = trailing_zeros(&c);
+                    Some(shift_const_wide(BinOp::LShr, other, wb - k))
+                } else {
+                    None
+                }
+            };
+            if let Some(g) = pow2_shift(a, bc).or_else(|| pow2_shift(b, a.known.as_constant())) {
+                f = f.meet(&g).unwrap_or(f);
+            }
+            f
         }
-        BinOp::SMulHi => top(),
+        BinOp::SMulHi => {
+            // `smulhi(x, y) = floor((x * y) / 2^W)` is monotone in each operand separately and
+            // never overflows the signed W-bit range, so its extremes lie at the four corners.
+            let xs = [a.srange.lo(), a.srange.hi()];
+            let ys = [b.srange.lo(), b.srange.hi()];
+            let mut lo = bin(&xs[0], &ys[0]);
+            let mut hi = lo;
+            for x in &xs {
+                for y in &ys {
+                    let v = bin(x, y);
+                    if slt(&v, &lo) {
+                        lo = v;
+                    }
+                    if slt(&hi, &v) {
+                        hi = v;
+                    }
+                }
+            }
+            let s = SRange::new(lo, hi).unwrap_or(full_s);
+            reduce(KnownBits::unknown(w), full_u, s)
+        }
         BinOp::UDiv => {
             let (au, bu) = (a.urange, b.urange);
             if bu.hi().is_zero() {
@@ -737,6 +794,10 @@ fn binary(op: BinOp, a: &Facts, b: &Facts) -> Facts {
         }
         BinOp::URem => {
             let (au, bu) = (a.urange, b.urange);
+            // If `a <u b` for every pair (with `b != 0`), `urem(a, b) == a`.
+            if !bu.lo().is_zero() && ult(&au.hi(), &bu.lo()) {
+                return *a;
+            }
             // The remainder never exceeds the dividend (for b = 0 it is the dividend).
             let mut hi = au.hi();
             if !bu.lo().is_zero() {
@@ -746,6 +807,15 @@ fn binary(op: BinOp, a: &Facts, b: &Facts) -> Facts {
                 }
             }
             let mut f = from_urange(BitVec::zero(w), hi);
+            // Common trailing zeros of dividend and divisor divide the remainder.
+            let tz = a
+                .known
+                .trailing_known_zeros()
+                .min(b.known.trailing_known_zeros());
+            if tz > 0 {
+                let k = KnownBits::from_masks(low_mask(w, tz), BitVec::zero(w));
+                f = f.meet_known(&k).unwrap_or(f);
+            }
             // Every remainder by d is congruent to `lo` modulo gcd(stride, d).
             if let Some(d) = b.known.as_constant().and_then(|d| d.to_u64())
                 && d > 0
@@ -768,55 +838,91 @@ fn binary(op: BinOp, a: &Facts, b: &Facts) -> Facts {
             f
         }
         BinOp::SDiv => {
-            // Truncating division is monotone in each argument within one divisor sign, so
-            // the extremes are at the corners (narrow widths, divisor range excluding 0).
+            // Non-negative dividend with strictly positive divisor matches unsigned division.
             let (d_lo, d_hi) = (b.srange.lo(), b.srange.hi());
             let zero = BitVec::zero(w);
+            if !a.srange.lo().msb() && slt(&zero, &d_lo) {
+                return binary(BinOp::UDiv, a, b);
+            }
+            // Truncating division is monotone in each argument within one divisor sign (provided
+            // the wrapping corner `(smin, -1)` is excluded), so extremes lie at the four corners.
             let one_sided = slt(&zero, &d_lo) || slt(&d_hi, &zero);
-            if one_sided {
-                let q = |x: i128, y: i128| {
-                    if y == -1 && x == min_signed(w) {
-                        None // wraps to smin: not monotone across this corner
-                    } else {
-                        Some(x / y)
+            let neg_one = BitVec::ones(w);
+            let hits_smin_neg1 =
+                a.srange.lo() == BitVec::smin(w) && sle(&d_lo, &neg_one) && sle(&neg_one, &d_hi);
+            if one_sided && !hits_smin_neg1 {
+                let xs = [a.srange.lo(), a.srange.hi()];
+                let ys = [d_lo, d_hi];
+                let mut lo = bin(&xs[0], &ys[0]);
+                let mut hi = lo;
+                for x in &xs {
+                    for y in &ys {
+                        let v = bin(x, y);
+                        if slt(&v, &lo) {
+                            lo = v;
+                        }
+                        if slt(&hi, &v) {
+                            hi = v;
+                        }
                     }
-                };
-                if let Some(s) = signed_corners(w, a, b, q) {
+                }
+                if let Some(s) = SRange::new(lo, hi) {
                     return reduce(KnownBits::unknown(w), full_u, s);
                 }
             }
             top()
         }
         BinOp::SRem => {
-            // |r| < |d| and the sign follows the dividend (narrow widths).
+            // |r| < |d|, sign follows the dividend, and common trailing zeros are preserved.
             let (d_lo, d_hi) = (b.srange.lo(), b.srange.hi());
+            let (alo, ahi) = (a.srange.lo(), a.srange.hi());
             let zero = BitVec::zero(w);
-            let bound = if slt(&zero, &d_lo) {
-                d_hi.to_i128().filter(|_| w.bits() <= 64)
-            } else if slt(&d_hi, &zero) && d_lo != BitVec::smin(w) {
-                d_lo.to_i128().filter(|_| w.bits() <= 64).map(|v| -v)
+            let one = BitVec::one(w);
+            let smin = BitVec::smin(w);
+            let neg = |v: &BitVec| BitVec::un_unchecked(UnOp::Neg, v);
+            // If `|a| < |b|` for every pair (with `b != 0`), `srem(a, b) == a`.
+            if slt(&zero, &d_lo) && slt(&neg(&d_lo), &alo) && slt(&ahi, &d_lo) {
+                return *a;
+            }
+            if slt(&d_hi, &zero) && d_hi != smin && slt(&d_hi, &alo) && slt(&ahi, &neg(&d_hi)) {
+                return *a;
+            }
+            let lim = if slt(&zero, &d_lo) {
+                Some(BitVec::bin_unchecked(BinOp::Sub, &d_hi, &one))
+            } else if slt(&d_hi, &zero) {
+                if d_lo == smin {
+                    Some(BitVec::smax(w))
+                } else {
+                    Some(BitVec::bin_unchecked(BinOp::Sub, &neg(&d_lo), &one))
+                }
             } else {
                 None
             };
-            if let (Some(m), Some(alo), Some(ahi)) =
-                (bound, a.srange.lo().to_i128(), a.srange.hi().to_i128())
-            {
-                let lim = m - 1;
-                let (lo, hi) = if alo >= 0 {
-                    (0, ahi.min(lim))
-                } else if ahi <= 0 {
-                    (alo.max(-lim), 0)
+            let tz = a
+                .known
+                .trailing_known_zeros()
+                .min(b.known.trailing_known_zeros());
+            let known = if tz > 0 {
+                KnownBits::from_masks(low_mask(w, tz), zero)
+            } else {
+                KnownBits::unknown(w)
+            };
+            let s = if let Some(lim) = lim {
+                let neg_lim = neg(&lim);
+                let min_s = |x: BitVec, y: BitVec| if slt(&x, &y) { x } else { y };
+                let max_s = |x: BitVec, y: BitVec| if slt(&x, &y) { y } else { x };
+                let (lo, hi) = if !alo.msb() {
+                    (zero, min_s(ahi, lim))
+                } else if sle(&ahi, &zero) {
+                    (max_s(alo, neg_lim), zero)
                 } else {
-                    (-lim, lim)
+                    (max_s(alo, neg_lim), min_s(ahi, lim))
                 };
-                let s = SRange::new(
-                    BitVec::wrapping_from_i128(w, lo),
-                    BitVec::wrapping_from_i128(w, hi),
-                )
-                .unwrap_or(full_s);
-                return reduce(KnownBits::unknown(w), full_u, s);
-            }
-            top()
+                SRange::new(lo, hi).unwrap_or(full_s)
+            } else {
+                full_s
+            };
+            reduce(known, full_u, s)
         }
         BinOp::And | BinOp::Or | BinOp::Xor if w.bits() <= 64 => bitwise_word(op, a, b),
         BinOp::And | BinOp::Or | BinOp::Xor => bitwise_wide(op, a, b),
@@ -861,16 +967,20 @@ fn add_sub_wide(op: BinOp, a: &Facts, b: &Facts) -> Facts {
         kb_add_carry_wide(&a.known, &kb_not(&b.known), true)
     };
     let (au, bu, as_, bs) = (a.urange, b.urange, a.srange, b.srange);
-    // Without wrap-around, a sum or difference of members steps by the strides' gcd.
+    // Without wrap-around, or when both endpoints wrap uniformly, a sum or difference stays a
+    // single strided unsigned interval stepping by the strides' gcd.
     let stride = gcd(au.stride(), bu.stride());
     let u = if op == BinOp::Add {
+        let lo = bin(&au.lo(), &bu.lo());
         let hi = bin(&au.hi(), &bu.hi());
-        if ule(&au.hi(), &hi) {
-            strided(bin(&au.lo(), &bu.lo()), hi, stride, full_u)
+        // No wrap (`ahi + bhi < 2^W` <=> `ahi <= hi`) or uniform wrap (`alo + blo >= 2^W` <=> `lo < alo`).
+        if ule(&au.hi(), &hi) || ult(&lo, &au.lo()) {
+            strided(lo, hi, stride, full_u)
         } else {
             full_u
         }
-    } else if ule(&bu.hi(), &au.lo()) {
+    } else if ule(&bu.hi(), &au.lo()) || ult(&au.hi(), &bu.lo()) {
+        // No borrow (`alo >= bhi`) or uniform borrow (`ahi < blo`).
         strided(
             bin(&au.lo(), &bu.hi()),
             bin(&au.hi(), &bu.lo()),
@@ -881,18 +991,18 @@ fn add_sub_wide(op: BinOp, a: &Facts, b: &Facts) -> Facts {
         full_u
     };
     let s = {
-        // No signed overflow at either end means none in between.
+        // Same signed overflow region at both ends means monotone wrap across the whole interval.
         let (lo, hi) = if op == BinOp::Add {
             ((as_.lo(), bs.lo()), (as_.hi(), bs.hi()))
         } else {
             ((as_.lo(), bs.hi()), (as_.hi(), bs.lo()))
         };
-        match (
-            signed_exact(op, &lo.0, &lo.1),
-            signed_exact(op, &hi.0, &hi.1),
-        ) {
-            (Some(l), Some(h)) => SRange::new(l, h).unwrap_or(full_s),
-            _ => full_s,
+        let (l, lt) = signed_classify(op, &lo.0, &lo.1);
+        let (h, ht) = signed_classify(op, &hi.0, &hi.1);
+        if lt == ht {
+            SRange::new(l, h).unwrap_or(full_s)
+        } else {
+            full_s
         }
     };
     reduce(known, u, s)
@@ -952,13 +1062,14 @@ fn add_sub_word(op: BinOp, a: &Facts, b: &Facts) -> Facts {
     };
     let stride = gcd(astride, bstride);
     let u = if add {
+        let lo = alo.wrapping_add(blo) & m;
         let hi = ahi.wrapping_add(bhi) & m;
-        if ahi <= hi {
-            u_strided(alo.wrapping_add(blo) & m, hi, stride, m)
+        if ahi <= hi || lo < alo {
+            u_strided(lo, hi, stride, m)
         } else {
             (0, m, 1)
         }
-    } else if bhi <= alo {
+    } else if bhi <= alo || ahi < blo {
         u_strided(
             alo.wrapping_sub(bhi) & m,
             ahi.wrapping_sub(blo) & m,
@@ -968,27 +1079,35 @@ fn add_sub_word(op: BinOp, a: &Facts, b: &Facts) -> Facts {
     } else {
         (0, m, 1)
     };
-    // Signed bounds as integers; a result outside the width's signed range overflowed.
+    // Signed bounds as integers; uniform signed wrap preserves order on the wrapped interval.
     let shift = 64 - u32::from(w.bits());
     let signed = |v: u64| i128::from(((v << shift) as i64) >> shift);
     let (smin, smax) = (-(1i128 << (w.bits() - 1)), (1i128 << (w.bits() - 1)) - 1);
-    let exact = |x: u64, y: u64| {
+    let classify = |x: u64, y: u64| -> (u64, i8) {
         let (x, y) = (signed(x), signed(y));
         let r = if add { x + y } else { x - y };
-        (smin..=smax).contains(&r).then_some((r as u64) & m)
+        let tag = if r > smax {
+            1
+        } else if r < smin {
+            -1
+        } else {
+            0
+        };
+        ((r as u64) & m, tag)
     };
-    let (lo, hi) = if add {
-        (exact(aslo, bslo), exact(ashi, bshi))
+    let ((l, lt), (h, ht)) = if add {
+        (classify(aslo, bslo), classify(ashi, bshi))
     } else {
-        (exact(aslo, bshi), exact(ashi, bslo))
+        (classify(aslo, bshi), classify(ashi, bslo))
     };
-    let s = match (lo, hi) {
-        (Some(l), Some(h)) => s_new(l, h, w),
-        _ => s_new(
+    let s = if lt == ht {
+        s_new(l, h, w)
+    } else {
+        s_new(
             1 << (w.bits() - 1),
             (1u64 << (w.bits() - 1)).wrapping_sub(1) & m,
             w,
-        ),
+        )
     };
     reduce_words(w, z, o, u, s)
 }
@@ -1007,6 +1126,29 @@ fn bitwise_wide(op: BinOp, a: &Facts, b: &Facts) -> Facts {
                 bv_or(&a.known.known_zero(), &b.known.known_zero()),
                 bv_and(&a.known.known_one(), &b.known.known_one()),
             );
+            let is_align = |mask: &BitVec| {
+                let inv = bv_not(mask);
+                bv_and(&inv, &bv_add(&inv, &BitVec::one(w))).is_zero()
+            };
+            // An alignment mask `~low_mask(k)` is monotone in both unsigned and signed orders.
+            let align = if let Some(mask) = b.known.as_constant()
+                && is_align(&mask)
+            {
+                Some((a, mask))
+            } else if let Some(mask) = a.known.as_constant()
+                && is_align(&mask)
+            {
+                Some((b, mask))
+            } else {
+                None
+            };
+            if let Some((x, mask)) = align {
+                let u = URange::new(bv_and(&x.urange.lo(), &mask), bv_and(&x.urange.hi(), &mask))
+                    .unwrap_or(full_u);
+                let s = SRange::new(bv_and(&x.srange.lo(), &mask), bv_and(&x.srange.hi(), &mask))
+                    .unwrap_or(full_s);
+                return reduce(known, u, s);
+            }
             let hi = if ult(&a.urange.hi(), &b.urange.hi()) {
                 a.urange.hi()
             } else {
@@ -1019,6 +1161,10 @@ fn bitwise_wide(op: BinOp, a: &Facts, b: &Facts) -> Facts {
             )
         }
         BinOp::Or => {
+            // Disjoint operands have no carries, so `a | b == a + b` without unsigned wrap.
+            if bv_and(&a.known.maybe_one(), &b.known.maybe_one()).is_zero() {
+                return add_sub_wide(BinOp::Add, a, b);
+            }
             let known = KnownBits::from_masks(
                 bv_and(&a.known.known_zero(), &b.known.known_zero()),
                 bv_or(&a.known.known_one(), &b.known.known_one()),
@@ -1035,6 +1181,9 @@ fn bitwise_wide(op: BinOp, a: &Facts, b: &Facts) -> Facts {
             )
         }
         BinOp::Xor => {
+            if bv_and(&a.known.maybe_one(), &b.known.maybe_one()).is_zero() {
+                return add_sub_wide(BinOp::Add, a, b);
+            }
             let (az, ao, bz, bo) = (
                 a.known.known_zero(),
                 a.known.known_one(),
@@ -1054,8 +1203,8 @@ fn bitwise_wide(op: BinOp, a: &Facts, b: &Facts) -> Facts {
 fn bitwise_word(op: BinOp, a: &Facts, b: &Facts) -> Facts {
     let w = a.width();
     let m = wmask(w);
-    let [az, ao, alo, ahi, ..] = words(a);
-    let [bz, bo, blo, bhi, ..] = words(b);
+    let [az, ao, alo, ahi, _, aslo, ashi] = words(a);
+    let [bz, bo, blo, bhi, _, bslo, bshi] = words(b);
     let sign = 1u64 << (w.bits() - 1);
     let full_s = (sign, sign.wrapping_sub(1) & m);
     // `URange::new(lo, hi)`, else every value.
@@ -1066,29 +1215,93 @@ fn bitwise_word(op: BinOp, a: &Facts, b: &Facts) -> Facts {
             (0, m, 1)
         }
     };
+    let is_align = |mask: u64| {
+        let inv = !mask & m;
+        (inv & inv.wrapping_add(1)) == 0
+    };
     match op {
-        BinOp::And => reduce_words(w, az | bz, ao & bo, interval(0, ahi.min(bhi)), full_s),
-        BinOp::Or => reduce_words(w, az & bz, ao | bo, interval(alo.max(blo), m), full_s),
-        _ => reduce_words(
-            w,
-            (az & bz) | (ao & bo),
-            (az & bo) | (ao & bz),
-            (0, m, 1),
-            full_s,
-        ),
+        BinOp::And => {
+            if (bz | bo) == m && is_align(bo) {
+                return reduce_words(
+                    w,
+                    az | bz,
+                    ao & bo,
+                    interval(alo & bo, ahi & bo),
+                    s_new(aslo & bo, ashi & bo, w),
+                );
+            }
+            if (az | ao) == m && is_align(ao) {
+                return reduce_words(
+                    w,
+                    az | bz,
+                    ao & bo,
+                    interval(blo & ao, bhi & ao),
+                    s_new(bslo & ao, bshi & ao, w),
+                );
+            }
+            reduce_words(w, az | bz, ao & bo, interval(0, ahi.min(bhi)), full_s)
+        }
+        BinOp::Or => {
+            if (!az & !bz & m) == 0 {
+                return add_sub_word(BinOp::Add, a, b);
+            }
+            reduce_words(w, az & bz, ao | bo, interval(alo.max(blo), m), full_s)
+        }
+        _ => {
+            if (!az & !bz & m) == 0 {
+                return add_sub_word(BinOp::Add, a, b);
+            }
+            reduce_words(
+                w,
+                (az & bz) | (ao & bo),
+                (az & bo) | (ao & bz),
+                (0, m, 1),
+                full_s,
+            )
+        }
     }
 }
 
-/// `x op y` exactly, if it does not overflow as a signed operation.
-fn signed_exact(op: BinOp, x: &BitVec, y: &BitVec) -> Option<BitVec> {
+/// `x op y` and its signed overflow region (`-1` negative wrap, `0` exact, `+1` positive wrap).
+fn signed_classify(op: BinOp, x: &BitVec, y: &BitVec) -> (BitVec, i8) {
     let r = BitVec::bin_unchecked(op, x, y);
     let (sx, sy, sr) = (x.msb(), y.msb(), r.msb());
-    let overflow = match op {
-        BinOp::Add => sx == sy && sr != sx,
-        BinOp::Sub => sx != sy && sr != sx,
-        _ => true,
+    let tag = match op {
+        BinOp::Add => {
+            if !sx && !sy && sr {
+                1
+            } else if sx && sy && !sr {
+                -1
+            } else {
+                0
+            }
+        }
+        BinOp::Sub => {
+            if !sx && sy && sr {
+                1
+            } else if sx && !sy && !sr {
+                -1
+            } else {
+                0
+            }
+        }
+        _ => 0,
     };
-    (!overflow).then_some(r)
+    (r, tag)
+}
+
+/// Maximum `popcnt(x)` over all unsigned `x <=u hi`.
+fn max_popcnt_le(hi: &BitVec) -> u32 {
+    let mut best = count_ones(hi);
+    let mut prefix_ones = 0u32;
+    let wb = hi.width().bits();
+    for i in (0..wb).rev() {
+        if hi.bit(i) == Some(true) {
+            best = best.max(prefix_ones + u32::from(i));
+            prefix_ones += 1;
+        }
+    }
+    best
 }
 
 fn min_signed(w: Width) -> i128 {
@@ -1159,12 +1372,36 @@ fn shift_ranges(op: BinOp, a: &Facts, c: u32) -> (URange, SRange) {
         BinOp::Shl => {
             // Monotone while the largest value does not lose bits.
             let hi = sh(&a.urange.hi());
-            if bv_lshr(&hi, c) == a.urange.hi() {
+            let u = if bv_lshr(&hi, c) == a.urange.hi() {
                 let stride = stride_shl(a.urange.stride(), c);
-                (strided(sh(&a.urange.lo()), hi, stride, fu), fs)
+                strided(sh(&a.urange.lo()), hi, stride, fu)
             } else {
-                (fu, fs)
-            }
+                fu
+            };
+            // Signed monotone while neither endpoint loses significant signed bits.
+            let slo = sh(&a.srange.lo());
+            let shi = sh(&a.srange.hi());
+            let s = if BitVec::bin_unchecked(BinOp::AShr, &slo, &cc) == a.srange.lo()
+                && BitVec::bin_unchecked(BinOp::AShr, &shi, &cc) == a.srange.hi()
+            {
+                SRange::new(slo, shi).unwrap_or(fs)
+            } else {
+                fs
+            };
+            (u, s)
+        }
+        BinOp::RotL | BinOp::RotR => {
+            let lo = if !a.contains(&BitVec::zero(w)) {
+                BitVec::one(w)
+            } else {
+                BitVec::zero(w)
+            };
+            let hi = if !a.contains(&BitVec::ones(w)) {
+                BitVec::bin_unchecked(BinOp::Sub, &BitVec::ones(w), &BitVec::one(w))
+            } else {
+                BitVec::ones(w)
+            };
+            (URange::new(lo, hi).unwrap_or(fu), fs)
         }
         _ => (fu, fs),
     }
@@ -1197,7 +1434,22 @@ pub(super) fn shift_const_word(op: BinOp, a: &Facts, c: u32) -> Facts {
             } else {
                 full_u
             };
-            reduce_words(w, kz, ko, u, full_s)
+            let high_c = if c == 0 { 0 } else { !(m >> c) & m };
+            let ashr = |v: u64| {
+                if v & sign != 0 {
+                    (v >> c) | high_c
+                } else {
+                    v >> c
+                }
+            };
+            let slo = (aslo << c) & m;
+            let shi = (ashi << c) & m;
+            let s = if ashr(slo) == aslo && ashr(shi) == ashi {
+                s_new(slo, shi, w)
+            } else {
+                full_s
+            };
+            reduce_words(w, kz, ko, u, s)
         }
         BinOp::LShr => {
             let stride = if astride != 0 && astride.trailing_zeros() >= c {
@@ -1414,10 +1666,21 @@ fn shift_symbolic(op: BinOp, a: &Facts, b: &Facts) -> Facts {
             let tz = clamp(a.known.trailing_known_zeros().saturating_add(cmin));
             // Shifting left by at most cmax keeps at least lz(a) - cmax leading zeros.
             let lz = a.known.leading_known_zeros().saturating_sub(cmax);
-            Facts::from_known(KnownBits::from_masks(
+            let mut f = Facts::from_known(KnownBits::from_masks(
                 known::bv_or(&low_mask(w, tz), &high_mask(w, lz)),
                 BitVec::zero(w),
-            ))
+            ));
+            // If even shifting by `cmax` loses no high bits of `a.urange.hi()`, the shift is
+            // non-wrapping across the whole interval.
+            if cmax < wb {
+                let hi = bv_shl(&a.urange.hi(), cmax);
+                if bv_lshr(&hi, cmax) == a.urange.hi()
+                    && let Some(u) = URange::new(bv_shl(&a.urange.lo(), cmin), hi)
+                {
+                    f = f.meet_urange(&u).unwrap_or(f);
+                }
+            }
+            f
         }
         BinOp::LShr => {
             if cmin >= wb {
@@ -1425,8 +1688,13 @@ fn shift_symbolic(op: BinOp, a: &Facts, b: &Facts) -> Facts {
             }
             let lz = clamp(a.known.leading_known_zeros().saturating_add(cmin));
             let mut f = Facts::from_known(KnownBits::from_masks(high_mask(w, lz), BitVec::zero(w)));
-            // A right shift by at least cmin never exceeds hi >> cmin.
-            if let Some(u) = URange::new(BitVec::zero(w), bv_lshr(&a.urange.hi(), cmin)) {
+            // A right shift by `[cmin, cmax]` lies in `[lo >> cmax, hi >> cmin]`.
+            let lo = if cmax < wb {
+                bv_lshr(&a.urange.lo(), cmax)
+            } else {
+                BitVec::zero(w)
+            };
+            if let Some(u) = URange::new(lo, bv_lshr(&a.urange.hi(), cmin)) {
                 f = f.meet_urange(&u).unwrap_or(f);
             }
             f
@@ -1473,14 +1741,25 @@ fn shift_symbolic(op: BinOp, a: &Facts, b: &Facts) -> Facts {
             Facts::reduce(known, URange::full(w), s).unwrap_or_else(|| Facts::top(w))
         }
         BinOp::RotL | BinOp::RotR => {
-            // Rotation preserves the number of ones.
+            // Rotation is a bijection preserving zero and all-ones.
             let ones = a.known.known_one();
             let zeros = a.known.known_zero();
             if zeros.is_ones() || ones.is_ones() {
-                Facts::from_known(a.known)
-            } else {
-                Facts::top(w)
+                return Facts::from_known(a.known);
             }
+            let lo = if !a.contains(&BitVec::zero(w)) {
+                BitVec::one(w)
+            } else {
+                BitVec::zero(w)
+            };
+            let hi = if !a.contains(&BitVec::ones(w)) {
+                BitVec::bin_unchecked(BinOp::Sub, &BitVec::ones(w), &BitVec::one(w))
+            } else {
+                BitVec::ones(w)
+            };
+            let u = URange::new(lo, hi).unwrap_or(URange::full(w));
+            Facts::reduce(KnownBits::unknown(w), u, SRange::full(w))
+                .unwrap_or_else(|| Facts::top(w))
         }
         _ => Facts::top(w),
     }
@@ -1488,7 +1767,10 @@ fn shift_symbolic(op: BinOp, a: &Facts, b: &Facts) -> Facts {
 
 fn bit_permute(op: BinOp, x: &Facts, m: &Facts) -> Facts {
     let w = x.width();
-    if let Some(mask) = m.known.as_constant() {
+    if x.known.known_zero().is_ones() || m.known.known_zero().is_ones() {
+        return Facts::constant(&BitVec::zero(w));
+    }
+    let mut f = if let Some(mask) = m.known.as_constant() {
         let (mut zero, mut one) = (Vec::new(), Vec::new());
         let wb = w.bits();
         let mut z = vec![0u64; 8];
@@ -1519,26 +1801,40 @@ fn bit_permute(op: BinOp, x: &Facts, m: &Facts) -> Facts {
         }
         zero.extend_from_slice(&z);
         one.extend_from_slice(&o);
-        return Facts::from_known(KnownBits::from_masks(
+        Facts::from_known(KnownBits::from_masks(
             BitVec::wrapping_from_limbs(w, &zero),
             BitVec::wrapping_from_limbs(w, &one),
-        ));
-    }
-    if x.known.known_zero().is_ones() {
-        return Facts::constant(&BitVec::zero(w));
-    }
-    match op {
-        BinOp::Pdep => {
-            Facts::from_known(KnownBits::from_masks(m.known.known_zero(), BitVec::zero(w)))
+        ))
+    } else {
+        match op {
+            BinOp::Pdep => {
+                Facts::from_known(KnownBits::from_masks(m.known.known_zero(), BitVec::zero(w)))
+            }
+            _ => {
+                let max_pop = u32::from(w.bits()) - count_ones(&m.known.known_zero());
+                Facts::from_known(KnownBits::from_masks(
+                    bv_not(&low_mask(w, max_pop)),
+                    BitVec::zero(w),
+                ))
+            }
         }
+    };
+    // `pdep(x, m) <=u m`, and every output bit of `pext(x, m)` comes from a position `>=` its
+    // output position in `x & m`, so `pext(x, m) <=u min(x, m)`.
+    let hi = match op {
+        BinOp::Pdep => m.urange.hi(),
         _ => {
-            let max_pop = u32::from(w.bits()) - count_ones(&m.known.known_zero());
-            Facts::from_known(KnownBits::from_masks(
-                bv_not(&low_mask(w, max_pop)),
-                BitVec::zero(w),
-            ))
+            if ult(&x.urange.hi(), &m.urange.hi()) {
+                x.urange.hi()
+            } else {
+                m.urange.hi()
+            }
         }
+    };
+    if let Some(u) = URange::new(BitVec::zero(w), hi) {
+        f = f.meet_urange(&u).unwrap_or(f);
     }
+    f
 }
 
 /// Decides a comparison from facts, if they determine it.

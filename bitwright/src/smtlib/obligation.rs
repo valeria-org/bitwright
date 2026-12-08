@@ -183,6 +183,8 @@ fn node(out: &mut String, rule: &Rule, n: NodeId, widths: &[u16]) -> Result<Stri
                 arg_w: &arg_w,
                 lo,
                 fp,
+                arg_fp: &[],
+                pure_fp: None,
             },
         )
     };

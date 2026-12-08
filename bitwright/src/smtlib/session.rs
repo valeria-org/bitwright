@@ -448,7 +448,7 @@ impl<'a> Session<'a> {
                 } else if n > 0 {
                     self.solver.pop(n)?;
                     let keep = self.frames.len() - n;
-                    let at = self.frames[keep];
+                    let at = self.frames[keep].clone();
                     let obj_keep = self.objective_frames[keep];
                     self.env.forget(&at);
                     self.frames.truncate(keep);
@@ -730,7 +730,7 @@ impl<'a> Session<'a> {
                 } else {
                     // The scopes go; what the outermost one declared stays, along with its
                     // theory axioms (rounding-mode bounds, UF congruence, array extensionality).
-                    if let Some(&at) = self.frames.first() {
+                    if let Some(at) = self.frames.first().cloned() {
                         self.env.forget(&at);
                     }
                     self.frames.clear();
@@ -877,10 +877,24 @@ impl<'a> Session<'a> {
         val: Val,
         depth: u32,
     ) -> Result<Option<(Width, Width, BitVec, BTreeMap<BitVec, BitVec>)>, Error> {
-        if depth > 64 {
+        let mut visited = Vec::new();
+        Ok(self
+            .eval_array_model_inner(val, depth, &mut visited)?
+            .map(|(iw, ew, d, _, map)| (iw, ew, d, map)))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn eval_array_model_inner(
+        &mut self,
+        val: Val,
+        depth: u32,
+        visited: &mut Vec<Val>,
+    ) -> Result<Option<(Width, Width, BitVec, bool, BTreeMap<BitVec, BitVec>)>, Error> {
+        if depth > 64 || visited.contains(&val) {
             return Ok(None);
         }
-        match val {
+        visited.push(val);
+        let res = match val {
             Val::Array(m, ver) => {
                 let (idx_w, elem_w, init_ver, reads) = {
                     let mem = &self.env.out.arrays[m as usize].1;
@@ -891,90 +905,131 @@ impl<'a> Session<'a> {
                         mem.reads().to_vec(),
                     )
                 };
-                // Infer default cell value if an asserted equality ties this base array to a
-                // constant array (or transitively through equal arrays).
-                let mut default_cell = BitVec::zero(elem_w);
+                // Infer default cell value if an asserted equality ties this base array (or any
+                // store-derived version of it) to a constant array or transitively equal array.
                 let base_val = Val::Array(m, init_ver);
+                let mut fallback: Option<(BitVec, BTreeMap<BitVec, BitVec>)> = None;
+                let mut explicit_default: Option<BitVec> = None;
                 for &(eq_e, lhs, rhs) in &self.env.array_eqs.clone() {
-                    if self
+                    if !self
                         .solver
                         .value(self.cx, eq_e)?
                         .is_some_and(|v| !v.is_zero())
                     {
-                        let other = if lhs == base_val {
-                            Some(rhs)
-                        } else if rhs == base_val {
-                            Some(lhs)
-                        } else {
-                            None
-                        };
-                        if let Some(other_arr) = other
-                            && let Some((_, _, d, other_map)) =
-                                self.eval_array_model(other_arr, depth + 1)?
-                        {
-                            default_cell = d;
-                            let mut map = other_map;
-                            for (ra, rs) in reads.clone() {
-                                let (Some(iv), Some(cv)) = (
-                                    self.solver.value(self.cx, ra)?,
-                                    self.solver.value(self.cx, rs)?,
-                                ) else {
-                                    return Ok(None);
-                                };
-                                map.entry(iv).or_insert(cv);
-                            }
-                            self.apply_array_stores(m, init_ver, ver, &mut map)?;
-                            return Ok(Some((idx_w, elem_w, default_cell, map)));
+                        continue;
+                    }
+                    let base_other = if lhs == base_val {
+                        Some(rhs)
+                    } else if rhs == base_val {
+                        Some(lhs)
+                    } else {
+                        None
+                    };
+                    if let Some(other_arr) = base_other
+                        && let Some((_, _, d, has_const, other_map)) =
+                            self.eval_array_model_inner(other_arr, depth + 1, visited)?
+                    {
+                        let mut map = other_map;
+                        for (ra, rs) in reads.clone() {
+                            let (Some(iv), Some(cv)) = (
+                                self.solver.value(self.cx, ra)?,
+                                self.solver.value(self.cx, rs)?,
+                            ) else {
+                                visited.pop();
+                                return Ok(None);
+                            };
+                            map.entry(iv).or_insert(cv);
                         }
+                        self.apply_array_stores(m, init_ver, ver, &mut map)?;
+                        if has_const {
+                            visited.pop();
+                            return Ok(Some((idx_w, elem_w, d, true, map)));
+                        }
+                        if fallback.is_none() {
+                            fallback = Some((d, map));
+                        }
+                        continue;
+                    }
+                    let same_mem_other = match (lhs, rhs) {
+                        (Val::Array(lm, _), other) if lm == m => Some(other),
+                        (other, Val::Array(rm, _)) if rm == m => Some(other),
+                        _ => None,
+                    };
+                    if explicit_default.is_none()
+                        && let Some(other_arr) = same_mem_other
+                        && let Some((_, _, d, true, _)) =
+                            self.eval_array_model_inner(other_arr, depth + 1, visited)?
+                    {
+                        explicit_default = Some(d);
                     }
                 }
+                if let Some((d, map)) = fallback
+                    && explicit_default.is_none()
+                {
+                    visited.pop();
+                    return Ok(Some((idx_w, elem_w, d, false, map)));
+                }
+                let default_cell = explicit_default.unwrap_or_else(|| BitVec::zero(elem_w));
                 let mut map: BTreeMap<BitVec, BitVec> = BTreeMap::new();
                 for (ra, rs) in reads {
                     let (Some(iv), Some(cv)) = (
                         self.solver.value(self.cx, ra)?,
                         self.solver.value(self.cx, rs)?,
                     ) else {
+                        visited.pop();
                         return Ok(None);
                     };
                     // Earlier reads first: the first read at an equal address answers.
                     map.entry(iv).or_insert(cv);
                 }
                 self.apply_array_stores(m, init_ver, ver, &mut map)?;
-                Ok(Some((idx_w, elem_w, default_cell, map)))
+                Ok(Some((
+                    idx_w,
+                    elem_w,
+                    default_cell,
+                    explicit_default.is_some(),
+                    map,
+                )))
             }
             Val::Arr(k) => match self.env.arrs[k as usize] {
                 Arr::Const(idx_w, elem_e) => {
                     let elem_w = self.cx.width(elem_e)?;
                     let Some(dv) = self.solver.value(self.cx, elem_e)? else {
+                        visited.pop();
                         return Ok(None);
                     };
-                    Ok(Some((idx_w, elem_w, dv, BTreeMap::new())))
+                    Ok(Some((idx_w, elem_w, dv, true, BTreeMap::new())))
                 }
                 Arr::Ite(cond, t_arr, e_arr) => {
                     let Some(cv) = self.solver.value(self.cx, cond)? else {
+                        visited.pop();
                         return Ok(None);
                     };
                     let chosen = if !cv.is_zero() { t_arr } else { e_arr };
-                    self.eval_array_model(chosen, depth + 1)
+                    self.eval_array_model_inner(chosen, depth + 1, visited)
                 }
                 Arr::Store(base, i_e, v_e) => {
-                    let Some((idx_w, elem_w, dv, mut map)) =
-                        self.eval_array_model(base, depth + 1)?
+                    let Some((idx_w, elem_w, dv, has_const, mut map)) =
+                        self.eval_array_model_inner(base, depth + 1, visited)?
                     else {
+                        visited.pop();
                         return Ok(None);
                     };
                     let (Some(iv), Some(vv)) = (
                         self.solver.value(self.cx, i_e)?,
                         self.solver.value(self.cx, v_e)?,
                     ) else {
+                        visited.pop();
                         return Ok(None);
                     };
                     map.insert(iv, vv);
-                    Ok(Some((idx_w, elem_w, dv, map)))
+                    Ok(Some((idx_w, elem_w, dv, has_const, map)))
                 }
             },
             _ => Ok(None),
-        }
+        };
+        visited.pop();
+        res
     }
 
     fn apply_array_stores(

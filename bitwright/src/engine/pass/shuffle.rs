@@ -19,8 +19,8 @@ use crate::ops::{BinOp, CmpOp, UnOp};
 /// The widest value traced.
 pub(crate) const MAX_WIDTH: u16 = 512;
 
-/// The most distinct sources and runs in one emission.
-const MAX_PIECES: usize = 16;
+/// The most distinct sources and runs in one emission (covers 512-bit 64-byte SIMD shuffles).
+const MAX_PIECES: usize = 64;
 
 /// Where one bit comes from.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1343,7 +1343,7 @@ fn var_rotate(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Option
         }
         return Ok(None);
     }
-    if node.op != OpCode::Or {
+    if !matches!(node.op, OpCode::Or | OpCode::Xor | OpCode::Add) {
         return Ok(None);
     }
     let unwrap_low = |id: u32| -> (u32, bool) {
@@ -1376,47 +1376,81 @@ fn var_rotate(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Option
     let count_w = cx.width_of(s1);
     let hi_mask =
         crate::facts::known::bv_not(&crate::facts::known::low_mask(count_w, u32::from(logw)));
-    let (k1, f1) = super::known(r, cx, s1)?;
-    let (k2, f2) = super::known(r, cx, s2)?;
-    let bounded = |k: Option<crate::facts::KnownBits>| {
-        k.is_some_and(|kb| crate::facts::known::bv_and(&kb.known_zero(), &hi_mask) == hi_mask)
+    let (facts1, f1) = super::facts(r, cx, s1)?;
+    let (facts2, f2) = super::facts(r, cx, s2)?;
+    let bounded = |f: Option<crate::facts::Facts>| {
+        f.is_some_and(|fa| {
+            crate::facts::known::bv_and(&fa.known().known_zero(), &hi_mask) == hi_mask
+        })
     };
-    if !(bounded(k1) && bounded(k2)) {
+    let nonzero = |f: Option<crate::facts::Facts>| {
+        f.is_some_and(|fa| !fa.urange().lo().is_zero() || !fa.known().known_one().is_zero())
+    };
+    let b1 = bounded(facts1);
+    let b2 = bounded(facts2);
+    if !(b1 || b2) {
         return Ok(None);
     }
     let mut fin = f1.and(f2);
     let before = cx.len() as u32;
-    let p1 = peel_mod_pow2(cx, s1, logw);
-    let p2 = peel_mod_pow2(cx, s2, logw);
-    let (u1, u2) = if cx.wid(p1) == cx.wid(p2) {
-        (p1, p2)
-    } else {
-        (s1, s2)
-    };
-    let sum_u = r.build(cx, |cx| cx.c_bin(BinOp::Add, u1, u2))?;
-    let sum_form = super::linear::form_of(r, cx, sum_u)?;
-    let low_m = crate::facts::known::low_mask(cx.width_of(u1), u32::from(logw));
-    let (konst_u, terms_u) = sum_form.konst_terms();
-    let mut complementary = crate::facts::known::bv_and(konst_u, &low_m).is_zero()
-        && terms_u
-            .iter()
-            .all(|(_, k)| crate::facts::known::bv_and(k, &low_m).is_zero());
-    if complementary {
-        fin = fin.and(sum_form.fin);
-    } else {
-        let neg_u2 = r.build(cx, |cx| cx.c_un(UnOp::Neg, u2))?;
-        complementary = super::poly::equal_mod(r, cx, u1, neg_u2, logw)?;
-        #[cfg(feature = "mba")]
-        if !complementary {
-            complementary = super::mba::equal_lanes(r, cx, u1, neg_u2, logw)?;
+    let mut matched = false;
+    let mut choose_left_only = false;
+    let mut choose_right_only = false;
+    if b1 && b2 && (node.op == OpCode::Or || nonzero(facts1) || nonzero(facts2)) {
+        // Masked complementary counts `s1, s2 < W` with `s1 + s2 ≡ 0 (mod W)`. For `^` and `+`,
+        // `s1 == s2 == 0` would double/cancel `x`, so nonzero is required.
+        let p1 = peel_mod_pow2(cx, s1, logw);
+        let p2 = peel_mod_pow2(cx, s2, logw);
+        let (u1, u2) = if cx.wid(p1) == cx.wid(p2) {
+            (p1, p2)
+        } else {
+            (s1, s2)
+        };
+        let sum_u = r.build(cx, |cx| cx.c_bin(BinOp::Add, u1, u2))?;
+        let sum_form = super::linear::form_of(r, cx, sum_u)?;
+        let low_m = crate::facts::known::low_mask(cx.width_of(u1), u32::from(logw));
+        let (konst_u, terms_u) = sum_form.konst_terms();
+        let mut complementary = crate::facts::known::bv_and(konst_u, &low_m).is_zero()
+            && terms_u
+                .iter()
+                .all(|(_, k)| crate::facts::known::bv_and(k, &low_m).is_zero());
+        if complementary {
+            fin = fin.and(sum_form.fin);
+        } else {
+            let neg_u2 = r.build(cx, |cx| cx.c_un(UnOp::Neg, u2))?;
+            complementary = super::poly::equal_mod(r, cx, u1, neg_u2, logw)?;
+            #[cfg(feature = "mba")]
+            if !complementary {
+                complementary = super::mba::equal_lanes(r, cx, u1, neg_u2, logw)?;
+            }
+        }
+        matched = complementary;
+    }
+    if !matched && count_w.bits() > logw {
+        // Exact unmasked complementary counts `s1 + s2 == W` with one side bounded `< W`: when
+        // the bounded count is `0`, the opposite shift count is `W` (producing `0`), so `|`, `^`,
+        // and `+` all agree with rotation without needing `s != 0`.
+        let sum_s = r.build(cx, |cx| cx.c_bin(BinOp::Add, s1, s2))?;
+        let sum_form = super::linear::form_of(r, cx, sum_s)?;
+        let (konst_s, terms_s) = sum_form.konst_terms();
+        if terms_s.is_empty() && *konst_s == BitVec::wrapping_from_u64(count_w, u64::from(wx)) {
+            fin = fin.and(sum_form.fin);
+            matched = true;
+            if b1 && !b2 {
+                choose_left_only = true;
+            } else if b2 && !b1 {
+                choose_right_only = true;
+            }
         }
     }
-    if !complementary {
+    if !matched {
         super::discard(r, cx, before);
         return Ok(None);
     }
     let tree = |i: u32| cx.meta[i as usize].tree;
-    let (rop, chosen_s) = if tree(s2) <= tree(s1) {
+    let (rop, chosen_s) = if choose_left_only {
+        (BinOp::RotL, strip_rot_mask(cx, s1, wx))
+    } else if choose_right_only || tree(s2) <= tree(s1) {
         (BinOp::RotR, strip_rot_mask(cx, s2, wx))
     } else {
         (BinOp::RotL, strip_rot_mask(cx, s1, wx))

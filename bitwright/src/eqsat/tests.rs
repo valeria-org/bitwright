@@ -220,7 +220,7 @@ fn budgets_withhold_the_whole_batch() {
     let b = parse(&mut cx, "(p + q) * (p + q) - p * p", 32);
     let d = parse(&mut cx, "x << 1", 32);
     let mut allowance = Allowance::new(Budget {
-        eqsat_nodes: 60,
+        eqsat_nodes: 20,
         ..Budget::UNLIMITED
     });
     let out = s

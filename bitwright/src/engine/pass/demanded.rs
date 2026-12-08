@@ -113,6 +113,26 @@ pub(super) fn observed(cx: &Context, n: u32) -> Option<(u32, BitVec)> {
             };
             (node.a, BitVec::bin_unchecked(back, &BitVec::ones(w), &k))
         }),
+        OpCode::AShr => cx.const_val(node.b).and_then(|k| {
+            let k_u64 = k.to_u64().unwrap_or(u64::MAX);
+            if k_u64 == 0 {
+                return None;
+            }
+            let wb = u64::from(w.bits());
+            let m = if k_u64 >= wb {
+                BitVec::smin(w)
+            } else {
+                BitVec::bin_unchecked(BinOp::Shl, &BitVec::ones(w), &k)
+            };
+            Some((node.a, m))
+        }),
+        OpCode::Pdep => cx.const_val(node.b).and_then(|mask| {
+            let pc = crate::facts::known::count_ones(&mask);
+            (pc < u32::from(w.bits())).then(|| (node.a, low_mask(w, pc)))
+        }),
+        OpCode::Pext => cx
+            .const_val(node.b)
+            .and_then(|mask| (!mask.is_ones()).then_some((node.a, mask))),
         OpCode::Mul => match (cx.const_val(node.a), cx.const_val(node.b)) {
             (Some(k), None) | (None, Some(k)) if !k.is_zero() => {
                 let tz = crate::facts::known::trailing_zeros(&k);
@@ -312,6 +332,11 @@ fn reads(cx: &Context, x: u32, m: &BitVec, out: &mut Vec<(u32, BitVec)>) {
                 out.push((node.a, BitVec::bin_unchecked(back, m, &k)));
             }
         }
+        OpCode::AShr => {
+            if let Some(k) = konst(node.b) {
+                out.push((node.a, ashr_demand_mask(m, &k)));
+            }
+        }
         OpCode::RotL | OpCode::RotR => {
             if let Some(k) = konst(node.b) {
                 let back = if node.op == OpCode::RotL {
@@ -320,6 +345,30 @@ fn reads(cx: &Context, x: u32, m: &BitVec, out: &mut Vec<(u32, BitVec)>) {
                     BinOp::RotL
                 };
                 out.push((node.a, BitVec::bin_unchecked(back, m, &k)));
+            }
+        }
+        OpCode::Bswap | OpCode::BitRev => {
+            let u = if node.op == OpCode::Bswap {
+                UnOp::Bswap
+            } else {
+                UnOp::BitRev
+            };
+            out.push((node.a, BitVec::un_unchecked(u, m)));
+        }
+        OpCode::Pdep => {
+            if let Some(mask) = konst(node.b) {
+                let ma = BitVec::bin_unchecked(BinOp::Pext, m, &mask);
+                if !ma.is_zero() {
+                    out.push((node.a, ma));
+                }
+            }
+        }
+        OpCode::Pext => {
+            if let Some(mask) = konst(node.b) {
+                let ma = BitVec::bin_unchecked(BinOp::Pdep, m, &mask);
+                if !ma.is_zero() {
+                    out.push((node.a, ma));
+                }
             }
         }
         OpCode::Select => {
@@ -1042,6 +1091,12 @@ fn simplify_in(
             let kb = node.b;
             bin(r, cx, op, a, kb)?
         }
+        OpCode::AShr if konst(cx, node.b).is_some() => {
+            let k = konst(cx, node.b).unwrap_or(BitVec::zero(w));
+            let ma = ashr_demand_mask(m, &k);
+            let a = simplify(r, cx, st, node.a, &ma)?;
+            bin(r, cx, BinOp::AShr, a, node.b)?
+        }
         OpCode::RotL | OpCode::RotR if konst(cx, node.b).is_some() => {
             let k = konst(cx, node.b).unwrap_or(BitVec::zero(w));
             let (op, back) = if node.op == OpCode::RotL {
@@ -1052,6 +1107,36 @@ fn simplify_in(
             let ma = BitVec::bin_unchecked(back, m, &k);
             let a = simplify(r, cx, st, node.a, &ma)?;
             bin(r, cx, op, a, node.b)?
+        }
+        OpCode::Bswap | OpCode::BitRev => {
+            let u = if node.op == OpCode::Bswap {
+                UnOp::Bswap
+            } else {
+                UnOp::BitRev
+            };
+            let ma = BitVec::un_unchecked(u, m);
+            let a = simplify(r, cx, st, node.a, &ma)?;
+            r.build(cx, |cx| cx.c_un(u, a))?
+        }
+        OpCode::Pdep if konst(cx, node.b).is_some() => {
+            let mask = konst(cx, node.b).unwrap_or(BitVec::zero(w));
+            let ma = BitVec::bin_unchecked(BinOp::Pext, m, &mask);
+            if ma.is_zero() {
+                r.build(cx, |cx| cx.mk_const(&BitVec::zero(w)))?
+            } else {
+                let a = simplify(r, cx, st, node.a, &ma)?;
+                bin(r, cx, BinOp::Pdep, a, node.b)?
+            }
+        }
+        OpCode::Pext if konst(cx, node.b).is_some() => {
+            let mask = konst(cx, node.b).unwrap_or(BitVec::zero(w));
+            let ma = BitVec::bin_unchecked(BinOp::Pdep, m, &mask);
+            if ma.is_zero() {
+                r.build(cx, |cx| cx.mk_const(&BitVec::zero(w)))?
+            } else {
+                let a = simplify(r, cx, st, node.a, &ma)?;
+                bin(r, cx, BinOp::Pext, a, node.b)?
+            }
         }
         OpCode::Select => {
             let c = simplify(r, cx, st, node.a, &BitVec::one(Width::W1))?;
@@ -1111,6 +1196,45 @@ fn simplify_in(
             let h = simplify(r, cx, st, node.a, &mh)?;
             let l = simplify(r, cx, st, node.b, &ml)?;
             r.build(cx, |cx| cx.c_concat(h, l))?
+        }
+        // Only the IEEE sign bit is demanded: exact BV bridges that eliminate the FP operation.
+        OpCode::FFromU if *m == BitVec::smin(w) => {
+            r.build(cx, |cx| cx.mk_const(&BitVec::zero(w)))?
+        }
+        OpCode::FFromS if *m == BitVec::smin(w) => {
+            let wa = cx.width_of(node.a);
+            if wa == w {
+                simplify(r, cx, st, node.a, m)?
+            } else {
+                let sign_a = simplify(r, cx, st, node.a, &BitVec::smin(wa))?;
+                let bit = r.build(cx, |cx| cx.c_extract(sign_a, wa.bits() - 1, 1))?;
+                let low = r.build(cx, |cx| {
+                    let lw = Width::new(w.bits() - 1).expect("float width > 1");
+                    cx.mk_const(&BitVec::zero(lw))
+                })?;
+                r.build(cx, |cx| cx.c_concat(bit, low))?
+            }
+        }
+        OpCode::FMul | OpCode::FDiv if *m == BitVec::smin(w) => {
+            let mut non_nan = None;
+            if let Some(d) = cx.fp_desc(x) {
+                let (fx, fin) = super::facts(r, cx, x)?;
+                if let Some(fx) = fx {
+                    let ((may_nan, _, _), fp_rel) =
+                        cx.fp_may_be_at(x, d.format, &fx, r.assumptions);
+                    if !may_nan {
+                        non_nan = Some(fin.and(Fin::relying(fp_rel)));
+                    }
+                }
+            }
+            if let Some(fin) = non_nan {
+                st.fin = st.fin.and(fin);
+                let a = simplify(r, cx, st, node.a, m)?;
+                let b = simplify(r, cx, st, node.b, m)?;
+                bin(r, cx, BinOp::Xor, a, b)?
+            } else {
+                stop(cx, st)?
+            }
         }
         _ => stop(cx, st)?,
     };
@@ -1590,10 +1714,36 @@ fn reads_through(cx: &Context, i: u32) -> bool {
         | OpCode::Zext
         | OpCode::Sext
         | OpCode::Extract
-        | OpCode::Concat => true,
-        OpCode::Shl | OpCode::LShr => cx.const_val(n.b).is_some(),
+        | OpCode::Concat
+        | OpCode::Bswap
+        | OpCode::BitRev => true,
+        OpCode::Shl
+        | OpCode::LShr
+        | OpCode::AShr
+        | OpCode::RotL
+        | OpCode::RotR
+        | OpCode::Pdep
+        | OpCode::Pext => cx.const_val(n.b).is_some(),
         _ => false,
     }
+}
+
+/// Backward demanded-bits mask for `ashr(x, k)` given demanded output bits `m`.
+fn ashr_demand_mask(m: &BitVec, k: &BitVec) -> BitVec {
+    let w = m.width();
+    if m.is_zero() {
+        return BitVec::zero(w);
+    }
+    let wb = u64::from(w.bits());
+    let k_u64 = k.to_u64().unwrap_or(u64::MAX);
+    if k_u64 >= wb {
+        return BitVec::smin(w);
+    }
+    let mut ma = BitVec::bin_unchecked(BinOp::Shl, m, k);
+    if k_u64 > 0 && !bv_and(m, &crate::facts::known::high_mask(w, k_u64 as u32)).is_zero() {
+        ma = bv_or(&ma, &BitVec::smin(w));
+    }
+    ma
 }
 
 /// Whether `i` is a sum with a carry term, or with high digits (see `borrows`).
@@ -1760,6 +1910,42 @@ fn unions(
                     BinOp::Shl
                 };
                 give(&mut read, node.a, BitVec::bin_unchecked(back, &m, &k));
+            }
+            OpCode::AShr => {
+                let Some(k) = konst(node.b) else {
+                    continue;
+                };
+                give(&mut read, node.a, ashr_demand_mask(&m, &k));
+            }
+            OpCode::RotL | OpCode::RotR => {
+                let Some(k) = konst(node.b) else {
+                    continue;
+                };
+                let back = if node.op == OpCode::RotL {
+                    BinOp::RotR
+                } else {
+                    BinOp::RotL
+                };
+                give(&mut read, node.a, BitVec::bin_unchecked(back, &m, &k));
+            }
+            OpCode::Bswap | OpCode::BitRev => {
+                let u = if node.op == OpCode::Bswap {
+                    UnOp::Bswap
+                } else {
+                    UnOp::BitRev
+                };
+                give(&mut read, node.a, BitVec::un_unchecked(u, &m));
+            }
+            OpCode::Pdep | OpCode::Pext => {
+                let Some(mask) = konst(node.b) else {
+                    continue;
+                };
+                let back = if node.op == OpCode::Pdep {
+                    BinOp::Pext
+                } else {
+                    BinOp::Pdep
+                };
+                give(&mut read, node.a, BitVec::bin_unchecked(back, &m, &mask));
             }
             OpCode::Zext | OpCode::Sext => {
                 let wa = cx.width_of(node.a);
