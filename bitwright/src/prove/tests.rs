@@ -1283,3 +1283,136 @@ fn wallace_csa_and_mul_identities_produce_valid_drup_certificates() {
         assert_ne!(vals[0], vals[1]);
     }
 }
+
+#[test]
+fn pdep_pext_count_and_udivrem_match_evaluator_across_widths() {
+    let mut rng = Rng(0x70de_70e7);
+    for bits in [1u16, 2, 3, 4, 5, 7, 8, 9, 15, 16, 32, 64, 65] {
+        let w = Width::new(bits).unwrap();
+        let mut g = Aig::new();
+        let ax: Vec<_> = (0..bits).map(|_| g.input()).collect();
+        let am: Vec<_> = (0..bits).map(|_| g.input()).collect();
+        let pdep_out = blast::pdep(&mut g, &ax, &am);
+        let pdep_nodes = g.len();
+        let pext_out = blast::pext(&mut g, &ax, &am);
+        let pext_nodes = g.len() - pdep_nodes;
+        let pop_out = blast::popcnt(&mut g, &ax);
+        let clz_out = blast::clz(&mut g, &ax);
+        let ctz_out = blast::ctz(&mut g, &ax);
+        let (q_out, r_out) = blast::udivrem(&mut g, &ax, &am);
+        if bits == 64 {
+            // Butterfly pdep/pext stay O(w log^2 w), far below the old >100k-node O(w^2 log w).
+            assert!(pdep_nodes < 15_000, "64-bit pdep too large: {pdep_nodes}");
+            assert!(pext_nodes < 15_000, "64-bit pext too large: {pext_nodes}");
+            // Constant masks must remain 0-gate bit routing.
+            let cm = blast::konst(&BitVec::wrapping_from_u64(w, 0x0f0f_5555_aaaa_3333));
+            let before = g.len();
+            let _ = blast::pdep(&mut g, &ax, &cm);
+            let _ = blast::pext(&mut g, &ax, &cm);
+            assert_eq!(g.len(), before);
+        }
+        let samples = if bits <= 4 { 1usize << (2 * bits) } else { 48 };
+        for s in 0..samples {
+            let (xv, mv) = if bits <= 4 {
+                let mask = (1u64 << bits) - 1;
+                (
+                    BitVec::wrapping_from_u64(w, (s as u64) & mask),
+                    BitVec::wrapping_from_u64(w, ((s as u64) >> bits) & mask),
+                )
+            } else {
+                let limbs_x = [rng.next(), rng.next()];
+                let limbs_m = match s {
+                    0 => [0, 0],
+                    1 => [u64::MAX, u64::MAX],
+                    2 => [1, 0],
+                    _ => [rng.next(), rng.next()],
+                };
+                (
+                    BitVec::wrapping_from_limbs(w, &limbs_x),
+                    BitVec::wrapping_from_limbs(w, &limbs_m),
+                )
+            };
+            let vals = g.eval_all(|k| {
+                let k = k as u16;
+                if k < bits {
+                    xv.bit(k) == Some(true)
+                } else {
+                    mv.bit(k - bits) == Some(true)
+                }
+            });
+            let read = |out: &[aig::L]| -> BitVec {
+                let mut limbs = [0u64; 2];
+                for (i, &l) in out.iter().enumerate() {
+                    if Aig::value(&vals, l) {
+                        limbs[i / 64] |= 1u64 << (i % 64);
+                    }
+                }
+                BitVec::wrapping_from_limbs(w, &limbs)
+            };
+            assert_eq!(
+                read(&pdep_out),
+                BitVec::apply_bin(crate::BinOp::Pdep, &xv, &mv).unwrap(),
+                "pdep w={bits} x={xv} m={mv}"
+            );
+            assert_eq!(
+                read(&pext_out),
+                BitVec::apply_bin(crate::BinOp::Pext, &xv, &mv).unwrap(),
+                "pext w={bits} x={xv} m={mv}"
+            );
+            assert_eq!(
+                read(&pop_out),
+                BitVec::apply_un(crate::UnOp::Popcnt, &xv).unwrap(),
+                "popcnt w={bits} x={xv}"
+            );
+            assert_eq!(
+                read(&clz_out),
+                BitVec::apply_un(crate::UnOp::Clz, &xv).unwrap(),
+                "clz w={bits} x={xv}"
+            );
+            assert_eq!(
+                read(&ctz_out),
+                BitVec::apply_un(crate::UnOp::Ctz, &xv).unwrap(),
+                "ctz w={bits} x={xv}"
+            );
+            assert_eq!(
+                read(&q_out),
+                BitVec::apply_bin(crate::BinOp::UDiv, &xv, &mv).unwrap(),
+                "udiv w={bits} x={xv} m={mv}"
+            );
+            assert_eq!(
+                read(&r_out),
+                BitVec::apply_bin(crate::BinOp::URem, &xv, &mv).unwrap(),
+                "urem w={bits} x={xv} m={mv}"
+            );
+        }
+    }
+}
+
+#[test]
+fn lean_theorem_emits_declared_known_bits_escapes_keywords_and_wide_rotates() {
+    let mut cx = Context::new();
+    let x = cx.symbol("match", Width::W8).unwrap();
+    let known = crate::KnownBits::new(
+        BitVec::wrapping_from_u64(Width::W8, 0xf0),
+        BitVec::wrapping_from_u64(Width::W8, 0x05),
+    )
+    .unwrap();
+    cx.declare_known(x, known).unwrap();
+    let zero = cx.zero(Width::W8).unwrap();
+    let eq = cx.eq(x, zero).unwrap();
+    let thm = lean_theorem(&mut cx, "t", &[eq], "").unwrap();
+    assert!(thm.contains("match'"), "{thm}");
+    assert!(thm.contains("(match' &&& 245#8) = 5#8"), "{thm}");
+
+    // Wide constant rotation (> 64-bit shift count) must reduce modulo width without failing.
+    let w96 = Width::new(96).unwrap();
+    let y = cx.symbol("y", w96).unwrap();
+    let big = cx
+        .constant(&BitVec::wrapping_from_limbs(w96, &[5, 1]))
+        .unwrap();
+    let rot = cx.bin(crate::BinOp::RotL, y, big).unwrap();
+    let eq_rot = cx.eq(rot, y).unwrap();
+    let thm_rot = lean_theorem(&mut cx, "t_rot", &[eq_rot], "").unwrap();
+    // (2^64 + 5) mod 96 == (64 + 5) mod 96 == 69.
+    assert!(thm_rot.contains("(BitVec.rotateLeft y 69)"), "{thm_rot}");
+}

@@ -328,9 +328,9 @@ impl C<'_> {
         let bj = self.shr_jam(&b3, &d);
         let same = self.g.xnor(sa, sb);
         let sum = self.add(&a3, &bj);
-        let a_ge = blast::ult(self.g, &a3, &bj) ^ 1;
-        let d1 = self.sub(&a3, &bj);
-        let d2 = self.sub(&bj, &a3);
+        let nbj = blast::not(self.g, &bj);
+        let (d1, a_ge) = blast::add_carry(self.g, &a3, &nbj, TRUE);
+        let d2 = blast::neg(self.g, &d1);
         let dsel = self.mux(a_ge, &d1, &d2);
         let dsign = self.g.mux(a_ge, sa, sb);
         let s = self.mux(same, &sum, &dsel);
@@ -371,7 +371,7 @@ impl C<'_> {
     fn fmul(&mut self, f: F, rm: RoundingMode, a: &[L], b: &[L]) -> Bits {
         let (x, y) = (self.unpack(f, a), self.unpack(f, b));
         let sign = self.g.xor(x.sign, y.sign);
-        let prod = blast::mul(
+        let prod = blast::mul_carry_save(
             self.g,
             &Self::zext(&x.sig, 2 * f.p),
             &Self::zext(&y.sig, 2 * f.p),
@@ -394,14 +394,25 @@ impl C<'_> {
     fn fdiv(&mut self, f: F, rm: RoundingMode, a: &[L], b: &[L]) -> Bits {
         let (x, y) = (self.unpack(f, a), self.unpack(f, b));
         let sign = self.g.xor(x.sign, y.sign);
-        // (mx · 2^(p+2)) / my.
-        let wq = 2 * f.p + 2;
-        let mut num = vec![FALSE; f.p + 2];
-        num.extend_from_slice(&x.sig);
-        let num = Self::zext(&num, wq);
-        let den = Self::zext(&y.sig, wq);
-        let (q, rem) = blast::udivrem(self.g, &num, &den);
-        let sticky = self.any(&rem);
+        // (mx · 2^(p+2)) / my for normalized p-bit mx, my in [2^(p-1), 2^p):
+        // quotient fits in p + 3 bits and each restoring step needs only p + 1 bits.
+        let mut r = Self::zext(&x.sig, f.p + 1);
+        let mut nmy = blast::not(self.g, &y.sig);
+        nmy.push(TRUE);
+        let qbits = f.p + 3;
+        let mut q = vec![FALSE; qbits];
+        let (diff0, ge0) = blast::add_carry(self.g, &r, &nmy, TRUE);
+        r = self.mux(ge0, &diff0, &r);
+        q[qbits - 1] = ge0;
+        for i in (0..qbits - 1).rev() {
+            let mut shifted = Vec::with_capacity(f.p + 1);
+            shifted.push(FALSE);
+            shifted.extend_from_slice(&r[..f.p]);
+            let (diff, ge) = blast::add_carry(self.g, &shifted, &nmy, TRUE);
+            r = self.mux(ge, &diff, &shifted);
+            q[i] = ge;
+        }
+        let sticky = self.any(&r[..f.p]);
         let e0 = self.sub(&x.exp, &y.exp);
         let kp = self.k(f.p as i64 + 2);
         let e = self.sub(&e0, &kp);
@@ -437,8 +448,8 @@ impl C<'_> {
             let mut trial = vec![TRUE, FALSE];
             trial.extend_from_slice(&root);
             let trial = Self::zext(&trial, w);
-            let ge = blast::ult(self.g, &r4, &trial) ^ 1;
-            let d = self.sub(&r4, &trial);
+            let nt = blast::not(self.g, &trial);
+            let (d, ge) = blast::add_carry(self.g, &r4, &nt, TRUE);
             rem = self.mux(ge, &d, &r4);
             // root = root · 2 + ge.
             let mut nr = vec![ge];
@@ -497,7 +508,7 @@ impl C<'_> {
         let (x, y, z) = (self.unpack(f, a), self.unpack(f, b), self.unpack(f, c));
         let sp = self.g.xor(x.sign, y.sign);
         let fw = 2 * f.p + 6;
-        let mp = blast::mul(
+        let mp = blast::mul_carry_save(
             self.g,
             &Self::zext(&x.sig, 2 * f.p),
             &Self::zext(&y.sig, 2 * f.p),
@@ -544,9 +555,9 @@ impl C<'_> {
         let xw = Self::zext(&xv, fw + 1);
         let yw = Self::zext(&yv, fw + 1);
         let sum = self.add(&xw, &yw);
-        let x_ge = blast::ult(self.g, &xw, &yw) ^ 1;
-        let dd1 = self.sub(&xw, &yw);
-        let dd2 = self.sub(&yw, &xw);
+        let nyw = blast::not(self.g, &yw);
+        let (dd1, x_ge) = blast::add_carry(self.g, &xw, &nyw, TRUE);
+        let dd2 = blast::neg(self.g, &dd1);
         let dsel = self.mux(x_ge, &dd1, &dd2);
         let dsign = self.g.mux(x_ge, sx, sy);
         let s = self.mux(same, &sum, &dsel);

@@ -322,13 +322,21 @@ pub(super) fn sweep(p: &Pending, cnf: &Cnf, main: &mut Solver, limits: Limits) -
                 // The constant false: `b` is false.
                 (0, _) => prove_clause(&mut s, &[!b], pair),
                 (_, Some(a)) => match prove_clause(&mut s, &[!a, b], pair) {
-                    Pair::Merged(mut first) => match prove_clause(&mut s, &[a, !b], pair) {
-                        Pair::Merged(second) => {
-                            first.extend(second);
-                            Pair::Merged(first)
+                    Pair::Merged(mut first) => {
+                        let (spent_c2, spent_p2) = (s.conflicts - c0, s.propagations - p0);
+                        let pair2 = Limits {
+                            conflicts: PAIR_CONFLICTS
+                                .min(limits.conflicts.saturating_sub(spent_c2)),
+                            propagations: limits.propagations.saturating_sub(spent_p2),
+                        };
+                        match prove_clause(&mut s, &[a, !b], pair2) {
+                            Pair::Merged(second) => {
+                                first.extend(second);
+                                Pair::Merged(first)
+                            }
+                            other => other,
                         }
-                        other => other,
-                    },
+                    }
                     other => other,
                 },
                 (_, None) => Pair::Undecided,
@@ -356,20 +364,22 @@ pub(super) fn sweep(p: &Pending, cnf: &Cnf, main: &mut Solver, limits: Limits) -
                     refinements += 1;
                     // The counterexample, and in each other assignment of the word one input
                     // bit flipped.
-                    let base: Vec<bool> = inputs
+                    let mut input_words: Vec<u64> = inputs
                         .iter()
-                        .map(|&i| scnf.value((i as u32) << 1, &model))
+                        .map(|&i| {
+                            if scnf.value((i as u32) << 1, &model) {
+                                u64::MAX
+                            } else {
+                                0
+                            }
+                        })
                         .collect();
                     let salt = mix(refinements);
-                    let vals = p.aig.eval_words(|k| {
-                        let mut word = if base[k as usize] { u64::MAX } else { 0 };
-                        for lane in 1..64u64 {
-                            if mix(salt ^ lane) % inputs.len() as u64 == u64::from(k) {
-                                word ^= 1 << lane;
-                            }
-                        }
-                        word
-                    });
+                    for lane in 1..64u64 {
+                        let target = (mix(salt ^ lane) % inputs.len() as u64) as usize;
+                        input_words[target] ^= 1 << lane;
+                    }
+                    let vals = p.aig.eval_words(|k| input_words[k as usize]);
                     sigs.push(|c| {
                         let v = vals[cand[c]];
                         if pol[c] { !v } else { v }

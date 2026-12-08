@@ -7,7 +7,7 @@
 //! or with the DRUP checker, and [`to_text`] is the format other checkers read (clause
 //! numbers from one, the given clauses first).
 
-use std::collections::HashMap;
+use crate::hash::IdMap;
 
 use super::sat::Lit;
 
@@ -42,16 +42,65 @@ pub fn from_drup(cnf: &[Vec<Lit>], proof: &[super::sat::Step]) -> Result<Vec<Ste
 /// added clause must follow from its hints as [`Step::Add`] says, and the empty clause must
 /// be added.
 pub fn check(cnf: &[Vec<Lit>], proof: &[Step]) -> Result<(), String> {
-    let mut clauses: HashMap<u64, &[Lit]> = HashMap::with_capacity(cnf.len() + proof.len());
+    let mut clauses: IdMap<u64, &[Lit]> =
+        IdMap::with_capacity_and_hasher(cnf.len() + proof.len(), Default::default());
+    let mut max_lit = 0u32;
     for (k, c) in cnf.iter().enumerate() {
         if c.is_empty() {
             return Ok(());
         }
+        for &l in c {
+            max_lit = max_lit.max(l.0 | 1);
+        }
         clauses.insert(k as u64 + 1, c);
     }
+    for step in proof {
+        if let Step::Add { clause, .. } = step {
+            for &l in clause {
+                max_lit = max_lit.max(l.0 | 1);
+            }
+        }
+    }
     let mut last = cnf.len() as u64;
-    // The literals false in the step being checked.
-    let mut falsified: HashMap<Lit, ()> = HashMap::new();
+    // The literals false in the step being checked: stamped dense array when literals are
+    // bounded (the common case), avoiding per-literal hashing.
+    enum Falsified {
+        Dense(Vec<u32>, u32),
+        Sparse(IdMap<Lit, ()>),
+    }
+    impl Falsified {
+        fn clear(&mut self) {
+            match self {
+                Falsified::Dense(v, stamp) => {
+                    *stamp = stamp.wrapping_add(1);
+                    if *stamp == 0 {
+                        v.fill(0);
+                        *stamp = 1;
+                    }
+                }
+                Falsified::Sparse(m) => m.clear(),
+            }
+        }
+        fn contains(&self, l: Lit) -> bool {
+            match self {
+                Falsified::Dense(v, stamp) => v[l.0 as usize] == *stamp,
+                Falsified::Sparse(m) => m.contains_key(&l),
+            }
+        }
+        fn insert(&mut self, l: Lit) {
+            match self {
+                Falsified::Dense(v, stamp) => v[l.0 as usize] = *stamp,
+                Falsified::Sparse(m) => {
+                    m.insert(l, ());
+                }
+            }
+        }
+    }
+    let mut falsified = if (max_lit as usize) < (1 << 20) {
+        Falsified::Dense(vec![0u32; max_lit as usize + 1], 0)
+    } else {
+        Falsified::Sparse(IdMap::default())
+    };
     for (n, step) in proof.iter().enumerate() {
         match step {
             Step::Delete { id } => {
@@ -68,8 +117,8 @@ pub fn check(cnf: &[Vec<Lit>], proof: &[Step]) -> Result<(), String> {
                 // A clause with a literal and its complement holds by itself.
                 let mut conflict = false;
                 for &l in clause {
-                    conflict |= falsified.contains_key(&!l);
-                    falsified.insert(l, ());
+                    conflict |= falsified.contains(!l);
+                    falsified.insert(l);
                 }
                 for h in hints {
                     if conflict {
@@ -81,11 +130,11 @@ pub fn check(cnf: &[Vec<Lit>], proof: &[Step]) -> Result<(), String> {
                     let mut open = None;
                     let mut more = false;
                     for &l in c.iter() {
-                        if falsified.contains_key(&l) {
+                        if falsified.contains(l) {
                             continue;
                         }
                         // (A literal made true is one whose complement is false.)
-                        if falsified.contains_key(&!l) || open.is_some_and(|o| o != l) {
+                        if falsified.contains(!l) || open.is_some_and(|o| o != l) {
                             more = true;
                             break;
                         }
@@ -97,7 +146,7 @@ pub fn check(cnf: &[Vec<Lit>], proof: &[Step]) -> Result<(), String> {
                     match open {
                         None => conflict = true,
                         Some(l) => {
-                            falsified.insert(!l, ());
+                            falsified.insert(!l);
                         }
                     }
                 }
@@ -121,7 +170,13 @@ pub fn check(cnf: &[Vec<Lit>], proof: &[Step]) -> Result<(), String> {
 pub fn to_text(proof: &[Step]) -> String {
     use core::fmt::Write;
     let mut s = String::new();
-    let mut last = 0;
+    let mut last = proof
+        .iter()
+        .find_map(|s| match *s {
+            Step::Add { id, .. } => Some(id.saturating_sub(1)),
+            Step::Delete { .. } => None,
+        })
+        .unwrap_or(0);
     for step in proof {
         match step {
             Step::Add { id, clause, hints } => {

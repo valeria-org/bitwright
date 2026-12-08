@@ -57,6 +57,8 @@ struct Sym<'r> {
     params: Vec<Bits>,
     lets: Vec<Option<Bits>>,
     memo: Vec<Option<SVal>>,
+    max_nodes: usize,
+    too_large: bool,
 }
 
 impl Sym<'_> {
@@ -64,7 +66,15 @@ impl Sym<'_> {
         if let Some(v) = &self.memo[n as usize] {
             return Ok(v.clone());
         }
+        if self.g.len() > self.max_nodes {
+            self.too_large = true;
+            return Err(Error::Unsupported("the circuit is too large".into()));
+        }
         let v = self.compute(n)?;
+        if self.g.len() > self.max_nodes {
+            self.too_large = true;
+            return Err(Error::Unsupported("the circuit is too large".into()));
+        }
         self.memo[n as usize] = Some(v.clone());
         Ok(v)
     }
@@ -307,6 +317,8 @@ pub fn rule(rule: &Rule, widths: &[u16], cfg: &Config) -> Result<RuleOutcome, Er
         params: Vec::new(),
         lets: Vec::new(),
         memo: vec![None; rule.nodes.len()],
+        max_nodes: cfg.max_nodes,
+        too_large: false,
     };
     for p in &rule.params {
         let w = usize::try_from(p.width.eval(widths))
@@ -389,6 +401,8 @@ fn attempt(
         params: Vec::new(),
         lets: Vec::new(),
         memo: vec![None; rule.nodes.len()],
+        max_nodes: cfg.max_nodes,
+        too_large: false,
     };
     for (k, p) in rule.params.iter().enumerate() {
         let w = usize::try_from(p.width.eval(widths))
@@ -419,6 +433,9 @@ fn attempt(
     };
     let (guard, l, r) = match run(&mut s) {
         Ok(x) => x,
+        Err(_) if s.too_large => {
+            return Ok(RuleOutcome::Unknown(Unknown::TooLarge { nodes: s.g.len() }));
+        }
         Err(Error::Unsupported(why)) => {
             return Ok(RuleOutcome::Unknown(Unknown::Unsupported(why)));
         }

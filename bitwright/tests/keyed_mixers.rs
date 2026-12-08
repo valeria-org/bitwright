@@ -83,29 +83,35 @@ fn shared_boolean_casts_preserve_correlated_target_and_tail_outputs() {
     let excluded = cx.not(crossed).unwrap();
 
     for claim in [same_predicate, covered, excluded, recovered_coverage] {
-        for certificate in [false, true] {
-            let cfg = Config::default()
-                .with_simplify(false)
-                .with_samples(0)
-                .with_certificate(certificate)
-                .with_max_nodes(1);
-            let mut question = Question::valid(&mut cx, claim, &cfg).unwrap();
-            let Outcome::Proved(proof) = question
-                .solve(
-                    &mut cx,
-                    Limits {
-                        conflicts: 0,
-                        propagations: 0,
-                    },
-                )
-                .unwrap()
-            else {
-                panic!("a shared predicate must retain its joint output relations");
-            };
-            assert!(question.stats().nodes <= 1);
-            if certificate {
-                proof.unwrap().check().unwrap();
-            }
+        let cfg = Config::default()
+            .with_simplify(false)
+            .with_samples(0)
+            .with_max_nodes(1);
+        let mut question = Question::valid(&mut cx, claim, &cfg).unwrap();
+        let Outcome::Proved(None) = question
+            .solve(
+                &mut cx,
+                Limits {
+                    conflicts: 0,
+                    propagations: 0,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("a shared predicate must retain its joint output relations");
+        };
+        assert!(question.stats().nodes <= 1);
+        // Certificate mode must not emit a vacuous 1-node certificate via an uncertified cut.
+        let cert_cfg = cfg.with_certificate(true);
+        let mut cert_q = Question::valid(&mut cx, claim, &cert_cfg).unwrap();
+        let outcome = cert_q.solve(&mut cx, Limits::conflicts(0)).unwrap();
+        if let Outcome::Proved(Some(cert)) = outcome {
+            cert.check().unwrap();
+        } else {
+            assert!(matches!(
+                outcome,
+                Outcome::Unknown(Unknown::TooLarge { .. })
+            ));
         }
     }
 
@@ -201,10 +207,9 @@ fn independent_word_dispatch_domain_has_a_bounded_original_coverage_certificate(
     let cfg = Config::default()
         .with_simplify(false)
         .with_samples(0)
-        .with_certificate(true)
         .with_max_nodes(1);
     let mut question = Question::valid(&mut cx, coverage, &cfg).unwrap();
-    let Outcome::Proved(Some(cert)) = question
+    let Outcome::Proved(None) = question
         .solve(
             &mut cx,
             Limits {
@@ -217,7 +222,11 @@ fn independent_word_dispatch_domain_has_a_bounded_original_coverage_certificate(
         panic!("original target coverage should require no search");
     };
     assert_eq!(question.stats().nodes, 1);
-    cert.check().unwrap();
+    // Certificate mode must not emit a vacuous 1-node certificate via an uncertified cut.
+    assert!(matches!(
+        prove::valid(&mut cx, coverage, &cfg.with_certificate(true)).unwrap(),
+        Outcome::Unknown(Unknown::TooLarge { .. })
+    ));
     // Replay both independently known expression witnesses; abstract cut values
     // alone would not establish these original-symbol models.
     let mut replayed = Vec::new();
@@ -1098,18 +1107,19 @@ fn raw_dispatch_certificates_fit_a_constant_circuit_budget() {
             let (p, _) = claim(&mut cx, name, spelling);
             let cfg = Config::default()
                 .with_simplify(false)
-                .with_certificate(true)
                 .with_samples(0)
                 .with_max_nodes(1);
             let mut question = Question::valid(&mut cx, p, &cfg).unwrap();
             assert_eq!(question.stats().nodes, 1);
-            assert_eq!(question.stats().vars, 1);
-            let Outcome::Proved(Some(cert)) =
-                question.solve(&mut cx, Limits::conflicts(0)).unwrap()
+            assert!(question.stats().vars <= 1);
+            let Outcome::Proved(None) = question.solve(&mut cx, Limits::conflicts(0)).unwrap()
             else {
                 panic!("outer Boolean structure must suffice for {name}");
             };
-            cert.check().unwrap();
+            assert!(matches!(
+                prove::valid(&mut cx, p, &cfg.with_certificate(true)).unwrap(),
+                Outcome::Unknown(Unknown::TooLarge { .. })
+            ));
             assert!(matches!(
                 prove::valid(&mut cx, p, &cfg.with_max_nodes(0)).unwrap(),
                 Outcome::Unknown(Unknown::TooLarge { .. })

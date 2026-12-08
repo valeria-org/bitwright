@@ -235,18 +235,18 @@ impl Plan {
     /// First failure in a range, or the first untested index if the caller stops.
     fn first_failure(
         &self,
+        values: &mut [[u64; LANES]],
         start: u64,
         end: u64,
         stop: impl Fn(u64) -> bool,
     ) -> Result<Option<u64>, u64> {
-        let mut values = vec![[0u64; LANES]; self.steps.len()];
         let mut base = start;
         while base < end {
             if stop(base) {
                 return Err(base);
             }
             let valid = (end - base).min(LANES as u64) as usize;
-            let failing = self.block(base, valid, &mut values);
+            let failing = self.block(base, valid, values);
             if failing != 0 {
                 return Ok(Some(base + u64::from(failing.trailing_zeros())));
             }
@@ -310,14 +310,20 @@ fn binary2(
 }
 
 /// Runs `work` on claimed stripes of `0..total` across the available threads, or on this
-/// thread alone where threads cannot be spawned. A worker that returns false needs no
-/// later stripe; lower stripes already claimed by other workers still finish.
-pub(in crate::prove) fn stripes(total: u64, stripe: u64, work: impl Fn(u64, u64) -> bool + Sync) {
+/// thread alone where threads cannot be spawned. Each worker initializes its scratch state
+/// once via `init` and stops claiming further stripes as soon as `work` returns `false`.
+pub(in crate::prove) fn stripes_with<S>(
+    total: u64,
+    stripe: u64,
+    init: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, u64, u64) -> bool + Sync,
+) {
     let next = AtomicU64::new(0);
     let worker = || {
+        let mut state = init();
         loop {
             let base = next.fetch_add(stripe, Ordering::Relaxed);
-            if base >= total || !work(base, (base + stripe).min(total)) {
+            if base >= total || !work(&mut state, base, (base + stripe).min(total)) {
                 break;
             }
         }
@@ -353,26 +359,32 @@ impl Program {
         let total = 1u64 << self.inputs;
         let index = if let Some(d) = deadline {
             // The caller's clock need not be Sync. Poll it on its own thread between blocks.
-            match plan.first_failure(0, total, |_| d.clock.now_ticks() >= d.at) {
+            let mut values = vec![[0u64; LANES]; plan.steps.len()];
+            match plan.first_failure(&mut values, 0, total, |_| d.clock.now_ticks() >= d.at) {
                 Ok(first) => first.unwrap_or(u64::MAX),
                 Err(evaluated) => return Some((Exhausted::Deadline, evaluated)),
             }
         } else {
             let first = AtomicU64::new(u64::MAX);
-            stripes(total, STRIPE, |start, end| {
-                let done = |i| i >= first.load(Ordering::Relaxed);
-                if done(start) {
-                    return false;
-                }
-                match plan.first_failure(start, end, done) {
-                    Ok(Some(i)) => {
-                        first.fetch_min(i, Ordering::Relaxed);
-                        false
+            stripes_with(
+                total,
+                STRIPE,
+                || vec![[0u64; LANES]; plan.steps.len()],
+                |values, start, end| {
+                    let done = |i| i >= first.load(Ordering::Relaxed);
+                    if done(start) {
+                        return false;
                     }
-                    Ok(None) => true,
-                    Err(_) => false,
-                }
-            });
+                    match plan.first_failure(values, start, end, done) {
+                        Ok(Some(i)) => {
+                            first.fetch_min(i, Ordering::Relaxed);
+                            false
+                        }
+                        Ok(None) => true,
+                        Err(_) => false,
+                    }
+                },
+            );
             first.into_inner()
         };
         if index == u64::MAX {

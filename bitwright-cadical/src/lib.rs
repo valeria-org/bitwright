@@ -80,6 +80,9 @@ impl Backend for Cadical {
 
     fn solve_assuming(&mut self, assumptions: &[Lit], limits: Limits) -> Answer {
         self.failed.clear();
+        if limits.conflicts == 0 || limits.propagations == 0 {
+            return Answer::Unknown;
+        }
         // CaDiCaL counts conflicts only; a propagation limit has no counterpart.
         let cap = i32::try_from(limits.conflicts).unwrap_or(i32::MAX);
         if self.solver.set_limit("conflicts", cap).is_err() {

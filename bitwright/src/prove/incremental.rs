@@ -236,21 +236,41 @@ impl<B: Backend> Incremental<B> {
             rem_limits.propagations = rem_limits.propagations.saturating_sub(dp);
             match ans {
                 sat::Answer::Sat(model) => {
-                    let mut out = Vec::with_capacity(self.symbols.len());
+                    let needed: Option<IdMap<u32, ()>> =
+                        if self.ext_calls.is_empty() && self.symbols.len() > 32 {
+                            Some(
+                                cx.symbols_in(predicates)?
+                                    .into_iter()
+                                    .map(|id| (id.index(), ()))
+                                    .collect(),
+                            )
+                        } else {
+                            None
+                        };
+                    let mut out =
+                        Vec::with_capacity(needed.as_ref().map_or(self.symbols.len(), |s| s.len()));
                     for (node, bits) in &self.symbols {
                         let e = cx.handle(*node);
-                        let Some(key) = cx.symbol_id(e)?.and_then(|id| cx.symbol_key(id)).cloned()
-                        else {
+                        let Some(id) = cx.symbol_id(e)? else {
+                            continue;
+                        };
+                        if let Some(ref need) = needed
+                            && !need.contains_key(&id.index())
+                        {
+                            continue;
+                        }
+                        let Some(key) = cx.symbol_key(id).cloned() else {
                             continue;
                         };
                         let w = cx.width_of(*node);
-                        let mut limbs = vec![0u64; usize::from(w.bits()).div_ceil(64)];
+                        let mut limbs = [0u64; 8];
+                        let nlimbs = usize::from(w.bits()).div_ceil(64);
                         for (j, &b) in bits.iter().enumerate() {
                             if self.cnf.value(b, &model) {
                                 limbs[j / 64] |= 1 << (j % 64);
                             }
                         }
-                        let mut v = BitVec::wrapping_from_limbs(w, &limbs);
+                        let mut v = BitVec::wrapping_from_limbs(w, &limbs[..nlimbs]);
                         if let Some(kb) = cx.declared_at(*node) {
                             let keep = crate::facts::known::bv_not(&kb.known_zero());
                             v = crate::facts::known::bv_or(
@@ -734,5 +754,30 @@ mod tests {
             }
         }
         assert!(sat > 300 && unsat > 100, "{sat} {unsat}");
+    }
+
+    #[test]
+    fn forget_since_prunes_added_gate_counts() {
+        let o = ParseOptions::width(Width::W16);
+        let mut cx = Context::new();
+        let a = cx.parse("x + y == 7", &o).unwrap();
+        let mut inc = Incremental::new(1 << 20);
+        assert!(matches!(
+            inc.solve(&mut cx, &[a], Limits::conflicts(1_000)).unwrap(),
+            Answer::Sat(_)
+        ));
+        let cp = cx.checkpoint();
+        let b = cx.parse("x * y == 12", &o).unwrap();
+        assert!(matches!(
+            inc.solve(&mut cx, &[a, b], Limits::conflicts(1_000))
+                .unwrap(),
+            Answer::Sat(_)
+        ));
+        assert!(inc.nodes_of(&cx, &[b]).unwrap() > 0);
+        inc.forget_since(cp);
+        cx.rollback(cp).unwrap();
+        let c = cx.parse("x ^ y == 5", &o).unwrap();
+        // Before `c` is blasted, `nodes_of` must not report stale gate counts from rolled-back `b`.
+        assert_eq!(inc.nodes_of(&cx, &[c]).unwrap(), 0);
     }
 }

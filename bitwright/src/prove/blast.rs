@@ -911,15 +911,16 @@ fn mul_carry_save_unfactored(g: &mut Aig, a: &[L], b: &[L]) -> Bits {
 pub fn udivrem(g: &mut Aig, a: &[L], b: &[L]) -> (Bits, Bits) {
     let w = a.len();
     let mut r: Bits = vec![FALSE; w + 1];
-    let mut bw = b.to_vec();
-    bw.push(FALSE);
+    let mut nb = not(g, b);
+    nb.push(TRUE);
     let mut q = vec![FALSE; w];
     for i in (0..w).rev() {
         // r = r·2 + a_i (w + 1 bits suffice: r < b ≤ 2^w − 1 before the shift).
-        let mut shifted = vec![a[i]];
+        let mut shifted = Vec::with_capacity(w + 1);
+        shifted.push(a[i]);
         shifted.extend_from_slice(&r[..w]);
-        let ge = ult(g, &shifted, &bw) ^ 1;
-        let diff = sub(g, &shifted, &bw);
+        // Single subtraction: carry out is 1 iff shifted >= bw; low bits are shifted - bw.
+        let (diff, ge) = add_carry(g, &shifted, &nb, TRUE);
         r = mux(g, ge, &diff, &shifted);
         q[i] = ge;
     }
@@ -1129,32 +1130,39 @@ pub fn rotate(g: &mut Aig, a: &[L], s: &[L], left: bool) -> Bits {
 
 /// The number of set bits of `bits`, in `w` bits.
 pub fn count(g: &mut Aig, bits: &[L], w: usize) -> Bits {
-    // An adder tree over the single bits.
-    let mut vals: Vec<Bits> = bits
-        .iter()
-        .map(|&b| {
-            let mut v = vec![FALSE; w];
-            if w > 0 {
-                v[0] = b;
-            }
-            v
-        })
-        .collect();
-    if vals.is_empty() {
+    if w == 0 {
+        return Vec::new();
+    }
+    if bits.is_empty() {
         return vec![FALSE; w];
     }
+    // Adder tree at the minimum width each level can reach (1, 2, 3, ... bits),
+    // zero-extending to `w` once at the end.
+    let mut vals: Vec<Bits> = bits.iter().map(|&b| vec![b]).collect();
     while vals.len() > 1 {
         let mut next = Vec::with_capacity(vals.len().div_ceil(2));
         for pair in vals.chunks(2) {
-            next.push(if pair.len() == 2 {
-                add(g, &pair[0], &pair[1])
+            if pair.len() == 2 {
+                if pair[0].len() < w {
+                    let (mut sum, carry) = add_carry(g, &pair[0], &pair[1], FALSE);
+                    sum.push(carry);
+                    next.push(sum);
+                } else {
+                    next.push(add(g, &pair[0], &pair[1]));
+                }
             } else {
-                pair[0].clone()
-            });
+                let mut v = pair[0].clone();
+                if v.len() < w {
+                    v.push(FALSE);
+                }
+                next.push(v);
+            }
         }
         vals = next;
     }
-    vals.pop().unwrap_or_default()
+    let mut res = vals.pop().unwrap_or_default();
+    res.resize(w, FALSE);
+    res
 }
 
 pub fn popcnt(g: &mut Aig, a: &[L]) -> Bits {
@@ -1295,83 +1303,136 @@ fn mulhi_impl(g: &mut Aig, a: &[L], b: &[L], signed: bool, carry_save: bool) -> 
     acc[w..].to_vec()
 }
 
-/// Advances the one-hot popcount state `oh` (`oh[j]` holds iff `c_i == j`) by bit `mi`.
-fn step_onehot(g: &mut Aig, oh: &mut Vec<L>, mi: L, max_len: usize) {
-    if mi == FALSE {
-        return;
+/// Precomputes the `ceil(log2(w))` stages of right-shift routing switches for mask `m`.
+/// In stage `s` (`step = 1 << s`), `switches[s][i]` is true iff the active bit at `i`
+/// moves right to `i - step`.
+fn route_switches(g: &mut Aig, m: &[L]) -> Vec<Bits> {
+    let w = m.len();
+    if w <= 1 {
+        return Vec::new();
     }
-    if mi == TRUE {
-        if oh.len() < max_len {
-            oh.insert(0, FALSE);
-        } else {
-            oh.rotate_right(1);
-            oh[0] = FALSE;
+    let stages = (usize::BITS - (w - 1).leading_zeros()) as usize;
+    // z[i] = count of zeros in m[0..i] (fits in `stages` bits since z[i] <= i < w <= 2^stages).
+    let mut shift: Vec<Bits> = Vec::with_capacity(w);
+    let mut cur = vec![FALSE; stages];
+    shift.push(cur.clone());
+    for &mi in &m[..w - 1] {
+        let mut carry = mi ^ 1;
+        let mut next = Vec::with_capacity(stages);
+        for &bit in &cur {
+            next.push(g.xor(bit, carry));
+            carry = g.and(bit, carry);
         }
-        return;
+        cur = next;
+        shift.push(cur.clone());
     }
-    let old_len = oh.len();
-    if old_len < max_len {
-        let top = g.and(mi, oh[old_len - 1]);
-        oh.push(top);
+    let mut active: Bits = m.to_vec();
+    let mut switches = Vec::with_capacity(stages);
+    for s in 0..stages {
+        let step = 1usize << s;
+        let move_s: Bits = (0..w)
+            .map(|i| {
+                if i < step {
+                    FALSE
+                } else {
+                    g.and(active[i], shift[i][s])
+                }
+            })
+            .collect();
+        if s + 1 < stages {
+            let mut next_active = Vec::with_capacity(w);
+            let mut next_shift = Vec::with_capacity(w);
+            for i in 0..w {
+                let stay = g.and(active[i], shift[i][s] ^ 1);
+                let move_in = if i + step < w {
+                    move_s[i + step]
+                } else {
+                    FALSE
+                };
+                next_active.push(g.or(stay, move_in));
+                let mut ns = vec![FALSE; stages];
+                if i + step < w {
+                    for t in s + 1..stages {
+                        ns[t] = g.mux(move_in, shift[i + step][t], shift[i][t]);
+                    }
+                } else {
+                    ns[s + 1..stages].copy_from_slice(&shift[i][s + 1..stages]);
+                }
+                next_shift.push(ns);
+            }
+            active = next_active;
+            shift = next_shift;
+        }
+        switches.push(move_s);
     }
-    for j in (1..old_len).rev() {
-        oh[j] = g.mux(mi, oh[j - 1], oh[j]);
-    }
-    oh[0] = g.and(oh[0], mi ^ 1);
+    switches
 }
 
 /// Parallel bit deposit: bit `i` of the result is `m_i ∧ x_{c_i}`, `c_i` the number of set bits
 /// of `m` below `i`.
 pub fn pdep(g: &mut Aig, x: &[L], m: &[L]) -> Bits {
     let w = x.len();
-    let mut out = Vec::with_capacity(w);
-    let mut oh = Vec::with_capacity(w);
-    if w > 0 {
-        oh.push(TRUE);
+    if m.iter().all(|&l| l <= TRUE) {
+        // Constant mask: pure zero-gate wire permutation.
+        let mut out = vec![FALSE; w];
+        let mut j = 0;
+        for (i, &mi) in m.iter().take(w).enumerate() {
+            if mi == TRUE {
+                out[i] = x[j];
+                j += 1;
+            }
+        }
+        return out;
     }
-    for (i, &mi) in m.iter().take(w).enumerate() {
-        if mi == FALSE {
-            out.push(FALSE);
-            continue;
+    let switches = route_switches(g, m);
+    let mut val: Bits = x.to_vec();
+    for (s, move_s) in switches.iter().enumerate().rev() {
+        let step = 1usize << s;
+        let mut next = Vec::with_capacity(w);
+        for i in 0..w {
+            if i >= step {
+                next.push(g.mux(move_s[i], val[i - step], val[i]));
+            } else {
+                next.push(val[i]);
+            }
         }
-        let mut pick = FALSE;
-        for (j, &at) in oh.iter().enumerate() {
-            let t = g.and(at, x[j]);
-            pick = g.or(pick, t);
-        }
-        out.push(g.and(mi, pick));
-        if i + 1 < w {
-            step_onehot(g, &mut oh, mi, w);
-        }
+        val = next;
     }
-    out
+    (0..w).map(|i| g.and(m[i], val[i])).collect()
 }
 
 /// Parallel bit extract: bit `j` of the result is the OR over `i` of `x_i ∧ m_i ∧ (c_i = j)`.
 pub fn pext(g: &mut Aig, x: &[L], m: &[L]) -> Bits {
     let w = x.len();
-    let mut out = vec![FALSE; w];
-    let mut oh = Vec::with_capacity(w);
-    if w > 0 {
-        oh.push(TRUE);
-    }
-    for i in 0..w {
-        let mi = m[i];
-        if mi == FALSE {
-            continue;
-        }
-        let src = g.and(x[i], mi);
-        if src != FALSE {
-            for (j, &at) in oh.iter().enumerate() {
-                let t = g.and(at, src);
-                out[j] = g.or(out[j], t);
+    if m.iter().all(|&l| l <= TRUE) {
+        // Constant mask: pure zero-gate wire permutation.
+        let mut out = vec![FALSE; w];
+        let mut j = 0;
+        for (i, &mi) in m.iter().take(w).enumerate() {
+            if mi == TRUE {
+                out[j] = x[i];
+                j += 1;
             }
         }
-        if i + 1 < w {
-            step_onehot(g, &mut oh, mi, w);
-        }
+        return out;
     }
-    out
+    let mut val: Bits = (0..w).map(|i| g.and(x[i], m[i])).collect();
+    let switches = route_switches(g, m);
+    for (s, move_s) in switches.iter().enumerate() {
+        let step = 1usize << s;
+        let mut next = Vec::with_capacity(w);
+        for i in 0..w {
+            let stay = g.and(val[i], move_s[i] ^ 1);
+            let from = if i + step < w {
+                g.and(val[i + step], move_s[i + step])
+            } else {
+                FALSE
+            };
+            next.push(g.or(stay, from));
+        }
+        val = next;
+    }
+    val
 }
 
 #[cfg(test)]

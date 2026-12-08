@@ -243,7 +243,7 @@ pub struct Solver {
     /// Propagation can read its watch's literal directly without decoding polarity.
     values: Vec<[Value; 2]>,
     level: Vec<u32>,
-    reason: Vec<Option<u32>>,
+    reason: Vec<u32>,
     trail: Vec<Lit>,
     trail_lim: Vec<usize>,
     qhead: usize,
@@ -272,7 +272,7 @@ pub struct Solver {
     /// Reusable scratch for conflict analysis and LBD stamping.
     analyze_learnt: Vec<Lit>,
     analyze_clear: Vec<Lit>,
-    analyze_stack: Vec<Lit>,
+    analyze_stack: Vec<(Var, u32, u32)>,
     lbd_seen: Vec<u32>,
     lbd_stamp: u32,
     /// Lemmas offered by preprocessing as RUP consequences that unit propagation did not
@@ -385,7 +385,7 @@ impl Solver {
         let v = self.values.len() as u32;
         self.values.push([Value::Unset; 2]);
         self.level.push(0);
-        self.reason.push(None);
+        self.reason.push(NO_REASON);
         self.activity.push(0.0);
         self.phase.push(false);
         self.seen.push(0);
@@ -404,7 +404,7 @@ impl Solver {
     pub(super) fn prefer_selector(&mut self, l: Lit) {
         self.activity[l.var() as usize] = 0.5;
         self.phase[l.var() as usize] = l.is_neg();
-        self.heap.decrease(l.var(), &self.activity);
+        self.heap.update(l.var(), &self.activity);
     }
 
     fn lits(&self, c: u32) -> &[Lit] {
@@ -420,7 +420,7 @@ impl Solver {
             Value::False => false,
             Value::True => true,
             Value::Unset => {
-                self.assign(l, None);
+                self.assign(l, NO_REASON);
                 true
             }
         }
@@ -454,10 +454,25 @@ impl Solver {
         if self.unsat {
             return false;
         }
-        if let Some(proof) = &mut self.proof {
-            proof.push(Step::Add(lits.to_vec()));
-        }
-        self.add_incoming_clause(lits, true, None)
+        // Normalize before logging so tautologies and level-0 satisfied lemmas are not
+        // emitted as proof steps or added to the clause database.
+        let mut buffer = core::mem::take(&mut self.clause_buffer);
+        buffer.clear();
+        buffer.extend_from_slice(lits);
+        buffer.sort_unstable();
+        buffer.dedup();
+        let tautology = buffer.windows(2).any(|w| w[0].var() == w[1].var());
+        let result = if tautology || buffer.iter().any(|&l| self.value(l) == Value::True) {
+            true
+        } else {
+            buffer.retain(|&l| self.value(l) != Value::False);
+            if let Some(proof) = &mut self.proof {
+                proof.push(Step::Add(buffer.clone()));
+            }
+            self.add_normalized_clause(&mut buffer, true, None)
+        };
+        self.clause_buffer = buffer;
+        result
     }
 
     /// Whether `lits` follows from the clauses by reverse unit propagation: at the top level,
@@ -485,7 +500,7 @@ impl Solver {
         let mut conflict = false;
         for &l in lits {
             match self.value(l) {
-                Value::Unset => self.assign(!l, None),
+                Value::Unset => self.assign(!l, NO_REASON),
                 Value::False => {}
                 // A tautology: its negation is contradictory.
                 Value::True => {
@@ -561,13 +576,22 @@ impl Solver {
         {
             p.push(Step::Add(c.clone()));
         }
+        self.add_normalized_clause(c, learnt, watches)
+    }
+
+    fn add_normalized_clause(
+        &mut self,
+        c: &mut [Lit],
+        learnt: bool,
+        watches: Option<[Lit; 2]>,
+    ) -> bool {
         match c.len() {
             0 => {
                 self.unsat = true;
                 false
             }
             1 => {
-                self.assign(c[0], None);
+                self.assign(c[0], NO_REASON);
                 if self.propagate().is_some() {
                     self.unsat = true;
                     if let Some(p) = &mut self.proof {
@@ -628,7 +652,7 @@ impl Solver {
         self.trail_lim.len() as u32
     }
 
-    fn assign(&mut self, l: Lit, reason: Option<u32>) {
+    fn assign(&mut self, l: Lit, reason: u32) {
         let v = l.var() as usize;
         self.values[v] = if l.is_neg() {
             [Value::False, Value::True]
@@ -647,17 +671,27 @@ impl Solver {
 
     /// Complete each literal's watch list before pausing, leaving the remaining trail queued.
     fn propagate_until(&mut self, stop: u64) -> Option<u32> {
+        let dl = self.decision_level();
         while self.qhead < self.trail.len() && self.propagations < stop {
             let p = self.trail[self.qhead];
             self.qhead += 1;
             self.propagations += 1;
             // Binary clauses with ¬p: the other literal holds.
             let pi = p.0 as usize;
-            for k in 0..self.bins[pi].len() {
-                let w = self.bins[pi][k];
-                match self.value(w.blocker) {
+            for &w in &self.bins[pi] {
+                match self.values.as_flattened()[w.blocker.0 as usize] {
                     Value::True => {}
-                    Value::Unset => self.assign(w.blocker, Some(w.clause)),
+                    Value::Unset => {
+                        let v = w.blocker.var() as usize;
+                        self.values[v] = if w.blocker.is_neg() {
+                            [Value::False, Value::True]
+                        } else {
+                            [Value::True, Value::False]
+                        };
+                        self.level[v] = dl;
+                        self.reason[v] = w.clause;
+                        self.trail.push(w.blocker);
+                    }
                     Value::False => {
                         self.qhead = self.trail.len();
                         return Some(w.clause);
@@ -722,7 +756,7 @@ impl Solver {
                         j += 1;
                     }
                 } else {
-                    self.assign(first, Some(w.clause));
+                    self.assign(first, w.clause);
                 }
             }
             ws.truncate(j);
@@ -771,6 +805,38 @@ impl Solver {
         }
     }
 
+    fn next_lbd_stamp(&mut self) -> u32 {
+        let need_levels = self.decision_level() as usize + 1;
+        if self.lbd_seen.len() < need_levels {
+            self.lbd_seen.resize(need_levels, 0);
+        }
+        self.lbd_stamp = self.lbd_stamp.wrapping_add(1);
+        if self.lbd_stamp == 0 {
+            self.lbd_seen.fill(0);
+            self.lbd_stamp = 1;
+        }
+        self.lbd_stamp
+    }
+
+    fn compute_clause_lbd(&mut self, start: u32, len: u32) -> u32 {
+        let stamp = self.next_lbd_stamp();
+        let mut lbd = 0u32;
+        for k in start as usize..(start + len) as usize {
+            let lv = self.level[self.arena[k].var() as usize] as usize;
+            if lv == 0 {
+                continue;
+            }
+            if lv >= self.lbd_seen.len() {
+                self.lbd_seen.resize(lv + 1, 0);
+            }
+            if self.lbd_seen[lv] != stamp {
+                self.lbd_seen[lv] = stamp;
+                lbd += 1;
+            }
+        }
+        lbd.max(1)
+    }
+
     /// First-UIP conflict analysis: the learned clause (asserting literal first), the level to
     /// go back to, and its literal block distance.
     fn analyze(&mut self, confl: u32) -> (Vec<Lit>, u32, u32) {
@@ -780,12 +846,19 @@ impl Solver {
         let mut path = 0;
         let mut p: Option<Lit> = None;
         let mut idx = self.trail.len();
-        let mut confl = Some(confl);
+        let mut confl = confl;
         loop {
-            let c = confl.expect("a reason for every implied literal");
+            debug_assert_ne!(confl, NO_REASON, "a reason for every implied literal");
+            let c = confl;
             let cl = self.clauses[c as usize];
             if cl.learnt {
                 self.bump_clause(c);
+                if cl.lbd > 2 {
+                    let new_lbd = self.compute_clause_lbd(cl.start, cl.len);
+                    if new_lbd < cl.lbd {
+                        self.clauses[c as usize].lbd = new_lbd;
+                    }
+                }
             }
             // A reason's first literal is the implied one (`p`), skipped.
             let s = cl.start as usize + usize::from(p.is_some());
@@ -817,12 +890,12 @@ impl Solver {
             if path == 0 {
                 break;
             }
-            if let Some(c) = confl {
-                self.implied_first(c, l);
+            if confl != NO_REASON {
+                self.implied_first(confl, l);
             }
         }
         learnt[0] = !p.expect("a UIP");
-        // Recursive minimization: drop literals implied by the others.
+        // Recursive minimization with poison caching: drop literals implied by the others.
         let abstract_levels = learnt[1..].iter().fold(0u32, |acc, l| {
             acc | (1 << (self.level[l.var() as usize] & 31))
         });
@@ -832,7 +905,7 @@ impl Solver {
         to_clear.extend_from_slice(&learnt);
         learnt.retain(|&l| {
             l == asserting
-                || self.reason[l.var() as usize].is_none()
+                || self.reason[l.var() as usize] == NO_REASON
                 || !self.redundant(l, abstract_levels, &mut to_clear)
         });
         for &l in &to_clear {
@@ -851,16 +924,7 @@ impl Solver {
             learnt.swap(1, max_i);
             bt = self.level[learnt[1].var() as usize];
         }
-        let need_levels = self.decision_level() as usize + 1;
-        if self.lbd_seen.len() < need_levels {
-            self.lbd_seen.resize(need_levels, 0);
-        }
-        self.lbd_stamp = self.lbd_stamp.wrapping_add(1);
-        if self.lbd_stamp == 0 {
-            self.lbd_seen.fill(0);
-            self.lbd_stamp = 1;
-        }
-        let stamp = self.lbd_stamp;
+        let stamp = self.next_lbd_stamp();
         let mut lbd = 0u32;
         for &l in &learnt {
             let lv = self.level[l.var() as usize] as usize;
@@ -873,38 +937,41 @@ impl Solver {
     }
 
     /// Whether `l` (in the learned clause) is implied by the clause's other literals, through
-    /// the reasons of the literals it depends on.
+    /// the reasons of the literals it depends on. Uses `seen[v] = 1` for in-clause/redundant
+    /// variables and `seen[v] = 2` for poisoned (known non-redundant) variables.
     fn redundant(&mut self, l: Lit, abstract_levels: u32, to_clear: &mut Vec<Lit>) -> bool {
-        let mut stack = core::mem::take(&mut self.analyze_stack);
-        stack.clear();
-        stack.push(l);
-        let top = to_clear.len();
-        while let Some(p) = stack.pop() {
-            let Some(c) = self.reason[p.var() as usize] else {
-                self.analyze_stack = stack;
-                return false;
-            };
-            let cl = self.clauses[c as usize];
-            for k in cl.start as usize..(cl.start + cl.len) as usize {
-                let q = self.arena[k];
-                let v = q.var() as usize;
-                if q.var() == p.var() || self.seen[v] != 0 || self.level[v] == 0 {
-                    continue;
-                }
-                if self.reason[v].is_some() && (abstract_levels >> (self.level[v] & 31)) & 1 == 1 {
-                    self.seen[v] = 1;
-                    stack.push(q);
-                    to_clear.push(q);
-                } else {
-                    for x in to_clear.drain(top..) {
-                        self.seen[x.var() as usize] = 0;
-                    }
-                    self.analyze_stack = stack;
-                    return false;
-                }
-            }
+        let c0 = self.reason[l.var() as usize];
+        if c0 == NO_REASON {
+            return false;
         }
-        self.analyze_stack = stack;
+        self.analyze_stack.clear();
+        self.analyze_stack.push((l.var(), c0, 0));
+        while let Some(&mut (p_var, c, ref mut pos)) = self.analyze_stack.last_mut() {
+            let cl = self.clauses[c as usize];
+            if *pos >= cl.len {
+                self.analyze_stack.pop();
+                continue;
+            }
+            let q = self.arena[(cl.start + *pos) as usize];
+            *pos += 1;
+            let v = q.var() as usize;
+            if q.var() == p_var || self.level[v] == 0 || self.seen[v] == 1 {
+                continue;
+            }
+            if self.seen[v] == 2
+                || self.reason[v] == NO_REASON
+                || (abstract_levels >> (self.level[v] & 31)) & 1 == 0
+            {
+                for &(anc, _, _) in &self.analyze_stack[1..] {
+                    self.seen[anc as usize] = 2;
+                }
+                return false;
+            }
+            self.seen[v] = 1;
+            to_clear.push(q);
+            let rc = self.reason[v];
+            self.analyze_stack.push((q.var(), rc, 0));
+        }
         true
     }
 
@@ -918,7 +985,7 @@ impl Solver {
             let v = l.var() as usize;
             self.phase[v] = !l.is_neg();
             self.values[v] = [Value::Unset; 2];
-            self.reason[v] = None;
+            self.reason[v] = NO_REASON;
             if !self.heap.contains(l.var()) {
                 self.heap.insert(l.var(), &self.activity);
             }
@@ -998,7 +1065,7 @@ impl Solver {
         });
         let locked = |s: &Solver, c: u32| {
             let l = s.arena[s.clauses[c as usize].start as usize];
-            s.value(l) == Value::True && s.reason[l.var() as usize] == Some(c)
+            s.value(l) == Value::True && s.reason[l.var() as usize] == c
         };
         for &c in idx.iter().take(idx.len() / 2) {
             if locked(self, c) {
@@ -1051,8 +1118,10 @@ impl Solver {
                 w.clause != u32::MAX
             });
         }
-        for r in self.reason.iter_mut().flatten() {
-            *r = map[*r as usize];
+        for r in &mut self.reason {
+            if *r != NO_REASON {
+                *r = map[*r as usize];
+            }
         }
     }
 
@@ -1101,7 +1170,7 @@ impl Solver {
                 };
                 self.decisions += 1;
                 self.trail_lim.push(self.trail.len());
-                self.assign(d, None);
+                self.assign(d, NO_REASON);
             }
         }
     }
@@ -1126,11 +1195,11 @@ impl Solver {
             p.push(Step::Add(learnt.clone()));
         }
         if learnt.len() == 1 {
-            self.assign(learnt[0], None);
+            self.assign(learnt[0], NO_REASON);
         } else {
             let c = self.attach(&learnt, true, lbd);
             self.bump_clause(c);
-            self.assign(learnt[0], Some(c));
+            self.assign(learnt[0], c);
         }
         self.analyze_learnt = learnt;
         self.var_inc /= 0.95;
@@ -1185,7 +1254,9 @@ impl Solver {
             if self.here >= luby(self.restarts) * 100 {
                 self.restarts += 1;
                 self.here = 0;
-                self.cancel_until(0);
+                // Keep decided assumptions and their propagations across restarts.
+                let keep = (assumptions.len() as u32).min(self.decision_level());
+                self.cancel_until(keep);
                 continue;
             }
             let level = self.decision_level() as usize;
@@ -1215,7 +1286,7 @@ impl Solver {
             };
             self.decisions += 1;
             self.trail_lim.push(self.trail.len());
-            self.assign(d, None);
+            self.assign(d, NO_REASON);
         };
         self.cancel_until(0);
         answer
@@ -1238,20 +1309,18 @@ impl Solver {
                 continue;
             }
             self.seen[v] = 0;
-            match self.reason[v] {
-                None => {
-                    if l != a {
-                        self.failed.push(l);
-                    }
+            let c = self.reason[v];
+            if c == NO_REASON {
+                if l != a {
+                    self.failed.push(l);
                 }
-                Some(c) => {
-                    for k in 0..self.lits(c).len() {
-                        let q = self.lits(c)[k].var() as usize;
-                        // (Not the implied literal itself: it is done, and a mark left on
-                        // it would outlive this walk.)
-                        if q != v && self.level[q] > 0 {
-                            self.seen[q] = 1;
-                        }
+            } else {
+                for k in 0..self.lits(c).len() {
+                    let q = self.lits(c)[k].var() as usize;
+                    // (Not the implied literal itself: it is done, and a mark left on
+                    // it would outlive this walk.)
+                    if q != v && self.level[q] > 0 {
+                        self.seen[q] = 1;
                     }
                 }
             }
@@ -1310,35 +1379,53 @@ fn luby(i: u32) -> u64 {
     1 << seq
 }
 
+const NO_REASON: u32 = u32::MAX;
+const NOT_IN_HEAP: u32 = u32::MAX;
+
 /// A binary max-heap of variables by activity.
 #[derive(Clone, Default)]
 struct Heap {
     heap: Vec<Var>,
-    index: Vec<i64>,
+    index: Vec<u32>,
 }
 
 impl Heap {
     fn contains(&self, v: Var) -> bool {
-        self.index.get(v as usize).is_some_and(|&i| i >= 0)
+        self.index
+            .get(v as usize)
+            .is_some_and(|&i| i != NOT_IN_HEAP)
     }
 
     fn insert(&mut self, v: Var, act: &[f64]) {
-        while self.index.len() <= v as usize {
-            self.index.push(-1);
+        if self.index.len() <= v as usize {
+            self.index.resize(v as usize + 1, NOT_IN_HEAP);
         }
         if self.contains(v) {
             return;
         }
-        self.index[v as usize] = self.heap.len() as i64;
+        self.index[v as usize] = self.heap.len() as u32;
         self.heap.push(v);
         self.up(self.heap.len() - 1, act);
     }
 
     fn decrease(&mut self, v: Var, act: &[f64]) {
         if let Some(&i) = self.index.get(v as usize)
-            && i >= 0
+            && i != NOT_IN_HEAP
         {
             self.up(i as usize, act);
+        }
+    }
+
+    fn update(&mut self, v: Var, act: &[f64]) {
+        if let Some(&i) = self.index.get(v as usize)
+            && i != NOT_IN_HEAP
+        {
+            let i = i as usize;
+            if i > 0 && act[self.heap[(i - 1) / 2] as usize] < act[v as usize] {
+                self.up(i, act);
+            } else {
+                self.down(i, act);
+            }
         }
     }
 
@@ -1349,7 +1436,7 @@ impl Heap {
     fn pop(&mut self, act: &[f64]) -> Option<Var> {
         let top = *self.heap.first()?;
         let last = self.heap.pop()?;
-        self.index[top as usize] = -1;
+        self.index[top as usize] = NOT_IN_HEAP;
         if !self.heap.is_empty() {
             self.heap[0] = last;
             self.index[last as usize] = 0;
@@ -1366,11 +1453,11 @@ impl Heap {
                 break;
             }
             self.heap[i] = self.heap[parent];
-            self.index[self.heap[i] as usize] = i as i64;
+            self.index[self.heap[i] as usize] = i as u32;
             i = parent;
         }
         self.heap[i] = v;
-        self.index[v as usize] = i as i64;
+        self.index[v as usize] = i as u32;
     }
 
     fn down(&mut self, mut i: usize, act: &[f64]) {
@@ -1391,11 +1478,11 @@ impl Heap {
                 break;
             }
             self.heap[i] = self.heap[c];
-            self.index[self.heap[i] as usize] = i as i64;
+            self.index[self.heap[i] as usize] = i as u32;
             i = c;
         }
         self.heap[i] = v;
-        self.index[v as usize] = i as i64;
+        self.index[v as usize] = i as u32;
     }
 }
 
@@ -1447,7 +1534,7 @@ mod restart_tests {
 
     fn decide(s: &mut Solver, v: Var) {
         s.trail_lim.push(s.trail.len());
-        s.assign(Lit::pos(v), None);
+        s.assign(Lit::pos(v), NO_REASON);
         assert!(s.propagate_until(u64::MAX).is_none());
     }
 

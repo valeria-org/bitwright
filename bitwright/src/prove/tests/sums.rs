@@ -487,3 +487,83 @@ fn a_quotient_by_a_magic_number_is_the_division() {
         assert!(matches!(out, Outcome::Proved(_)), "{magic}: {out:?}");
     }
 }
+
+/// Regression tests for wide constants >= 2^64 in `Norm::rebuilt` and 64-bit signed carries
+/// (`signed && m == 64`) in `Norm::carry_of`.
+#[test]
+fn wide_shared_sums_preserve_high_limb_constants_and_64bit_carries() {
+    let cfg = Config::default()
+        .with_simplify(false)
+        .with_samples(0)
+        .with_shared_sums(true);
+    // S1: A 128-bit constant with zero low 64 bits and nonzero high 64 bits must not be
+    // truncated to fit in 64 bits.
+    {
+        let mut cx = Context::new();
+        let o = ParseOptions::width(Width::W128);
+        let lhs = cx
+            .parse("(x + 0x10000000000000000:128) <u (x + 1)", &o)
+            .unwrap();
+        let rhs = cx.parse("(x + 0x10000000000000000:128) <u x", &o).unwrap();
+        let out = equal(&mut cx, lhs, rhs, &cfg).unwrap();
+        let Outcome::Refuted(m) = out else {
+            panic!("expected Refuted for 128-bit high-limb constant comparison, got {out:?}");
+        };
+        let eq = cx.eq(lhs, rhs).unwrap();
+        assert!(cx.eval(&[eq], &m[..]).unwrap()[0].is_zero());
+    }
+    // S2: Subtracting a 64-bit carry (`signed && m == 64`) must neither panic in debug nor
+    // wrap `1u64 << 64` to `-1` in release.
+    {
+        let mut cx = Context::new();
+        let o = ParseOptions::width(Width::W128);
+        let valid_sub = cx
+            .parse(
+                "trunc<64>((x:128 - y:128) >>u 64) == trunc<64>((x >>u 64) - (y >>u 64) - zext<128>(trunc<64>(x) <u trunc<64>(y)))",
+                &o,
+            )
+            .unwrap();
+        let bogus_sub = cx
+            .parse(
+                "trunc<64>((x:128 - y:128) >>u 64) == trunc<64>((x >>u 64) - (y >>u 64) + zext<128>(trunc<64>(x) <u trunc<64>(y)))",
+                &o,
+            )
+            .unwrap();
+        let r_valid = crate::prove::sums::shared(&mut cx, valid_sub.index()).unwrap();
+        let r_bogus = crate::prove::sums::shared(&mut cx, bogus_sub.index()).unwrap();
+        for (xv, yv) in [
+            (0u128, 1u128),
+            (1u128 << 64, 1u128),
+            ((1u128 << 64) + 5, 10u128),
+            (u128::MAX, 1u128 << 63),
+        ] {
+            let env = [
+                (
+                    SymbolKey::from("x"),
+                    BitVec::wrapping_from_limbs(Width::W128, &[xv as u64, (xv >> 64) as u64]),
+                ),
+                (
+                    SymbolKey::from("y"),
+                    BitVec::wrapping_from_limbs(Width::W128, &[yv as u64, (yv >> 64) as u64]),
+                ),
+            ];
+            let vals = cx
+                .eval(
+                    &[valid_sub, cx.handle(r_valid), bogus_sub, cx.handle(r_bogus)],
+                    &env[..],
+                )
+                .unwrap();
+            assert_eq!(vals[0], vals[1]);
+            assert!(!vals[0].is_zero());
+            assert_eq!(vals[2], vals[3]);
+        }
+        assert!(matches!(
+            valid(&mut cx, valid_sub, &cfg).unwrap(),
+            Outcome::Proved(_)
+        ));
+        assert!(matches!(
+            valid(&mut cx, bogus_sub, &cfg).unwrap(),
+            Outcome::Refuted(_)
+        ));
+    }
+}

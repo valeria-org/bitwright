@@ -2,9 +2,13 @@ use super::*;
 
 fn raw() -> Config {
     Config::default()
-        .with_certificate(true)
         .with_samples(0)
         .with_simplify(false)
+        .with_enumeration_work(0)
+        .with_algebra_work(0)
+        .with_escalation(false)
+        .with_case_splits(0)
+        .with_opaque_checks(false)
 }
 
 #[test]
@@ -28,7 +32,7 @@ fn exhaustive_boolean_cuts_prove_nonstructural_tautologies_with_one_node() {
     assert_ne!(probe.word(claim.index()).unwrap(), [aig::TRUE]);
     drop(probe);
     let mut question = Question::valid(&mut cx, claim, &raw().with_max_nodes(1)).unwrap();
-    let Outcome::Proved(Some(cert)) = question
+    let Outcome::Proved(None) = question
         .solve(
             &mut cx,
             Limits {
@@ -41,6 +45,23 @@ fn exhaustive_boolean_cuts_prove_nonstructural_tautologies_with_one_node() {
         panic!("complete Boolean-cut enumeration must establish this tautology");
     };
     assert_eq!(question.stats().nodes, 1);
+
+    // Certificate mode must encode the full circuit rather than collapsing via an uncertified cut.
+    let cert_cfg = raw().with_certificate(true);
+    let mut cert_too_small = Question::valid(&mut cx, claim, &cert_cfg.with_max_nodes(1)).unwrap();
+    assert!(matches!(
+        cert_too_small.solve(&mut cx, Limits::conflicts(0)).unwrap(),
+        Outcome::Unknown(Unknown::TooLarge { .. })
+    ));
+    let mut cert_question = Question::valid(&mut cx, claim, &cert_cfg).unwrap();
+    let Outcome::Proved(Some(cert)) = cert_question
+        .solve(&mut cx, Limits::conflicts(10_000))
+        .unwrap()
+    else {
+        panic!("certificate mode must prove the full circuit");
+    };
+    assert!(cert_question.stats().nodes > 1);
+    assert!(cert.clauses.len() > 2);
     cert.check().unwrap();
 }
 
@@ -70,12 +91,37 @@ fn boolean_cut_enumeration_never_proves_a_prefix_or_exceeds_its_input_cap() {
     let inverse = cx.constant_u64(width, 171).unwrap();
     let product = cx.mul(word, three).unwrap();
     let restored = cx.mul(product, inverse).unwrap();
-    let claim = cx.eq(word, restored).unwrap();
-    let mut question = Question::valid(&mut cx, claim, &raw().with_max_nodes(1)).unwrap();
-    assert!(matches!(
-        question.solve(&mut cx, Limits::conflicts(0)).unwrap(),
-        Outcome::Unknown(Unknown::TooLarge { .. })
+    let linear_claim = cx.eq(word, restored).unwrap();
+    assert!(!crate::prove::cuts::constant_true(
+        &mut cx,
+        linear_claim.index()
     ));
+
+    // Nonlinear 9-bit tautology (`a + b == (a ^ b) + ((a & b) << 1)`) over all 9 inputs:
+    // exceeds the 8-input Boolean-cut cap and cannot be closed by linear/XOR normalization.
+    let mut a = predicates[4];
+    for &p in predicates[..4].iter().rev() {
+        a = cx.concat(a, p).unwrap();
+    }
+    let mut b_lo = predicates[8];
+    for &p in predicates[5..8].iter().rev() {
+        b_lo = cx.concat(b_lo, p).unwrap();
+    }
+    let w5 = Width::new(5).unwrap();
+    let b = cx.zext(b_lo, w5).unwrap();
+    let sum = cx.add(a, b).unwrap();
+    let x = cx.xor(a, b).unwrap();
+    let and = cx.and(a, b).unwrap();
+    let one = cx.constant_u64(w5, 1).unwrap();
+    let carries = cx.shl(and, one).unwrap();
+    let mba = cx.add(x, carries).unwrap();
+    let claim = cx.eq(sum, mba).unwrap();
+    let mut question = Question::valid(&mut cx, claim, &raw().with_max_nodes(1)).unwrap();
+    let out = question.solve(&mut cx, Limits::conflicts(0)).unwrap();
+    assert!(
+        matches!(out, Outcome::Unknown(Unknown::TooLarge { .. })),
+        "expected TooLarge, got {out:?}"
+    );
 }
 
 #[test]
@@ -99,11 +145,20 @@ fn shared_predicate_cuts_preserve_correlations_across_word_operations() {
         let exclusion = cx.not(both).unwrap();
         let mut question = Question::valid(&mut cx, exclusion, &raw().with_max_nodes(1)).unwrap();
         assert_eq!(question.stats().nodes, 1);
-        let Outcome::Proved(Some(cert)) = question.solve(&mut cx, Limits::conflicts(0)).unwrap()
-        else {
+        let Outcome::Proved(None) = question.solve(&mut cx, Limits::conflicts(0)).unwrap() else {
             panic!("the same predicate cannot select a and sign-extend to zero");
         };
-        cert.check().unwrap();
+        if bits == 8 {
+            let mut cert_q =
+                Question::valid(&mut cx, exclusion, &raw().with_certificate(true)).unwrap();
+            assert!(cert_q.stats().nodes > 1);
+            let Outcome::Proved(Some(cert)) =
+                cert_q.solve(&mut cx, Limits::conflicts(10_000)).unwrap()
+            else {
+                panic!("certificate mode must prove the full circuit");
+            };
+            cert.check().unwrap();
+        }
     }
 }
 
@@ -168,7 +223,7 @@ fn masked_source_bits_prove_bounds_but_false_cuts_return_original_models() {
         let product = cx.mul(masked, coefficient).unwrap();
         let bound = cx.cmp(crate::CmpOp::Ule, product, coefficient).unwrap();
         let mut question = Question::valid(&mut cx, bound, &raw().with_max_nodes(1)).unwrap();
-        let Outcome::Proved(Some(cert)) = question
+        let Outcome::Proved(None) = question
             .solve(
                 &mut cx,
                 Limits {
@@ -181,7 +236,17 @@ fn masked_source_bits_prove_bounds_but_false_cuts_return_original_models() {
             panic!("a masked Boolean bit can only select zero or the coefficient");
         };
         assert_eq!(question.stats().nodes, 1);
-        cert.check().unwrap();
+        if bits == 8 {
+            let mut cert_q =
+                Question::valid(&mut cx, bound, &raw().with_certificate(true)).unwrap();
+            assert!(cert_q.stats().nodes > 1);
+            let Outcome::Proved(Some(cert)) =
+                cert_q.solve(&mut cx, Limits::conflicts(10_000)).unwrap()
+            else {
+                panic!("certificate mode must prove the full circuit");
+            };
+            cert.check().unwrap();
+        }
 
         let zero = cx.zero(width).unwrap();
         let false_claim = cx.eq(product, zero).unwrap();

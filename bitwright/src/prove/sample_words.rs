@@ -72,7 +72,7 @@ fn collect_wide_slice(
 mod exhaust;
 mod guard;
 mod weighted;
-pub(super) use exhaust::stripes;
+pub(super) use exhaust::stripes_with;
 
 pub(super) struct Trial {
     pub samples: u64,

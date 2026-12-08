@@ -208,15 +208,20 @@ fn term(cx: &Context, e: Expr, names: &[NamedSym]) -> Result<String, Error> {
         },
         View::Bin(op @ (BinOp::RotL | BinOp::RotR), a, b) => {
             // By a constant: Lean's rotations take a number.
-            let Some(by) = cx.as_const(b)?.and_then(|v| v.to_u64()) else {
+            let Some(v) = cx.as_const(b)? else {
                 return Err(unsupported("a rotation by a variable"));
             };
+            let m = u128::from(w);
+            let mut rem = 0u128;
+            for &limb in v.limbs().iter().rev() {
+                rem = ((rem << 64) | u128::from(limb)) % m;
+            }
             let f = if op == BinOp::RotL {
                 "rotateLeft"
             } else {
                 "rotateRight"
             };
-            format!("(BitVec.{f} {} {})", t(a)?, by % u64::from(w))
+            format!("(BitVec.{f} {} {rem})", t(a)?)
         }
         View::Bin(op, a, b) => {
             let (x, y) = (t(a)?, t(b)?);

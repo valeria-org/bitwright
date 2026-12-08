@@ -2610,3 +2610,118 @@ sat
         "{out}"
     );
 }
+
+#[test]
+fn reset_assertions_preserves_rounding_mode_bounds_and_uf_congruence() {
+    let cfg = crate::solve::Config::default();
+    // S4a: UF congruence survives reset-assertions.
+    let mut out = String::new();
+    run(
+        &mut Context::new(),
+        "(declare-fun f ((_ BitVec 8)) (_ BitVec 8))
+         (declare-const x (_ BitVec 8))
+         (declare-const y (_ BitVec 8))
+         (assert (= (f x) (f y)))
+         (reset-assertions)
+         (assert (= x y))
+         (assert (not (= (f x) (f y))))
+         (check-sat)",
+        &cfg,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out, "unsat\n");
+
+    // S4b: RoundingMode domain constraint (r <u 5) survives reset-assertions.
+    let mut out = String::new();
+    run(
+        &mut Context::new(),
+        "(declare-const r RoundingMode)
+         (reset-assertions)
+         (assert (= r RTZ))
+         (check-sat)
+         (get-model)",
+        &cfg,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out, "sat\n(\n  (define-fun r () RoundingMode RTZ)\n)\n");
+
+    // S4c: Array extensionality and top-level define-const survive reset-assertions.
+    let mut out = String::new();
+    run(
+        &mut Context::new(),
+        "(declare-fun g ((_ BitVec 8)) (_ BitVec 8))
+         (declare-const a (_ BitVec 8))
+         (declare-const b (_ BitVec 8))
+         (define-const ga (_ BitVec 8) (g a))
+         (declare-const arr1 (Array (_ BitVec 8) (_ BitVec 8)))
+         (declare-const arr2 (Array (_ BitVec 8) (_ BitVec 8)))
+         (assert (= arr1 arr2))
+         (reset-assertions)
+         (assert (= a b))
+         (assert (not (= ga (g b))))
+         (check-sat)
+         (reset-assertions)
+         (assert (= arr1 arr2))
+         (assert (not (= (select arr1 #x01) (select arr2 #x01))))
+         (check-sat)",
+        &cfg,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out, "unsat\nunsat\n");
+}
+
+#[test]
+fn failed_get_value_preserves_model_and_options_and_push_are_validated() {
+    let cfg = crate::solve::Config::default();
+    // L8: a failing get-value (even after parsing a UF application) must not break get-model.
+    let mut out = String::new();
+    run(
+        &mut Context::new(),
+        "(declare-fun f ((_ BitVec 8)) (_ BitVec 8))
+         (declare-const x (_ BitVec 8))
+         (declare-const y (_ BitVec 8))
+         (assert (= x #x05))
+         (assert (= (f x) #x09))
+         (check-sat)
+         (get-value ((f y) nonexistent))
+         (get-model)
+         (get-option :produce-proofs)
+         (set-option :print-success bogus)
+         (set-option :print-success)
+         (push 1000000)",
+        &cfg,
+        &mut out,
+    )
+    .unwrap();
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "sat", "{out}");
+    assert!(lines[1].starts_with("(error "), "{out}");
+    assert!(out.contains("(define-fun x () (_ BitVec 8) #x05)"), "{out}");
+    assert!(
+        out.contains("\ntrue\n"),
+        "produce-proofs should be true: {out}"
+    );
+    assert!(out.contains("expected true or false"), "{out}");
+    assert!(out.contains("wrong number of arguments"), "{out}");
+    assert!(out.contains("too many nested scopes"), "{out}");
+
+    // Reserved SMT-LIB words must be pipe-quoted in printed models.
+    let mut out = String::new();
+    run(
+        &mut Context::new(),
+        "(declare-const |let| (_ BitVec 8))
+         (assert (= |let| #x2a))
+         (check-sat)
+         (get-model)",
+        &cfg,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(
+        out,
+        "sat\n(\n  (define-fun |let| () (_ BitVec 8) #x2a)\n)\n"
+    );
+}

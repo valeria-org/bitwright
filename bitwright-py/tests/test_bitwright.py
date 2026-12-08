@@ -930,7 +930,8 @@ def test_solver():
     cx = bw.Context()
     x, y = cx.symbol("x", 16), cx.symbol("y", 16)
     s = bw.Solver(cx.parse("x * 3 == y", 16), cx.parse("y <u 10", 16))
-    assert len(s) == 2 and bw.Solver().check() is True
+    empty = bw.Solver()
+    assert len(s) == 2 and empty.check() is True and empty.value(x) == 0
     big = cx.parse("x >u 0x8000", 16)
     assert s.check(big) is True
     assert (s.value(x) * 3) & 0xFFFF == s.value(y) and s.value(x) > 0x8000

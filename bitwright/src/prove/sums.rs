@@ -845,8 +845,9 @@ impl Norm<'_> {
             },
             1,
         ));
-        if signed {
-            // (Sign-extended: its top bit counts `−2^(m−1)`.)
+        if signed && m < 64 {
+            // (Sign-extended: its top bit counts `−2^(m−1)`; when `m == 64`,
+            // `-2^64 == 0 (mod 2^64)` so no upper sign-extension term is needed.)
             out.terms.push((
                 Atom {
                     base: carry,

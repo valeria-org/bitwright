@@ -123,6 +123,9 @@ pub struct Session<'a> {
     names: Vec<Option<String>>,
     texts: Vec<Option<String>>,
     frames: Vec<EnvMark>,
+    /// Theory side axioms emitted at top level (scope 0): rounding-mode bounds, UF congruence
+    /// and array extensionality constraints that must be re-asserted after `reset-assertions`.
+    base_axioms: Vec<Expr>,
     /// Active bit-vector optimization objectives in declaration (lexicographic) order.
     objectives: Vec<Objective>,
     /// Number of active objectives at each `push`.
@@ -137,8 +140,9 @@ pub struct Session<'a> {
     /// Each check's time limit: a clock, and the ticks a check may take.
     limit: Option<(&'a dyn Clock, u64)>,
     summary: Summary,
-    /// Text fed and not run yet: the start of a command.
+    /// Text fed and not run yet: the unread tail starts at `consumed`.
     pending: String,
+    consumed: usize,
     /// Of `pending`: how much is scanned, and the scanner's state there.
     scan: Scan,
 }
@@ -162,12 +166,15 @@ struct Scan {
     comment: bool,
 }
 
+/// The deepest stack of scopes a session accepts from `(push n)`.
+const MAX_PUSH_DEPTH: usize = 65_536;
+
 impl fmt::Debug for Session<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
             .field("summary", &self.summary)
             .field("depth", &self.frames.len())
-            .field("pending", &self.pending.len())
+            .field("pending", &(self.pending.len() - self.consumed))
             .finish_non_exhaustive()
     }
 }
@@ -182,6 +189,7 @@ impl<'a> Session<'a> {
             names: Vec::new(),
             texts: Vec::new(),
             frames: Vec::new(),
+            base_axioms: Vec::new(),
             objectives: Vec::new(),
             objective_frames: Vec::new(),
             last_objectives: None,
@@ -191,6 +199,7 @@ impl<'a> Session<'a> {
             limit: None,
             summary: Summary::default(),
             pending: String::new(),
+            consumed: 0,
             scan: Scan::default(),
         }
     }
@@ -228,7 +237,7 @@ impl<'a> Session<'a> {
 
     /// Whether text was fed that does not end a command yet.
     pub fn pending(&self) -> bool {
-        !self.pending.trim().is_empty()
+        !self.pending[self.consumed..].trim().is_empty()
     }
 
     /// More of the script: every command it completes runs, its response written to `out`.
@@ -240,8 +249,12 @@ impl<'a> Session<'a> {
         }
         self.pending.push_str(text);
         while let Some(end) = self.complete() {
-            let piece: String = self.pending.drain(..end).collect();
-            self.scan = Scan::default();
+            let piece = self.pending[self.consumed..end].to_string();
+            self.consumed = end;
+            self.scan = Scan {
+                at: self.consumed,
+                ..Scan::default()
+            };
             match check(&piece) {
                 Ok(prefixes) => {
                     self.env.reserve(prefixes);
@@ -255,8 +268,19 @@ impl<'a> Session<'a> {
             }
             if self.env.exited {
                 self.pending.clear();
+                self.consumed = 0;
+                self.scan = Scan::default();
                 break;
             }
+        }
+        if self.consumed == self.pending.len() {
+            self.pending.clear();
+            self.consumed = 0;
+            self.scan = Scan::default();
+        } else if self.consumed >= 4096 && self.consumed * 2 >= self.pending.len() {
+            self.pending.drain(..self.consumed);
+            self.scan.at -= self.consumed;
+            self.consumed = 0;
         }
         Ok(())
     }
@@ -308,10 +332,18 @@ impl<'a> Session<'a> {
         let mut sx = Sx::default();
         let mut pos = 0;
         while let Some(top) = sx.read(text, &mut pos)? {
+            let env_mark = self.env.mark();
             let said = self.command(&sx, top);
-            // What reading the command asserted besides what it says (the constraints
-            // between the applications of an uninterpreted function): of the current scope.
-            self.sides()?;
+            if said.is_ok() {
+                // What reading the command asserted besides what it says (rounding-mode
+                // bounds, UF congruence, array extensionality): of the current scope.
+                self.sides()?;
+            } else {
+                // Roll back partial bindings/applications and discard any pending side
+                // constraints from the failed command so the solver's state stays intact.
+                self.env.forget(&env_mark);
+                self.env.out.assertions.clear();
+            }
             let said = match said {
                 Ok(Some(text)) => text,
                 Ok(None) if self.print_success => "success".to_string(),
@@ -359,9 +391,7 @@ impl<'a> Session<'a> {
                 // The assertion itself is the last the command added.
                 if let Some(e) = self.env.out.assertions.pop() {
                     for side in std::mem::take(&mut self.env.out.assertions) {
-                        self.solver.assert(self.cx, side)?;
-                        self.names.push(None);
-                        self.texts.push(None);
+                        self.assert_side(side)?;
                     }
                     self.solver.assert(self.cx, e)?;
                     self.names.push(name);
@@ -407,6 +437,9 @@ impl<'a> Session<'a> {
                     None => 1,
                 };
                 if sx.sym(head) == Some("push") {
+                    if self.frames.len().saturating_add(n) > MAX_PUSH_DEPTH {
+                        return Err(sx.err(id, "too many nested scopes"));
+                    }
                     for _ in 0..n {
                         self.solver.push();
                         self.frames.push(self.env.mark());
@@ -614,10 +647,13 @@ impl<'a> Session<'a> {
                 Ok(Some(format!("({})", texts.join("\n "))))
             }
             Some("set-option") => {
-                if let [key, value] = *args
-                    && sx.sym(key) == Some(":print-success")
-                {
-                    self.print_success = sx.sym(value) == Some("true");
+                arity(args.len() == 2)?;
+                if sx.sym(args[0]) == Some(":print-success") {
+                    self.print_success = match sx.sym(args[1]) {
+                        Some("true") => true,
+                        Some("false") => false,
+                        _ => return Err(sx.err(args[1], "expected true or false")),
+                    };
                 }
                 Ok(None)
             }
@@ -637,11 +673,10 @@ impl<'a> Session<'a> {
                             ":produce-models"
                             | ":produce-unsat-cores"
                             | ":produce-unsat-assumptions"
-                            | ":produce-assertions",
+                            | ":produce-assertions"
+                            | ":produce-proofs",
                         ) => "true",
-                        Some(":produce-proofs" | ":interactive-mode" | ":global-declarations") => {
-                            "false"
-                        }
+                        Some(":interactive-mode" | ":global-declarations") => "false",
                         _ => "unsupported",
                     }
                     .to_string(),
@@ -689,14 +724,21 @@ impl<'a> Session<'a> {
                 self.assumptions.clear();
                 if sx.sym(head) == Some("reset") {
                     self.frames.clear();
+                    self.base_axioms.clear();
                     self.env.forget(&EnvMark::default());
                     self.print_success = false;
                 } else {
-                    // The scopes go; what the outermost one declared stays.
+                    // The scopes go; what the outermost one declared stays, along with its
+                    // theory axioms (rounding-mode bounds, UF congruence, array extensionality).
                     if let Some(&at) = self.frames.first() {
                         self.env.forget(&at);
                     }
                     self.frames.clear();
+                    for &axiom in &self.base_axioms {
+                        self.solver.assert(self.cx, axiom)?;
+                        self.names.push(None);
+                        self.texts.push(None);
+                    }
                 }
                 Ok(None)
             }
@@ -708,15 +750,25 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Asserts one theory side constraint into the current scope, recording it in
+    /// `base_axioms` if emitted at top level so `reset-assertions` preserves it.
+    fn assert_side(&mut self, e: Expr) -> Result<(), Error> {
+        if self.frames.is_empty() {
+            self.base_axioms.push(e);
+        }
+        self.solver.assert(self.cx, e)?;
+        self.names.push(None);
+        self.texts.push(None);
+        Ok(())
+    }
+
     /// Asserts what reading terms asserted besides what they say (the constraints between
     /// the applications of an uninterpreted function, and of arrays that are compared), in
     /// the current scope. Whether there was any.
     fn sides(&mut self) -> Result<bool, Error> {
         let sides = std::mem::take(&mut self.env.out.assertions);
         for &e in &sides {
-            self.solver.assert(self.cx, e)?;
-            self.names.push(None);
-            self.texts.push(None);
+            self.assert_side(e)?;
         }
         Ok(!sides.is_empty())
     }
@@ -1107,7 +1159,26 @@ struct Symbol<'n>(&'n str);
 
 impl fmt::Display for Symbol<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let simple = !self.0.is_empty()
+        let reserved = matches!(
+            self.0,
+            "BINARY"
+                | "DECIMAL"
+                | "HEXADECIMAL"
+                | "NUMERAL"
+                | "STRING"
+                | "_"
+                | "!"
+                | "as"
+                | "let"
+                | "exists"
+                | "forall"
+                | "match"
+                | "par"
+                | "true"
+                | "false"
+        );
+        let simple = !reserved
+            && !self.0.is_empty()
             && !self.0.starts_with(|c: char| c.is_ascii_digit())
             && (self.0.chars())
                 .all(|c| c.is_ascii_alphanumeric() || "~!@$%^&*_-+=<>.?/".contains(c));

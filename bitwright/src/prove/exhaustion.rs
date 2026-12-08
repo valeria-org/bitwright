@@ -14,7 +14,7 @@
 //! so the working set is the circuit's width rather than its size.
 
 use super::aig::L;
-use super::sample_words::stripes;
+use super::sample_words::stripes_with;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Assignments simulated together: sixteen 64-bit words per register.
@@ -371,27 +371,34 @@ impl Exhaustion {
         // Lane j of a block is the assignment whose low input bits are j.
         let valid = lanes_mask(1usize << low);
         let failure = AtomicU64::new(u64::MAX);
-        stripes(blocks, STRIPE, |start, end| {
-            if start << low >= failure.load(Ordering::Relaxed) {
-                return false;
-            }
-            let mut regs = vec![[0u64; WORDS]; schedule.registers];
-            for k in 0..low {
-                regs[1 + k as usize] = low_pattern(k);
-            }
-            for block in start..end {
-                for k in low..self.inputs {
-                    let bit = (block >> (k - low)) & 1;
-                    regs[1 + k as usize] = [0u64.wrapping_sub(bit); WORDS];
+        stripes_with(
+            blocks,
+            STRIPE,
+            || {
+                let mut regs = vec![[0u64; WORDS]; schedule.registers];
+                for k in 0..low {
+                    regs[1 + k as usize] = low_pattern(k);
                 }
-                if let Some(bad) = schedule.evaluate(&mut regs, valid) {
-                    let lane = first_lane(&bad) as u64;
-                    failure.fetch_min((block << low) | lane, Ordering::Relaxed);
+                regs
+            },
+            |regs, start, end| {
+                if start << low >= failure.load(Ordering::Relaxed) {
                     return false;
                 }
-            }
-            true
-        });
+                for block in start..end {
+                    for k in low..self.inputs {
+                        let bit = (block >> (k - low)) & 1;
+                        regs[1 + k as usize] = [0u64.wrapping_sub(bit); WORDS];
+                    }
+                    if let Some(bad) = schedule.evaluate(regs, valid) {
+                        let lane = first_lane(&bad) as u64;
+                        failure.fetch_min((block << low) | lane, Ordering::Relaxed);
+                        return false;
+                    }
+                }
+                true
+            },
+        );
         match failure.into_inner() {
             u64::MAX => Ok(()),
             index => Err(format!(

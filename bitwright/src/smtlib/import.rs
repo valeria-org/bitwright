@@ -615,6 +615,7 @@ impl Env {
             sorts: self.sort_journal.len(),
             symbols: self.out.symbols.len(),
             definitions: self.out.definitions.len(),
+            arrays: self.out.arrays.len(),
         }
     }
 
@@ -646,6 +647,7 @@ impl Env {
         }
         self.out.symbols.truncate(at.symbols);
         self.out.definitions.truncate(at.definitions);
+        self.out.arrays.truncate(at.arrays);
     }
 }
 
@@ -663,6 +665,7 @@ pub(super) struct EnvMark {
     sorts: usize,
     symbols: usize,
     definitions: usize,
+    arrays: usize,
 }
 
 /// An uninterpreted function: `declare-fun` with parameters.

@@ -9,13 +9,21 @@ use pyo3::prelude::*;
 
 use super::{Facts, OrRaise, PyContext, PyExpr, lock, py_facts, to_int, to_signed_int, wrap};
 
+#[derive(Debug, Default)]
+struct Inner {
+    solver: Solver,
+    /// Set when `check()` returned `True` before any context was attached, so a subsequent
+    /// `value(e)` materializes the empty-assertion SAT check on `e`'s context.
+    checked_empty: bool,
+}
+
 /// 1-bit predicates asserted on a stack, and whether they hold together: `check()` answers
 /// True (with `value()` reading the model), False (with `core()` naming what conflicts) or
 /// None (not decided). A solver holds expressions of one context.
 #[pyclass(frozen, name = "Solver", module = "bitwright")]
 #[derive(Debug, Default)]
 pub(super) struct PySolver {
-    s: Mutex<Solver>,
+    s: Mutex<Inner>,
     /// The context of what was asserted or assumed first.
     cx: Mutex<Option<Py<PyContext>>>,
 }
@@ -54,19 +62,23 @@ impl PySolver {
     fn add(&self, py: Python<'_>, predicate: PyRef<'_, PyExpr>) -> PyResult<usize> {
         self.context(py, Some(&predicate))?;
         let c = predicate.cx.bind(py).get().lock(py)?;
-        lock(py, &self.s)?.assert(&c, predicate.e).or_raise()
+        let mut inner = lock(py, &self.s)?;
+        inner.checked_empty = false;
+        inner.solver.assert(&c, predicate.e).or_raise()
     }
 
     /// Opens a scope: `pop()` drops the assertions made since.
     fn push(&self, py: Python<'_>) -> PyResult<()> {
-        lock(py, &self.s)?.push();
+        lock(py, &self.s)?.solver.push();
         Ok(())
     }
 
     /// Closes the `scopes` innermost scopes.
     #[pyo3(signature = (scopes = 1))]
     fn pop(&self, py: Python<'_>, scopes: usize) -> PyResult<()> {
-        lock(py, &self.s)?.pop(scopes).or_raise()
+        let mut inner = lock(py, &self.s)?;
+        inner.checked_empty = false;
+        inner.solver.pop(scopes).or_raise()
     }
 
     /// Whether the assertions and the `assumptions` (of this check only) hold together:
@@ -78,11 +90,16 @@ impl PySolver {
             cx = self.context(py, Some(a))?;
         }
         // Nothing asserted or assumed: nothing to contradict.
-        let Some(cx) = cx else { return Ok(Some(true)) };
+        let Some(cx) = cx else {
+            lock(py, &self.s)?.checked_empty = true;
+            return Ok(Some(true));
+        };
         let mut c = cx.bind(py).get().lock(py)?;
         let es: Vec<_> = assumptions.iter().map(|a| a.e).collect();
+        let mut inner = lock(py, &self.s)?;
+        inner.checked_empty = false;
         Ok(
-            match (lock(py, &self.s)?.check_assuming(&mut c, &es)).or_raise()? {
+            match (inner.solver.check_assuming(&mut c, &es)).or_raise()? {
                 Status::Sat => Some(true),
                 Status::Unsat => Some(false),
                 _ => None,
@@ -93,9 +110,13 @@ impl PySolver {
     /// After a check answered True: the value of `e` in the model, as an int.
     fn value<'py>(&self, py: Python<'py>, e: PyRef<'_, PyExpr>) -> PyResult<Bound<'py, PyAny>> {
         self.context(py, Some(&e))?;
-        let s = lock(py, &self.s)?;
+        let mut inner = lock(py, &self.s)?;
         let mut c = e.cx.bind(py).get().lock(py)?;
-        match s.value(&mut c, e.e).or_raise()? {
+        if inner.checked_empty {
+            inner.checked_empty = false;
+            inner.solver.check(&mut c).or_raise()?;
+        }
+        match inner.solver.value(&mut c, e.e).or_raise()? {
             Some(v) => to_int(py, &v),
             None => Err(PyValueError::new_err(
                 "no model: the last check was not True",
@@ -109,7 +130,7 @@ impl PySolver {
         let none = || PyValueError::new_err("no core: the last check was not False");
         let cx = self.context(py, None)?.ok_or_else(none)?;
         let mut c = cx.bind(py).get().lock(py)?;
-        let core = (lock(py, &self.s)?.unsat_core(&mut c))
+        let core = (lock(py, &self.s)?.solver.unsat_core(&mut c))
             .or_raise()?
             .ok_or_else(none)?;
         Ok((core.into_iter())
@@ -132,9 +153,14 @@ impl PySolver {
         limit: usize,
     ) -> PyResult<Option<(Vec<Bound<'py, PyAny>>, bool)>> {
         self.context(py, Some(&e))?;
-        let mut s = lock(py, &self.s)?;
+        let mut inner = lock(py, &self.s)?;
+        inner.checked_empty = false;
         let mut c = e.cx.bind(py).get().lock(py)?;
-        match s.enumerate_values(&mut c, e.e, limit).or_raise()? {
+        match inner
+            .solver
+            .enumerate_values(&mut c, e.e, limit)
+            .or_raise()?
+        {
             Values::Exact(vs) => {
                 let ints = vs
                     .iter()
@@ -164,12 +190,13 @@ impl PySolver {
         signed: bool,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         self.context(py, Some(&e))?;
-        let mut s = lock(py, &self.s)?;
+        let mut inner = lock(py, &self.s)?;
+        inner.checked_empty = false;
         let mut c = e.cx.bind(py).get().lock(py)?;
         let opt = if signed {
-            s.minimize_signed(&mut c, e.e).or_raise()?
+            inner.solver.minimize_signed(&mut c, e.e).or_raise()?
         } else {
-            s.minimize(&mut c, e.e).or_raise()?
+            inner.solver.minimize(&mut c, e.e).or_raise()?
         };
         match opt {
             Optimum::Found(v) => Ok(Some(if signed {
@@ -192,12 +219,13 @@ impl PySolver {
         signed: bool,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         self.context(py, Some(&e))?;
-        let mut s = lock(py, &self.s)?;
+        let mut inner = lock(py, &self.s)?;
+        inner.checked_empty = false;
         let mut c = e.cx.bind(py).get().lock(py)?;
         let opt = if signed {
-            s.maximize_signed(&mut c, e.e).or_raise()?
+            inner.solver.maximize_signed(&mut c, e.e).or_raise()?
         } else {
-            s.maximize(&mut c, e.e).or_raise()?
+            inner.solver.maximize(&mut c, e.e).or_raise()?
         };
         match opt {
             Optimum::Found(v) => Ok(Some(if signed {
@@ -212,10 +240,11 @@ impl PySolver {
     /// Solver-tightened facts of `e` under the assertions, or None when unsatisfiable.
     fn tighten_facts(&self, py: Python<'_>, e: PyRef<'_, PyExpr>) -> PyResult<Option<Facts>> {
         self.context(py, Some(&e))?;
-        let mut s = lock(py, &self.s)?;
+        let mut inner = lock(py, &self.s)?;
+        inner.checked_empty = false;
         let f = {
             let mut c = e.cx.bind(py).get().lock(py)?;
-            s.tighten_facts(&mut c, e.e).or_raise()?
+            inner.solver.tighten_facts(&mut c, e.e).or_raise()?
         };
         f.map(|f| py_facts(py, &f, e.width, Reliance::NONE))
             .transpose()
@@ -234,10 +263,15 @@ impl PySolver {
             self.context(py, Some(inp))?;
         }
         let ins: Vec<_> = inputs.iter().map(|x| x.e).collect();
-        let mut s = lock(py, &self.s)?;
+        let mut inner = lock(py, &self.s)?;
+        inner.checked_empty = false;
         let mut c = target.cx.bind(py).get().lock(py)?;
         Ok(
-            match s.is_determined_by(&mut c, target.e, &ins).or_raise()? {
+            match inner
+                .solver
+                .is_determined_by(&mut c, target.e, &ins)
+                .or_raise()?
+            {
                 Truth::True => Some(true),
                 Truth::False => Some(false),
                 Truth::Unknown => None,
@@ -260,20 +294,24 @@ impl PySolver {
         let ins: Vec<_> = inputs.iter().map(|x| x.e).collect();
         let cxb = target.cx.bind(py);
         let def = {
-            let mut s = lock(py, &self.s)?;
+            let mut inner = lock(py, &self.s)?;
+            inner.checked_empty = false;
             let mut c = cxb.get().lock(py)?;
-            s.functional_def(&mut c, target.e, &ins).or_raise()?
+            inner
+                .solver
+                .functional_def(&mut c, target.e, &ins)
+                .or_raise()?
         };
         let c = cxb.get().lock(py)?;
         def.map(|d| wrap(cxb, &c, d)).transpose()
     }
 
     fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
-        Ok(lock(py, &self.s)?.assertions().len())
+        Ok(lock(py, &self.s)?.solver.assertions().len())
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let s = lock(py, &self.s)?;
+        let s = &lock(py, &self.s)?.solver;
         Ok(format!(
             "<bitwright.Solver: {} assertions, {} scopes>",
             s.assertions().len(),

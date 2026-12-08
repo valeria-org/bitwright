@@ -3096,7 +3096,8 @@ impl Question {
         let mut tried_asked = false;
         let mut compact_retry = false;
         let (mut b, goal, extra) = loop {
-            let constant_goal = cuts::constant_true(cx, goal_node);
+            // A certificate must encode the question's own circuit, not an uncertified cut.
+            let constant_goal = !cfg.certificate && cuts::constant_true(cx, goal_node);
             let mut b = Blaster::new(cx, cfg.max_nodes);
             b.selector_hints = cfg.selector_branching;
             b.input_cancellation = cfg.input_cancellation || compact_retry;
@@ -3455,6 +3456,21 @@ impl Question {
     /// `cx` is the context the question was built in.
     pub fn solve(&mut self, cx: &mut Context, limits: Limits) -> Result<Outcome, Error> {
         self.solve_until(cx, limits, None)
+    }
+
+    /// Searches within the remainder of `cfg`'s limits after deducting work already performed
+    /// during question construction (such as circuit sweeping), so `valid_under`, `equal`,
+    /// `circuit_equality`, and `Solver::check_within` all enforce the same `1.0×` total budget.
+    fn solve_remaining(&mut self, cx: &mut Context, cfg: &Config) -> Result<Outcome, Error> {
+        if let Some(o) = &self.outcome {
+            return Ok(o.clone());
+        }
+        let total = cfg.limits();
+        let rem = Limits {
+            conflicts: total.conflicts.saturating_sub(self.stats.conflicts),
+            propagations: total.propagations.saturating_sub(self.stats.propagations),
+        };
+        self.solve(cx, rem)
     }
 
     pub(crate) fn solve_until(
@@ -4135,7 +4151,7 @@ pub fn valid_under(
     assumptions: Option<&Assumptions>,
     cfg: &Config,
 ) -> Result<Outcome, Error> {
-    Question::valid_under(cx, p, assumptions, cfg)?.solve(cx, cfg.limits())
+    Question::valid_under(cx, p, assumptions, cfg)?.solve_remaining(cx, cfg)
 }
 
 /// [`valid_under`], simplified by the caller's engines and not the process's
@@ -4147,13 +4163,13 @@ pub fn valid_under_with(
     cfg: &Config,
     simplifiers: &Simplifiers,
 ) -> Result<Outcome, Error> {
-    Question::valid_under_with(cx, p, assumptions, cfg, simplifiers)?.solve(cx, cfg.limits())
+    Question::valid_under_with(cx, p, assumptions, cfg, simplifiers)?.solve_remaining(cx, cfg)
 }
 
 /// Whether `a` and `b` (of one width) are equal for every value of their symbols agreeing with
 /// their declared known bits.
 pub fn equal(cx: &mut Context, a: Expr, b: Expr, cfg: &Config) -> Result<Outcome, Error> {
-    Question::equal(cx, a, b, cfg)?.solve(cx, cfg.limits())
+    Question::equal(cx, a, b, cfg)?.solve_remaining(cx, cfg)
 }
 
 /// Values of symbols, as a counterexample or a model gives them.
@@ -4192,7 +4208,7 @@ pub(crate) fn circuit_equality(
         .with_max_conflicts(u64::MAX)
         .with_max_propagations(caps.max_propagations);
     let mut q = Question::equal(cx, a, b, &cfg)?;
-    let out = q.solve(cx, cfg.limits())?;
+    let out = q.solve_remaining(cx, &cfg)?;
     let stats = q.stats();
     let (verdict, nodes) = match out {
         Outcome::Proved(_) => (EqualityVerdict::Proved, stats.nodes),

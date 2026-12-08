@@ -946,7 +946,8 @@ impl Cnf {
                         // this intermediate. An observed root or another user prevents it
                         // from being hidden. Single-use outputs keep their binary operands
                         // visible for root-conditioned alias extraction.
-                        if uses[(operand >> 1) as usize] == 2
+                        if var[(operand >> 1) as usize] == NONE
+                            && uses[(operand >> 1) as usize] == 2
                             && let Node::And(p, q) = aig.nodes[(operand >> 1) as usize]
                             && let Some(Gate::Xor(u, v)) = gate2(p, q)
                             && (u >> 1) != (other >> 1)

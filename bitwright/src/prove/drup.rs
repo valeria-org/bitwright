@@ -331,8 +331,12 @@ fn check_steps(
                     if let Some(out) = lrat.as_deref_mut() {
                         out.push(super::lrat::Step::Delete { id: i as u64 + 1 });
                     }
-                    // A deleted reason changes level 0: recompute it.
-                    if db.reason.contains(&Some(i)) {
+                    // A deleted reason or top-level conflict changes level 0: recompute it.
+                    if db.top_conflict == Some(i)
+                        || db.clauses[i]
+                            .iter()
+                            .any(|l| db.reason[l.var() as usize] == Some(i))
+                    {
                         db.reset_top();
                     }
                 }
@@ -343,5 +347,40 @@ fn check_steps(
         Err("the proof does not add the empty clause".into())
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prove::lrat;
+
+    #[test]
+    fn deleting_top_conflict_clause_invalidates_stale_contradiction() {
+        let x0 = Lit::pos(0);
+        let x1 = Lit::pos(1);
+        let x2 = Lit::pos(2);
+        let cnf = vec![vec![x0], vec![!x0]];
+        let bogus = vec![
+            Step::Delete(vec![!x0]),
+            Step::Add(vec![x1, x2]),
+            Step::Add(vec![]),
+        ];
+        assert!(check(&cnf, &bogus).is_err());
+        assert!(lrat::from_drup(&cnf, &bogus).is_err());
+    }
+
+    #[test]
+    fn lrat_to_text_handles_leading_delete_before_first_add() {
+        let steps = vec![
+            lrat::Step::Delete { id: 1 },
+            lrat::Step::Add {
+                id: 5,
+                clause: vec![],
+                hints: vec![2, 3],
+            },
+        ];
+        let text = lrat::to_text(&steps);
+        assert!(text.starts_with("4 d 1 0\n5 0 2 3 0\n"), "{text}");
     }
 }
