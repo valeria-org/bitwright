@@ -799,6 +799,22 @@ fn node_line(out: &mut String, cx: &Context, i: u32, text: bool) {
             jstr(out, "ext");
             field(out, "output", u64::from(output));
         }
+        View::ArraySym(s) => {
+            jstr(out, "array_sym");
+            out.push_str(",\"name\":");
+            match cx.array_symbol_key(s) {
+                Some(k) => jstr(out, &k.to_string()),
+                None => out.push_str("null"),
+            }
+        }
+        View::ArrayConst { index_width, .. } => {
+            jstr(out, "array_const");
+            field(out, "index_w", u64::from(index_width.bits()));
+        }
+        View::ArrayStore { .. } => jstr(out, "array_store"),
+        View::ArrayIte { .. } => jstr(out, "array_ite"),
+        View::ArraySelect { .. } => jstr(out, "array_select"),
+        View::ArrayEq(..) => jstr(out, "array_eq"),
     }
     field(out, "w", u64::from(cx.width_of(i).bits()));
     let mut kids = cx.node(i).children().peekable();

@@ -1416,3 +1416,379 @@ fn lean_theorem_emits_declared_known_bits_escapes_keywords_and_wide_rotates() {
     // (2^64 + 5) mod 96 == (64 + 5) mod 96 == 69.
     assert!(thm_rot.contains("(BitVec.rotateLeft y 69)"), "{thm_rot}");
 }
+
+#[test]
+fn propagation_bounded_solve_remaining_triggers_escalation() {
+    let mut cx = Context::new();
+    let opt = ParseOptions::width(Width::W32);
+    // Hard-to-SAT nonlinear goal: requires > 200 propagations without immediate refutation.
+    let goal = cx
+        .parse(
+            "~((a >u 1) & (b >u 1) & (c >u 1) & (d >u 1) & (((a * b) ^ (c * d)) == 0x13579bdf))",
+            &opt,
+        )
+        .unwrap();
+    let cfg = Config::default()
+        .with_samples(0)
+        .with_simplify_fuel(1 << 12)
+        .with_max_conflicts(10_000)
+        .with_max_propagations(200);
+
+    // 1. One-shot `solve_remaining` (used by `valid`, `valid_under`, `equal`) must reach the
+    //    escalation threshold even though `Question::build` already consumed initial unit
+    //    propagations (`q.stats().propagations >= 1`).
+    let mut q = Question::valid(&mut cx, goal, &cfg).unwrap();
+    assert!(
+        q.stats().propagations >= 1,
+        "expected build-time unit propagations, got {:?}",
+        q.stats()
+    );
+    let out = q.solve_remaining(&mut cx, &cfg).unwrap();
+    assert!(
+        q.stats().escalated,
+        "solve_remaining must trigger escalation on propagation-bounded query; stats={:?} out={out:?}",
+        q.stats()
+    );
+    assert!(
+        matches!(out, Outcome::Unknown(Unknown::Guarded { .. })),
+        "expected Unknown::Guarded after escalation, got {out:?}"
+    );
+
+    // 2. Direct `valid` API must match `Question::valid` + `solve_remaining` and return Guarded.
+    let out_direct = valid(&mut cx, goal, &cfg).unwrap();
+    assert!(
+        matches!(out_direct, Outcome::Unknown(Unknown::Guarded { .. })),
+        "expected valid() to escalate to Unknown::Guarded, got {out_direct:?}"
+    );
+
+    // 3. A smaller incremental slice below `cfg.limits()` must pause without escalating early.
+    let mut q_inc = Question::valid(&mut cx, goal, &cfg).unwrap();
+    let slice = Limits {
+        conflicts: 100,
+        propagations: 20,
+    };
+    let out_inc = q_inc.solve(&mut cx, slice).unwrap();
+    assert!(
+        !q_inc.stats().escalated,
+        "small incremental slice should not escalate prematurely: {:?} out={out_inc:?}",
+        q_inc.stats()
+    );
+}
+
+#[test]
+fn early_demanded_bits_decides_large_dag_and_handles_disjoint_unsat_soundly() {
+    let mut cx = Context::new();
+    let x = cx.symbol("x", Width::W64).unwrap();
+    let y = cx.symbol("y", Width::W64).unwrap();
+    let mask = cx
+        .constant(&BitVec::from_u64(Width::W64, 0xff).unwrap())
+        .unwrap();
+    let lo = cx.bin(crate::BinOp::And, x, mask).unwrap();
+
+    // Build a > 6,000-node DAG (well above MAX_NODES = 4096) that only demands 8 bits of `x`
+    // (plus `AShr` by 0 and by 64 to exercise edge-case shift transfers).
+    let zero = cx.zero(Width::W64).unwrap();
+    let c64 = cx
+        .constant(&BitVec::from_u64(Width::W64, 64).unwrap())
+        .unwrap();
+    let mut acc = cx.bin(crate::BinOp::AShr, lo, zero).unwrap();
+    for i in 1u64..=1500 {
+        let k = cx
+            .constant(
+                &BitVec::from_u64(Width::W64, i.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1).unwrap(),
+            )
+            .unwrap();
+        let m = cx.bin(crate::BinOp::Mul, acc, k).unwrap();
+        let x1 = cx.bin(crate::BinOp::Xor, m, k).unwrap();
+        acc = cx.bin(crate::BinOp::And, x1, mask).unwrap();
+    }
+    let sign_pad = cx.bin(crate::BinOp::AShr, lo, c64).unwrap();
+    let acc2 = cx.bin(crate::BinOp::Or, acc, sign_pad).unwrap();
+    let goal = cx.eq(acc, acc2).unwrap();
+
+    // Early demanded-bits enumeration decides without touching simplifier or SAT!
+    let cfg = Config::default().with_simplify_fuel(1 << 10);
+    let q = Question::valid(&mut cx, goal, &cfg).unwrap();
+    assert!(matches!(q.outcome(), Some(Outcome::Proved(None))));
+    assert!(
+        !q.stats().simplification.ran,
+        "should decide before simplification"
+    );
+    assert!(q.stats().samples > 0);
+
+    // Soundness check: disjoint UNSAT assumption (`y != y`) must NOT allow a bogus Refuted
+    // from the connected component `(x & 0xff) == 0`.
+    let mut a_unsat = crate::Assumptions::new();
+    let one = cx.one(Width::W64).unwrap();
+    let y_plus = cx.bin(crate::BinOp::Add, y, one).unwrap();
+    let eq_bad = cx.eq(y, y_plus).unwrap();
+    a_unsat.assume_true(&mut cx, eq_bad).unwrap();
+    let bad_goal = cx.eq(lo, zero).unwrap();
+    let out_disj = valid_under(&mut cx, bad_goal, Some(&a_unsat), &cfg).unwrap();
+    assert!(
+        matches!(out_disj, Outcome::Proved(_)),
+        "disjoint UNSAT assumption makes implication vacuously valid, got {out_disj:?}"
+    );
+
+    // Public `analyze_small_domain` classifies constants, symbols, and exact value sets.
+    let scfg = SmallDomainConfig::default();
+    assert_eq!(
+        analyze_small_domain(&mut cx, acc, None, &scfg).unwrap(),
+        Some(SmallDomain::Varies)
+    );
+    let four_vals = cx
+        .parse("(x & 3) * 5 + 1", &ParseOptions::width(Width::W64))
+        .unwrap();
+    assert_eq!(
+        analyze_small_domain(&mut cx, four_vals, None, &scfg).unwrap(),
+        Some(SmallDomain::Values(
+            [1u64, 6, 11, 16]
+                .into_iter()
+                .map(|v| BitVec::wrapping_from_u64(Width::W64, v))
+                .collect()
+        ))
+    );
+    let b = cx.symbol("b", Width::W8).unwrap();
+    let id_b = cx
+        .parse("(b ^ 0x5a) ^ 0x5a", &ParseOptions::width(Width::W8))
+        .unwrap();
+    let _ = b;
+    assert_eq!(
+        analyze_small_domain(&mut cx, id_b, None, &scfg).unwrap(),
+        Some(SmallDomain::Symbol(SymbolKey::Str("b".into())))
+    );
+}
+
+#[test]
+fn respell_matches_mba_operands_swapped_orders_and_sibling_select_guards() {
+    let mut cx = Context::new();
+    let cfg = Config::default();
+    let opts = ParseOptions::width(Width::W64);
+
+    // 1. Pass A: `rcx <u F` with MBA-obfuscated `F` and `F'` both equal to `rcx + (n & 0xff) + 1`.
+    let rcx = cx.symbol("rcx", Width::W64).unwrap();
+    let _n = cx.symbol("n", Width::W64).unwrap();
+    let r13 = cx.symbol("r13", Width::W64).unwrap();
+    let k = cx
+        .constant(&BitVec::from_u64(Width::W64, 0xff87_711c_16c6_97b0).unwrap())
+        .unwrap();
+    let f1 = cx
+        .parse("(rcx ^ (n & 0xff)) + 2 * (rcx & (n & 0xff)) + 1", &opts)
+        .unwrap();
+    let f2 = cx
+        .parse("(rcx | (n & 0xff)) + (rcx & (n & 0xff)) - (-1)", &opts)
+        .unwrap();
+    let cmp_goal = cx.cmp(crate::CmpOp::Ult, rcx, f1).unwrap();
+    let cmp_held = cx.cmp(crate::CmpOp::Ult, rcx, f2).unwrap();
+    let cmp_exit = cx.cmp(crate::CmpOp::Ule, f2, rcx).unwrap();
+    let target = cx.select(cmp_goal, k, r13).unwrap();
+
+    // Same orientation held -> taken arm `k`.
+    let mut a_held = crate::Assumptions::new();
+    a_held.assume_true(&mut cx, cmp_held).unwrap();
+    assert_eq!(respell(&mut cx, target, &a_held, &cfg).unwrap(), k);
+
+    // Swapped orientation `F' <=u rcx` held -> else arm `r13`; denied -> taken arm `k`.
+    let mut a_exit = crate::Assumptions::new();
+    a_exit.assume_true(&mut cx, cmp_exit).unwrap();
+    assert_eq!(respell(&mut cx, target, &a_exit, &cfg).unwrap(), r13);
+    let mut a_not_exit = crate::Assumptions::new();
+    a_not_exit.assume_false(&mut cx, cmp_exit).unwrap();
+    assert_eq!(respell(&mut cx, target, &a_not_exit, &cfg).unwrap(), k);
+
+    // 2. Pass B: compound 1-bit slice condition in another spelling.
+    let g_short = cx
+        .parse(
+            "(extract<0, 8>(rcx) == extract<0, 8>(n)) & (extract<8, 8>(rcx) ^ extract<8, 8>(n) == 0xa5)",
+            &opts,
+        )
+        .unwrap();
+    let g_long = cx
+        .parse(
+            "(zext<8>(extract<0, 4>(rcx) == extract<0, 4>(n)) & zext<8>(extract<4, 4>(rcx) == extract<4, 4>(n)) & zext<8>((extract<8, 8>(rcx) | extract<8, 8>(n)) & ~(extract<8, 8>(rcx) & extract<8, 8>(n)) == 0xa5)) != 0",
+            &opts,
+        )
+        .unwrap();
+    let sel_long = cx.select(g_long, k, r13).unwrap();
+    let mut a_short = crate::Assumptions::new();
+    a_short.assume_false(&mut cx, g_short).unwrap();
+    assert_eq!(respell(&mut cx, sel_long, &a_short, &cfg).unwrap(), r13);
+
+    // 3. Pass C: sibling `select` guard unification inside `#ROOT` (no external assumptions!).
+    let rhs = cx.select(g_short, k, r13).unwrap();
+    let eq_sib = cx.eq(sel_long, rhs).unwrap();
+    let empty = crate::Assumptions::new();
+    let unified = respell(&mut cx, eq_sib, &empty, &cfg).unwrap();
+    assert_eq!(
+        cx.const_val(cx.id(unified).unwrap()),
+        Some(BitVec::one(Width::W1)),
+        "unifying sibling guards must fold `select(g_long, k, r13) == select(g_short, k, r13)` to true"
+    );
+
+    // 4. Soundness: IEEE-754 comparisons must NEVER be respelled (NaN breaks BV ordering worlds).
+    let fa = cx.symbol("fa", Width::W32).unwrap();
+    let fb = cx.symbol("fb", Width::W32).unwrap();
+    let flt = cx
+        .fp_cmp(crate::fp::FpFormat::F32, crate::fp::FpCmpOp::Lt, fa, fb)
+        .unwrap();
+    let fle = cx
+        .fp_cmp(crate::fp::FpFormat::F32, crate::fp::FpCmpOp::Le, fb, fa)
+        .unwrap();
+    let fp_sel = cx.select(fle, k, r13).unwrap();
+    let mut a_fp = crate::Assumptions::new();
+    a_fp.assume_false(&mut cx, flt).unwrap();
+    // `!(fa <f fb)` does NOT imply `fb <=f fa` when either operand is NaN!
+    assert_eq!(respell(&mut cx, fp_sel, &a_fp, &cfg).unwrap(), fp_sel);
+}
+
+#[test]
+fn affine_bits_decides_32bit_hash_guard_before_opaque_and_in_solver() {
+    let mut cx = Context::new();
+    let key = cx.symbol("key", Width::W32).unwrap();
+    let off = cx
+        .constant(&BitVec::from_u64(Width::W32, 0x1357_9bdf).unwrap())
+        .unwrap();
+    let v = cx.bin(crate::BinOp::Add, key, off).unwrap();
+    let mut sum = cx
+        .constant(&BitVec::from_u64(Width::W64, 0x55aa_1234).unwrap())
+        .unwrap();
+    let zero8 = cx.zero(Width::W8).unwrap();
+    let one8 = cx.one(Width::W8).unwrap();
+    let mut weights = [0u64; 32];
+    for (i, w) in weights.iter_mut().enumerate() {
+        *w = ((i as u64) + 1)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left((i as u32) * 7);
+    }
+    for j in 0..16usize {
+        let bit = |cx: &mut Context, idx: usize| -> Expr {
+            let ex = cx.extract(v, idx as u16, Width::W1).unwrap();
+            let z = cx.zext(ex, Width::W8).unwrap();
+            let a = cx.bin(crate::BinOp::And, z, one8).unwrap();
+            cx.ne(a, zero8).unwrap()
+        };
+        let b0 = bit(&mut cx, 2 * j);
+        let b1 = bit(&mut cx, 2 * j + 1);
+        let t1 = weights[2 * j];
+        let t2 = weights[2 * j + 1];
+        let c0 = cx.zero(Width::W64).unwrap();
+        let c1 = cx
+            .constant(&BitVec::from_u64(Width::W64, t1).unwrap())
+            .unwrap();
+        let c2 = cx
+            .constant(&BitVec::from_u64(Width::W64, t2).unwrap())
+            .unwrap();
+        let c3 = cx
+            .constant(&BitVec::from_u64(Width::W64, t1.wrapping_add(t2)).unwrap())
+            .unwrap();
+        let hi = cx.select(b0, c3, c2).unwrap();
+        let lo = cx.select(b0, c1, c0).unwrap();
+        let term = cx.select(b1, hi, lo).unwrap();
+        sum = cx.bin(crate::BinOp::Add, sum, term).unwrap();
+    }
+
+    // Secret key that satisfies `sum(key + off) == target`.
+    let secret = 0xdead_beefu64;
+    let v_sec = secret.wrapping_add(0x1357_9bdf) & 0xffff_ffff;
+    let mut target_val = 0x55aa_1234u64;
+    for (i, &w) in weights.iter().enumerate() {
+        if (v_sec >> i) & 1 != 0 {
+            target_val = target_val.wrapping_add(w);
+        }
+    }
+    let target = cx
+        .constant(&BitVec::from_u64(Width::W64, target_val).unwrap())
+        .unwrap();
+    let guard = cx.eq(sum, target).unwrap();
+
+    // 1. Prover refutes `!guard` with the exact secret key (instead of returning Unknown::Opaque).
+    let not_guard = cx.not(guard).unwrap();
+    let cfg = Config::default().with_max_conflicts(200);
+    let out = valid(&mut cx, not_guard, &cfg).unwrap();
+    match out {
+        Outcome::Refuted(model) => {
+            let kv = model
+                .iter()
+                .find(|(k, _)| *k == SymbolKey::Str("key".into()))
+                .expect("key in model")
+                .1
+                .to_u64()
+                .unwrap();
+            assert_eq!(kv, secret);
+        }
+        other => panic!("expected Refuted(key=0x{secret:x}), got {other:?}"),
+    }
+
+    // 2. Prover proves `!bad_guard` for an unreachable target constant.
+    let bad_target = cx
+        .constant(&BitVec::from_u64(Width::W64, target_val ^ 0xf0e1_d2c3_b4a5_9687).unwrap())
+        .unwrap();
+    let bad_guard = cx.eq(sum, bad_target).unwrap();
+    let not_bad = cx.not(bad_guard).unwrap();
+    let out_bad = valid(&mut cx, not_bad, &cfg).unwrap();
+    assert!(
+        matches!(out_bad, Outcome::Proved(None)),
+        "expected Proved for unreachable 32-bit bit-table hash, got {out_bad:?}"
+    );
+
+    // 3. Solver decides SAT via DecidedBy::AffineBits with exact model!
+    let mut solver = crate::solve::Solver::new(crate::solve::Config::default());
+    solver.assert(&cx, guard).unwrap();
+    assert_eq!(solver.check(&mut cx).unwrap(), crate::solve::Status::Sat);
+    assert_eq!(
+        solver.decided_by(),
+        Some(crate::solve::DecidedBy::AffineBits)
+    );
+    let mv = solver
+        .value(&mut cx, key)
+        .unwrap()
+        .expect("model")
+        .to_u64()
+        .unwrap();
+    assert_eq!(mv, secret);
+}
+
+#[test]
+fn sample_and_complete_values_certify_exact_value_set() {
+    let mut cx = Context::new();
+    let opts = ParseOptions::width(Width::W64);
+    let e = cx
+        .parse(
+            "select((x & 3) == 0, 0x10:64, select((x & 3) == 1, 0x20, 0x30))",
+            &opts,
+        )
+        .unwrap();
+    let mut a = crate::Assumptions::new();
+    let bound = cx.parse("(x & 3) <=u 2", &opts).unwrap();
+    a.assume_true(&mut cx, bound).unwrap();
+    let ss = crate::sample::collect(
+        &mut cx,
+        &[e],
+        Some(&a),
+        &crate::sample::Config::default()
+            .with_scope(crate::sample::Scope::Global)
+            .with_moves(crate::sample::Moves::Always),
+    )
+    .unwrap();
+    let vals = ss.values(&mut cx, e, 8).unwrap();
+    assert_eq!(
+        vals,
+        vec![
+            BitVec::from_u64(Width::W64, 0x10).unwrap(),
+            BitVec::from_u64(Width::W64, 0x20).unwrap(),
+            BitVec::from_u64(Width::W64, 0x30).unwrap(),
+        ]
+    );
+    let out = complete_values(&mut cx, e, &vals, Some(&a), &Config::default()).unwrap();
+    assert!(
+        matches!(out, Outcome::Proved(_)),
+        "expected Proved, got {out:?}"
+    );
+    // Dropping 0x30 makes `complete_values` refute it!
+    let out_missing =
+        complete_values(&mut cx, e, &vals[..2], Some(&a), &Config::default()).unwrap();
+    assert!(
+        matches!(out_missing, Outcome::Refuted(_)),
+        "expected Refuted when missing 0x30, got {out_missing:?}"
+    );
+}

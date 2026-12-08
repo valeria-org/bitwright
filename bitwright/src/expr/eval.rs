@@ -51,6 +51,7 @@ impl Plan {
     fn native_supported(node: Node, width: impl Fn(u32) -> u16) -> bool {
         node.width <= 128
             && !node.op.is_fp()
+            && !node.op.is_arr()
             && node.op.as_ext().is_none()
             && node
                 .op
@@ -656,6 +657,83 @@ mod plan_tests {
     }
 }
 
+/// A concrete array value: a default element for all unmentioned indices, plus a finite
+/// map of overrides at specific indices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConcreteArray {
+    /// Index bit-vector width.
+    pub index_width: Width,
+    /// Element bit-vector width.
+    pub elem_width: Width,
+    /// Value returned at any index not present in [`entries`](Self::entries).
+    pub default: BitVec,
+    /// Explicit index-to-element overrides.
+    pub entries: BTreeMap<BitVec, BitVec>,
+}
+
+impl ConcreteArray {
+    /// A constant array returning `default` at every index of width `index_width`.
+    pub fn constant(index_width: Width, default: BitVec) -> Self {
+        ConcreteArray {
+            index_width,
+            elem_width: default.width(),
+            default,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Reads the element at `index`.
+    pub fn get(&self, index: &BitVec) -> BitVec {
+        self.entries.get(index).copied().unwrap_or(self.default)
+    }
+
+    /// Returns a new array updated at `index` with `value`.
+    pub fn store(&self, index: BitVec, value: BitVec) -> Self {
+        let mut next = self.clone();
+        if value == next.default {
+            next.entries.remove(&index);
+        } else {
+            next.entries.insert(index, value);
+        }
+        next
+    }
+
+    /// Extensional equality of two concrete arrays of the same sort, exact even when
+    /// `2^index_width` is small enough to be completely covered by `entries`.
+    pub fn extensional_eq(&self, other: &Self) -> bool {
+        if self.index_width != other.index_width || self.elem_width != other.elem_width {
+            return false;
+        }
+        if self.default == other.default {
+            for k in self.entries.keys().chain(other.entries.keys()) {
+                if self.get(k) != other.get(k) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        // Defaults differ: equal iff the union of explicit entries covers the entire `2^I`
+        // domain and agrees everywhere.
+        let iw = self.index_width.bits();
+        let max_covered = (self.entries.len() + other.entries.len()) as u128;
+        if iw >= 64 || (1u128 << iw) > max_covered {
+            return false;
+        }
+        let total = 1u64 << iw;
+        for idx in 0..total {
+            let k = BitVec::wrapping_from_u64(self.index_width, idx);
+            if self.get(&k) != other.get(&k) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Concrete values for array symbols produced by a solver or passed to
+/// [`Context::eval_with_arrays`].
+pub type ArrayModel = Vec<(SymbolKey, ConcreteArray)>;
+
 /// Values for symbols, used by [`Context::eval`].
 pub trait Env {
     /// The value bound to the symbol `key` of width `width`, if any.
@@ -674,6 +752,9 @@ impl Env for BTreeMap<SymbolKey, BitVec> {
     }
 }
 
+/// A concrete assignment of values to symbols (used by [`crate::sample`] and prover counterexamples).
+pub type Model = Vec<(SymbolKey, BitVec)>;
+
 impl Env for [(SymbolKey, BitVec)] {
     fn value(&self, key: &SymbolKey, _width: Width) -> Option<BitVec> {
         self.iter().find(|(k, _)| k == key).map(|(_, v)| *v)
@@ -691,6 +772,151 @@ impl<F: Fn(&SymbolKey, Width) -> Option<BitVec>> Env for FnEnv<F> {
 }
 
 impl Context {
+    /// Evaluates `roots` under `env` and concrete `arrays` (for expressions containing array
+    /// reads or array equalities). Unlisted array symbols default to all-zero constant arrays.
+    pub fn eval_with_arrays(
+        &mut self,
+        roots: &[Expr],
+        env: &(impl Env + ?Sized),
+        arrays: &[(SymbolKey, ConcreteArray)],
+    ) -> Result<Vec<BitVec>, Error> {
+        let ids = self.ids(roots)?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if ids.iter().all(|&i| !self.has_arrays(i)) {
+            return self.eval_ids(&ids, env);
+        }
+        let order = self.post_order_ids(&ids);
+        let mut bv_vals: IdMap<u32, BitVec> = IdMap::default();
+        let mut arr_vals: IdMap<u32, ConcreteArray> = IdMap::default();
+        for id in order {
+            let n = self.node(id);
+            match n.op {
+                OpCode::ArrSym => {
+                    let entry = &self.arr_symbols.entries[n.a as usize];
+                    let arr = match arrays.iter().find(|(k, _)| k == &entry.key) {
+                        Some((_, a)) => {
+                            if a.index_width != entry.index_width
+                                || a.elem_width != entry.elem_width
+                            {
+                                return Err(Error::Unsupported(format!(
+                                    "array `{}` sort mismatch during evaluation",
+                                    entry.key
+                                )));
+                            }
+                            a.clone()
+                        }
+                        None => ConcreteArray::constant(
+                            entry.index_width,
+                            BitVec::zero(entry.elem_width),
+                        ),
+                    };
+                    arr_vals.insert(id, arr);
+                }
+                OpCode::ArrConst => {
+                    let iw = Width::new(n.b as u16)?;
+                    let val = bv_vals[&n.a];
+                    arr_vals.insert(id, ConcreteArray::constant(iw, val));
+                }
+                OpCode::ArrStore => {
+                    let base = &arr_vals[&n.a];
+                    let idx = bv_vals[&n.b];
+                    let val = bv_vals[&n.c];
+                    arr_vals.insert(id, base.store(idx, val));
+                }
+                OpCode::ArrIte => {
+                    let cond = bv_vals[&n.a];
+                    let chosen = if !cond.is_zero() { n.b } else { n.c };
+                    let val = arr_vals[&chosen].clone();
+                    arr_vals.insert(id, val);
+                }
+                OpCode::ArrSelect => {
+                    let val = arr_vals[&n.a].get(&bv_vals[&n.b]);
+                    bv_vals.insert(id, val);
+                }
+                OpCode::ArrEq => {
+                    let eq = arr_vals[&n.a].extensional_eq(&arr_vals[&n.b]);
+                    bv_vals.insert(id, BitVec::from_bool(eq));
+                }
+                _ => {
+                    let v = self.eval_node(id, |c| bv_vals[&c], |k, w| env.value(k, w))?;
+                    bv_vals.insert(id, v);
+                }
+            }
+        }
+        Ok(ids.iter().map(|i| bv_vals[i]).collect())
+    }
+
+    /// Evaluates an array expression `root` under `env` and concrete `arrays`.
+    pub fn eval_array(
+        &mut self,
+        root: super::ArrayExpr,
+        env: &(impl Env + ?Sized),
+        arrays: &[(SymbolKey, ConcreteArray)],
+    ) -> Result<ConcreteArray, Error> {
+        let rid = self.array_id(root)?;
+        let order = self.post_order_ids(&[rid]);
+        let mut bv_vals: IdMap<u32, BitVec> = IdMap::default();
+        let mut arr_vals: IdMap<u32, ConcreteArray> = IdMap::default();
+        for id in order {
+            let n = self.node(id);
+            match n.op {
+                OpCode::ArrSym => {
+                    let entry = &self.arr_symbols.entries[n.a as usize];
+                    let arr = match arrays.iter().find(|(k, _)| k == &entry.key) {
+                        Some((_, a)) => {
+                            if a.index_width != entry.index_width
+                                || a.elem_width != entry.elem_width
+                            {
+                                return Err(Error::Unsupported(format!(
+                                    "array `{}` sort mismatch during evaluation",
+                                    entry.key
+                                )));
+                            }
+                            a.clone()
+                        }
+                        None => ConcreteArray::constant(
+                            entry.index_width,
+                            BitVec::zero(entry.elem_width),
+                        ),
+                    };
+                    arr_vals.insert(id, arr);
+                }
+                OpCode::ArrConst => {
+                    let iw = Width::new(n.b as u16)?;
+                    let val = bv_vals[&n.a];
+                    arr_vals.insert(id, ConcreteArray::constant(iw, val));
+                }
+                OpCode::ArrStore => {
+                    let base = &arr_vals[&n.a];
+                    let idx = bv_vals[&n.b];
+                    let val = bv_vals[&n.c];
+                    arr_vals.insert(id, base.store(idx, val));
+                }
+                OpCode::ArrIte => {
+                    let cond = bv_vals[&n.a];
+                    let chosen = if !cond.is_zero() { n.b } else { n.c };
+                    let val = arr_vals[&chosen].clone();
+                    arr_vals.insert(id, val);
+                }
+                OpCode::ArrSelect => {
+                    let val = arr_vals[&n.a].get(&bv_vals[&n.b]);
+                    bv_vals.insert(id, val);
+                }
+                OpCode::ArrEq => {
+                    let eq = arr_vals[&n.a].extensional_eq(&arr_vals[&n.b]);
+                    bv_vals.insert(id, BitVec::from_bool(eq));
+                }
+                _ => {
+                    let v = self.eval_node(id, |c| bv_vals[&c], |k, w| env.value(k, w))?;
+                    bv_vals.insert(id, v);
+                }
+            }
+        }
+        Ok(arr_vals.remove(&rid).expect("root evaluated"))
+    }
+
     /// Evaluates `roots` under `env`. Iterative and memoized per call: a shared node is
     /// evaluated once. Repeating the same root set reuses its evaluation schedule and
     /// register storage; symbol values are read from `env` on every call.
@@ -789,6 +1015,10 @@ impl Context {
                 } else if let Some(d) = self.fp_desc(i) {
                     let args: Vec<BitVec> = n.children().map(&get).collect();
                     crate::fp::eval(&d, &args)
+                } else if op.is_arr() {
+                    return Err(Error::Unsupported(
+                        "evaluating an expression with arrays requires eval_with_arrays".into(),
+                    ));
                 } else {
                     unreachable!("every opcode is covered")
                 }

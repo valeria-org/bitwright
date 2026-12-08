@@ -12,7 +12,8 @@ use core::ffi::c_void;
 use std::sync::Arc;
 
 use bw::check::{RewriteCheckConfig, RewriteFailure};
-use bw::engine::{Engine, Rewrite, Run, Sharing, Site, Stats, Strategy};
+use bw::engine::{Engine, Phase, Rewrite, Run, Sharing, Site, Stats, Strategy};
+use bw::fp::{FpCmpOp, FpFormat, FpOp, FpTest, RoundingMode};
 use bw::translate::Template;
 use bw::{
     BinOp, BitVec, CmpOpExt, Context, Expr, KnownBits, ParseOptions, PrintOptions, SymbolKey, UnOp,
@@ -131,9 +132,34 @@ pub extern "C" fn bw_site_op(e: u64) -> *mut u8 {
             View::Un(op, _) => op.name().to_string(),
             View::Bin(op, ..) => op.name().to_string(),
             View::Cmp(op, ..) => format!("{op:?}").to_lowercase(),
+            View::Fp { op, .. } => fp_op_name(op)?.to_string(),
             _ => return None,
         })
     }))
+}
+
+fn fp_op_name(op: bw::fp::FpOp) -> Option<&'static str> {
+    use bw::fp::FpOp;
+    Some(match op {
+        FpOp::Add(_) => "add",
+        FpOp::Mul(_) => "mul",
+        FpOp::Div(_) => "div",
+        FpOp::Fma(_) => "fma",
+        FpOp::Sqrt(_) => "sqrt",
+        FpOp::Rem => "rem",
+        FpOp::RoundToIntegral(_) => "round",
+        FpOp::Min => "min",
+        FpOp::Max => "max",
+        FpOp::Eq => "eq",
+        FpOp::Lt => "lt",
+        FpOp::Le => "le",
+        FpOp::Convert { .. } => "convert",
+        FpOp::FromSInt(_) => "from_sbv",
+        FpOp::FromUInt(_) => "from_ubv",
+        FpOp::ToSInt(..) => "to_sbv",
+        FpOp::ToUInt(..) => "to_ubv",
+        _ => return None,
+    })
 }
 
 /// The node's operands, as decimal handles separated by spaces.
@@ -155,11 +181,12 @@ pub extern "C" fn bw_site_width(e: u64) -> u32 {
     with_site(|s| s.width(Expr::from_bits(e)?)).map_or(0, |w| u32::from(w.bits()))
 }
 
-/// The first bit of an extract, or -1.
+/// The first bit of an extract, or the output index of an extension call, or -1.
 #[unsafe(no_mangle)]
 pub extern "C" fn bw_site_lo(e: u64) -> i32 {
     with_site(|s| match s.view(Expr::from_bits(e)?)? {
         View::Extract { lo, .. } => Some(i32::from(lo)),
+        View::Ext { output, .. } => Some(i32::from(output)),
         _ => None,
     })
     .unwrap_or(-1)
@@ -341,6 +368,111 @@ pub extern "C" fn bw_site_select(c: u64, t: u64, f: u64) -> u64 {
     })
 }
 
+const SITE_FP_OPS: [&str; 17] = [
+    "add", "mul", "div", "fma", "sqrt", "rem", "round", "min", "max", "eq", "lt", "le", "convert",
+    "from_sbv", "from_ubv", "to_sbv", "to_ubv",
+];
+const SITE_FP_RMS: [RoundingMode; 5] = [
+    RoundingMode::Rne,
+    RoundingMode::Rna,
+    RoundingMode::Rtp,
+    RoundingMode::Rtn,
+    RoundingMode::Rtz,
+];
+const SITE_FP_CMPS: [FpCmpOp; 5] = [
+    FpCmpOp::Eq,
+    FpCmpOp::Lt,
+    FpCmpOp::Le,
+    FpCmpOp::Gt,
+    FpCmpOp::Ge,
+];
+const SITE_FP_TESTS: [FpTest; 7] = [
+    FpTest::Nan,
+    FpTest::Infinite,
+    FpTest::Zero,
+    FpTest::Subnormal,
+    FpTest::Normal,
+    FpTest::Negative,
+    FpTest::Positive,
+];
+
+/// Floating-point operation on up to 3 operands (`op` in `SITE_FP_OPS`, `rm` in `SITE_FP_RMS`,
+/// format `(eb, sb)`, `n` operands in `a/b/c`, optional `to=(to_eb, to_sb)` and `int_width`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn bw_site_fp(
+    op: u32,
+    rm: u32,
+    eb: u32,
+    sb: u32,
+    n: u32,
+    a: u64,
+    b: u64,
+    c: u64,
+    to_eb: u32,
+    to_sb: u32,
+    int_width: u32,
+) -> u64 {
+    build(|s| {
+        let name = *SITE_FP_OPS.get(op as usize)?;
+        let fmt = FpFormat::new(eb, sb).ok()?;
+        let rm_val = || nth(&SITE_FP_RMS, rm);
+        let fp_op = match name {
+            "add" => FpOp::Add(rm_val()?),
+            "mul" => FpOp::Mul(rm_val()?),
+            "div" => FpOp::Div(rm_val()?),
+            "fma" => FpOp::Fma(rm_val()?),
+            "sqrt" => FpOp::Sqrt(rm_val()?),
+            "rem" => FpOp::Rem,
+            "round" => FpOp::RoundToIntegral(rm_val()?),
+            "min" => FpOp::Min,
+            "max" => FpOp::Max,
+            "eq" => FpOp::Eq,
+            "lt" => FpOp::Lt,
+            "le" => FpOp::Le,
+            "convert" => FpOp::Convert {
+                to: FpFormat::new(to_eb, to_sb).ok()?,
+                rm: rm_val()?,
+            },
+            "from_sbv" => FpOp::FromSInt(rm_val()?),
+            "from_ubv" => FpOp::FromUInt(rm_val()?),
+            "to_sbv" => FpOp::ToSInt(rm_val()?, site_width(int_width)?),
+            "to_ubv" => FpOp::ToUInt(rm_val()?, site_width(int_width)?),
+            _ => return None,
+        };
+        let raw = [a, b, c];
+        let count = usize::try_from(n).ok()?;
+        if count > 3 {
+            return None;
+        }
+        let mut args = Vec::with_capacity(count);
+        for &h in &raw[..count] {
+            args.push(Expr::from_bits(h)?);
+        }
+        s.fp(fp_op, fmt, &args)
+    })
+}
+
+/// Floating-point comparison (`op` in `SITE_FP_CMPS`, format `(eb, sb)`), 1 bit.
+#[unsafe(no_mangle)]
+pub extern "C" fn bw_site_fp_cmp(op: u32, eb: u32, sb: u32, a: u64, b: u64) -> u64 {
+    build(|s| {
+        let cmp = nth(&SITE_FP_CMPS, op)?;
+        let fmt = FpFormat::new(eb, sb).ok()?;
+        s.fp_cmp(fmt, cmp, Expr::from_bits(a)?, Expr::from_bits(b)?)
+    })
+}
+
+/// Floating-point classification test (`test` in `SITE_FP_TESTS`, format `(eb, sb)`), 1 bit.
+#[unsafe(no_mangle)]
+pub extern "C" fn bw_site_fp_test(test: u32, eb: u32, sb: u32, a: u64) -> u64 {
+    build(|s| {
+        let t = nth(&SITE_FP_TESTS, test)?;
+        let fmt = FpFormat::new(eb, sb).ok()?;
+        s.fp_test(fmt, t, Expr::from_bits(a)?)
+    })
+}
+
 /// The names `bw_site_kind`, `bw_site_un`, `bw_site_bin` and `bw_site_cmp` number, one line
 /// each: kinds, unary operators, binary operators, comparisons.
 pub(super) fn names() -> String {
@@ -421,10 +553,21 @@ pub(super) fn simplify_with(text: &str, opts: &str, w: u32) -> Result<String, St
     let mut strategy_opts: Vec<Box<dyn Fn(Strategy) -> Strategy>> = Vec::new();
     let mut rewrites = Vec::new();
     let mut stats = false;
+    let mut classes = false;
     for line in opts.lines().filter(|l| !l.trim().is_empty()) {
         let fields: Vec<&str> = line.split_whitespace().collect();
         match fields.as_slice() {
-            ["engine", p @ ("standard" | "deobfuscate" | "compile")] => preset = p,
+            [
+                "engine",
+                p @ ("standard" | "deobfuscate" | "decompile" | "compile"),
+            ] => preset = p,
+            ["classes"] => classes = true,
+            ["context_push", "1" | "true"] => {
+                strategy_opts.push(Box::new(|s| s.with_context_push(true)))
+            }
+            ["context_push", "0" | "false"] => {
+                strategy_opts.push(Box::new(|s| s.with_context_push(false)))
+            }
             ["sharing", "roots"] => {
                 strategy_opts.push(Box::new(|s| s.with_sharing(Sharing::Roots)))
             }
@@ -453,7 +596,7 @@ pub(super) fn simplify_with(text: &str, opts: &str, w: u32) -> Result<String, St
             _ => return Err(format!("unknown option {line:?}")),
         }
     }
-    let plain = strategy_opts.is_empty() && rewrites.is_empty();
+    let plain = strategy_opts.is_empty() && rewrites.is_empty() && !classes;
     let built;
     let engine: &Engine = match preset {
         "standard" if plain => &Engine::standard(),
@@ -463,6 +606,7 @@ pub(super) fn simplify_with(text: &str, opts: &str, w: u32) -> Result<String, St
             let mut strategy = match preset {
                 "standard" => Strategy::standard(),
                 "compile" => Strategy::compile(),
+                "decompile" => Strategy::decompile(),
                 _ => {
                     b = b.mba_solver(Arc::new(bw::mba::NormalFormSolver::default()));
                     super::deobfuscate_strategy()
@@ -483,6 +627,9 @@ pub(super) fn simplify_with(text: &str, opts: &str, w: u32) -> Result<String, St
             if !groups.is_empty() {
                 let g: Vec<&str> = groups.iter().map(String::as_str).collect();
                 strategy = strategy.with_rule_groups(&g);
+            }
+            if classes && !strategy.phases.iter().any(|p| matches!(p, Phase::Classes)) {
+                strategy.phases.push(Phase::Classes);
             }
             for f in &strategy_opts {
                 strategy = f(strategy);

@@ -3859,6 +3859,7 @@ impl Session {
             escalated: false,
             after: None,
             opaque: crate::prove::OPAQUE_DEPTH,
+            in_lane_proof: false,
         };
         let before_build = cost.simplify;
         let mut q = Question::build(&mut cx, root, assumptions, &[], cfg, env)?;

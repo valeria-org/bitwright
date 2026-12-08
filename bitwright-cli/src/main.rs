@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use bitwright::check::{CheckConfig, PreemptionKind, Verdict, check_program, preempted};
 use std::sync::Arc;
 
-use bitwright::engine::{Each, Engine, Run, Strategy, Trace};
+use bitwright::engine::{Each, Engine, Phase, Run, Strategy, Trace};
 use bitwright::mba::{MbaConfig, MbaTrust, NormalFormSolver};
 use bitwright::prove::Unknown;
 use bitwright::rules::{Ledger, Level, Rule, RuleKind, RuleProgram, builtin_sources, explain};
@@ -30,7 +30,9 @@ commands:
         compile and print every diagnostic; exit 1 on errors.
   solve <file.smt2 | -> [--timeout <ms>] [--conflicts <n>] [--gates <n>] [--quick-conflicts <n>]
         [--no-simplify] [--no-quick] [--strict] [--proved-words] [--cadical] [--answers <file>]
-        [--rules <file.bwr>]...
+        [--rules <file.bwr>]... [--no-halves] [--no-hensel] [--no-incremental] [--no-equations]
+        [--no-slice] [--local-search <n>] [--abstraction] [--algebra-work <n>]
+        [--no-opaque-checks] [--no-sweeping]
         run an SMT-LIB 2 script as a solver (`-`: from standard input, each command answered
         as it arrives, so a program may drive it through a pipe): `sat`,
         `unsat` or `unknown` for each check-sat, models, values and unsatisfiable cores as
@@ -100,8 +102,10 @@ commands:
         Exit 1 unless every pair is valid.
   explain <code>
         what a diagnostic code means, e.g. `bitwright explain BW0302`.
-  simplify <expr> [--width <n>] [--standard | --decompile] [--assume <predicate>]... [--rules <file.bwr>]...
-           [--float-values] [--synth [--synth-conflicts <n>] [--synth-propagations <n>]]
+  simplify <expr> [--width <n>] [--standard | --decompile | --compile] [--classes]
+           [--no-context-push] [--assume <predicate>]... [--rules <file.bwr>]...
+           [--float-values] [--synth [--synth-max-size <n>] [--synth-rotations] [--synth-bitops]
+           [--synth-extended] [--synth-conflicts <n>] [--synth-propagations <n>]]
            [--trace <out>]
   simplify --file <path> [--jobs <n>] [options as above]
         simplify an expression (symbols default to --width, 64 if not given), assuming each
@@ -111,19 +115,22 @@ commands:
         line read (blank lines and `#` comments as they are).
         Deobfuscates: the rules, the normal-form passes and the MBA service with the native
         normal-form solver, whose every answer bitwright proves itself. `--standard` runs only
-        the rules and the standard passes, and `--decompile` those plus the passes for what
+        the rules and the standard passes, `--decompile` those plus the passes for what
         compilers emit (divisions by constants, byte swaps and shuffles, carry networks and bit
-        counts) without the MBA ones (`--deobfuscate`, the default, is accepted).
+        counts) without the MBA ones, and `--compile` uses the fast compiler preset
+        (`--deobfuscate`, the default, is accepted). `--classes` enables the post-round semantic
+        classes pass and `--no-context-push` disables guarded-branch specialization.
         `--rules` adds a rule file's rules after the built-in ones, vouched for by the ledger
         `<file.bwr>.proof` if there is one (as `check --ledger` writes it), else checked now:
         exit 1 unless every rule is sound. `--float-values` also applies the rules that hold
         for floats as values, every NaN one value (`x · 1` is `x`): the result may then differ
         from the input in a NaN's payload or sign. `--synth` then searches for a smaller
-        equal expression over the result's variables and constants (up to 7 nodes, at most
-        64 bits and 4 variables), proved equal: each proof within `--synth-conflicts` SAT
-        conflicts (200000 by default) and `--synth-propagations` propagations (no limit by
-        default; it bounds the time more closely). When nothing is found and a candidate
-        equal at every sample was left unproved (by that budget, say), a note on stderr
+        equal expression over the result's variables and constants (up to `--synth-max-size`,
+        default 7 nodes, 1..=512 bits and up to 4 variables), proved equal: each proof within
+        `--synth-conflicts` SAT conflicts (200000 by default) and `--synth-propagations`
+        propagations (no limit by default; it bounds the time more closely); `--synth-rotations`,
+        `--synth-bitops`, and `--synth-extended` extend the grammar. When nothing is found and a
+        candidate equal at every sample was left unproved (by that budget, say), a note on stderr
         names it. `--trace` writes the engine's run as a trace to <out>: JSON Lines with the
         strategy's phases, the rules and nodes the run names, every event in order (each phase's
         begin and end with the work it spent, each rule tried and how it ended, each rewrite
@@ -131,6 +138,15 @@ commands:
         not smaller) and the result; `--synth` runs after it, outside it. With `--file` each
         line runs alone, one after the other, and its trace follows the one before (each
         begins with its header line).
+  saturate <expr> [--width <n>] [--dag | --latency] [--extended] [--iterations <n>]
+           [--groups <g1,g2,...>] [--assume <predicate>]...
+        run equality saturation over the built-in equations and print the best candidate (or the
+        original expression if unchanged).
+  cases <expr> [--width <n>] [--standard | --decompile | --compile] [--assume <predicate>]...
+        [--max-depth <n>] [--max-leaves <n>]
+        decompose an expression into guarded cases and print each path and leaf.
+  version | --version | -V
+        print the bitwright version.
 
 `--` ends the options: `bitwright simplify -- '-x + x'`.
 ";
@@ -256,6 +272,9 @@ fn run(args: &[String]) -> Result<String, Fail> {
                 .ok_or_else(|| Fail::Err(2, format!("unknown diagnostic code {code}")))
         }
         "simplify" => simplify(rest),
+        "saturate" => saturate_cmd(rest),
+        "cases" => cases_cmd(rest),
+        "version" | "--version" | "-V" => Ok(format!("bitwright {}\n", env!("CARGO_PKG_VERSION"))),
         "help" | "--help" | "-h" => Ok(USAGE.to_string()),
         other => Err(usage(format!("unknown command {other}"))),
     }
@@ -526,6 +545,16 @@ fn solve(rest: &[String]) -> Result<String, Fail> {
             "strict",
             "proved-words",
             "gates",
+            "no-halves",
+            "no-hensel",
+            "no-incremental",
+            "no-equations",
+            "no-slice",
+            "local-search",
+            "abstraction",
+            "algebra-work",
+            "no-opaque-checks",
+            "no-sweeping",
         ],
         &[
             "no-simplify",
@@ -533,13 +562,23 @@ fn solve(rest: &[String]) -> Result<String, Fail> {
             "cadical",
             "strict",
             "proved-words",
+            "no-halves",
+            "no-hensel",
+            "no-incremental",
+            "no-equations",
+            "no-slice",
+            "abstraction",
+            "no-opaque-checks",
+            "no-sweeping",
         ],
     )?;
     let path = a.one("script")?;
     let mut prover = bitwright::prove::Config::default()
         .with_simplify(!a.flag("no-simplify"))
         .with_strict(a.flag("strict"))
-        .with_proved_words(a.flag("proved-words"));
+        .with_proved_words(a.flag("proved-words"))
+        .with_opaque_checks(!a.flag("no-opaque-checks"))
+        .with_sweeping(!a.flag("no-sweeping"));
     if let Some(n) = a.value("conflicts") {
         let n = n
             .parse::<u64>()
@@ -552,7 +591,26 @@ fn solve(rest: &[String]) -> Result<String, Fail> {
             .map_err(|_| usage(format!("bad --gates {n}")))?;
         prover = prover.with_max_nodes(n);
     }
-    let mut cfg = bitwright::solve::Config::default().with_prove(prover);
+    if let Some(n) = a.value("algebra-work") {
+        let n = n
+            .parse::<u64>()
+            .map_err(|_| usage(format!("bad --algebra-work {n}")))?;
+        prover = prover.with_algebra_work(n);
+    }
+    let mut cfg = bitwright::solve::Config::default()
+        .with_prove(prover)
+        .with_halves(!a.flag("no-halves"))
+        .with_hensel(!a.flag("no-hensel"))
+        .with_incremental(!a.flag("no-incremental"))
+        .with_solve_equations(!a.flag("no-equations"))
+        .with_slice(!a.flag("no-slice"))
+        .with_abstraction(a.flag("abstraction"));
+    if let Some(n) = a.value("local-search") {
+        let n = n
+            .parse::<u32>()
+            .map_err(|_| usage(format!("bad --local-search {n}")))?;
+        cfg = cfg.with_local_search(n);
+    }
     if a.flag("no-quick") {
         cfg = cfg.with_quick(None);
     } else if let Some(n) = a.value("quick-conflicts") {
@@ -898,10 +956,21 @@ fn lift(rest: &[String]) -> Result<String, Fail> {
             "standard",
             "decompile",
             "synth",
+            "synth-max-size",
+            "synth-rotations",
+            "synth-bitops",
+            "synth-extended",
             "synth-conflicts",
             "synth-propagations",
         ],
-        &["standard", "decompile", "synth"],
+        &[
+            "standard",
+            "decompile",
+            "synth",
+            "synth-rotations",
+            "synth-bitops",
+            "synth-extended",
+        ],
     )?;
     if a.flag("standard") && a.flag("decompile") {
         return Err(usage("--standard and --decompile exclude each other"));
@@ -954,7 +1023,13 @@ fn lift(rest: &[String]) -> Result<String, Fail> {
             .map_err(|e| Fail::Err(2, format!("{e}")))?
             .expr;
         if let Some(cfg) = &synth {
-            r = synthesized(cx, r, cfg, &format_args!("{path}: {at}: "))?;
+            r = synthesized(
+                cx,
+                r,
+                cfg,
+                &Assumptions::new(),
+                &format_args!("{path}: {at}: "),
+            )?;
         }
         Ok(cx.display(r).to_string())
     };
@@ -1195,10 +1270,17 @@ fn simplify(rest: &[String]) -> Result<String, Fail> {
             "deobfuscate",
             "standard",
             "decompile",
+            "compile",
+            "classes",
+            "no-context-push",
             "assume",
             "rules",
             "float-values",
             "synth",
+            "synth-max-size",
+            "synth-rotations",
+            "synth-bitops",
+            "synth-extended",
             "synth-conflicts",
             "synth-propagations",
             "file",
@@ -1209,8 +1291,14 @@ fn simplify(rest: &[String]) -> Result<String, Fail> {
             "deobfuscate",
             "standard",
             "decompile",
+            "compile",
+            "classes",
+            "no-context-push",
             "float-values",
             "synth",
+            "synth-rotations",
+            "synth-bitops",
+            "synth-extended",
         ],
     )?;
     let synth = synth_config(&a)?;
@@ -1218,6 +1306,7 @@ fn simplify(rest: &[String]) -> Result<String, Fail> {
         a.flag("standard"),
         a.flag("deobfuscate"),
         a.flag("decompile"),
+        a.flag("compile"),
     ]
     .iter()
     .filter(|&&f| f)
@@ -1225,7 +1314,7 @@ fn simplify(rest: &[String]) -> Result<String, Fail> {
         > 1
     {
         return Err(usage(
-            "--standard, --decompile and --deobfuscate exclude each other",
+            "--standard, --decompile, --compile and --deobfuscate exclude each other",
         ));
     }
     // One expression, or a file of them (one per line; blank lines and `#` comments kept).
@@ -1297,12 +1386,20 @@ fn simplify(rest: &[String]) -> Result<String, Fail> {
         Strategy::standard()
     } else if a.flag("decompile") {
         Strategy::decompile()
+    } else if a.flag("compile") {
+        Strategy::compile()
     } else {
         // The MBA service with the native solver, on bitwright's own evidence only.
         let trust = MbaTrust::default().with_backend_certificates(false);
         builder = builder.mba_solver(Arc::new(NormalFormSolver::default()));
         Strategy::deobfuscate().with_mba(MbaConfig::default().with_trust(trust))
     };
+    if a.flag("classes") && !strategy.phases.iter().any(|p| matches!(p, Phase::Classes)) {
+        strategy.phases.push(Phase::Classes);
+    }
+    if a.flag("no-context-push") {
+        strategy = strategy.with_context_push(false);
+    }
     let mut groups = Vec::new();
     // The rule files' text and ledgers, for a trace's rule cards.
     let mut sources: Vec<(String, Ledger)> = Vec::new();
@@ -1373,10 +1470,14 @@ fn simplify(rest: &[String]) -> Result<String, Fail> {
         let mut result = out.expr;
         if let Some(cfg) = &synth {
             result = match file {
-                Some(path) => {
-                    synthesized(&mut cx, result, cfg, &format_args!("{path}:{}: ", k + 1))?
-                }
-                None => synthesized(&mut cx, result, cfg, &"")?,
+                Some(path) => synthesized(
+                    &mut cx,
+                    result,
+                    cfg,
+                    &assumptions,
+                    &format_args!("{path}:{}: ", k + 1),
+                )?,
+                None => synthesized(&mut cx, result, cfg, &assumptions, &"")?,
             };
         }
         let mut text = format!("{}", cx.display(result));
@@ -1428,8 +1529,7 @@ fn traced(
     Ok((out, text))
 }
 
-/// The synthesis configuration for `--synth` with its budgets (`--synth-conflicts`,
-/// `--synth-propagations`), or `None` without `--synth`.
+/// The synthesis configuration for `--synth` with its options, or `None` without `--synth`.
 fn synth_config(a: &Args) -> Result<Option<bitwright::synth::Config>, Fail> {
     let budget = |name: &str| -> Result<Option<u64>, Fail> {
         let Some(v) = a.value(name) else {
@@ -1442,11 +1542,34 @@ fn synth_config(a: &Args) -> Result<Option<bitwright::synth::Config>, Fail> {
             .map(Some)
             .map_err(|_| usage(format!("--{name}: {v} is not a number")))
     };
-    let (conflicts, propagations) = (budget("synth-conflicts")?, budget("synth-propagations")?);
+    let (conflicts, propagations, max_size) = (
+        budget("synth-conflicts")?,
+        budget("synth-propagations")?,
+        budget("synth-max-size")?,
+    );
+    for flag in ["synth-rotations", "synth-bitops", "synth-extended"] {
+        if a.flag(flag) && !a.flag("synth") {
+            return Err(usage(format!("--{flag} goes with --synth")));
+        }
+    }
     if !a.flag("synth") {
         return Ok(None);
     }
-    let mut cfg = bitwright::synth::Config::default();
+    let mut cfg = if a.flag("synth-extended") {
+        bitwright::synth::Config::extended()
+    } else {
+        bitwright::synth::Config::default()
+    };
+    if let Some(n) = max_size {
+        let n = u8::try_from(n).map_err(|_| usage(format!("bad --synth-max-size {n}")))?;
+        cfg = cfg.with_max_size(n);
+    }
+    if a.flag("synth-rotations") {
+        cfg = cfg.with_rotations(true);
+    }
+    if a.flag("synth-bitops") {
+        cfg = cfg.with_bitops(true);
+    }
     if let Some(n) = conflicts {
         cfg = cfg.with_conflicts(n);
     }
@@ -1456,6 +1579,218 @@ fn synth_config(a: &Args) -> Result<Option<bitwright::synth::Config>, Fail> {
     Ok(Some(cfg))
 }
 
+fn saturate_cmd(rest: &[String]) -> Result<String, Fail> {
+    use bitwright::eqsat::{CostModel, ExtractionMode, SaturateConfig, Saturator, SearchRun};
+    const CORE_GROUPS: &[&str] = &[
+        "eqsat.assoc",
+        "eqsat.distrib",
+        "eqsat.distrib_and",
+        "eqsat.distrib_or",
+        "eqsat.negation",
+        "eqsat.cancel",
+    ];
+    const EXTENDED_GROUPS: &[&str] = &[
+        "eqsat.casts",
+        "eqsat.shifts",
+        "eqsat.select",
+        "eqsat.cmp",
+        "eqsat.bitops",
+        "eqsat.facts",
+    ];
+    let a = Args::parse(
+        rest,
+        &[
+            "width",
+            "dag",
+            "latency",
+            "extended",
+            "iterations",
+            "groups",
+            "assume",
+        ],
+        &["dag", "latency", "extended"],
+    )?;
+    if a.flag("dag") && a.flag("latency") {
+        return Err(usage("--dag and --latency exclude each other"));
+    }
+    let expr_text = a.one("expression")?;
+    let w: u16 = match a.value("width") {
+        Some(w) => w.parse().map_err(|_| usage(format!("bad --width {w}")))?,
+        None => 64,
+    };
+    let width = Width::new(w).map_err(|_| usage("the width must be 1..=512"))?;
+    let mut cx = Context::new();
+    let o = ParseOptions::width(width);
+    let root = cx
+        .parse(expr_text, &o)
+        .map_err(|e| Fail::Err(2, format!("{e}")))?;
+    let mut assumptions = Assumptions::new();
+    for p in a.values("assume") {
+        let pe = cx
+            .parse(p, &o)
+            .map_err(|e| Fail::Err(2, format!("--assume {p}: {e}")))?;
+        assumptions
+            .assume_true(&mut cx, pe)
+            .map_err(|e| Fail::Err(2, format!("--assume: {e}")))?;
+    }
+    let groups: Vec<String> = if let Some(g) = a.value("groups") {
+        g.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect()
+    } else if a.flag("extended") {
+        CORE_GROUPS
+            .iter()
+            .chain(EXTENDED_GROUPS.iter())
+            .map(|s| (*s).to_string())
+            .collect()
+    } else {
+        CORE_GROUPS.iter().map(|s| (*s).to_string()).collect()
+    };
+    let mut needs_extended = a.flag("extended");
+    for name in &groups {
+        if EXTENDED_GROUPS.contains(&name.as_str()) {
+            needs_extended = true;
+        } else if !CORE_GROUPS.contains(&name.as_str()) {
+            return Err(Fail::Err(2, format!("unknown eqsat group `{name}`")));
+        }
+    }
+    let refs: Vec<&str> = groups.iter().map(String::as_str).collect();
+    let mut cfg = if needs_extended {
+        SaturateConfig::extended()
+    } else {
+        SaturateConfig::default()
+    };
+    if let Some(n) = a.value("iterations") {
+        let n: u8 = n
+            .parse()
+            .map_err(|_| usage(format!("bad --iterations {n}")))?;
+        cfg = cfg.with_iterations(n);
+    }
+    let (mut sat, _) = Saturator::builtin_groups(&refs, cfg);
+    let model = if a.flag("dag") {
+        CostModel::dag_size()
+    } else if a.flag("latency") {
+        CostModel::latency()
+    } else {
+        CostModel::ast_size().with_mode(ExtractionMode::Tree)
+    };
+    sat = sat.with_cost_model(model);
+    let mut run = SearchRun::default();
+    if !assumptions.is_empty() {
+        run = run.with_assumptions(&assumptions);
+    }
+    let rep = sat
+        .search(&mut cx, &[root], run)
+        .map_err(|e| Fail::Err(2, format!("{e}")))?;
+    let out = rep.roots[0].candidate.unwrap_or(root);
+    Ok(format!("{}\n", cx.display(out)))
+}
+
+fn cases_cmd(rest: &[String]) -> Result<String, Fail> {
+    let a = Args::parse(
+        rest,
+        &[
+            "width",
+            "standard",
+            "decompile",
+            "compile",
+            "deobfuscate",
+            "assume",
+            "max-depth",
+            "max-leaves",
+        ],
+        &["standard", "decompile", "compile", "deobfuscate"],
+    )?;
+    if [
+        a.flag("standard"),
+        a.flag("decompile"),
+        a.flag("compile"),
+        a.flag("deobfuscate"),
+    ]
+    .iter()
+    .filter(|&&f| f)
+    .count()
+        > 1
+    {
+        return Err(usage(
+            "--standard, --decompile, --compile and --deobfuscate exclude each other",
+        ));
+    }
+    let expr_text = a.one("expression")?;
+    let w: u16 = match a.value("width") {
+        Some(w) => w.parse().map_err(|_| usage(format!("bad --width {w}")))?,
+        None => 64,
+    };
+    let width = Width::new(w).map_err(|_| usage("the width must be 1..=512"))?;
+    let mut cx = Context::new();
+    let o = ParseOptions::width(width);
+    let root = cx
+        .parse(expr_text, &o)
+        .map_err(|e| Fail::Err(2, format!("{e}")))?;
+    let mut assumptions = Assumptions::new();
+    for p in a.values("assume") {
+        let pe = cx
+            .parse(p, &o)
+            .map_err(|e| Fail::Err(2, format!("--assume {p}: {e}")))?;
+        assumptions
+            .assume_true(&mut cx, pe)
+            .map_err(|e| Fail::Err(2, format!("--assume: {e}")))?;
+    }
+    let mut cfg = bitwright::cases::Config::default();
+    if let Some(d) = a.value("max-depth") {
+        let d: u8 = d
+            .parse()
+            .map_err(|_| usage(format!("bad --max-depth {d}")))?;
+        cfg = cfg.with_max_depth(d);
+    }
+    if let Some(l) = a.value("max-leaves") {
+        let l: usize = l
+            .parse()
+            .map_err(|_| usage(format!("bad --max-leaves {l}")))?;
+        cfg = cfg.with_max_leaves(l);
+    }
+    let mut builder = Engine::builder().builtin();
+    let strategy = if a.flag("standard") {
+        Strategy::standard()
+    } else if a.flag("decompile") {
+        Strategy::decompile()
+    } else if a.flag("compile") {
+        Strategy::compile()
+    } else {
+        let trust = MbaTrust::default().with_backend_certificates(false);
+        builder = builder.mba_solver(Arc::new(NormalFormSolver::default()));
+        Strategy::deobfuscate().with_mba(MbaConfig::default().with_trust(trust))
+    };
+    let engine = builder
+        .strategy(strategy)
+        .build()
+        .map_err(|e| Fail::Err(2, format!("{e}")))?;
+    let assump = (!assumptions.is_empty()).then_some(&assumptions);
+    let dec = bitwright::cases::decompose(&mut cx, &engine, root, assump, &cfg)
+        .map_err(|e| Fail::Err(2, format!("{e}")))?;
+    let mut out = String::new();
+    for (path, leaf) in dec.cases.leaves() {
+        if path.is_empty() {
+            writeln!(out, "{}", cx.display(leaf)).ok();
+        } else {
+            let conds: Vec<String> = path
+                .into_iter()
+                .map(|(g, holds)| {
+                    if holds {
+                        format!("{}", cx.display(g))
+                    } else {
+                        format!("~({})", cx.display(g))
+                    }
+                })
+                .collect();
+            writeln!(out, "when {} => {}", conds.join(" & "), cx.display(leaf)).ok();
+        }
+    }
+    Ok(out)
+}
+
 /// The smaller equal expression synthesis finds for `e` (proved), else `e`. When it finds none
 /// and a candidate equal at every sample was left unproved, a note on stderr names it (`at`:
 /// where `e` comes from, as a prefix).
@@ -1463,10 +1798,15 @@ fn synthesized(
     cx: &mut Context,
     e: Expr,
     cfg: &bitwright::synth::Config,
+    assumptions: &Assumptions,
     at: &dyn Display,
 ) -> Result<Expr, Fail> {
-    let report = bitwright::synth::synthesize_report(cx, e, cfg)
-        .map_err(|e| Fail::Err(2, format!("{e}")))?;
+    let report = if assumptions.is_empty() {
+        bitwright::synth::synthesize_report(cx, e, cfg)
+    } else {
+        bitwright::synth::synthesize_report_with(cx, e, cfg, assumptions)
+    }
+    .map_err(|e| Fail::Err(2, format!("{e}")))?;
     if let Some(s) = report.found {
         return Ok(s);
     }

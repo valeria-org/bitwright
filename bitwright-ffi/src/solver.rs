@@ -75,6 +75,23 @@ pub unsafe extern "C" fn bw_solver_pop(s: *mut BwSolver, scopes: u32) -> c_int {
 }
 
 /// # Safety
+/// `s` is live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw_solver_reset(s: *mut BwSolver) -> c_int {
+    run(|| {
+        unsafe { get_mut(s, "s") }?.solver.reset();
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `s` is NULL or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw_solver_depth(s: *const BwSolver) -> u32 {
+    unsafe { s.as_ref() }.map_or(0, |s| s.solver.depth() as u32)
+}
+
+/// # Safety
 /// `s` and `cx` are live, `assumptions` holds `n` handles, `answer` is valid for writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bw_solver_check(
@@ -302,6 +319,33 @@ pub unsafe extern "C" fn bw_solver_tighten_facts(
                 satisfiable.set(false);
             },
         }
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `s` and `cx` are live, `inputs` holds `n` handles, `truth` is valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw_solver_is_determined_by(
+    s: *mut BwSolver,
+    cx: *mut BwContext,
+    target: u64,
+    inputs: *const u64,
+    n: usize,
+    truth: *mut c_int,
+) -> c_int {
+    run(|| {
+        let s = &mut unsafe { get_mut(s, "s") }?.solver;
+        let cx = &mut unsafe { get_mut(cx, "cx") }?.cx;
+        let truth = Out::new(truth, "truth")?;
+        let target = expr(target)?;
+        let inputs = exprs(unsafe { slice(inputs, n, "inputs") }?)?;
+        let ans = match s.is_determined_by(cx, target, &inputs)? {
+            bw::Truth::False => 0,
+            bw::Truth::True => 1,
+            bw::Truth::Unknown => 2,
+        };
+        unsafe { truth.set(ans) };
         Ok(())
     })
 }

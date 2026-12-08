@@ -216,7 +216,9 @@ function syncLiveForm() {
   $("liveExpr").value = print(r, r.result.input, { lets: false });
   const w = String(symbolWidth(r, r.result.input));
   if ([...$("liveWidth").options].some((o) => o.value === w)) $("liveWidth").value = w;
-  $("liveEngine").value = r.header.strategy === "standard" ? "standard" : "deobfuscate";
+  $("liveEngine").value = ["standard", "decompile", "deobfuscate"].includes(r.header.strategy)
+    ? r.header.strategy
+    : "deobfuscate";
   $("liveAssume").value = r.assumptions.filter(Boolean).map((a) => print(r, a.expr, { lets: false })).join("; ");
 }
 
@@ -401,11 +403,11 @@ $("live").addEventListener("submit", (e) => {
   const expr = $("liveExpr").value.trim();
   if (!expr) return;
   const width = Number($("liveWidth").value);
-  const deobfuscate = $("liveEngine").value === "deobfuscate";
+  const engine = $("liveEngine").value;
   const assume = $("liveAssume").value.split(";").map((s) => s.trim()).filter(Boolean);
   try {
     const t0 = performance.now();
-    const text = app.live.trace(expr, width, { deobfuscate, assume });
+    const text = app.live.trace(expr, width, { engine, assume });
     app.loadText(text, "live run");
     if (app.run.steps.length) app.go("trace", { step: 1 });
     else app.go("trace");

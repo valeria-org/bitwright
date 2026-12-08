@@ -785,6 +785,22 @@ fn sweep_ordered(
         {
             r.mba.swept.insert(p, to.get(&p).copied().unwrap_or(p));
         }
+        if cx.node(i).op.is_array_sort() {
+            let node = cx.node(i);
+            let mut kids = [0u32; 3];
+            let mut changed = false;
+            for (k, c) in node.children().enumerate() {
+                kids[k] = to.get(&c).copied().unwrap_or(c);
+                changed |= kids[k] != c;
+            }
+            let cur = if changed {
+                r.build(cx, |cx| cx.rebuild(i, kids))?
+            } else {
+                i
+            };
+            to.insert(i, cur);
+            continue 'nodes;
+        }
         // Examined by an earlier sweep of this call (of another root, or of a case's other
         // side): its result is equal to it, and asking again finds what that sweep found.
         // If a newly created node from a later round shares its sample class, check that pair
@@ -837,7 +853,7 @@ fn sweep_ordered(
         }
         // A leaf is never taken (a symbol's samples follow what the host declared of it), nor
         // an extension operator (it may not be a function of its operands alone).
-        if node.children().next().is_none() || node.op.as_ext().is_some() {
+        if node.children().next().is_none() || node.op.as_ext().is_some() || node.op.is_arr() {
             if cur == i {
                 classes.note(&r.samples[&i], i);
             }
@@ -1898,6 +1914,13 @@ fn enumerated(
         })
     } else {
         let sc = &*sc;
+        if sc
+            .kept
+            .iter()
+            .any(|&p| cx.node(sc.order[p as usize]).op.is_arr())
+        {
+            return Ok(None);
+        }
         let mut vals: Vec<BitVec> = vec![BitVec::zero(crate::Width::W1); len];
         // Whether the root is `k` at point `p`, its bits spread over each input's bits that
         // reach the root.
@@ -2070,9 +2093,16 @@ fn witnessed(
                 }
                 continue;
             }
+            if cx.node(i).op.is_array_sort() {
+                continue;
+            }
             work += 1;
             let v = match wit.fixed.get(&i) {
                 Some(v) => Ok(*v),
+                None if cx.node(i).op.is_arr() => {
+                    let seed = cx.meta[i as usize].shash;
+                    Ok(crate::engine::point_value(seed, cx.width_of(i), wit.point))
+                }
                 None => {
                     let seed = cx.meta[i as usize].shash;
                     let declared = cx.declared_at(i);

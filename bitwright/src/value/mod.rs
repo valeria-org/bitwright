@@ -34,6 +34,8 @@ impl Width {
     pub const MAX_BITS: u16 = 512;
     /// 1 bit (the width of comparisons and select conditions).
     pub const W1: Width = width_const(1);
+    /// 4 bits (nibble / INT4 quantized ML tensors).
+    pub const W4: Width = width_const(4);
     /// 8 bits.
     pub const W8: Width = width_const(8);
     /// 16 bits.

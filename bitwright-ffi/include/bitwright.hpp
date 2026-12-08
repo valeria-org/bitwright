@@ -146,6 +146,7 @@ enum class Preset : int {
     Standard = BW_PRESET_STANDARD,
     Deobfuscate = BW_PRESET_DEOBFUSCATE,
     Compile = BW_PRESET_COMPILE,
+    Decompile = BW_PRESET_DECOMPILE,
 };
 
 // How the normal-form passes weigh sharing (see `bw_sharing`).
@@ -259,6 +260,9 @@ inline constexpr FpFormat F256{19, 237}; // binary256
 // The values of x87 extended precision (79 bits); `x87_load` and `x87_store` convert from and to
 // its 80-bit memory encoding.
 inline constexpr FpFormat X87{15, 64};
+inline constexpr FpFormat F8_E5M2{5, 3};
+inline constexpr FpFormat F8_E4M3_IEEE{4, 4};
+inline constexpr FpFormat TF32{8, 11};
 
 enum class Rounding : int {
     Rne = BW_RNE, // to nearest, ties to even
@@ -912,6 +916,17 @@ class Site {
     bw_expr select(bw_expr cond, bw_expr then, bw_expr els) {
         return bw_site_select(s_, cond, then, els);
     }
+    bw_expr fp(FpOp op, FpFormat fmt, const std::vector<bw_expr> &args,
+               Rounding rm = Rounding::Rne, FpFormat to = FpFormat{0, 0}, uint16_t int_width = 0) {
+        return bw_site_fp(s_, static_cast<int>(op), static_cast<int>(rm), fmt, args.data(),
+                          args.size(), to, int_width);
+    }
+    bw_expr fp_cmp(FpCmp op, FpFormat fmt, bw_expr a, bw_expr b) {
+        return bw_site_fp_cmp(s_, static_cast<int>(op), fmt, a, b);
+    }
+    bw_expr fp_test(FpTest test, FpFormat fmt, bw_expr a) {
+        return bw_site_fp_test(s_, static_cast<int>(test), fmt, a);
+    }
 
     bw_site *raw() const { return s_; }
 
@@ -1063,6 +1078,8 @@ class Engine {
     static Engine standard() { return Engine(Preset::Standard); }
     // Also the deobfuscation passes and the MBA service (the command line's `simplify`).
     static Engine deobfuscate() { return Engine(Preset::Deobfuscate); }
+    // For a decompiler or lifter (see BW_PRESET_DECOMPILE).
+    static Engine decompile() { return Engine(Preset::Decompile); }
     // For a compiler, which simplifies every value of every function (see BW_PRESET_COMPILE).
     static Engine compile() { return Engine(Preset::Compile); }
 
@@ -1163,6 +1180,16 @@ class EngineBuilder {
         return *this;
     }
 
+    EngineBuilder &classes(bool yes = true) {
+        bw_engine_builder_set_classes(b_.get(), yes);
+        return *this;
+    }
+
+    EngineBuilder &context_push(bool yes = true) {
+        bw_engine_builder_set_context_push(b_.get(), yes);
+        return *this;
+    }
+
     // Links a host rewrite (a copy of `r`): sampled at every application, or, `trusted`, not
     // (after `check_rewrite`, say). Its group runs in every rule phase.
     EngineBuilder &rewrite(const Rewrite &r, bool trusted = false) {
@@ -1206,6 +1233,8 @@ class Solver {
     }
     void push() { detail::check(bw_solver_push(s_.get())); }
     void pop(uint32_t scopes = 1) { detail::check(bw_solver_pop(s_.get(), scopes)); }
+    void reset() { detail::check(bw_solver_reset(s_.get())); }
+    uint32_t depth() const { return bw_solver_depth(s_.get()); }
 
     std::optional<bool> check(const std::vector<Expr> &assumptions = {}) {
         std::vector<bw_expr> a;
@@ -1224,6 +1253,32 @@ class Solver {
         bw_value out;
         detail::check(bw_solver_value(s_.get(), cx_->raw(), e.raw(), &out));
         return Value(out);
+    }
+
+    // After check() returned false: (is_assumption, index) pairs in an unsatisfiable core.
+    std::vector<std::pair<bool, uint32_t>> core() {
+        std::size_t len = 0;
+        detail::check(bw_solver_core(s_.get(), cx_->raw(), nullptr, 0, &len));
+        std::vector<uint32_t> buf(len);
+        detail::check(bw_solver_core(s_.get(), cx_->raw(), buf.data(), buf.size(), &len));
+        std::vector<std::pair<bool, uint32_t>> out;
+        out.reserve(len);
+        for (std::size_t i = 0; i < len; i++) {
+            bool is_assump = (buf[i] & BW_CORE_ASSUMPTION) != 0;
+            out.emplace_back(is_assump, buf[i] & ~BW_CORE_ASSUMPTION);
+        }
+        return out;
+    }
+
+    Truth is_determined_by(Expr target, const std::vector<Expr> &inputs) {
+        std::vector<bw_expr> ins;
+        for (Expr inp : inputs) {
+            ins.push_back(inp.raw());
+        }
+        int ans = BW_UNKNOWN;
+        detail::check(bw_solver_is_determined_by(s_.get(), cx_->raw(), target.raw(), ins.data(),
+                                                 ins.size(), &ans));
+        return static_cast<Truth>(ans);
     }
 
     std::optional<std::pair<std::vector<Value>, bool>> enumerate(Expr e, std::size_t limit = 16) {
@@ -1312,6 +1367,117 @@ inline std::optional<Expr> synthesize(Expr e, uint8_t max_size = 7, bool rotatio
     return Expr(e.context(), out);
 }
 
+struct SynthConfig : bw_synth_config {
+    SynthConfig() : bw_synth_config(bw_synth_config_default()) {}
+};
+
+inline std::optional<Expr> synthesize_with(Expr e, const SynthConfig &cfg = SynthConfig(),
+                                           const Assumptions *a = nullptr) {
+    bw_expr out = BW_NULL_EXPR;
+    bool found = false;
+    detail::check(bw_synthesize_with(e.context(), e.raw(), &cfg, raw_of(a), &out, &found));
+    return found ? std::optional<Expr>(Expr(e.context(), out)) : std::nullopt;
+}
+
+enum class EqsatMode : int {
+    Tree = BW_EQSAT_TREE,
+    Dag = BW_EQSAT_DAG,
+    Latency = BW_EQSAT_LATENCY,
+};
+
+struct EqsatConfig {
+    EqsatMode mode = EqsatMode::Tree;
+    bool extended = false;
+    uint8_t iterations = 0;
+    std::vector<std::string> groups;
+    bw_cost_node_fn cost_fn = nullptr;
+    void *cost_user = nullptr;
+};
+
+inline std::optional<Expr> saturate(Expr e, const EqsatConfig &cfg = EqsatConfig(),
+                                    const Assumptions *a = nullptr) {
+    std::vector<const char *> g;
+    for (const std::string &s : cfg.groups) {
+        g.push_back(s.c_str());
+    }
+    bw_eqsat_config c = bw_eqsat_config_default();
+    c.mode = static_cast<int>(cfg.mode);
+    c.extended = cfg.extended;
+    c.iterations = cfg.iterations;
+    c.groups = g.empty() ? nullptr : g.data();
+    c.n_groups = g.size();
+    c.cost_fn = cfg.cost_fn;
+    c.cost_user = cfg.cost_user;
+    bw_expr root = e.raw();
+    bw_expr out = BW_NULL_EXPR;
+    bool changed = false;
+    detail::check(bw_saturate(e.context(), &root, 1, &c, raw_of(a), &out, &changed));
+    return changed ? std::optional<Expr>(Expr(e.context(), out)) : std::nullopt;
+}
+
+inline std::vector<std::optional<Expr>> saturate_batch(const std::vector<Expr> &roots,
+                                                       const EqsatConfig &cfg = EqsatConfig(),
+                                                       const Assumptions *a = nullptr) {
+    if (roots.empty()) {
+        return {};
+    }
+    std::vector<const char *> g;
+    for (const std::string &s : cfg.groups) {
+        g.push_back(s.c_str());
+    }
+    bw_eqsat_config c = bw_eqsat_config_default();
+    c.mode = static_cast<int>(cfg.mode);
+    c.extended = cfg.extended;
+    c.iterations = cfg.iterations;
+    c.groups = g.empty() ? nullptr : g.data();
+    c.n_groups = g.size();
+    c.cost_fn = cfg.cost_fn;
+    c.cost_user = cfg.cost_user;
+    std::vector<bw_expr> ins, outs(roots.size(), BW_NULL_EXPR);
+    for (Expr r : roots) {
+        ins.push_back(r.raw());
+    }
+    // Use an array of actual `bool` (not bit-packed `std::vector<bool>`).
+    auto flags = std::make_unique<bool[]>(roots.size());
+    bw_context *cx = roots[0].context();
+    detail::check(bw_saturate(cx, ins.data(), ins.size(), &c, raw_of(a), outs.data(), flags.get()));
+    std::vector<std::optional<Expr>> res;
+    res.reserve(roots.size());
+    for (std::size_t i = 0; i < roots.size(); i++) {
+        res.push_back(flags[i] ? std::optional<Expr>(Expr(cx, outs[i])) : std::nullopt);
+    }
+    return res;
+}
+
+class Cases {
+  public:
+    Cases(Context &cx, const Engine &engine, Expr e, const Assumptions *a = nullptr,
+          uint8_t max_depth = 0, std::size_t max_leaves = 0)
+        : cx_(&cx), c_(nullptr, &bw_cases_free) {
+        bw_cases *raw = nullptr;
+        detail::check(bw_cases_decompose(cx.raw(), engine.raw(), e.raw(), raw_of(a), max_depth,
+                                         max_leaves, &raw));
+        c_.reset(raw);
+    }
+
+    std::size_t leaf_count() const { return bw_cases_leaf_count(c_.get()); }
+    Expr leaf(std::size_t i) const {
+        bw_expr out = BW_NULL_EXPR;
+        detail::check(bw_cases_leaf(c_.get(), i, &out));
+        return cx_->wrap(out);
+    }
+    std::size_t depth() const { return bw_cases_depth(c_.get()); }
+    Expr to_expr() const {
+        bw_expr out = BW_NULL_EXPR;
+        detail::check(bw_cases_to_expr(c_.get(), cx_->raw(), &out));
+        return cx_->wrap(out);
+    }
+
+  private:
+    Context *cx_;
+    std::unique_ptr<bw_cases, void (*)(bw_cases *)> c_;
+};
+
 // ----- memory --------------------------------------------------------------------------------
 
 // A memory: loads and stores as expressions of one context.
@@ -1322,6 +1488,8 @@ class Memory {
         : m_(detail::check_new(bw_memory_new(name.c_str(), addr_width, cell_width, big_endian)),
              &bw_memory_free) {}
 
+    void zeroed() { detail::check(bw_memory_set_zeroed(m_.get())); }
+    void lazy() { detail::check(bw_memory_set_lazy(m_.get())); }
     // Known contents of 8-bit cells from `start` on, before any load or store.
     void set_bytes(uint64_t start, const std::vector<uint8_t> &data) {
         detail::check(bw_memory_set_bytes(m_.get(), start, data.data(), data.size()));
@@ -1345,9 +1513,19 @@ class Memory {
     void store(Expr addr, Expr value) {
         detail::check(bw_memory_store(m_.get(), addr.context(), addr.raw(), value.raw()));
     }
+    void store_endian(Expr addr, Expr value, bool big_endian) {
+        detail::check(bw_memory_store_endian(m_.get(), addr.context(), addr.raw(), value.raw(),
+                                             big_endian));
+    }
     Expr load(Expr addr, uint16_t cells = 1) {
         bw_expr out = BW_NULL_EXPR;
         detail::check(bw_memory_load(m_.get(), addr.context(), addr.raw(), cells, &out));
+        return Expr(addr.context(), out);
+    }
+    Expr load_endian(Expr addr, uint16_t cells, bool big_endian) {
+        bw_expr out = BW_NULL_EXPR;
+        detail::check(bw_memory_load_endian(m_.get(), addr.context(), addr.raw(), cells, big_endian,
+                                            &out));
         return Expr(addr.context(), out);
     }
 

@@ -36,6 +36,10 @@ mod solve;
 mod threaded;
 
 pub use crate::engine::CertStats;
+pub use crate::engine::pass::bitpos_mba::{
+    LinearConfig, LinearOutcome, LinearWorkspace, complete_xorsum, decide_linear_const,
+    decide_linear_equal, normalize_linear, normalize_linear_mod,
+};
 pub use certify::NativeProver;
 pub use nf::{NfOptions, NfStats, NormalFormSolver};
 pub use threaded::ThreadedSolver;
@@ -187,6 +191,13 @@ pub fn decide(
     // For every value: the procedures, when the difference is in their fragment.
     if matches!(equal(cx, a, b, limits, budget), Ok(Verdict::Proved)) {
         return Ok(Decided::Equal);
+    }
+    if zeros.is_empty() && wa.bits() <= 64 {
+        let mut ws = LinearWorkspace::new();
+        let lcfg = LinearConfig::default().with_max_work(budget.steps.min(1 << 16));
+        if decide_linear_equal(cx, a, b, None, &lcfg, &mut ws)? {
+            return Ok(Decided::Equal);
+        }
     }
     // Under the facts: the corners they leave.
     if !zeros.is_empty() && crate::engine::corners_equal_given(cx, a, b, zeros)? {

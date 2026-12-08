@@ -11,6 +11,8 @@ use crate::{
 
 const MAX_NODES: usize = 4096;
 const POST_SIMP_MAX_NODES: usize = 32_768;
+const EARLY_ENUM_MAX_NODES: usize = 1 << 16;
+const EARLY_ENUM_MAX_EVALS: u64 = 1 << 22;
 
 #[derive(Clone, Copy)]
 enum SlicePiece {
@@ -110,6 +112,7 @@ struct Symbol {
     width: Width,
     ones: u64,
     free: u64,
+    pruned: u64,
     unknown: Vec<(u16, u32)>,
     fp_format: Option<FpFormat>,
 }
@@ -203,6 +206,7 @@ pub(crate) fn guard_truth(
 }
 
 impl Program {
+    #[cfg(test)]
     fn compile(
         cx: &mut Context,
         goal: u32,
@@ -223,8 +227,211 @@ impl Program {
         if assumptions.is_some() || !program.constraints.is_empty() {
             program.fix_scoped_bits(assumptions, &slots, limit)?;
         }
+        program.prune_demanded_bits();
         program.number_inputs();
         Some(program)
+    }
+
+    /// Reverse-topological backward demanded-bits pass over `self.ops`, clearing free bits of
+    /// symbols that cannot affect `self.goal` or any constraint in `self.constraints`.
+    /// Must run AFTER `fix_scoped_bits` and BEFORE `number_inputs`.
+    fn prune_demanded_bits(&mut self) {
+        let len = self.ops.len();
+        if len == 0 || self.symbols.is_empty() {
+            return;
+        }
+        let mut dem = vec![0u64; len];
+        dem[self.goal] = self.ops[self.goal].mask;
+        for &c in &self.constraints {
+            dem[c] |= self.ops[c].mask;
+        }
+        let mut sym_dem = vec![0u64; self.symbols.len()];
+        for i in (0..len).rev() {
+            let dn = dem[i] & self.ops[i].mask;
+            if dn == 0 {
+                continue;
+            }
+            let w = self.ops[i].width;
+            let op_mask = self.ops[i].mask;
+            match self.ops[i].op {
+                Op::Constant(_) => {}
+                Op::Symbol(s) => sym_dem[s] |= dn,
+                Op::Unary(UnOp::Not, a) => dem[a] |= dn,
+                Op::Unary(UnOp::Neg, a) => dem[a] |= low_prefix_u64(dn) & op_mask,
+                Op::Unary(UnOp::Bswap, a) if w.is_multiple_of(8) => {
+                    dem[a] |= (dn.swap_bytes() >> (64 - u32::from(w))) & self.ops[a].mask;
+                }
+                Op::Unary(UnOp::BitRev, a) => {
+                    dem[a] |= (dn.reverse_bits() >> (64 - u32::from(w))) & self.ops[a].mask;
+                }
+                Op::Unary(_, a) => dem[a] |= self.ops[a].mask,
+                Op::Binary(BinOp::Xor, a, b) => {
+                    dem[a] |= dn;
+                    dem[b] |= dn;
+                }
+                Op::Binary(BinOp::And, a, b) => match (&self.ops[a].op, &self.ops[b].op) {
+                    (Op::Constant(c), _) => dem[b] |= dn & *c,
+                    (_, Op::Constant(c)) => dem[a] |= dn & *c,
+                    _ => {
+                        dem[a] |= dn;
+                        dem[b] |= dn;
+                    }
+                },
+                Op::Binary(BinOp::Or, a, b) => match (&self.ops[a].op, &self.ops[b].op) {
+                    (Op::Constant(c), _) => dem[b] |= dn & !*c,
+                    (_, Op::Constant(c)) => dem[a] |= dn & !*c,
+                    _ => {
+                        dem[a] |= dn;
+                        dem[b] |= dn;
+                    }
+                },
+                Op::Binary(BinOp::Add | BinOp::Sub, a, b) => {
+                    let lo = low_prefix_u64(dn) & op_mask;
+                    dem[a] |= lo;
+                    dem[b] |= lo;
+                }
+                Op::Binary(BinOp::Mul, a, b) => {
+                    let top = 64 - dn.leading_zeros();
+                    match (&self.ops[a].op, &self.ops[b].op) {
+                        (Op::Constant(c), _) => {
+                            let cv = *c & op_mask;
+                            if cv != 0 {
+                                let tz = cv.trailing_zeros();
+                                if tz < top {
+                                    dem[b] |= mask((top - tz) as u16) & self.ops[b].mask;
+                                }
+                            }
+                        }
+                        (_, Op::Constant(c)) => {
+                            let cv = *c & op_mask;
+                            if cv != 0 {
+                                let tz = cv.trailing_zeros();
+                                if tz < top {
+                                    dem[a] |= mask((top - tz) as u16) & self.ops[a].mask;
+                                }
+                            }
+                        }
+                        _ => {
+                            let lo = low_prefix_u64(dn) & op_mask;
+                            dem[a] |= lo;
+                            dem[b] |= lo;
+                        }
+                    }
+                }
+                Op::Binary(BinOp::Shl, a, b) => {
+                    if let Op::Constant(s) = self.ops[b].op {
+                        if s < u64::from(w) {
+                            dem[a] |= (dn >> s) & self.ops[a].mask;
+                        }
+                    } else {
+                        dem[a] |= self.ops[a].mask;
+                        dem[b] |= self.ops[b].mask;
+                    }
+                }
+                Op::Binary(BinOp::LShr, a, b) => {
+                    if let Op::Constant(s) = self.ops[b].op {
+                        if s < u64::from(w) {
+                            dem[a] |= (dn << s) & self.ops[a].mask;
+                        }
+                    } else {
+                        dem[a] |= self.ops[a].mask;
+                        dem[b] |= self.ops[b].mask;
+                    }
+                }
+                Op::Binary(BinOp::AShr, a, b) => {
+                    if let Op::Constant(s) = self.ops[b].op {
+                        let am = self.ops[a].mask;
+                        if s == 0 {
+                            dem[a] |= dn & am;
+                        } else if s >= u64::from(w) {
+                            dem[a] |= (1u64 << (w - 1)) & am;
+                        } else {
+                            let sign = if (dn >> (u64::from(w) - s)) != 0 {
+                                1u64 << (w - 1)
+                            } else {
+                                0
+                            };
+                            dem[a] |= ((dn << s) | sign) & am;
+                        }
+                    } else {
+                        dem[a] |= self.ops[a].mask;
+                        dem[b] |= self.ops[b].mask;
+                    }
+                }
+                Op::Binary(BinOp::RotL | BinOp::RotR, a, b) => {
+                    if let Op::Constant(s) = self.ops[b].op {
+                        let r = (s % u64::from(w)) as u32;
+                        let am = self.ops[a].mask;
+                        if r == 0 {
+                            dem[a] |= dn & am;
+                        } else if matches!(self.ops[i].op, Op::Binary(BinOp::RotL, _, _)) {
+                            dem[a] |= ((dn >> r) | (dn << (u32::from(w) - r))) & am;
+                        } else {
+                            dem[a] |= ((dn << r) | (dn >> (u32::from(w) - r))) & am;
+                        }
+                    } else {
+                        dem[a] |= self.ops[a].mask;
+                        dem[b] |= self.ops[b].mask;
+                    }
+                }
+                Op::Binary(BinOp::Pdep, a, b) => {
+                    if let Op::Constant(m) = self.ops[b].op {
+                        dem[a] |= binary(BinOp::Pext, dn, m, w) & self.ops[a].mask;
+                    } else {
+                        dem[a] |= self.ops[a].mask;
+                        dem[b] |= self.ops[b].mask;
+                    }
+                }
+                Op::Binary(BinOp::Pext, a, b) => {
+                    if let Op::Constant(m) = self.ops[b].op {
+                        dem[a] |= binary(BinOp::Pdep, dn, m, w) & self.ops[a].mask;
+                    } else {
+                        dem[a] |= self.ops[a].mask;
+                        dem[b] |= self.ops[b].mask;
+                    }
+                }
+                Op::Binary(_, a, b) => {
+                    dem[a] |= self.ops[a].mask;
+                    dem[b] |= self.ops[b].mask;
+                }
+                Op::Compare(_, a, b, _) => {
+                    dem[a] |= self.ops[a].mask;
+                    dem[b] |= self.ops[b].mask;
+                }
+                Op::Zext(a) => dem[a] |= dn & self.ops[a].mask,
+                Op::Sext(a, wa) => {
+                    let am = self.ops[a].mask;
+                    let sign = if (dn & !am) != 0 { 1u64 << (wa - 1) } else { 0 };
+                    dem[a] |= (dn & am) | sign;
+                }
+                Op::Extract(a, lo) => {
+                    if lo < 64 {
+                        dem[a] |= (dn << lo) & self.ops[a].mask;
+                    }
+                }
+                Op::Concat(hi, lo, lw) => {
+                    dem[lo] |= dn & self.ops[lo].mask;
+                    if lw < 64 {
+                        dem[hi] |= (dn >> lw) & self.ops[hi].mask;
+                    }
+                }
+                Op::Select(c, t, e) => {
+                    dem[c] |= 1;
+                    dem[t] |= dn;
+                    dem[e] |= dn;
+                }
+                Op::MixerRound(a, _) | Op::MixerUnround(a, _) => dem[a] |= self.ops[a].mask,
+                Op::Fp(_, args, arity, _) => {
+                    for &arg in args.iter().take(usize::from(arity)) {
+                        dem[arg] |= self.ops[arg].mask;
+                    }
+                }
+            }
+        }
+        for (sym, dm) in self.symbols.iter_mut().zip(sym_dem) {
+            sym.pruned = sym.free & !dm;
+            sym.free &= dm;
+        }
     }
 
     /// Gives each free bit of each symbol its coordinate in an assignment index.
@@ -378,6 +585,7 @@ impl Program {
                         width: cx.width_of(id),
                         ones,
                         free: mask(width) & !(ones | zeros),
+                        pruned: 0,
                         unknown: Vec::new(),
                         fp_format: None,
                     });
@@ -1993,7 +2201,8 @@ pub(super) fn try_enumerate(
     cfg: &Config,
     deadline: Option<crate::engine::Deadline<'_>>,
 ) -> Option<(super::Outcome, u64)> {
-    let program = Program::compile(cx, goal, constraints, assumptions)?;
+    let program =
+        Program::compile_with_limit(cx, goal, constraints, assumptions, EARLY_ENUM_MAX_NODES)?;
     let limit = if cfg.exhaustive_inputs != 0 {
         cfg.exhaustive_inputs
     } else {
@@ -2017,6 +2226,259 @@ pub(super) fn try_enumerate(
         ),
     };
     Some((outcome, evaluated))
+}
+
+/// Partitions `constraints` into those transitively sharing at least one symbol with `root`
+/// (`connected`) and whether any constraint was disjoint (`has_disjoint`).
+fn partition_connected_constraints(
+    cx: &mut Context,
+    root: u32,
+    constraints: &[u32],
+) -> (Vec<u32>, bool) {
+    if constraints.is_empty() {
+        return (Vec::new(), false);
+    }
+    let sym_set = |cx: &mut Context, id: u32| -> Vec<crate::SymbolId> {
+        cx.symbols_in(&[cx.handle(id)]).unwrap_or_default()
+    };
+    let mut live = sym_set(cx, root);
+    let c_syms: Vec<Vec<crate::SymbolId>> = constraints.iter().map(|&c| sym_set(cx, c)).collect();
+    let mut taken = vec![false; constraints.len()];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (i, syms) in c_syms.iter().enumerate() {
+            if taken[i] {
+                continue;
+            }
+            if syms.iter().any(|s| live.contains(s)) {
+                taken[i] = true;
+                changed = true;
+                for &s in syms {
+                    if !live.contains(&s) {
+                        live.push(s);
+                    }
+                }
+            }
+        }
+    }
+    let mut connected = Vec::new();
+    let mut has_disjoint = false;
+    for (i, &c) in constraints.iter().enumerate() {
+        if taken[i] {
+            connected.push(c);
+        } else {
+            has_disjoint = true;
+        }
+    }
+    (connected, has_disjoint)
+}
+
+/// Early pre-simplification demanded-bits exhaustive evaluation for large DAGs (`<= 65,536` nodes)
+/// whose total demanded free input bits are small (`<= max_bits`).
+///
+/// Returns `(outcome, evaluated, has_disjoint_constraints)`. When `has_disjoint_constraints` is
+/// `true`, `Outcome::Proved(None)` is unconditionally sound (strengthening the antecedent preserves
+/// validity), whereas `Outcome::Refuted(model)` MUST be verified against the full root.
+pub(super) fn try_early_enumerate(
+    cx: &mut Context,
+    goal: u32,
+    constraints: &[u32],
+    assumptions: Option<&Assumptions>,
+    cfg: &Config,
+    deadline: Option<crate::engine::Deadline<'_>>,
+) -> Option<(super::Outcome, u64, bool)> {
+    let max_bits = cfg
+        .early_enumeration_bits
+        .min(16)
+        .max(cfg.exhaustive_inputs);
+    if max_bits == 0 || cfg.enumeration_work == 0 {
+        return None;
+    }
+    let (connected, has_disjoint) = partition_connected_constraints(cx, goal, constraints);
+    let program =
+        Program::compile_with_limit(cx, goal, &connected, assumptions, EARLY_ENUM_MAX_NODES)?;
+    if program.inputs > u32::from(max_bits) {
+        return None;
+    }
+    let total = 1u64.checked_shl(program.inputs)?;
+    let max_evals = if cfg.exhaustive_inputs != 0 {
+        cfg.enumeration_work
+    } else {
+        cfg.enumeration_work.min(EARLY_ENUM_MAX_EVALS)
+    };
+    if total.saturating_mul(program.ops.len().max(1) as u64) > max_evals {
+        return None;
+    }
+    let (found, evaluated) = program.exhaust(max_bits, deadline)?;
+    let outcome = match found {
+        exhaust::Exhausted::Holds => super::Outcome::Proved(None),
+        exhaust::Exhausted::Deadline => super::Outcome::Unknown(super::Unknown::Deadline),
+        exhaust::Exhausted::Fails(values) => super::Outcome::Refuted(
+            program
+                .symbols
+                .iter()
+                .zip(values)
+                .map(|(s, v)| (s.key.clone(), BitVec::from_u64(s.width, v).unwrap()))
+                .collect(),
+        ),
+    };
+    Some((outcome, evaluated, has_disjoint))
+}
+
+/// Exact classification of a multi-bit expression over its demanded input bits
+/// (see [`super::analyze_small_domain`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SmallDomain {
+    /// No assignment of the connected demanded input bits satisfies the assumptions.
+    Infeasible,
+    /// Expression evaluates to a single constant on every feasible assignment.
+    Constant(BitVec),
+    /// Expression equals an input symbol of the same width on every feasible assignment.
+    Symbol(SymbolKey),
+    /// Exact sorted set of all distinct values when `<= max_values` exist.
+    Values(Vec<BitVec>),
+    /// Strictly more than `max_values` distinct values exist and no single symbol matches.
+    Varies,
+}
+
+/// Configuration and caps for [`super::analyze_small_domain`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct SmallDomainConfig {
+    /// Maximum total demanded free input bits across all symbols (hard cap `16`; default `12`).
+    pub max_bits: u8,
+    /// Maximum DAG nodes lowered into the word program (default `65_536`).
+    pub max_nodes: u32,
+    /// Maximum node evaluations `2^bits * nodes` (default `1 << 22`).
+    pub max_evals: u64,
+    /// Maximum distinct values collected before reporting `Varies` (default `16`).
+    pub max_values: usize,
+}
+
+setters!(SmallDomainConfig {
+    with_max_bits: max_bits: u8,
+    with_max_nodes: max_nodes: u32,
+    with_max_evals: max_evals: u64,
+    with_max_values: max_values: usize,
+});
+
+impl Default for SmallDomainConfig {
+    fn default() -> Self {
+        SmallDomainConfig {
+            max_bits: 12,
+            max_nodes: EARLY_ENUM_MAX_NODES as u32,
+            max_evals: EARLY_ENUM_MAX_EVALS,
+            max_values: 16,
+        }
+    }
+}
+
+/// Evaluates `expr` exhaustively over its demanded input bits under `constraints` / `assumptions`,
+/// returning `Ok(Some((domain, has_disjoint)))` when the demanded support fits within `cfg`.
+pub(crate) fn analyze_small_domain_ids(
+    cx: &mut Context,
+    expr: u32,
+    constraints: &[u32],
+    assumptions: Option<&Assumptions>,
+    cfg: &SmallDomainConfig,
+    deadline: Option<crate::engine::Deadline<'_>>,
+) -> Option<(SmallDomain, bool)> {
+    let w = cx.wid(expr);
+    if w == 0 || w > 64 {
+        return None;
+    }
+    let max_bits = cfg.max_bits.min(16);
+    if max_bits == 0 || cfg.max_nodes == 0 || cfg.max_evals == 0 {
+        return None;
+    }
+    let (connected, has_disjoint) = partition_connected_constraints(cx, expr, constraints);
+    let program =
+        Program::compile_with_limit(cx, expr, &connected, assumptions, cfg.max_nodes as usize)?;
+    if program.inputs > u32::from(max_bits) {
+        return None;
+    }
+    let total = 1u64.checked_shl(program.inputs)?;
+    if total.saturating_mul(program.ops.len().max(1) as u64) > cfg.max_evals {
+        return None;
+    }
+    let width = Width::new(w).ok()?;
+    let mut vals = vec![0u64; program.ops.len()];
+    let mut distinct: Vec<u64> = Vec::new();
+    let mut overflow = false;
+    // Candidate symbols that could equal `expr` everywhere: same width and no non-fixed bit pruned.
+    let mut same_syms: Vec<usize> = program
+        .symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.width == width && s.pruned == 0)
+        .map(|(i, _)| i)
+        .collect();
+    let mut feasible = false;
+    let mut sym_vals = vec![0u64; program.symbols.len()];
+    for idx in 0..total {
+        if (idx & 1023) == 0
+            && let Some(d) = deadline
+            && d.clock.now_ticks() >= d.at
+        {
+            return None;
+        }
+        for (si, sym) in program.symbols.iter().enumerate() {
+            let mut v = sym.ones;
+            for &(bit, coord) in &sym.unknown {
+                if (idx >> coord) & 1 != 0 {
+                    v |= 1u64 << bit;
+                }
+            }
+            sym_vals[si] = v;
+        }
+        program.evaluate_with(|s| sym_vals[s], &mut vals);
+        if !program.constraints.iter().all(|&c| vals[c] != 0) {
+            continue;
+        }
+        feasible = true;
+        let out = vals[program.goal];
+        same_syms.retain(|&si| sym_vals[si] == out);
+        if !overflow && !distinct.contains(&out) {
+            if distinct.len() >= cfg.max_values {
+                overflow = true;
+            } else {
+                distinct.push(out);
+            }
+        }
+        if overflow && same_syms.is_empty() {
+            return Some((SmallDomain::Varies, has_disjoint));
+        }
+    }
+    if !feasible {
+        return Some((SmallDomain::Infeasible, has_disjoint));
+    }
+    if !overflow && distinct.len() == 1 {
+        return Some((
+            SmallDomain::Constant(BitVec::wrapping_from_u64(width, distinct[0])),
+            has_disjoint,
+        ));
+    }
+    if let Some(&si) = same_syms.first() {
+        return Some((
+            SmallDomain::Symbol(program.symbols[si].key.clone()),
+            has_disjoint,
+        ));
+    }
+    if !overflow {
+        distinct.sort_unstable();
+        return Some((
+            SmallDomain::Values(
+                distinct
+                    .into_iter()
+                    .map(|v| BitVec::wrapping_from_u64(width, v))
+                    .collect(),
+            ),
+            has_disjoint,
+        ));
+    }
+    Some((SmallDomain::Varies, has_disjoint))
 }
 
 #[cfg(test)]

@@ -109,6 +109,7 @@ pub(super) fn find(
     let compares = |cx: &Context, i: u32| cx.meta[i as usize].ops & COMPARISONS != 0;
     if upper < min_nodes
         || !compares(cx, goal)
+        || cx.has_arrays(goal)
         || cx.meta[goal as usize].ops & bit(OpCode::Sym) == 0
     {
         return Ok(None);

@@ -279,6 +279,10 @@ enum Map {
     Sext,
     /// The low bits of `t`, as a narrower value.
     Trunc,
+    /// `t >>u s` (`0 < s < W`).
+    LShr(u16),
+    /// `t >>s s` (`0 < s < W`).
+    AShr(u16),
 }
 
 /// The operand node `e` is a function of, and the function, if it is one of `Map`'s.
@@ -291,6 +295,21 @@ fn peel(cx: &Context, e: u32) -> Option<(u32, Map)> {
         OpCode::Zext => return Some((n.a, Map::Zext)),
         OpCode::Sext => return Some((n.a, Map::Sext)),
         OpCode::Extract if n.b == 0 => return Some((n.a, Map::Trunc)),
+        OpCode::LShr | OpCode::AShr => {
+            let s = cx.const_val(n.b)?.to_u64()?;
+            if s > 0 && s < u64::from(w.bits()) {
+                let sh = s as u16;
+                return Some((
+                    n.a,
+                    if n.op == OpCode::LShr {
+                        Map::LShr(sh)
+                    } else {
+                        Map::AShr(sh)
+                    },
+                ));
+            }
+            return None;
+        }
         OpCode::Add | OpCode::Sub | OpCode::Xor | OpCode::And | OpCode::Or => {}
         _ => return None,
     }
@@ -411,9 +430,135 @@ fn preimage(m: Map, s: &Set, w: Width, tw: Width) -> Option<Set> {
                 base = add(&base, &step);
             }
         }
+        Map::LShr(sh) => {
+            let sh_bv = BitVec::wrapping_from_u64(w, u64::from(sh));
+            let max_img = BitVec::bin_unchecked(BinOp::LShr, &BitVec::ones(w), &sh_bv);
+            let fill = dec(&BitVec::bin_unchecked(BinOp::Shl, &one(w), &sh_bv));
+            for (lo, hi) in intersect(s, &vec![(BitVec::zero(w), max_img)]) {
+                let t_lo = BitVec::bin_unchecked(BinOp::Shl, &lo, &sh_bv);
+                let t_hi = BitVec::bin_unchecked(
+                    BinOp::Or,
+                    &BitVec::bin_unchecked(BinOp::Shl, &hi, &sh_bv),
+                    &fill,
+                );
+                out.push((t_lo, t_hi));
+            }
+        }
+        Map::AShr(sh) => {
+            let sh_bv = BitVec::wrapping_from_u64(w, u64::from(sh));
+            let pos_max = BitVec::bin_unchecked(BinOp::LShr, &BitVec::smax(w), &sh_bv);
+            let neg_min = BitVec::bin_unchecked(BinOp::AShr, &BitVec::smin(w), &sh_bv);
+            let fill = dec(&BitVec::bin_unchecked(BinOp::Shl, &one(w), &sh_bv));
+            let img = vec![(BitVec::zero(w), pos_max), (neg_min, BitVec::ones(w))];
+            for (lo, hi) in intersect(s, &img) {
+                let t_lo = BitVec::bin_unchecked(BinOp::Shl, &lo, &sh_bv);
+                let t_hi = BitVec::bin_unchecked(
+                    BinOp::Or,
+                    &BitVec::bin_unchecked(BinOp::Shl, &hi, &sh_bv),
+                    &fill,
+                );
+                out.push((t_lo, t_hi));
+            }
+        }
     }
     let out = normalize(out);
     (out.len() <= MAX_INTERVALS).then_some(out)
+}
+
+/// Fact-bounded preimage for `Map::Low(j)` or `Map::Trunc` when `t`'s unsigned range restricts
+/// the dropped high bits `t >> j` to at most [`MAX_INTERVALS`] quotient values `q ∈ [q_lo, q_hi]`.
+fn preimage_bounded(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    m: Map,
+    s: &Set,
+    w: Width,
+    t_node: u32,
+) -> Result<Option<(Set, Fin)>, Stop> {
+    let tw = cx.width_of(t_node);
+    if let Some(exact) = preimage(m, s, w, tw) {
+        return Ok(Some((exact, Fin::FINAL)));
+    }
+    let j = match m {
+        Map::Low(j) => j,
+        Map::Trunc => w.bits(),
+        _ => return Ok(None),
+    };
+    if j == 0 || j >= tw.bits() {
+        return Ok(None);
+    }
+    let (facts, fin) = super::facts(r, cx, t_node)?;
+    let Some(facts) = facts else {
+        return Ok(None);
+    };
+    let u_lo = facts.urange().lo();
+    let u_hi = facts.urange().hi();
+    let sh = BitVec::wrapping_from_u64(tw, u64::from(j));
+    let q_lo = BitVec::bin_unchecked(BinOp::LShr, &u_lo, &sh);
+    let q_hi = BitVec::bin_unchecked(BinOp::LShr, &u_hi, &sh);
+    let q_diff = sub(&q_hi, &q_lo);
+    let Some(diff_u64) = q_diff.to_u64() else {
+        return Ok(None);
+    };
+    let Some(copies) = diff_u64.checked_add(1) else {
+        return Ok(None);
+    };
+    if copies > MAX_INTERVALS as u64 {
+        return Ok(None);
+    }
+    let step = BitVec::bin_unchecked(BinOp::Shl, &one(tw), &sh);
+    let low_mask = dec(&step);
+    let low: Set = match m {
+        Map::Low(_) => intersect(s, &vec![(BitVec::zero(tw), low_mask)]),
+        Map::Trunc => s
+            .iter()
+            .filter_map(|(lo, hi)| Some((lo.zext(tw).ok()?, hi.zext(tw).ok()?)))
+            .collect(),
+        _ => unreachable!(),
+    };
+    if low.is_empty() {
+        return Ok(Some((Vec::new(), Fin::FINAL)));
+    }
+    let mut base = BitVec::bin_unchecked(BinOp::Shl, &q_lo, &sh);
+    let mut out = Set::new();
+    for _ in 0..copies {
+        for (lo, hi) in &low {
+            out.push((add(lo, &base), add(hi, &base)));
+        }
+        base = add(&base, &step);
+    }
+    // Intersect with `[u_lo, u_hi]`: valid everywhere `fin` holds, eliminating impossible copies
+    // (e.g. `((zext(n) + 0x7ffffffd7) & 0x7ffffffff) <u 0x7ffffffd7` -> `n >=u 0x29`).
+    let out = intersect(&normalize(out), &vec![(u_lo, u_hi)]);
+    if out.len() <= MAX_INTERVALS {
+        Ok(Some((out, fin)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Pulls `s` from `nodes[0]` to `nodes[k]`, using fact-bounded preimages for `Low`/`Trunc`
+/// whenever unconditional preimage exceeds `MAX_INTERVALS`, accumulating `Fin`.
+fn pull_with_facts(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    nodes: &[u32],
+    maps: &[Map],
+    k: usize,
+    s: &Set,
+) -> Result<Option<(Set, Fin)>, Stop> {
+    let mut cur = s.clone();
+    let mut fin = Fin::FINAL;
+    for i in 0..k {
+        let Some((next, f)) =
+            preimage_bounded(r, cx, maps[i], &cur, cx.width_of(nodes[i]), nodes[i + 1])?
+        else {
+            return Ok(None);
+        };
+        cur = next;
+        fin = fin.and(f);
+    }
+    Ok(Some((cur, fin)))
 }
 
 /// `e` and the terms `peel` reaches from it, each `maps[i]` of the next.
@@ -2232,6 +2377,9 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             step => step,
         });
     }
+    if node.width == 1 && node.op == OpCode::Extract {
+        return masked_borrow_compare(r, cx, n);
+    }
     if node.width != 1 || !(boolean_op(node.op) || node.op.as_cmp().is_some() || float_cmp(node.op))
     {
         return Ok(Step::Normal(Fin::FINAL));
@@ -2457,15 +2605,16 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             let (nodes, maps) = chain(cx, *x);
             let mut at = 0usize;
             let mut set = s.clone();
+            let mut set_fin = Fin::FINAL;
             let mut best = u32::MAX;
             for k in 0..nodes.len() {
-                let t = if k == 0 {
-                    Some(s.clone())
+                let (t, tf) = if k == 0 {
+                    (s.clone(), Fin::FINAL)
                 } else {
-                    pull(cx, &nodes, &maps, k, s)
-                };
-                let Some(t) = t else {
-                    continue;
+                    match pull_with_facts(r, cx, &nodes, &maps, k, s)? {
+                        Some(pair) => pair,
+                        None => continue,
+                    }
                 };
                 // The term, and one comparison with a constant (two nodes) or a range check
                 // (a subtraction, two constants and the comparison).
@@ -2480,9 +2629,10 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                         4
                     };
                 if cost < best {
-                    (at, set, best) = (k, t, cost);
+                    (at, set, set_fin, best) = (k, t, tf, cost);
                 }
             }
+            info_fin = info_fin.and(set_fin);
             let hint = if at == 0 { *h } else { None };
             (emit_values(r, cx, nodes[at], &set, hint)?, vec![nodes[at]])
         }
@@ -3141,6 +3291,24 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                 }
                 super::discard(r, cx, before);
             }
+            match narrow_masked_compare(r, cx, n)? {
+                Step::Normal(f) => spec_fin = spec_fin.and(f),
+                step => return Ok(step),
+            }
+            match masked_borrow_compare(r, cx, n)? {
+                Step::Normal(f) => spec_fin = spec_fin.and(f),
+                step => return Ok(step),
+            }
+            match lex_limb_compare(r, cx, n)? {
+                Step::Normal(f) => spec_fin = spec_fin.and(f),
+                step => return Ok(step),
+            }
+            match super::intervals::step(r, cx, n)? {
+                Step::Normal(iv_fin) => {
+                    spec_fin = spec_fin.and(iv_fin);
+                }
+                step => return Ok(step),
+            }
             return Ok(match order_step(r, cx, n)? {
                 Step::Normal(f) => Step::Normal(f.and(spec_fin)),
                 step => step,
@@ -3160,9 +3328,17 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         _ => {}
     }
     let step = finish(r, cx, PassKind::Compares, n, e, before, &atoms, info_fin)?;
-    let Step::Normal(fin) = step else {
+    let Step::Normal(mut fin) = step else {
         return Ok(step);
     };
+    match narrow_masked_compare(r, cx, n)? {
+        Step::Normal(f) => fin = fin.and(f),
+        to => return Ok(to),
+    }
+    match masked_borrow_compare(r, cx, n)? {
+        Step::Normal(f) => fin = fin.and(f),
+        to => return Ok(to),
+    }
     if let Some(step) = recover_signed_flags(r, cx, n)? {
         return Ok(match step {
             Step::Normal(f) => Step::Normal(f.and(fin)),
@@ -3545,10 +3721,9 @@ fn packed_zero_or(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Op
         return Ok(None);
     };
     let w = cx.wid(lhs);
-    if !(2..=64).contains(&w) || cx.node(lhs).op != OpCode::Or {
+    if !(2..=512).contains(&w) || cx.node(lhs).op != OpCode::Or {
         return Ok(None);
     }
-    let full = u64::MAX >> (64 - w);
     let mut leaves = Vec::with_capacity(4);
     let mut stack = vec![lhs];
     while let Some(cur) = stack.pop() {
@@ -3563,34 +3738,22 @@ fn packed_zero_or(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Op
     if !(2..=8).contains(&leaves.len()) {
         return Ok(None);
     }
-    let peel_one = |cx: &Context, id: u32| -> Option<(u32, u64)> {
+    let peel_one = |cx: &Context, id: u32| -> Option<(u32, BitVec)> {
         let m = cx.node(id);
         match m.op {
-            OpCode::Xor => {
-                if let Some(c) = cx.const_val(m.b).and_then(|v| v.to_u64()) {
-                    Some((m.a, c & full))
+            OpCode::Xor | OpCode::Sub => {
+                if let Some(c) = cx.const_val(m.b) {
+                    Some((m.a, c))
                 } else {
-                    cx.const_val(m.a)
-                        .and_then(|v| v.to_u64())
-                        .map(|c| (m.b, c & full))
-                }
-            }
-            OpCode::Sub => {
-                if let Some(c) = cx.const_val(m.b).and_then(|v| v.to_u64()) {
-                    Some((m.a, c & full))
-                } else {
-                    cx.const_val(m.a)
-                        .and_then(|v| v.to_u64())
-                        .map(|c| (m.b, c & full))
+                    cx.const_val(m.a).map(|c| (m.b, c))
                 }
             }
             OpCode::Add => {
-                if let Some(c) = cx.const_val(m.b).and_then(|v| v.to_u64()) {
-                    Some((m.a, c.wrapping_neg() & full))
+                if let Some(c) = cx.const_val(m.b) {
+                    Some((m.a, BitVec::un_unchecked(UnOp::Neg, &c)))
                 } else {
                     cx.const_val(m.a)
-                        .and_then(|v| v.to_u64())
-                        .map(|c| (m.b, c.wrapping_neg() & full))
+                        .map(|c| (m.b, BitVec::un_unchecked(UnOp::Neg, &c)))
                 }
             }
             _ => None,
@@ -3612,7 +3775,7 @@ fn packed_zero_or(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Op
         if !stops.contains(&x) {
             stops.push(x);
         }
-        let kv = r.build(cx, |cx| cx.mk_const_u64(w, c))?;
+        let kv = r.build(cx, |cx| cx.mk_const(&c))?;
         if kv < before && !stops.contains(&kv) {
             stops.push(kv);
         }
@@ -4261,6 +4424,474 @@ fn order_step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, 
     }
 }
 
+/// Returns `Some(j)` when `k == 2^j - 1` (`0 < j < w`).
+fn low_mask_bits(k: &BitVec) -> Option<u16> {
+    if k.is_zero() || k.is_ones() {
+        return None;
+    }
+    if !BitVec::bin_unchecked(BinOp::And, k, &inc(k)).is_zero() {
+        return None;
+    }
+    let j = BitVec::un_unchecked(UnOp::Popcnt, k).to_u64()?;
+    let j = u16::try_from(j).ok()?;
+    (j > 0 && j < k.width().bits()).then_some(j)
+}
+
+/// Helper for Upgrade 3: attempts to narrow a comparison `n` of masked arithmetic
+/// (`((a + k) & M_j) op c` or `(a & M_j) op (b & M_j)`) to width `j`, returning `(expr, stops)`.
+/// Leaves bare `(x & M_j) op c` untouched to preserve canonical FP magnitude tests (`x & ~sign`).
+fn try_narrow_masked_expr(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+    before: u32,
+) -> Result<Option<(u32, Vec<u32>)>, Stop> {
+    let node = cx.node(n);
+    let Some(cmp) = node.op.as_cmp() else {
+        return Ok(None);
+    };
+    if !matches!(cmp, CmpOp::Eq | CmpOp::Ne | CmpOp::Ult | CmpOp::Ule) {
+        return Ok(None);
+    }
+    let w = cx.width_of(node.a);
+    if w.bits() <= 1 {
+        return Ok(None);
+    }
+    let split_low_mask = |cx: &Context, id: u32| -> Option<(u32, u16)> {
+        let nd = cx.node(id);
+        if nd.op != OpCode::And {
+            return None;
+        }
+        if let Some(k) = cx.const_val(nd.b)
+            && let Some(j) = low_mask_bits(&k)
+        {
+            return Some((nd.a, j));
+        }
+        if let Some(k) = cx.const_val(nd.a)
+            && let Some(j) = low_mask_bits(&k)
+        {
+            return Some((nd.b, j));
+        }
+        None
+    };
+
+    // Case A: `(a & M_j) op (b & M_j)` -> `extract<0, j>(a) op extract<0, j>(b)`.
+    if let (Some((a, ja)), Some((b, jb))) = (split_low_mask(cx, node.a), split_low_mask(cx, node.b))
+        && ja == jb
+    {
+        let ea = r.build(cx, |cx| cx.c_extract(a, 0, ja))?;
+        let eb = r.build(cx, |cx| cx.c_extract(b, 0, jb))?;
+        let e = r.build(cx, |cx| cx.c_cmp(cmp, ea, eb))?;
+        let mut stops = vec![a, b];
+        stops.retain(|&id| id < before);
+        stops.sort_unstable();
+        stops.dedup();
+        return Ok(Some((e, stops)));
+    }
+
+    // Case B: `(inner & M_j) op c` (or `c op (inner & M_j)`) where `c < 2^j` and `inner` is an
+    // arithmetic/bitwise op with a constant whose narrowing drops the wide mask.
+    let (inner, j, c_val, inner_lhs) = if let (Some((inner, j)), Some(c)) =
+        (split_low_mask(cx, node.a), cx.const_val(node.b))
+    {
+        (inner, j, c, true)
+    } else if let (Some(c), Some((inner, j))) = (cx.const_val(node.a), split_low_mask(cx, node.b)) {
+        (inner, j, c, false)
+    } else {
+        return Ok(None);
+    };
+    let Ok(jw) = Width::new(j) else {
+        return Ok(None);
+    };
+    let mask_j = dec(&BitVec::bin_unchecked(
+        BinOp::Shl,
+        &one(w),
+        &BitVec::wrapping_from_u64(w, u64::from(j)),
+    ));
+    if ult(&mask_j, &c_val) {
+        return Ok(None);
+    }
+    let Ok(c_narrow) = c_val.trunc(jw) else {
+        return Ok(None);
+    };
+    let in_node = cx.node(inner);
+    let mut stops = Vec::with_capacity(2);
+    let narrowed = match in_node.op {
+        OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Xor | OpCode::Or => {
+            let bin = in_node.op.as_bin().expect("binary op");
+            if let Some(k) = cx.const_val(in_node.b) {
+                let Ok(kn) = k.trunc(jw) else {
+                    return Ok(None);
+                };
+                stops.push(in_node.a);
+                let a_n = r.build(cx, |cx| cx.c_extract(in_node.a, 0, j))?;
+                let k_n = r.build(cx, |cx| cx.mk_const(&kn))?;
+                r.build(cx, |cx| cx.c_bin(bin, a_n, k_n))?
+            } else if let Some(k) = cx.const_val(in_node.a) {
+                let Ok(kn) = k.trunc(jw) else {
+                    return Ok(None);
+                };
+                stops.push(in_node.b);
+                let b_n = r.build(cx, |cx| cx.c_extract(in_node.b, 0, j))?;
+                let k_n = r.build(cx, |cx| cx.mk_const(&kn))?;
+                r.build(cx, |cx| cx.c_bin(bin, k_n, b_n))?
+            } else {
+                return Ok(None);
+            }
+        }
+        OpCode::Neg | OpCode::Not => {
+            let un = in_node.op.as_un().expect("unary op");
+            stops.push(in_node.a);
+            let a_n = r.build(cx, |cx| cx.c_extract(in_node.a, 0, j))?;
+            r.build(cx, |cx| cx.c_un(un, a_n))?
+        }
+        _ => return Ok(None),
+    };
+    let kc = r.build(cx, |cx| cx.mk_const(&c_narrow))?;
+    let e = r.build(cx, |cx| {
+        if inner_lhs {
+            cx.c_cmp(cmp, narrowed, kc)
+        } else {
+            cx.c_cmp(cmp, kc, narrowed)
+        }
+    })?;
+    stops.retain(|&id| id < before);
+    stops.sort_unstable();
+    stops.dedup();
+    Ok(Some((e, stops)))
+}
+
+/// Upgrade 3: Mod-`2^j` comparison narrowing.
+fn narrow_masked_compare(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
+    let before = cx.len() as u32;
+    let Some((e, stops)) = try_narrow_masked_expr(r, cx, n, before)? else {
+        return Ok(Step::Normal(Fin::FINAL));
+    };
+    finish(r, cx, PassKind::Compares, n, e, before, &stops, Fin::FINAL)
+}
+
+/// Upgrade 4: Fact-guarded 2-operand masked borrow comparison.
+///
+/// When `Facts` prove bits `k..w` of both `x` and `y` are known zero (`x < 2^k` and `y < 2^k`
+/// with `0 < k < w`), every bit `b ∈ k..w` of `x - y` is `1` iff `x <u y` (borrow out of `k`-bit
+/// subtraction) and `0` iff `y <=u x`.
+fn masked_borrow_compare(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
+    let node = cx.node(n);
+    let candidate = match node.op {
+        OpCode::Extract if node.width == 1 => {
+            let b = u16::try_from(node.b).ok();
+            b.map(|b| (node.a, b, false))
+        }
+        OpCode::Slt if cx.const_val(node.b).is_some_and(|v| v.is_zero()) => {
+            let w = cx.wid(node.a);
+            (w > 1).then_some((node.a, w - 1, false))
+        }
+        OpCode::Sle if cx.const_val(node.a).is_some_and(|v| v.is_zero()) => {
+            let w = cx.wid(node.b);
+            (w > 1).then_some((node.b, w - 1, true))
+        }
+        OpCode::Eq | OpCode::Ne => {
+            let non_zero = if cx.const_val(node.b).is_some_and(|v| v.is_zero()) {
+                Some(node.a)
+            } else if cx.const_val(node.a).is_some_and(|v| v.is_zero()) {
+                Some(node.b)
+            } else {
+                None
+            };
+            let inv = node.op == OpCode::Eq;
+            non_zero.and_then(|lhs| {
+                let ln = cx.node(lhs);
+                match ln.op {
+                    OpCode::And => {
+                        let (src, mask_bv) = if let Some(m) = cx.const_val(ln.b) {
+                            (ln.a, m)
+                        } else {
+                            let m = cx.const_val(ln.a)?;
+                            (ln.b, m)
+                        };
+                        if mask_bv.is_zero() {
+                            return None;
+                        }
+                        let tz = BitVec::un_unchecked(UnOp::Ctz, &mask_bv).to_u64()? as u16;
+                        Some((src, tz, inv))
+                    }
+                    OpCode::LShr => {
+                        let sh = cx.const_val(ln.b)?.to_u64()?;
+                        let w = cx.wid(ln.a);
+                        (sh > 0 && sh < u64::from(w)).then_some((ln.a, sh as u16, inv))
+                    }
+                    _ => None,
+                }
+            })
+        }
+        _ => None,
+    };
+    let Some((diff_id, min_bit, invert)) = candidate else {
+        return Ok(Step::Normal(Fin::FINAL));
+    };
+    if min_bit == 0 {
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+    let dn = cx.node(diff_id);
+    let w = cx.width_of(diff_id);
+    if min_bit >= w.bits() {
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+    let (x, y) = if dn.op == OpCode::Sub {
+        (dn.a, dn.b)
+    } else if dn.op == OpCode::Add && cx.node(dn.b).op == OpCode::Neg {
+        (dn.a, cx.node(dn.b).a)
+    } else if dn.op == OpCode::Add && cx.node(dn.a).op == OpCode::Neg {
+        (dn.b, cx.node(dn.a).a)
+    } else {
+        return Ok(Step::Normal(Fin::FINAL));
+    };
+    let (fx, fin_x) = super::facts(r, cx, x)?;
+    let (fy, fin_y) = super::facts(r, cx, y)?;
+    let (Some(fx), Some(fy)) = (fx, fy) else {
+        return Ok(Step::Normal(Fin::FINAL));
+    };
+    let hi_mask = BitVec::un_unchecked(
+        UnOp::Not,
+        &dec(&BitVec::bin_unchecked(
+            BinOp::Shl,
+            &one(w),
+            &BitVec::wrapping_from_u64(w, u64::from(min_bit)),
+        )),
+    );
+    let x_hi_zero =
+        BitVec::bin_unchecked(BinOp::And, &fx.known().known_zero(), &hi_mask) == hi_mask;
+    let y_hi_zero =
+        BitVec::bin_unchecked(BinOp::And, &fy.known().known_zero(), &hi_mask) == hi_mask;
+    if !x_hi_zero || !y_hi_zero {
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+    let fin = fin_x.and(fin_y);
+    let before = cx.len() as u32;
+    let e = r.build(cx, |cx| {
+        if invert {
+            cx.c_cmp(CmpOp::Ule, y, x)
+        } else {
+            cx.c_cmp(CmpOp::Ult, x, y)
+        }
+    })?;
+    let mut stops = vec![x, y];
+    stops.sort_unstable();
+    stops.dedup();
+    finish(r, cx, PassKind::Compares, n, e, before, &stops, fin)
+}
+
+#[derive(Clone, Copy)]
+enum LimbRef {
+    Slice(u32, u16, u16),
+    Const(BitVec),
+}
+
+fn limb_ref_of(cx: &Context, id: u32, signed: bool) -> Option<LimbRef> {
+    if let Some(c) = cx.const_val(id) {
+        return Some(LimbRef::Const(c));
+    }
+    let n = cx.node(id);
+    match n.op {
+        OpCode::Extract => {
+            let off = u16::try_from(n.b).ok()?;
+            Some(LimbRef::Slice(n.a, off, n.width))
+        }
+        OpCode::LShr if !signed => {
+            let sh = cx.const_val(n.b)?.to_u64()?;
+            let w = cx.wid(n.a);
+            (sh > 0 && sh < u64::from(w)).then_some(LimbRef::Slice(n.a, sh as u16, w - sh as u16))
+        }
+        OpCode::AShr if signed => {
+            let sh = cx.const_val(n.b)?.to_u64()?;
+            let w = cx.wid(n.a);
+            (sh > 0 && sh < u64::from(w)).then_some(LimbRef::Slice(n.a, sh as u16, w - sh as u16))
+        }
+        OpCode::And if !signed => {
+            if let Some(k) = cx.const_val(n.b)
+                && let Some(j) = low_mask_bits(&k)
+            {
+                return Some(LimbRef::Slice(n.a, 0, j));
+            }
+            if let Some(k) = cx.const_val(n.a)
+                && let Some(j) = low_mask_bits(&k)
+            {
+                return Some(LimbRef::Slice(n.b, 0, j));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn combine_limbs(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    hi: LimbRef,
+    lo: LimbRef,
+    hi_w: u16,
+    lo_w: u16,
+) -> Result<Option<(u32, Option<u32>)>, Stop> {
+    match (hi, lo) {
+        (LimbRef::Slice(bx, hoff, hlen), LimbRef::Slice(by, loff, llen))
+            if bx == by && hlen == hi_w && llen == lo_w && hoff == loff + lo_w =>
+        {
+            let total = hi_w + lo_w;
+            let base_w = cx.wid(bx);
+            if loff == 0 && total == base_w {
+                Ok(Some((bx, Some(bx))))
+            } else {
+                let ex = r.build(cx, |cx| cx.c_extract(bx, loff, total))?;
+                Ok(Some((ex, Some(bx))))
+            }
+        }
+        (LimbRef::Const(ch), LimbRef::Const(cl)) => {
+            let total = hi_w + lo_w;
+            let Ok(tw) = Width::new(total) else {
+                return Ok(None);
+            };
+            let Ok(hw) = Width::new(hi_w) else {
+                return Ok(None);
+            };
+            let Ok(lw) = Width::new(lo_w) else {
+                return Ok(None);
+            };
+            let (Some(ch_t), Some(cl_t)) = (ch.trunc(hw).ok(), cl.trunc(lw).ok()) else {
+                return Ok(None);
+            };
+            let (Ok(ch_z), Ok(cl_z)) = (ch_t.zext(tw), cl_t.zext(tw)) else {
+                return Ok(None);
+            };
+            let sh = BitVec::wrapping_from_u64(tw, u64::from(lo_w));
+            let combined = BitVec::bin_unchecked(
+                BinOp::Or,
+                &BitVec::bin_unchecked(BinOp::Shl, &ch_z, &sh),
+                &cl_z,
+            );
+            let k = r.build(cx, |cx| cx.mk_const(&combined))?;
+            Ok(Some((k, None)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Upgrade 5: Lexicographic multi-limb comparison collapse:
+/// - `(hi_a < hi_b) | ((hi_a == hi_b) & (lo_a <u/<=u lo_b))` -> `combined_a </<= combined_b`
+/// - `(hi_a <= hi_b) & ((hi_a != hi_b) | (lo_a <u/<=u lo_b))` -> `combined_a </<= combined_b`
+fn lex_limb_compare(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
+    let node = cx.node(n);
+    if node.width != 1 || !matches!(node.op, OpCode::Or | OpCode::And) {
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+    let is_or = node.op == OpCode::Or;
+    let mut best_fin = Fin::FINAL;
+    for (hi_side, compound_side) in [(node.a, node.b), (node.b, node.a)] {
+        let cn = cx.node(compound_side);
+        if (is_or && cn.op != OpCode::And) || (!is_or && cn.op != OpCode::Or) {
+            continue;
+        }
+        let hn = cx.node(hi_side);
+        let (hi_signed, hi_a, hi_b) = match (is_or, hn.op) {
+            (true, OpCode::Ult) | (false, OpCode::Ule) => (false, hn.a, hn.b),
+            (true, OpCode::Slt) | (false, OpCode::Sle) => (true, hn.a, hn.b),
+            _ => continue,
+        };
+        let eq_op = if is_or { OpCode::Eq } else { OpCode::Ne };
+        for (eq_side, lo_side) in [(cn.a, cn.b), (cn.b, cn.a)] {
+            let en = cx.node(eq_side);
+            if en.op != eq_op {
+                continue;
+            }
+            let same_hi = (en.a == hi_a && en.b == hi_b) || (en.a == hi_b && en.b == hi_a);
+            if !same_hi {
+                continue;
+            }
+            let ln = cx.node(lo_side);
+            let (lo_strict, lo_a, lo_b) = match ln.op {
+                OpCode::Ult => (true, ln.a, ln.b),
+                OpCode::Ule => (false, ln.a, ln.b),
+                _ => continue,
+            };
+            let (Some(h_ref_a), Some(h_ref_b)) = (
+                limb_ref_of(cx, hi_a, hi_signed),
+                limb_ref_of(cx, hi_b, hi_signed),
+            ) else {
+                continue;
+            };
+            let (Some(l_ref_a), Some(l_ref_b)) =
+                (limb_ref_of(cx, lo_a, false), limb_ref_of(cx, lo_b, false))
+            else {
+                continue;
+            };
+            let hi_w = match (h_ref_a, h_ref_b) {
+                (LimbRef::Slice(_, _, w), _) | (_, LimbRef::Slice(_, _, w)) => w,
+                _ => continue,
+            };
+            let lo_w = match (l_ref_a, l_ref_b) {
+                (LimbRef::Slice(_, _, w), _) | (_, LimbRef::Slice(_, _, w)) => w,
+                _ => continue,
+            };
+            let const_ok = |rf: LimbRef, sw: u16, signed_hi: bool| -> bool {
+                let LimbRef::Const(c) = rf else {
+                    return true;
+                };
+                if c.width().bits() == sw {
+                    return true;
+                }
+                let Ok(w_sw) = Width::new(sw) else {
+                    return false;
+                };
+                let Ok(t) = c.trunc(w_sw) else {
+                    return false;
+                };
+                let ext = if signed_hi {
+                    t.sext(c.width()).ok()
+                } else {
+                    t.zext(c.width()).ok()
+                };
+                ext == Some(c)
+            };
+            if !const_ok(h_ref_a, hi_w, hi_signed)
+                || !const_ok(h_ref_b, hi_w, hi_signed)
+                || !const_ok(l_ref_a, lo_w, false)
+                || !const_ok(l_ref_b, lo_w, false)
+            {
+                continue;
+            }
+            let before = cx.len() as u32;
+            let (Some((lhs, stop_l)), Some((rhs, stop_r))) = (
+                combine_limbs(r, cx, h_ref_a, l_ref_a, hi_w, lo_w)?,
+                combine_limbs(r, cx, h_ref_b, l_ref_b, hi_w, lo_w)?,
+            ) else {
+                super::discard(r, cx, before);
+                continue;
+            };
+            let out_op = match (hi_signed, lo_strict) {
+                (false, true) => CmpOp::Ult,
+                (false, false) => CmpOp::Ule,
+                (true, true) => CmpOp::Slt,
+                (true, false) => CmpOp::Sle,
+            };
+            let e = r.build(cx, |cx| cx.c_cmp(out_op, lhs, rhs))?;
+            let mut stops = Vec::with_capacity(2);
+            if let Some(s) = stop_l {
+                stops.push(s);
+            }
+            if let Some(s) = stop_r
+                && !stops.contains(&s)
+            {
+                stops.push(s);
+            }
+            stops.sort_unstable();
+            match finish(r, cx, PassKind::Compares, n, e, before, &stops, Fin::FINAL)? {
+                Step::Normal(f) => best_fin = best_fin.and(f),
+                step => return Ok(step),
+            }
+        }
+    }
+    Ok(Step::Normal(best_fin))
+}
+
 #[cfg(all(test, feature = "prove"))]
 mod extra_tests {
     use crate::{Context, ParseOptions, Width};
@@ -4295,6 +4926,18 @@ mod extra_tests {
             "select(sext<64>(x32:32) <s 0, 7:64, 0) == select(x32 <s 0, 7:64, 0)",
             // Partial-arm select congruence when one arm already matches syntactically
             "let c = k == 0; select(c, (a ^ b) + 2 * (a & b), z) == select(c, a + b, z)",
+            // Upgrade 1: Fact-bounded Map::Low(35) preimage collapses masked zext-add check
+            "(((zext<64>(n32:32) + 0x7ffffffd7) & 0x7ffffffff) <u 0x7ffffffd7) == (0x29:32 <=u n32)",
+            // Upgrade 2: Map::LShr and Map::AShr in peel/preimage
+            "((x >>u 4) <u 3) == (x <=u 47)",
+            "((x >>s 4) == -1) == (0xfffffffffffffff0 <=u x)",
+            // Upgrade 3: Mod-2^j comparison narrowing
+            "(((x + 5) & 0xff) <u 10) == ((trunc<8>(x) + 5) <u 10)",
+            // Upgrade 4: Fact-guarded masked borrow comparison
+            "(((zext<64>(a32:32) - zext<64>(b32:32)) & 0x100000000) != 0) == (a32 <u b32)",
+            // Upgrade 5: Lexicographic multi-limb unsigned and signed comparison collapse
+            "((extract<32, 32>(x) <u extract<32, 32>(y)) | ((extract<32, 32>(x) == extract<32, 32>(y)) & (trunc<32>(x) <u trunc<32>(y)))) == (x <u y)",
+            "((extract<32, 32>(x) <s extract<32, 32>(y)) | ((extract<32, 32>(x) == extract<32, 32>(y)) & (trunc<32>(x) <=u trunc<32>(y)))) == (x <=s y)",
         ] {
             let e = cx.parse(text, &opt).unwrap();
             let out = crate::prove::valid_under_with(&mut cx, e, None, &cfg, &prover).unwrap();
@@ -4327,6 +4970,47 @@ mod extra_tests {
             assert!(
                 matches!(out, crate::prove::Outcome::Refuted(_)),
                 "expected Refuted for {text}, got {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compares_algebraic_upgrades_simplify_directly_in_engine() {
+        let engine = crate::engine::Engine::standard();
+        let mut cx = Context::new();
+        let opt = ParseOptions::width(Width::W64);
+        let cases = [
+            (
+                "((zext<64>(n32:32) + 0x7ffffffd7) & 0x7ffffffff) <u 0x7ffffffd7",
+                "0x29:32 <=u n32",
+            ),
+            ("(x >>u 4) <u 3", "x <u 48"),
+            ("(x >>s 4) == -1", "0xfffffffffffffff0 <=u x"),
+            ("((x + 5) & 0xff) <u 10", "trunc<8>(x) + 5 <u 10"),
+            (
+                "((zext<64>(a32:32) - zext<64>(b32:32)) & 0x100000000) != 0",
+                "a32 <u b32",
+            ),
+            (
+                "(extract<32, 32>(x) <u extract<32, 32>(y)) | ((extract<32, 32>(x) == extract<32, 32>(y)) & (trunc<32>(x) <u trunc<32>(y)))",
+                "x <u y",
+            ),
+            (
+                "(extract<32, 32>(x) <s extract<32, 32>(y)) | ((extract<32, 32>(x) == extract<32, 32>(y)) & (trunc<32>(x) <=u trunc<32>(y)))",
+                "x <=s y",
+            ),
+        ];
+        for (src, target) in cases {
+            let e = cx.parse(src, &opt).unwrap();
+            let expected = cx.parse(target, &opt).unwrap();
+            let simp = engine.simplify(&mut cx, e).unwrap().expr;
+            let expected_s = engine.simplify(&mut cx, expected).unwrap().expr;
+            assert_eq!(
+                simp,
+                expected_s,
+                "expected `{src}` to simplify to `{}` but got `{}`",
+                cx.display(expected_s),
+                cx.display(simp)
             );
         }
     }

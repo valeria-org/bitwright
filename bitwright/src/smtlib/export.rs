@@ -28,7 +28,11 @@ fn generated(s: &str) -> bool {
         s.strip_prefix(p)
             .is_some_and(|r| r.as_bytes().first().is_some_and(u8::is_ascii_digit))
     };
-    digit_after("n") || digit_after("root") || s.starts_with("sym!") || s.starts_with("ext!")
+    digit_after("n")
+        || digit_after("root")
+        || s.starts_with("sym!")
+        || s.starts_with("ext!")
+        || s.starts_with("arr!")
 }
 
 /// Names SMT-LIB gives a meaning to: `|name|` is the same symbol as `name`, so a symbol spelled
@@ -585,11 +589,56 @@ pub(crate) fn emit(cx: &mut Context, roots: &[Expr]) -> Result<String, Error> {
             pure_fp.insert(i, fmt);
         }
     }
-    // Uninterpreted functions declared for extension outputs without an SMT-LIB definition.
+    // Uninterpreted functions declared for extension outputs without an SMT-LIB definition,
+    // and declared constant names to avoid BV/array symbol name collisions.
     let mut declared: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut declared_consts: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for &i in &order {
+        let n = cx.node(i);
+        if n.op == OpCode::Sym
+            && let Some(key) = cx.symbol_key(crate::expr::SymbolId(n.a))
+        {
+            declared_consts.insert(symbol_name(key, n.a));
+        }
+    }
+    let arr_sort_str =
+        |idx_w: u16, elem_w: u16| format!("(Array {} {})", sort(idx_w), sort(elem_w));
     for &i in &order {
         let n = cx.node(i);
         let node_pure_fp = pure_fp.get(&i).copied();
+        if n.op.is_array_sort() {
+            let (idx_w, elem_w) = cx
+                .array_sort_of(i)
+                .ok_or_else(|| Error::Contract("array node without array sort".into()))?;
+            let asort = arr_sort_str(idx_w.bits(), elem_w.bits());
+            let body = match n.op {
+                OpCode::ArrSym => {
+                    let id = crate::expr::ArraySymbolId(n.a);
+                    let key = cx
+                        .array_symbol_key(id)
+                        .cloned()
+                        .ok_or_else(|| Error::Contract("dangling array symbol".into()))?;
+                    let cand = symbol_name(&key, n.a);
+                    let sname = if declared_consts.insert(cand.clone()) {
+                        cand
+                    } else {
+                        let fallback = format!("|arr!{}|", n.a);
+                        declared_consts.insert(fallback.clone());
+                        fallback
+                    };
+                    writeln!(out, "(declare-const {sname} {asort})").ok();
+                    sname
+                }
+                OpCode::ArrConst => format!("((as const {asort}) {})", name(n.a)),
+                OpCode::ArrStore => format!("(store {} {} {})", name(n.a), name(n.b), name(n.c)),
+                OpCode::ArrIte => {
+                    format!("(ite (= {} #b1) {} {})", name(n.a), name(n.b), name(n.c))
+                }
+                _ => unreachable!("all array-sort opcodes covered"),
+            };
+            writeln!(out, "(define-fun {} () {asort} {body})", name(i)).ok();
+            continue;
+        }
         let body = match n.op {
             op if op.as_ext().is_some() => {
                 let (_, k) = op.as_ext().unwrap_or((1, 0));
@@ -648,6 +697,7 @@ pub(crate) fn emit(cx: &mut Context, roots: &[Expr]) -> Result<String, Error> {
                     .cloned()
                     .ok_or_else(|| Error::Contract("dangling symbol".into()))?;
                 let sname = symbol_name(&key, n.a);
+                declared_consts.insert(sname.clone());
                 writeln!(out, "(declare-const {sname} {})", sort(n.width)).ok();
                 // What the host declared of it: results may rely on it.
                 if let Some(k) = cx.declared_at(i) {
@@ -661,6 +711,8 @@ pub(crate) fn emit(cx: &mut Context, roots: &[Expr]) -> Result<String, Error> {
                 }
                 sname
             }
+            OpCode::ArrSelect => format!("(select {} {})", name(n.a), name(n.b)),
+            OpCode::ArrEq => format!("(ite (= {} {}) #b1 #b0)", name(n.a), name(n.b)),
             op => {
                 let kids: Vec<u32> = n.children().collect();
                 let args: Vec<String> = kids.iter().map(|&k| name(k)).collect();

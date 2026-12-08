@@ -14,7 +14,7 @@ crate-type = ["cdylib"]
 doc = false
 
 [dependencies]
-bw = { package = "bitwright", path = "../bitwright", features = ["check", "smtlib", "mba"] }
+bw = { package = "bitwright", path = "../bitwright", features = ["check", "smtlib", "mba", "eqsat"] }
 
 # The workspace forbids `unsafe`; reading and writing the module's memory for JavaScript cannot
 # avoid it, so this crate keeps it to the buffers at the boundary.

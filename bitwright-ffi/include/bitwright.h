@@ -352,7 +352,10 @@ static inline bw_fp_format bw_fp_format_of(uint32_t eb, uint32_t sb) {
 #define BW_F64 bw_fp_format_of(11, 53)   /* binary64 */
 #define BW_F128 bw_fp_format_of(15, 113) /* binary128 */
 #define BW_F256 bw_fp_format_of(19, 237) /* binary256 */
-#define BW_X87 bw_fp_format_of(15, 64)   /* x87 extended precision, as values */
+#define BW_X87 bw_fp_format_of(15, 64)       /* x87 extended precision, as values */
+#define BW_F8_E5M2 bw_fp_format_of(5, 3)     /* IEEE-compliant FP8 E5M2 */
+#define BW_F8_E4M3_IEEE bw_fp_format_of(4, 4) /* IEEE-compliant FP8 E4M3 */
+#define BW_TF32 bw_fp_format_of(8, 11)       /* TensorFloat-32 (19 bits) */
 
 /* Rounding modes (IEEE 754 section 4.3), named as in SMT-LIB and the text syntax. */
 typedef enum bw_rounding {
@@ -544,7 +547,10 @@ typedef enum bw_preset {
      * (BW_SHARING_IGNORED) over at most 64 nodes. Every result is final and memoized, so a call
      * over every value of a function costs time in proportion to its size. Results can be larger
      * than BW_PRESET_STANDARD's where values share subterms. */
-    BW_PRESET_COMPILE = 2
+    BW_PRESET_COMPILE = 2,
+    /* For a decompiler or lifter: standard passes plus divisions by constants, carry networks
+     * and bit counts, and bit shuffles, without the MBA passes. */
+    BW_PRESET_DECOMPILE = 3
 } bw_preset;
 
 /* An engine with a preset strategy. NULL on failure (see bw_last_error). */
@@ -570,6 +576,12 @@ void bw_engine_builder_set_float_values(bw_engine_builder *b, bool yes);
 
 /* Refuses every rewrite of the rule (`group::rule`) or pass (`linear`, `xor`, …) named. */
 bw_status bw_engine_builder_refuse(bw_engine_builder *b, const char *name);
+
+/* Enables or disables the post-round semantic-classes pass (`Phase::Classes`). */
+void bw_engine_builder_set_classes(bw_engine_builder *b, bool yes);
+
+/* Enables or disables guarded-branch context specialization (`context_push`). */
+void bw_engine_builder_set_context_push(bw_engine_builder *b, bool yes);
 
 /* How the normal-form passes weigh sharing when they decide whether a rewrite makes the DAG
  * smaller. */
@@ -763,6 +775,12 @@ bw_status bw_solver_assert(bw_solver *s, bw_context *cx, bw_expr p, uint32_t *in
 bw_status bw_solver_push(bw_solver *s);
 bw_status bw_solver_pop(bw_solver *s, uint32_t scopes);
 
+/* Clears all assertions, scopes, and cached models/cores. */
+bw_status bw_solver_reset(bw_solver *s);
+
+/* Returns the number of open `push` scopes (0 if `s` is NULL). */
+uint32_t bw_solver_depth(const bw_solver *s);
+
 /* Whether the assertions and the `n` 1-bit `assumptions` (of this check only) hold together:
  * `answer` receives BW_SAT, BW_UNSAT or BW_UNKNOWN. */
 bw_status bw_solver_check(bw_solver *s, bw_context *cx, const bw_expr *assumptions, size_t n,
@@ -800,6 +818,11 @@ bw_status bw_solver_maximize(bw_solver *s, bw_context *cx, bw_expr e, bool signe
 bw_status bw_solver_tighten_facts(bw_solver *s, bw_context *cx, bw_expr e, bw_facts *out,
                                   bool *satisfiable);
 
+/* Whether `target` is uniquely determined by `inputs[0..n)` under the solver's assertions:
+ * `*truth` receives BW_FALSE (0), BW_TRUE (1), or BW_UNKNOWN (2). */
+bw_status bw_solver_is_determined_by(bw_solver *s, bw_context *cx, bw_expr target,
+                                     const bw_expr *inputs, size_t n, int *truth);
+
 /* Closed-form expression over `inputs[0..n)` proved equal to `target` under the solver's
  * assertions: `*found` is false (and `*out` is BW_NULL_EXPR) when none is found or the assertions
  * are unsatisfiable. */
@@ -828,6 +851,81 @@ bw_status bw_synthesize(bw_context *cx, bw_expr e, uint8_t max_size, bw_expr *ou
 bw_status bw_synthesize_ext(bw_context *cx, bw_expr e, uint8_t max_size, bool rotations,
                             bool bitops, bw_expr *out, bool *found);
 
+/* Full synthesis configuration (start from `bw_synth_config_default()`). */
+typedef struct bw_synth_config {
+    uint8_t max_size;
+    bool rotations;
+    bool bitops;
+    bool comparisons;
+    bool selects;
+    size_t max_consts;
+    uint64_t conflicts;
+    uint64_t propagations;
+} bw_synth_config;
+
+bw_synth_config bw_synth_config_default(void);
+
+/* Synthesizes the smallest equivalent expression for `e` under optional `cfg` and assumptions `a`
+ * (either may be NULL). */
+bw_status bw_synthesize_with(bw_context *cx, bw_expr e, const bw_synth_config *cfg,
+                             const bw_assumptions *a, bw_expr *out, bool *found);
+
+/* ----- equality saturation ----------------------------------------------------------------- */
+
+typedef enum bw_eqsat_mode {
+    BW_EQSAT_TREE = 0,    /* minimize tree cost */
+    BW_EQSAT_DAG = 1,     /* minimize joint DAG cost across shared subterms/roots */
+    BW_EQSAT_LATENCY = 2  /* minimize critical-path depth */
+} bw_eqsat_mode;
+
+/* Operand-aware e-node description passed to `bw_cost_node_fn`. */
+typedef struct bw_cost_node {
+    int kind; /* bw_kind */
+    int op;   /* bw_unop / bw_binop / bw_cmpop by kind, else -1 */
+    uint16_t width;
+    bool has_const_val;
+    bw_value const_val;
+    bool has_operand_const[3];
+    bw_value operand_const[3];
+} bw_cost_node;
+
+/* Custom e-node cost callback (may return 0 for free wiring). */
+typedef uint64_t (*bw_cost_node_fn)(void *user, const bw_cost_node *node);
+
+/* Equality-saturation search options (start from `bw_eqsat_config_default()`). */
+typedef struct bw_eqsat_config {
+    int mode;       /* bw_eqsat_mode */
+    bool extended;  /* enable extended multi-width rules & fragment */
+    uint8_t iterations; /* 0: default for fragment */
+    const char *const *groups; /* NULL / n_groups == 0: built-in defaults */
+    size_t n_groups;
+    bw_cost_node_fn cost_fn; /* NULL: structural cost */
+    void *cost_user;
+} bw_eqsat_config;
+
+bw_eqsat_config bw_eqsat_config_default(void);
+
+/* Jointly saturates `roots[0..n)` under optional `cfg` and assumptions `a` (either may be NULL),
+ * writing each best candidate (or the original root) to `out_roots[0..n)` and whether each root
+ * improved to `changed[0..n)` (`changed` may be NULL). */
+bw_status bw_saturate(bw_context *cx, const bw_expr *roots, size_t n, const bw_eqsat_config *cfg,
+                      const bw_assumptions *a, bw_expr *out_roots, bool *changed);
+
+/* ----- case decomposition ------------------------------------------------------------------ */
+
+typedef struct bw_cases bw_cases;
+
+/* Decomposes `e` into a guarded case tree simplified by `engine` under optional assumptions `a`
+ * (NULL: none; `max_depth == 0` / `max_leaves == 0` use library defaults). */
+bw_status bw_cases_decompose(bw_context *cx, const bw_engine *engine, bw_expr e,
+                             const bw_assumptions *a, uint8_t max_depth, size_t max_leaves,
+                             bw_cases **out);
+void bw_cases_free(bw_cases *c);
+size_t bw_cases_leaf_count(const bw_cases *c);
+bw_status bw_cases_leaf(const bw_cases *c, size_t i, bw_expr *out);
+size_t bw_cases_depth(const bw_cases *c);
+bw_status bw_cases_to_expr(const bw_cases *c, bw_context *cx, bw_expr *out);
+
 /* ----- memory ------------------------------------------------------------------------------ */
 
 typedef struct bw_memory bw_memory;
@@ -838,6 +936,12 @@ typedef struct bw_memory bw_memory;
 bw_memory *bw_memory_new(const char *name, uint16_t addr_width, uint16_t cell_width,
                          bool big_endian);
 void bw_memory_free(bw_memory *m);
+
+/* Configures initial memory cells as zeroed (before any load or store). */
+bw_status bw_memory_set_zeroed(bw_memory *m);
+
+/* Switches memory to lazy SMT array-backed representation (before any load or store). */
+bw_status bw_memory_set_lazy(bw_memory *m);
 
 /* Known contents of 8-bit cells from `start` on, before any load or store. */
 bw_status bw_memory_set_bytes(bw_memory *m, uint64_t start, const uint8_t *data, size_t n);
@@ -863,9 +967,17 @@ bw_status bw_memory_memcpy(bw_memory *m, bw_context *cx, bw_expr dst, bw_expr sr
 /* Stores `value` (a whole number of cells) at `addr`: the memory moves to the new version. */
 bw_status bw_memory_store(bw_memory *m, bw_context *cx, bw_expr addr, bw_expr value);
 
+/* Stores `value` at `addr` with explicit endianness override. */
+bw_status bw_memory_store_endian(bw_memory *m, bw_context *cx, bw_expr addr, bw_expr value,
+                                 bool big_endian);
+
 /* Loads `cells` cells at `addr` from the current version, as one value. */
 bw_status bw_memory_load(bw_memory *m, bw_context *cx, bw_expr addr, uint16_t cells,
                          bw_expr *out);
+
+/* Loads `cells` cells at `addr` with explicit endianness override. */
+bw_status bw_memory_load_endian(bw_memory *m, bw_context *cx, bw_expr addr, uint16_t cells,
+                                bool big_endian, bw_expr *out);
 
 /* ----- lifted code ------------------------------------------------------------------------- */
 
@@ -1014,6 +1126,12 @@ bw_expr bw_site_trunc(bw_site *site, bw_expr a, uint16_t width);
 bw_expr bw_site_extract(bw_site *site, bw_expr a, uint16_t lo, uint16_t len);
 bw_expr bw_site_concat(bw_site *site, bw_expr hi, bw_expr lo);
 bw_expr bw_site_select(bw_site *site, bw_expr cond, bw_expr then, bw_expr els);
+bw_expr bw_site_fp(bw_site *site, int op /* bw_fpop */, int rm /* bw_rounding */,
+                   bw_fp_format format, const bw_expr *args, size_t n, bw_fp_format to,
+                   uint16_t int_width);
+bw_expr bw_site_fp_cmp(bw_site *site, int op /* bw_fpcmp */, bw_fp_format format, bw_expr a,
+                       bw_expr b);
+bw_expr bw_site_fp_test(bw_site *site, int test /* bw_fptest */, bw_fp_format format, bw_expr a);
 
 /* ----- checking a host rewrite */
 

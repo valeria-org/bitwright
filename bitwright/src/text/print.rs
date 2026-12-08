@@ -279,6 +279,60 @@ impl Printer<'_> {
                     parts.push(Step::Node(n.c, 0, LitCtx::Inferred));
                     parts.push(Step::Text(")"));
                 }
+                OpCode::ArrSym => {
+                    let entry = &cx.arr_symbols.entries[n.a as usize];
+                    let _ = write!(self.out, "{}", entry.key);
+                    if self.opts.symbol_widths && self.seen_symbols.insert(i, ()).is_none() {
+                        let _ = write!(
+                            self.out,
+                            ":Array<{},{}>",
+                            entry.index_width, entry.elem_width
+                        );
+                    }
+                    continue;
+                }
+                OpCode::ArrConst => {
+                    prec = P_ATOM;
+                    parts.push(Step::Owned(format!("array_const<{}>(", n.b)));
+                    parts.push(Step::Node(n.a, 0, LitCtx::Annotate));
+                    parts.push(Step::Text(")"));
+                }
+                OpCode::ArrStore => {
+                    prec = P_ATOM;
+                    parts.push(Step::Text("store("));
+                    parts.push(Step::Node(n.a, 0, LitCtx::Inferred));
+                    parts.push(Step::Text(", "));
+                    parts.push(Step::Node(n.b, 0, LitCtx::Annotate));
+                    parts.push(Step::Text(", "));
+                    parts.push(Step::Node(n.c, 0, LitCtx::Annotate));
+                    parts.push(Step::Text(")"));
+                }
+                OpCode::ArrIte => {
+                    prec = P_ATOM;
+                    parts.push(Step::Text("array_ite("));
+                    parts.push(Step::Node(n.a, 0, LitCtx::Inferred));
+                    parts.push(Step::Text(", "));
+                    parts.push(Step::Node(n.b, 0, LitCtx::Inferred));
+                    parts.push(Step::Text(", "));
+                    parts.push(Step::Node(n.c, 0, LitCtx::Inferred));
+                    parts.push(Step::Text(")"));
+                }
+                OpCode::ArrSelect => {
+                    prec = P_ATOM;
+                    parts.push(Step::Text("array_select("));
+                    parts.push(Step::Node(n.a, 0, LitCtx::Inferred));
+                    parts.push(Step::Text(", "));
+                    parts.push(Step::Node(n.b, 0, LitCtx::Annotate));
+                    parts.push(Step::Text(")"));
+                }
+                OpCode::ArrEq => {
+                    prec = P_ATOM;
+                    parts.push(Step::Text("array_eq("));
+                    parts.push(Step::Node(n.a, 0, LitCtx::Inferred));
+                    parts.push(Step::Text(", "));
+                    parts.push(Step::Node(n.b, 0, LitCtx::Inferred));
+                    parts.push(Step::Text(")"));
+                }
                 op if op.as_ext().is_some() => {
                     // `@name(args)`, or `@name[k](args)` for output k > 0; literal arguments
                     // carry their widths (nothing else says them).

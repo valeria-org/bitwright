@@ -582,3 +582,92 @@ fn prove_writes_smtlib_questions_and_reports_unchecked_types() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(run(&["prove", "--max-types", "0", &cast]).0, 2);
 }
+
+#[test]
+fn track7_cli_saturate_cases_version_and_flags() {
+    // version / --version / -V
+    for flag in ["version", "--version", "-V"] {
+        let (code, out, err) = run(&[flag]);
+        assert_eq!(code, 0, "{flag}: {err}");
+        assert!(out.starts_with("bitwright 0."), "{out}");
+    }
+
+    // simplify --compile, --classes, --no-context-push, --synth-rotations / --synth-max-size
+    let (code, out, err) = run(&[
+        "simplify",
+        "--compile",
+        "--width",
+        "32",
+        "(x ^ y) + 2 * (x & y)",
+    ]);
+    assert_eq!((code, out.trim()), (0, "x + y"), "{err}");
+    let (code, out, err) = run(&[
+        "simplify",
+        "--classes",
+        "--no-context-push",
+        "--width",
+        "32",
+        "(x ^ y) + 2 * (x & y)",
+    ]);
+    assert_eq!((code, out.trim()), (0, "x + y"), "{err}");
+    let (code, out, err) = run(&[
+        "simplify",
+        "--standard",
+        "--width",
+        "32",
+        "--synth",
+        "--synth-max-size",
+        "5",
+        "--synth-rotations",
+        "(r << 5) | (r >>u 27)",
+    ]);
+    assert_eq!((code, out.trim()), (0, "rotl(r, 5)"), "{err}");
+    assert_eq!(run(&["simplify", "--synth-rotations", "x"]).0, 2);
+
+    // saturate (--dag, --latency, --extended, --groups)
+    let (code, out, err) = run(&["saturate", "--width", "32", "--dag", "a * b + a * c"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("b + c"), "{out}");
+    let (code, out, err) = run(&[
+        "saturate",
+        "--width",
+        "32",
+        "--latency",
+        "--groups",
+        "eqsat.assoc",
+        "((a + b) + c) + d",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.trim().is_empty());
+
+    // cases subcommand
+    let (code, out, err) = run(&["cases", "--width", "32", "select(a <u 10, 1:32, 2:32)"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("when ") && out.contains("=> 1") && out.contains("=> 2"),
+        "{out}"
+    );
+
+    // solve strategy flags
+    let smt = file(
+        "track7-solve.smt2",
+        "(set-logic QF_BV)(declare-const x (_ BitVec 8))(assert (= (bvadd x #x01) #x05))(check-sat)\n",
+    );
+    let (code, out, err) = run(&[
+        "solve",
+        &smt,
+        "--no-halves",
+        "--no-hensel",
+        "--no-incremental",
+        "--no-equations",
+        "--no-slice",
+        "--local-search",
+        "16",
+        "--abstraction",
+        "--algebra-work",
+        "0",
+        "--no-opaque-checks",
+        "--no-sweeping",
+    ]);
+    assert_eq!((code, out.trim()), (0, "sat"), "{err}");
+}

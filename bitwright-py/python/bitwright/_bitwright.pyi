@@ -5,17 +5,22 @@ __version__: str
 __all__ = [
     "__version__",
     "BF16",
+    "F8_E4M3_IEEE",
+    "F8_E5M2",
     "F16",
     "F32",
     "F64",
     "F128",
     "F256",
+    "TF32",
     "X87",
     "Assumptions",
     "Solver",
     "BitwrightError",
     "Budget",
+    "Case",
     "Context",
+    "CostNode",
     "Engine",
     "Expr",
     "Facts",
@@ -26,6 +31,7 @@ __all__ = [
     "SmtScript",
     "WidthError",
     "check_rules",
+    "decompose",
     "simplify",
     "Memory",
     "LiftedBlock",
@@ -34,6 +40,7 @@ __all__ = [
     "equivalent",
     "synthesize",
     "saturate",
+    "saturate_batch",
     "lift_pcode",
     "lift_vex",
     "lift_llvm",
@@ -108,6 +115,12 @@ F256: FpFormat
 """IEEE binary256, `(19, 237)`."""
 X87: FpFormat
 """The values of x87 extended precision, `(15, 64)` (79 bits); see `Expr.x87_load`."""
+F8_E5M2: FpFormat
+"""IEEE-compliant FP8 E5M2, `(5, 3)`."""
+F8_E4M3_IEEE: FpFormat
+"""IEEE-compliant FP8 E4M3, `(4, 4)`."""
+TF32: FpFormat
+"""TensorFloat-32, `(8, 11)` (19 bits)."""
 
 @final
 class Context:
@@ -327,11 +340,48 @@ class Expr:
     def equivalent(self, other: Expr, *, conflicts: int = 1000000) -> bool | dict[str, int] | None:
         """True (proved equal), a dict of symbol values where they differ, or None."""
     def synthesize(
-        self, *, max_size: int = 7, rotations: bool = False, bitops: bool = False
+        self,
+        *,
+        max_size: int = 7,
+        rotations: bool = False,
+        bitops: bool = False,
+        extended: bool = False,
+        assumptions: Assumptions | None = None,
+        cost_fn: Callable[[str, int], int] | None = None,
+        allowed_un: Sequence[str] | None = None,
+        allowed_bin: Sequence[str] | None = None,
+        comparisons: bool | None = None,
+        selects: bool | None = None,
+        max_consts: int | None = None,
+        conflicts: int | None = None,
+        propagations: int | None = None,
     ) -> Expr | None:
         """The smallest equal expression synthesis finds (proved), or None."""
-    def saturate(self, *, groups: Sequence[str] | None = None, dag: bool = False) -> Expr | None:
+    def saturate(
+        self,
+        *,
+        groups: Sequence[str] | None = None,
+        dag: bool = False,
+        extended: bool = False,
+        latency: bool = False,
+        assumptions: Assumptions | None = None,
+        cost_fn: Callable[[str, int], int] | None = None,
+        cost_node_fn: Callable[[CostNode], int] | None = None,
+        iterations: int | None = None,
+    ) -> Expr | None:
         """The equality-saturation search's smaller candidate, or None."""
+    def decompose(
+        self,
+        *,
+        engine: Engine | None = None,
+        assumptions: Assumptions | None = None,
+        max_depth: int = 4,
+        max_leaves: int = 16,
+        max_guard_nodes: int = 64,
+        candidates: int = 32,
+        budget: Budget | None = None,
+    ) -> Case:
+        """Decomposes this expression into a guarded case tree."""
 
 @final
 class Facts:
@@ -366,6 +416,9 @@ class Solver:
     def add(self, predicate: Expr) -> int: ...
     def push(self) -> None: ...
     def pop(self, scopes: int = 1) -> None: ...
+    def reset(self) -> None: ...
+    @property
+    def depth(self) -> int: ...
     def check(self, *assumptions: Expr) -> bool | None: ...
     def value(self, e: Expr) -> int: ...
     def core(self) -> list[tuple[str, int]]: ...
@@ -444,6 +497,8 @@ class Engine:
         refuse: Sequence[str] = ...,
         sharing: Literal["roots", "ignored"] | None = None,
         max_region: int | None = None,
+        classes: bool = False,
+        context_push: bool | None = None,
         rewrites: Sequence[Rewrite] = ...,
         trusted_rewrites: Sequence[Rewrite] = ...,
     ) -> Engine: ...
@@ -451,6 +506,8 @@ class Engine:
     def standard() -> Engine: ...
     @staticmethod
     def deobfuscate() -> Engine: ...
+    @staticmethod
+    def decompile() -> Engine: ...
     @staticmethod
     def compile() -> Engine:
         """For a compiler, which simplifies every value of every function."""
@@ -547,15 +604,94 @@ def simplify(
 def equivalent(a: Expr, b: Expr, *, conflicts: int = 1000000) -> bool | dict[str, int] | None:
     """Whether `a` equals `b` for every value of the symbols: True, a counterexample, or None."""
 
+@final
+class CostNode:
+    """Operand-aware e-node description passed to `saturate(..., cost_node_fn=...)`."""
+
+    op: str
+    width: int
+    operand_consts: tuple[int | None, int | None, int | None]
+    const_val: int | None
+
+@final
+class Case:
+    """A case tree produced by `decompose`."""
+
+    @property
+    def is_leaf(self) -> bool: ...
+    @property
+    def expr(self) -> Expr | None: ...
+    @property
+    def guard(self) -> Expr | None: ...
+    @property
+    def then_case(self) -> Case | None: ...
+    @property
+    def else_case(self) -> Case | None: ...
+    def leaves(self) -> list[tuple[list[tuple[Expr, bool]], Expr]]: ...
+    def values(self) -> list[int] | None: ...
+    def constant(self) -> int | None: ...
+    def depth(self) -> int: ...
+    def to_expr(self) -> Expr: ...
+
 def synthesize(
-    e: Expr, *, max_size: int = 7, rotations: bool = False, bitops: bool = False
+    e: Expr,
+    *,
+    max_size: int = 7,
+    rotations: bool = False,
+    bitops: bool = False,
+    extended: bool = False,
+    assumptions: Assumptions | None = None,
+    cost_fn: Callable[[str, int], int] | None = None,
+    allowed_un: Sequence[str] | None = None,
+    allowed_bin: Sequence[str] | None = None,
+    comparisons: bool | None = None,
+    selects: bool | None = None,
+    max_consts: int | None = None,
+    conflicts: int | None = None,
+    propagations: int | None = None,
 ) -> Expr | None:
     """The smallest expression equal to `e` that synthesis finds (proved), or None."""
 
 def saturate(
-    e: Expr, *, groups: Sequence[str] | None = None, dag: bool = False
+    e: Expr,
+    *,
+    groups: Sequence[str] | None = None,
+    dag: bool = False,
+    extended: bool = False,
+    latency: bool = False,
+    assumptions: Assumptions | None = None,
+    cost_fn: Callable[[str, int], int] | None = None,
+    cost_node_fn: Callable[[CostNode], int] | None = None,
+    iterations: int | None = None,
 ) -> Expr | None:
     """The equality-saturation search's candidate for `e`, or None."""
+
+def saturate_batch(
+    exprs: Sequence[Expr],
+    *,
+    groups: Sequence[str] | None = None,
+    dag: bool = True,
+    extended: bool = False,
+    latency: bool = False,
+    assumptions: Assumptions | None = None,
+    cost_fn: Callable[[str, int], int] | None = None,
+    cost_node_fn: Callable[[CostNode], int] | None = None,
+    iterations: int | None = None,
+) -> list[Expr | None]:
+    """Joint multi-root equality-saturation search over expressions of one context."""
+
+def decompose(
+    expr: Expr,
+    *,
+    engine: Engine | None = None,
+    assumptions: Assumptions | None = None,
+    max_depth: int = 4,
+    max_leaves: int = 16,
+    max_guard_nodes: int = 64,
+    candidates: int = 32,
+    budget: Budget | None = None,
+) -> Case:
+    """Decomposes `expr` into a guarded case tree."""
 
 @final
 class Memory:
@@ -570,6 +706,7 @@ class Memory:
         *,
         big_endian: bool = False,
         zeroed: bool = False,
+        lazy: bool = False,
     ) -> Memory: ...
     def set_bytes(self, start: int, data: Sequence[int] | bytes) -> None:
         """Known contents from address `start` on (8-bit cells), before any load or store."""
@@ -584,7 +721,9 @@ class Memory:
     def memcpy(self, dst: Expr, src: Expr, cells: int) -> None:
         """Copies `cells` cells from `src` to `dst` (snapshot semantics)."""
     def store(self, addr: Expr, value: Expr) -> None: ...
+    def store_endian(self, addr: Expr, value: Expr, *, big_endian: bool = False) -> None: ...
     def load(self, addr: Expr, cells: int = 1) -> Expr: ...
+    def load_endian(self, addr: Expr, cells: int = 1, *, big_endian: bool = False) -> Expr: ...
     def reads(self) -> list[tuple[Expr, Expr]]:
         """The reads of unknown cells so far: (address, symbol)."""
 
@@ -670,6 +809,18 @@ class Site:
     def extract(self, a: int, lo: int, length: int) -> int | None: ...
     def concat(self, hi: int, lo: int) -> int | None: ...
     def select(self, cond: int, then: int, els: int) -> int | None: ...
+    def fp(
+        self,
+        op: str,
+        fmt: FpFormat,
+        args: Sequence[int],
+        *,
+        rm: _Rounding = "rne",
+        to: FpFormat | None = None,
+        width: int | None = None,
+    ) -> int | None: ...
+    def fp_cmp(self, op: str, fmt: FpFormat, a: int, b: int) -> int | None: ...
+    def fp_test(self, test: str, fmt: FpFormat, a: int) -> int | None: ...
 
 @final
 class Rewrite:

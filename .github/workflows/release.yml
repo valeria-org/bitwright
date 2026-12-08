@@ -1,0 +1,197 @@
+name: Release
+
+# Triggered on tag creation (immune to `[skip ci]` on release commits) and on demand.
+on:
+  create:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (defaults to v<version> from Cargo.toml)"
+        required: false
+        type: string
+      publish_pypi:
+        description: "Publish wheels and sdist to PyPI"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.ref_type == 'tag' && startsWith(github.event.ref, 'v'))
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      version: ${{ steps.ver.outputs.version }}
+      should_publish: ${{ steps.ver.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref }}
+      - id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          ws_ver=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          py_ver=$(python3 -c 'import tomllib; print(tomllib.load(open("bitwright-py/Cargo.toml","rb"))["package"]["version"])')
+          if [ "$ws_ver" != "$py_ver" ]; then
+            echo "::error::Version mismatch: Cargo.toml ($ws_ver) != bitwright-py/Cargo.toml ($py_ver)"
+            exit 1
+          fi
+          if [ "${{ github.event_name }}" = "create" ]; then
+            tag="${{ github.event.ref }}"
+            should_publish="true"
+          else
+            tag="${{ inputs.tag }}"
+            if [ -z "$tag" ]; then
+              tag="v${ws_ver}"
+            fi
+            should_publish="${{ inputs.publish_pypi }}"
+          fi
+          tag_ver="${tag#v}"
+          if [ "$tag_ver" != "$ws_ver" ]; then
+            echo "::error::Tag $tag does not match Cargo.toml version $ws_ver"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$ws_ver" >> "$GITHUB_OUTPUT"
+          echo "should_publish=$should_publish" >> "$GITHUB_OUTPUT"
+
+  wheels:
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64
+            manylinux: auto
+          - os: ubuntu-22.04-arm
+            target: aarch64
+            manylinux: auto
+          - os: macos-15-intel
+            target: x86_64
+            manylinux: ""
+          - os: macos-14
+            target: aarch64
+            manylinux: ""
+          - os: windows-latest
+            target: x64
+            manylinux: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist -m bitwright-py/Cargo.toml
+          manylinux: ${{ matrix.manylinux }}
+      - name: Smoke-test wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip pytest
+          python -m pip install --force-reinstall dist/*.whl
+          python -c "import bitwright; assert bitwright.__version__ == '${{ needs.validate.outputs.version }}'; assert bitwright.simplify('(x ^ y) + 2*(x & y)') == 'x + y'"
+          pytest bitwright-py/tests/test_bitwright.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}-${{ matrix.target }}
+          path: dist/*.whl
+
+  sdist:
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist -m bitwright-py/Cargo.toml
+      - name: Clean-room sdist build test
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sdist-check"
+          cp dist/*.tar.gz "$RUNNER_TEMP/sdist-check/"
+          cd "$RUNNER_TEMP/sdist-check"
+          python -m venv venv
+          ./venv/bin/pip install --upgrade pip
+          ./venv/bin/pip install ./*.tar.gz
+          ./venv/bin/python -c "import bitwright; assert bitwright.__version__ == '${{ needs.validate.outputs.version }}'; assert bitwright.simplify('(x ^ y) + 2*(x & y)') == 'x + y'"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+
+  publish:
+    needs: [validate, wheels, sdist]
+    if: needs.validate.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      id-token: write
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: sha256sum *.whl *.tar.gz > SHA256SUMS.txt
+      - name: Detect PyPI authentication mode
+        id: auth
+        env:
+          TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ -n "$TOKEN" ]; then
+            echo "has_token=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_token=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish to PyPI (OIDC Trusted Publishing)
+        if: steps.auth.outputs.has_token == 'false'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+          skip-existing: true
+      - name: Publish to PyPI (API token fallback)
+        if: steps.auth.outputs.has_token == 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          packages-dir: dist
+          skip-existing: true
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt \
+              --title "$TAG" \
+              --generate-notes
+          fi

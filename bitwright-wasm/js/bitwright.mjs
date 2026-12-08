@@ -36,7 +36,21 @@ const OPS = {
   leanToRules: 22,
   runSmtlib: 23,
   functionalDef: 24,
+  saturate: 25,
+  synthesizeWith: 26,
+  decompose: 27,
+  isDeterminedBy: 28,
+  tightenFacts: 29,
+  optimize: 30,
 };
+
+const FP_OPS = [
+  "add", "mul", "div", "fma", "sqrt", "rem", "round", "min", "max",
+  "eq", "lt", "le", "convert", "from_sbv", "from_ubv", "to_sbv", "to_ubv",
+];
+const FP_RMS = ["rne", "rna", "rtp", "rtn", "rtz"];
+const FP_CMPS = ["eq", "lt", "le", "gt", "ge"];
+const FP_TESTS = ["nan", "inf", "zero", "subnormal", "normal", "neg", "pos"];
 
 const FRONT_ENDS = { pcode: 0, vex: 1, llvm: 2 };
 
@@ -197,6 +211,27 @@ export async function instantiate(bytes) {
     extract: (a, lo, length) => built(ex.bw_site_extract(handle(a), lo, length)),
     concat: (hi, lo) => built(ex.bw_site_concat(handle(hi), handle(lo))),
     select: (c, t, e) => built(ex.bw_site_select(handle(c), handle(t), handle(e))),
+    fp: (op, fmt, args, opts = {}) => {
+      const opCode = code(FP_OPS, op, "floating-point operator");
+      const rmCode = code(FP_RMS, opts.rm ?? "rne", "rounding mode");
+      const [eb, sb] = Array.isArray(fmt) ? fmt : [fmt.eb, fmt.sb];
+      const [toEb, toSb] = opts.to ? (Array.isArray(opts.to) ? opts.to : [opts.to.eb, opts.to.sb]) : [0, 0];
+      const hs = args.map(handle);
+      return built(
+        ex.bw_site_fp(
+          opCode, rmCode, eb, sb, hs.length, hs[0] ?? 0n, hs[1] ?? 0n, hs[2] ?? 0n,
+          toEb, toSb, opts.width ?? 0,
+        ),
+      );
+    },
+    fpCmp: (op, fmt, a, b) => {
+      const [eb, sb] = Array.isArray(fmt) ? fmt : [fmt.eb, fmt.sb];
+      return built(ex.bw_site_fp_cmp(code(FP_CMPS, op, "floating-point comparison"), eb, sb, handle(a), handle(b)));
+    },
+    fpTest: (test, fmt, a) => {
+      const [eb, sb] = Array.isArray(fmt) ? fmt : [fmt.eb, fmt.sb];
+      return built(ex.bw_site_fp_test(code(FP_TESTS, test, "floating-point test"), eb, sb, handle(a)));
+    },
   };
 
   // Runs `f` with `rewrites` answering the module's calls; rethrows what one threw.
@@ -238,6 +273,12 @@ export async function instantiate(bytes) {
     if (opts.maxRounds !== undefined) {
       lines.push(`max_rounds ${Number(opts.maxRounds)}`);
     }
+    if (opts.classes) {
+      lines.push("classes");
+    }
+    if (opts.contextPush !== undefined) {
+      lines.push(`context_push ${opts.contextPush ? 1 : 0}`);
+    }
     if (opts.stats) {
       lines.push("stats");
     }
@@ -273,13 +314,15 @@ export async function instantiate(bytes) {
     // soundness checker first (an unsound rule is an error), or with `trusted: true` linked
     // without checking, every application sampled.
     trace: (text, width = 64, opts = {}) => {
-      const { deobfuscate = true, assume = [], phases = null, rules = null, trusted = false, ...rest } = opts;
+      const { deobfuscate = true, engine = null, assume = [], phases = null, rules = null, trusted = false, ...rest } = opts;
       const unknown = Object.keys(rest);
       if (unknown.length > 0) {
         throw new Error(`unknown option ${unknown[0]}`);
       }
       const lines = [];
-      if (!deobfuscate) {
+      if (engine !== null) {
+        lines.push(word(engine, "engine"));
+      } else if (!deobfuscate) {
         lines.push("standard");
       }
       for (const p of assume) {
@@ -325,6 +368,85 @@ export async function instantiate(bytes) {
       const asrt = Array.isArray(assertions) ? assertions.join("\n") : String(assertions);
       const out = call(OPS.functionalDef, asrt, [target, ...inputs].join("\0"), width);
       return out === "" ? null : out;
+    },
+    // Equality saturation over built-in equations (`mode`: "tree" | "dag" | "latency", `extended`,
+    // `iterations`, `groups`, `assume`): returns a cheaper expression or null.
+    saturate: (text, width = 64, opts = {}) => {
+      const lines = [];
+      if (opts.mode) lines.push(`mode ${word(opts.mode, "mode")}`);
+      else if (opts.latency) lines.push("latency");
+      else if (opts.dag) lines.push("dag");
+      if (opts.extended) lines.push("extended");
+      if (opts.iterations !== undefined) lines.push(`iterations ${Number(opts.iterations)}`);
+      if (opts.groups) lines.push(`groups ${opts.groups.map((g) => word(g, "group")).join(",")}`);
+      for (const p of opts.assume ?? []) lines.push(`assume ${String(p).replace(/\n/g, " ")}`);
+      const out = call(OPS.saturate, text, lines.join("\n"), width);
+      return out === "" ? null : out;
+    },
+    // Synthesis with explicit options (`maxSize`, `rotations`, `bitops`, `extended`, `comparisons`,
+    // `selects`, `maxConsts`, `conflicts`, `propagations`, `assume`): returns candidate or null.
+    synthesizeWith: (text, width = 64, opts = {}) => {
+      const lines = [];
+      if (opts.extended) lines.push("extended");
+      if (opts.rotations) lines.push("rotations");
+      if (opts.bitops) lines.push("bitops");
+      if (opts.maxSize !== undefined) lines.push(`max_size ${Number(opts.maxSize)}`);
+      if (opts.comparisons !== undefined) lines.push(`comparisons ${opts.comparisons ? 1 : 0}`);
+      if (opts.selects !== undefined) lines.push(`selects ${opts.selects ? 1 : 0}`);
+      if (opts.maxConsts !== undefined) lines.push(`max_consts ${Number(opts.maxConsts)}`);
+      if (opts.conflicts !== undefined) lines.push(`conflicts ${BigInt(opts.conflicts)}`);
+      if (opts.propagations !== undefined) lines.push(`propagations ${BigInt(opts.propagations)}`);
+      for (const p of opts.assume ?? []) lines.push(`assume ${String(p).replace(/\n/g, " ")}`);
+      const out = call(OPS.synthesizeWith, text, lines.join("\n"), width);
+      return out === "" ? null : out;
+    },
+    // Case decomposition: `{ depth, expr, leaves: [{ path: [[guard, holds], ...], value }] }`.
+    decompose: (text, width = 64, opts = {}) => {
+      const lines = [];
+      if (opts.engine) lines.push(`engine ${word(opts.engine, "engine")}`);
+      if (opts.maxDepth !== undefined) lines.push(`max_depth ${Number(opts.maxDepth)}`);
+      if (opts.maxLeaves !== undefined) lines.push(`max_leaves ${Number(opts.maxLeaves)}`);
+      for (const p of opts.assume ?? []) lines.push(`assume ${String(p).replace(/\n/g, " ")}`);
+      return JSON.parse(call(OPS.decompose, text, lines.join("\n"), width));
+    },
+    // Whether `target` is uniquely determined by `inputs` under `assertions`: true, false, or null.
+    isDeterminedBy: (assertions, target, inputs, width = 64) => {
+      const asrt = Array.isArray(assertions) ? assertions.join("\n") : String(assertions);
+      const out = call(OPS.isDeterminedBy, asrt, [target, ...inputs].join("\0"), width);
+      return out === "true" ? true : out === "false" ? false : null;
+    },
+    // Solver-tightened facts of `expr` under `assertions`, or null when unsatisfiable.
+    tightenFacts: (assertions, expr, width = 64) => {
+      const asrt = Array.isArray(assertions) ? assertions.join("\n") : String(assertions);
+      const out = call(OPS.tightenFacts, asrt, expr, width);
+      if (out === "unsat") return null;
+      const o = JSON.parse(out);
+      const signed = (v) => BigInt.asIntN(o.width, unsigned(v));
+      return {
+        width: o.width,
+        knownZero: unsigned(o.knownZero),
+        knownOne: unsigned(o.knownOne),
+        umin: unsigned(o.umin),
+        umax: unsigned(o.umax),
+        ustride: unsigned(o.ustride),
+        smin: signed(o.smin),
+        smax: signed(o.smax),
+      };
+    },
+    // Minimizes or maximizes `expr` under `assertions`: BigInt, or null when unsat/unknown.
+    minimize: (assertions, expr, width = 64, opts = {}) => {
+      const asrt = Array.isArray(assertions) ? assertions.join("\n") : String(assertions);
+      const mode = opts.signed ? "min signed" : "min unsigned";
+      const out = call(OPS.optimize, asrt, `${mode}\n${expr}`, width);
+      if (out === "unsat" || out === "unknown") return null;
+      return opts.signed ? BigInt.asIntN(width, BigInt(out)) : BigInt(out);
+    },
+    maximize: (assertions, expr, width = 64, opts = {}) => {
+      const asrt = Array.isArray(assertions) ? assertions.join("\n") : String(assertions);
+      const mode = opts.signed ? "max signed" : "max unsigned";
+      const out = call(OPS.optimize, asrt, `${mode}\n${expr}`, width);
+      if (out === "unsat" || out === "unknown") return null;
+      return opts.signed ? BigInt.asIntN(width, BigInt(out)) : BigInt(out);
     },
     // `lhs = rhs` as a Lean 4 `example` over their symbols, proved by `bv_decide`; without
     // `rhs`, the Lean term of `lhs` alone. Throws for what Lean's core BitVec cannot state.

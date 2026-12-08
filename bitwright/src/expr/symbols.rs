@@ -130,3 +130,38 @@ impl SymbolTable {
         self.next_fresh = 0;
     }
 }
+
+/// An array symbol's index within its context.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct ArraySymbolId(pub(crate) u32);
+
+impl ArraySymbolId {
+    /// The index, dense from 0 in creation order within one context generation.
+    pub fn index(self) -> u32 {
+        self.0
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ArrSymEntry {
+    pub(crate) key: SymbolKey,
+    pub(crate) index_width: Width,
+    pub(crate) elem_width: Width,
+    pub(crate) node: u32,
+}
+
+/// Lookup table for array symbols (`(Array (_ BitVec I) (_ BitVec E))`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ArrSymbolTable {
+    pub(crate) entries: Vec<ArrSymEntry>,
+    pub(crate) index: HashMap<SymbolKey, u32>,
+    pub(crate) next_fresh: u64,
+}
+
+impl ArrSymbolTable {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+        self.next_fresh = 0;
+    }
+}

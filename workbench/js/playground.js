@@ -27,10 +27,12 @@ const PHASES = [
   ["shuffle", "shuffle", "Values assembled from bit slices become the source, a rotation, a byte swap or a concat."],
   ["demanded", "demanded", "Operands observed only through some bits are simplified under those bits."],
   ["words", "words", "Arithmetic done limb by limb, the carries written as comparisons, read as arithmetic on the words."],
+  ["classes", "classes", "Semantic equivalence classes discovered and merged across the root DAG."],
   ["mba", "MBA", "The MBA service: fragments lowered, solved, proved by certificate, and lifted back."],
 ];
 const STRATEGIES = {
   deobfuscate: ["fact_fold", "local", "linear", "xor", "casts", "division", "invert", "compares", "bitwise", "carries", "linear_mba", "shuffle", "demanded", "words", "mba", "local"],
+  decompile: ["fact_fold", "local", "linear", "xor", "casts", "division", "invert", "compares", "bitwise", "carries", "shuffle", "demanded", "local"],
   standard: ["fact_fold", "local", "linear", "xor", "casts", "invert", "compares", "bitwise", "demanded", "local"],
 };
 
@@ -134,7 +136,7 @@ function runNow() {
     const t0 = performance.now();
     const opts = { assume: app.assumes };
     if (app.engine === "custom") opts.phases = app.phases ?? [];
-    else opts.deobfuscate = app.engine === "deobfuscate";
+    else opts.engine = app.engine;
     if (app.myRules.use && app.myRules.src.trim()) {
       opts.rules = app.myRules.src;
       opts.trusted = app.myRules.trusted;
@@ -170,8 +172,8 @@ function renderControls() {
   const widths = $("widths");
   fill(widths, [8, 16, 32, 64].map((w) => h("button", { type: "button", role: "radio", "aria-checked": String(w === app.width), class: w === app.width ? "on" : "", onclick: () => { app.width = w; renderControls(); schedule(); } }, `${w}-bit`)));
   const engines = $("engines");
-  const names = { deobfuscate: "deobfuscate + MBA", standard: "standard", custom: "custom" };
-  const list = ["deobfuscate", "standard", ...(app.engine === "custom" ? ["custom"] : [])];
+  const names = { deobfuscate: "deobfuscate + MBA", decompile: "decompile", standard: "standard", custom: "custom" };
+  const list = ["deobfuscate", "decompile", "standard", ...(app.engine === "custom" ? ["custom"] : [])];
   fill(engines, list.map((e) => h("button", { type: "button", role: "radio", "aria-checked": String(e === app.engine), class: e === app.engine ? "on" : "", onclick: () => { app.engine = e; if (e !== "custom") app.phases = null; renderControls(); schedule(); } }, names[e])));
   const pills = $("assumePills");
   const used = new Set(app.run?.result?.relies_on ?? []);
@@ -186,7 +188,7 @@ function renderControls() {
     }),
     h("div", { class: "tip" }, "The phases of a round, in this order; rounds repeat until one changes nothing. Turn one off to see what it was doing. The rules run again at the end of each round."),
   );
-  $("phasesNote").textContent = app.engine === "custom" ? `custom · ${new Set(app.phases ?? []).size} of ${PHASES.length}` : `${app.engine === "deobfuscate" ? "deobfuscate + MBA" : "standard"} · ${new Set(STRATEGIES[app.engine]).size} of ${PHASES.length}`;
+  $("phasesNote").textContent = app.engine === "custom" ? `custom · ${new Set(app.phases ?? []).size} of ${PHASES.length}` : `${names[app.engine]} · ${new Set(STRATEGIES[app.engine]).size} of ${PHASES.length}`;
 }
 
 function togglePhase(name) {
@@ -724,7 +726,7 @@ function readUrl() {
   if (q.has("phases")) {
     app.engine = "custom";
     app.phases = q.get("phases").split(",").map((s) => s.trim()).filter(Boolean);
-  } else if (q.get("engine") === "standard") app.engine = "standard";
+  } else if (q.get("engine") === "standard" || q.get("engine") === "decompile") app.engine = q.get("engine");
 }
 
 function writeUrl() {
@@ -733,7 +735,7 @@ function writeUrl() {
   if (app.width !== 32) q.set("w", String(app.width));
   if (app.assumes.length) q.set("assume", app.assumes.join("; "));
   if (app.engine === "custom") q.set("phases", (app.phases ?? []).join(","));
-  else if (app.engine === "standard") q.set("engine", "standard");
+  else if (app.engine === "standard" || app.engine === "decompile") q.set("engine", app.engine);
   const url = `${location.pathname}${q.size ? `?${q}` : ""}${location.hash}`;
   if (`${location.pathname}${location.search}${location.hash}` !== url) history.replaceState(null, "", url);
 }

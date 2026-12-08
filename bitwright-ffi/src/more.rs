@@ -1,15 +1,21 @@
 //! Proofs, synthesis, memory, lifted code and compiler transformations (bitwright.h, their
 //! sections).
 
-use core::ffi::{c_char, c_int};
+use core::ffi::{c_char, c_int, c_void};
 use std::ffi::CString;
 
+use bw::cases::{self, Case};
+use bw::eqsat::{
+    CostModel, CostNode, CostOp, ExtractionMode, SaturateConfig, Saturator, SearchRun,
+};
 use bw::memory::{Endian, Memory, Version};
 use bw::prove::{self, Outcome as ProofOutcome};
 
 use super::{
-    BW_ERR_SYNTAX, BwContext, BwEngineBuilder, Fail, Out, expr, get, get_mut, give, invalid, run,
-    run_new, slice, text, width,
+    BINOPS, BW_ERR_SYNTAX, BwAssumptions, BwContext, BwEngine, BwEngineBuilder, BwValue, CMPOPS,
+    Fail, KIND_BINARY, KIND_COMPARE, KIND_CONCAT, KIND_CONST, KIND_EXTRACT, KIND_SELECT, KIND_SEXT,
+    KIND_SYMBOL, KIND_UNARY, KIND_ZEXT, Out, UNOPS, code_of, expr, exprs, get, get_mut, give,
+    invalid, run, run_new, slice, text, value, width,
 };
 
 // ----- engine options -----------------------------------------------------------------------
@@ -35,6 +41,24 @@ pub unsafe extern "C" fn bw_engine_builder_refuse(
         b.refuse.push(unsafe { text(name, "name") }?.to_string());
         Ok(())
     })
+}
+
+/// # Safety
+/// `b` is NULL or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw_engine_builder_set_classes(b: *mut BwEngineBuilder, yes: bool) {
+    if let Some(b) = unsafe { b.as_mut() } {
+        b.classes = yes;
+    }
+}
+
+/// # Safety
+/// `b` is NULL or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw_engine_builder_set_context_push(b: *mut BwEngineBuilder, yes: bool) {
+    if let Some(b) = unsafe { b.as_mut() } {
+        b.context_push = Some(yes);
+    }
 }
 
 // ----- proofs and synthesis -----------------------------------------------------------------
@@ -120,6 +144,389 @@ pub unsafe extern "C" fn bw_synthesize_ext(
     })
 }
 
+/// `bw_synth_config`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BwSynthConfig {
+    pub(crate) max_size: u8,
+    pub(crate) rotations: bool,
+    pub(crate) bitops: bool,
+    pub(crate) comparisons: bool,
+    pub(crate) selects: bool,
+    pub(crate) max_consts: usize,
+    pub(crate) conflicts: u64,
+    pub(crate) propagations: u64,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bw_synth_config_default() -> BwSynthConfig {
+    let d = bw::synth::Config::default();
+    BwSynthConfig {
+        max_size: d.max_size,
+        rotations: d.rotations,
+        bitops: d.bitops,
+        comparisons: d.comparisons,
+        selects: d.selects,
+        max_consts: d.max_consts,
+        conflicts: d.conflicts,
+        propagations: d.propagations,
+    }
+}
+
+/// # Safety
+/// `cx` is live; `cfg` and `a` are NULL or valid; `out` and `found` are valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw_synthesize_with(
+    cx: *mut BwContext,
+    e: u64,
+    cfg: *const BwSynthConfig,
+    a: *const BwAssumptions,
+    out: *mut u64,
+    found: *mut bool,
+) -> c_int {
+    run(|| {
+        let cx = &mut unsafe { get_mut(cx, "cx") }?.cx;
+        let (out, found) = (Out::new(out, "out")?, Out::new(found, "found")?);
+        let sc = match unsafe { cfg.as_ref() } {
+            Some(c) => bw::synth::Config::default()
+                .with_max_size(c.max_size)
+                .with_rotations(c.rotations)
+                .with_bitops(c.bitops)
+                .with_comparisons(c.comparisons)
+                .with_selects(c.selects)
+                .with_max_consts(c.max_consts)
+                .with_conflicts(c.conflicts)
+                .with_propagations(c.propagations),
+            None => bw::synth::Config::default(),
+        };
+        let x = expr(e)?;
+        let s = match unsafe { a.as_ref() } {
+            Some(a) => bw::synth::synthesize_with(cx, x, &sc, &a.a)?,
+            None => bw::synth::synthesize(cx, x, &sc)?,
+        };
+        unsafe {
+            out.set(s.unwrap_or(x).to_bits());
+            found.set(s.is_some());
+        }
+        Ok(())
+    })
+}
+
+// ----- equality saturation ------------------------------------------------------------------
+
+const EQSAT_TREE: c_int = 0;
+const EQSAT_DAG: c_int = 1;
+const EQSAT_LATENCY: c_int = 2;
+
+/// `bw_cost_node`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BwCostNode {
+    pub(crate) kind: c_int,
+    pub(crate) op: c_int,
+    pub(crate) width: u16,
+    pub(crate) has_const_val: bool,
+    pub(crate) const_val: BwValue,
+    pub(crate) has_operand_const: [bool; 3],
+    pub(crate) operand_const: [BwValue; 3],
+}
+
+/// Callback scoring an e-node (`bw_cost_node_fn`).
+pub type BwCostNodeFn = unsafe extern "C" fn(user: *mut c_void, node: *const BwCostNode) -> u64;
+
+/// `bw_eqsat_config`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BwEqsatConfig {
+    pub(crate) mode: c_int,
+    pub(crate) extended: bool,
+    pub(crate) iterations: u8,
+    pub(crate) groups: *const *const c_char,
+    pub(crate) n_groups: usize,
+    pub(crate) cost_fn: Option<BwCostNodeFn>,
+    pub(crate) cost_user: *mut c_void,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bw_eqsat_config_default() -> BwEqsatConfig {
+    BwEqsatConfig {
+        mode: EQSAT_TREE,
+        extended: false,
+        iterations: 0,
+        groups: core::ptr::null(),
+        n_groups: 0,
+        cost_fn: None,
+        cost_user: core::ptr::null_mut(),
+    }
+}
+
+fn c_cost_node(n: &CostNode) -> BwCostNode {
+    let (kind, op) = match n.op {
+        CostOp::Const => (KIND_CONST, -1),
+        CostOp::Symbol => (KIND_SYMBOL, -1),
+        CostOp::Un(u) => (KIND_UNARY, code_of(&UNOPS, &u)),
+        CostOp::Bin(b) => (KIND_BINARY, code_of(&BINOPS, &b)),
+        CostOp::Cmp(c) => (KIND_COMPARE, code_of(&CMPOPS, &bw::CmpOpExt::from(c))),
+        CostOp::Zext { .. } => (KIND_ZEXT, -1),
+        CostOp::Sext { .. } => (KIND_SEXT, -1),
+        CostOp::Extract { .. } => (KIND_EXTRACT, -1),
+        CostOp::Concat { .. } => (KIND_CONCAT, -1),
+        CostOp::Select(_) => (KIND_SELECT, -1),
+        _ => (-1, -1),
+    };
+    let zero_val = BwValue {
+        width: 0,
+        limbs: [0; 8],
+    };
+    let (has_const_val, const_val) = match &n.const_val {
+        Some(v) => (true, value(v)),
+        None => (false, zero_val),
+    };
+    let mut has_operand_const = [false; 3];
+    let mut operand_const = [zero_val; 3];
+    for i in 0..3 {
+        if let Some(v) = &n.operand_consts[i] {
+            has_operand_const[i] = true;
+            operand_const[i] = value(v);
+        }
+    }
+    BwCostNode {
+        kind,
+        op,
+        width: n.width.bits(),
+        has_const_val,
+        const_val,
+        has_operand_const,
+        operand_const,
+    }
+}
+
+struct SendPtr(*mut c_void);
+impl SendPtr {
+    fn as_ptr(&self) -> *mut c_void {
+        self.0
+    }
+}
+// SAFETY: `bw_eqsat_config` requires `cost_fn` + `cost_user` to be safe during `bw_saturate`.
+unsafe impl Send for SendPtr {}
+unsafe impl Sync for SendPtr {}
+
+/// # Safety
+/// `cx` is live; `roots` holds `n` handles; `cfg` and `a` are NULL or valid; `out_roots` holds
+/// `n` slots for writes; `changed` is NULL or valid for `n` writes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn bw_saturate(
+    cx: *mut BwContext,
+    roots: *const u64,
+    n: usize,
+    cfg: *const BwEqsatConfig,
+    a: *const BwAssumptions,
+    out_roots: *mut u64,
+    changed: *mut bool,
+) -> c_int {
+    const CORE_GROUPS: &[&str] = &[
+        "eqsat.assoc",
+        "eqsat.distrib",
+        "eqsat.distrib_and",
+        "eqsat.distrib_or",
+        "eqsat.negation",
+        "eqsat.cancel",
+    ];
+    const EXTENDED_GROUPS: &[&str] = &[
+        "eqsat.casts",
+        "eqsat.shifts",
+        "eqsat.select",
+        "eqsat.cmp",
+        "eqsat.bitops",
+        "eqsat.facts",
+    ];
+    run(|| {
+        let cx = &mut unsafe { get_mut(cx, "cx") }?.cx;
+        let raw_roots = unsafe { slice(roots, n, "roots") }?;
+        let es = exprs(raw_roots)?;
+        if n > 0 && out_roots.is_null() {
+            return Err(invalid("`out_roots` is NULL"));
+        }
+        if es.is_empty() {
+            return Ok(());
+        }
+        let c = unsafe { cfg.as_ref() }
+            .copied()
+            .unwrap_or_else(|| bw_eqsat_config_default());
+        let names: Vec<String> = if c.n_groups > 0 {
+            let ptrs = unsafe { slice(c.groups, c.n_groups, "cfg->groups") }?;
+            ptrs.iter()
+                .map(|&p| Ok(unsafe { text(p, "cfg->groups[i]") }?.to_string()))
+                .collect::<super::Res<Vec<_>>>()?
+        } else if c.extended {
+            CORE_GROUPS
+                .iter()
+                .chain(EXTENDED_GROUPS.iter())
+                .map(|s| (*s).to_string())
+                .collect()
+        } else {
+            CORE_GROUPS.iter().map(|s| (*s).to_string()).collect()
+        };
+        let mut needs_extended = c.extended;
+        for name in &names {
+            if EXTENDED_GROUPS.contains(&name.as_str()) {
+                needs_extended = true;
+            } else if !CORE_GROUPS.contains(&name.as_str()) {
+                return Err(invalid(format!("unknown eqsat group {name:?}")));
+            }
+        }
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut scfg = if needs_extended {
+            SaturateConfig::extended()
+        } else {
+            SaturateConfig::default()
+        };
+        if c.iterations > 0 {
+            scfg = scfg.with_iterations(c.iterations);
+        }
+        let (mut sat, _) = Saturator::builtin_groups(&refs, scfg);
+        let (mode, latency) = match c.mode {
+            EQSAT_TREE => (ExtractionMode::Tree, false),
+            EQSAT_DAG => (ExtractionMode::Dag, false),
+            EQSAT_LATENCY => (ExtractionMode::Tree, true),
+            other => return Err(invalid(format!("unknown eqsat mode {other}"))),
+        };
+        let mut model = if let Some(f) = c.cost_fn {
+            let user = SendPtr(c.cost_user);
+            CostModel::custom_node(move |node| {
+                let cn = c_cost_node(node);
+                unsafe { f(user.as_ptr(), &cn) }
+            })
+        } else {
+            CostModel::ast_size()
+        };
+        model = model.with_mode(mode).with_latency(latency);
+        sat = sat.with_cost_model(model);
+        let mut srun = SearchRun::default();
+        if let Some(a) = unsafe { a.as_ref() } {
+            srun = srun.with_assumptions(&a.a);
+        }
+        let rep = sat.search(cx, &es, srun)?;
+        for (i, r) in rep.roots.iter().enumerate() {
+            let out_e = r.candidate.unwrap_or(es[i]);
+            unsafe {
+                out_roots.add(i).write(out_e.to_bits());
+                if !changed.is_null() {
+                    changed.add(i).write(r.candidate.is_some());
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+// ----- case decomposition -------------------------------------------------------------------
+
+/// `bw_cases`.
+#[derive(Debug)]
+pub struct BwCases {
+    case: Case,
+    leaves: Vec<u64>,
+}
+
+/// # Safety
+/// `cx` and `engine` are live; `a` is NULL or live; `out` is valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw_cases_decompose(
+    cx: *mut BwContext,
+    engine: *const BwEngine,
+    e: u64,
+    a: *const BwAssumptions,
+    max_depth: u8,
+    max_leaves: usize,
+    out: *mut *mut BwCases,
+) -> c_int {
+    run(|| {
+        let cx = &mut unsafe { get_mut(cx, "cx") }?.cx;
+        let engine = &unsafe { get(engine, "engine") }?.engine;
+        let out = Out::new(out, "out")?;
+        let mut cfg = cases::Config::default();
+        if max_depth > 0 {
+            cfg = cfg.with_max_depth(max_depth);
+        }
+        if max_leaves > 0 {
+            cfg = cfg.with_max_leaves(max_leaves);
+        }
+        let assump = unsafe { a.as_ref() }.map(|x| &x.a);
+        let dec = cases::decompose(cx, engine, expr(e)?, assump, &cfg)?;
+        let leaves = dec
+            .cases
+            .leaves()
+            .into_iter()
+            .map(|(_, leaf)| leaf.to_bits())
+            .collect();
+        let boxed = Box::new(BwCases {
+            case: dec.cases,
+            leaves,
+        });
+        unsafe { out.set(Box::into_raw(boxed)) };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `c` is NULL or from `bw_cases_decompose`, not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw_cases_free(c: *mut BwCases) {
+    if !c.is_null() {
+        drop(unsafe { Box::from_raw(c) });
+    }
+}
+
+/// # Safety
+/// `c` is NULL or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw_cases_leaf_count(c: *const BwCases) -> usize {
+    unsafe { c.as_ref() }.map_or(0, |c| c.leaves.len())
+}
+
+/// # Safety
+/// `c` is live and `out` valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw_cases_leaf(c: *const BwCases, i: usize, out: *mut u64) -> c_int {
+    run(|| {
+        let c = unsafe { get(c, "c") }?;
+        let out = Out::new(out, "out")?;
+        let e = *c
+            .leaves
+            .get(i)
+            .ok_or_else(|| invalid(format!("no case leaf {i}")))?;
+        unsafe { out.set(e) };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `c` is NULL or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw_cases_depth(c: *const BwCases) -> usize {
+    unsafe { c.as_ref() }.map_or(0, |c| c.case.depth())
+}
+
+/// # Safety
+/// `c` and `cx` are live; `out` is valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw_cases_to_expr(
+    c: *const BwCases,
+    cx: *mut BwContext,
+    out: *mut u64,
+) -> c_int {
+    run(|| {
+        let c = unsafe { get(c, "c") }?;
+        let cx = &mut unsafe { get_mut(cx, "cx") }?.cx;
+        let out = Out::new(out, "out")?;
+        let e = c.case.to_expr(cx)?;
+        unsafe { out.set(e.to_bits()) };
+        Ok(())
+    })
+}
+
 /// # Safety
 /// `cx` is live, `script` is a string, `out` is valid for writes.
 #[unsafe(no_mangle)]
@@ -183,6 +590,42 @@ pub unsafe extern "C" fn bw_memory_free(m: *mut BwMemory) {
     if !m.is_null() {
         drop(unsafe { Box::from_raw(m) });
     }
+}
+
+/// # Safety
+/// `m` is live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw_memory_set_zeroed(m: *mut BwMemory) -> c_int {
+    run(|| {
+        let m = unsafe { get_mut(m, "m") }?;
+        let old = core::mem::replace(
+            &mut m.m,
+            Memory::new("tmp", bw::Width::W8, bw::Width::W8, Endian::Little),
+        );
+        m.m = old.zeroed();
+        m.v = m.m.initial();
+        m.versions.clear();
+        m.versions.push(m.v);
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `m` is live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw_memory_set_lazy(m: *mut BwMemory) -> c_int {
+    run(|| {
+        let m = unsafe { get_mut(m, "m") }?;
+        let old = core::mem::replace(
+            &mut m.m,
+            Memory::new("tmp", bw::Width::W8, bw::Width::W8, Endian::Little),
+        );
+        m.m = old.lazy();
+        m.v = m.m.initial();
+        m.versions.clear();
+        m.versions.push(m.v);
+        Ok(())
+    })
 }
 
 /// # Safety
@@ -327,6 +770,30 @@ pub unsafe extern "C" fn bw_memory_store(
 }
 
 /// # Safety
+/// `m` and `cx` are live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw_memory_store_endian(
+    m: *mut BwMemory,
+    cx: *mut BwContext,
+    addr: u64,
+    value: u64,
+    big_endian: bool,
+) -> c_int {
+    run(|| {
+        let m = unsafe { get_mut(m, "m") }?;
+        let cx = &mut unsafe { get_mut(cx, "cx") }?.cx;
+        let endian = if big_endian {
+            Endian::Big
+        } else {
+            Endian::Little
+        };
+        m.v =
+            m.m.store_endian(cx, m.v, expr(addr)?, expr(value)?, endian)?;
+        Ok(())
+    })
+}
+
+/// # Safety
 /// `m` and `cx` are live and `out` valid for writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bw_memory_load(
@@ -341,6 +808,32 @@ pub unsafe extern "C" fn bw_memory_load(
         let cx = &mut unsafe { get_mut(cx, "cx") }?.cx;
         let out = Out::new(out, "out")?;
         let e = m.m.load(cx, m.v, expr(addr)?, cells)?;
+        unsafe { out.set(e.to_bits()) };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// `m` and `cx` are live and `out` valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw_memory_load_endian(
+    m: *mut BwMemory,
+    cx: *mut BwContext,
+    addr: u64,
+    cells: u16,
+    big_endian: bool,
+    out: *mut u64,
+) -> c_int {
+    run(|| {
+        let m = unsafe { get_mut(m, "m") }?;
+        let cx = &mut unsafe { get_mut(cx, "cx") }?.cx;
+        let out = Out::new(out, "out")?;
+        let endian = if big_endian {
+            Endian::Big
+        } else {
+            Endian::Little
+        };
+        let e = m.m.load_endian(cx, m.v, expr(addr)?, cells, endian)?;
         unsafe { out.set(e.to_bits()) };
         Ok(())
     })

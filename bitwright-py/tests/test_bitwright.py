@@ -1054,3 +1054,118 @@ def test_the_book_examples():
             # Padded so that a failure reports the chapter's line numbers.
             exec(compile("\n" * line + code, str(chapter), "exec"), {})
             line += part.count("\n") + 1
+
+
+def test_track7_py_parity():
+    cx = bw.Context()
+    # New FP8/TF32 format constants
+    assert (bw.F8_E5M2.eb, bw.F8_E5M2.sb, bw.F8_E5M2.width) == (5, 3, 8)
+    assert (bw.F8_E4M3_IEEE.eb, bw.F8_E4M3_IEEE.sb, bw.F8_E4M3_IEEE.width) == (4, 4, 8)
+    assert (bw.TF32.eb, bw.TF32.sb, bw.TF32.width) == (8, 11, 19)
+
+    # Solver reset & depth
+    x, y = cx.symbols("x y", 8)
+    s = bw.Solver(x.eq(3))
+    assert s.depth == 0
+    s.push()
+    assert s.depth == 1
+    s.add(x.eq(4))
+    assert s.check() is False
+    s.reset()
+    assert len(s) == 0 and s.depth == 0
+    s.add(y.eq(7))
+    assert s.check() is True and s.value(y) == 7
+
+    # Engine.decompile(), classes=, context_push=
+    dec = bw.Engine.decompile()
+    assert "decompile" in repr(dec)
+    eng_cls = bw.Engine("deobfuscate", classes=True, context_push=False)
+    assert str(eng_cls.simplify(cx.parse("(x ^ y) + 2 * (x & y)", 8))) == "x + y"
+
+    # saturate with extended, latency, assumptions, cost_fn, cost_node_fn, iterations, and saturate_batch
+    a, b, c, d = cx.symbols("a b c d", 32)
+    chain = ((a + b) + c) + d
+    lat = chain.saturate(groups=["eqsat.assoc"], latency=True)
+    assert lat is not None and bw.equivalent(chain, lat) is True
+
+    fact_e = cx.parse("(a & 1) + (b & 1)", 32)
+    a0 = bw.Assumptions(a.eq(0))
+    sat_a = fact_e.saturate(extended=True, assumptions=a0, iterations=6)
+    assert sat_a is not None
+
+    seen_nodes: list[bw.CostNode] = []
+
+    def node_cost(node: bw.CostNode) -> int:
+        seen_nodes.append(node)
+        if node.op == "mul":
+            return 20
+        return 1
+
+    e_mac = cx.parse("a * b + a * c", 32)
+    want_mac = cx.parse("a * (b + c)", 32)
+    sat_cn = e_mac.saturate(cost_node_fn=node_cost)
+    assert sat_cn == want_mac and seen_nodes
+    assert all(len(n.operand_consts) == 3 for n in seen_nodes)
+
+    sat_cf = e_mac.saturate(cost_fn=lambda op, w: 20 if op == "mul" else 1)
+    assert sat_cf == want_mac
+
+    with pytest.raises(ValueError):
+        e_mac.saturate(cost_fn=lambda op, w: 1, cost_node_fn=node_cost)
+
+    batch = bw.saturate_batch([cx.parse("a * b + a * c", 32), cx.parse("a * b + a * d", 32)])
+    assert len(batch) == 2 and all(r is not None for r in batch)
+
+    # synthesize with extended, assumptions, cost_fn, allowed_un, allowed_bin, comparisons, selects, max_consts
+    mul3 = a * 3
+    sr = mul3.synthesize(
+        max_size=5,
+        cost_fn=lambda op, w: 10 if op == "mul" else 1,
+        allowed_bin=["add", "shl"],
+        allowed_un=[],
+        comparisons=False,
+        selects=False,
+        max_consts=4,
+    )
+    assert sr is not None and bw.equivalent(mul3, sr) is True and "mul" not in str(sr)
+
+    asmp_s = bw.Assumptions(x.ult(16))
+    syn_a = (x & 0xF).synthesize(assumptions=asmp_s)
+    assert syn_a is not None and str(syn_a) == "x"
+
+    # Case & decompose
+    cond = a.ult(10)
+    sel = cond.select(cx.const(1, 32), cx.const(2, 32))
+    tree = sel.decompose()
+    assert not tree.is_leaf and tree.depth() == 1
+    assert tree.guard is not None and tree.then_case is not None and tree.else_case is not None
+    assert tree.values() == [1, 2] and tree.constant() is None
+    assert len(tree.leaves()) == 2
+    assert bw.equivalent(tree.to_expr(), sel) is True
+
+    # Memory lazy + load_endian / store_endian
+    lmem = bw.Memory(cx, name="lmem", addr_width=32, cell_width=8, lazy=True)
+    lmem.store_endian(a, cx.const(0x0102, 16), big_endian=True)
+    le_val = lmem.load_endian(a, 2, big_endian=False)
+    be_val = lmem.load_endian(a, 2, big_endian=True)
+    assert bw.equivalent(be_val, cx.const(0x0102, 16)) is True
+    assert bw.equivalent(le_val, cx.const(0x0201, 16)) is True
+
+    # Site.fp / Site.fp_cmp / Site.fp_test
+    fp_seen: list[bool] = []
+
+    def fp_rw(site: bw.Site, n: int) -> int | None:
+        if site.kind(n) == "fp" and site.op(n) == "add":
+            kids = site.children(n)
+            c_lt = site.fp_cmp("lt", bw.F32, kids[0], kids[1])
+            t_nan = site.fp_test("nan", bw.F32, kids[0])
+            built = site.fp("add", bw.F32, kids, rm="rne")
+            if c_lt is not None and t_nan is not None and built is not None:
+                fp_seen.append(True)
+        return None
+
+    fa, fb = cx.symbols("fa fb", 32)
+    fadd = fa.fadd(fb, bw.F32)
+    bw.Engine("compile", trusted_rewrites=[bw.Rewrite("t.fp", fp_rw)]).run([fadd])
+    assert fp_seen
+

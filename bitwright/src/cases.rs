@@ -33,13 +33,19 @@
 //! ```
 
 use crate::engine::{Allowance, Budget, Deadline, Engine, Run};
-use crate::{Assumptions, BitVec, Bounded, Context, Error, Expr};
+use crate::expr::OpCode;
+use crate::facts::Facts;
+use crate::ops::{BinOp, CmpOp};
+use crate::{Assumptions, BitVec, Bounded, Context, Error, Expr, Width};
 
 /// The conditions of the `select`s nearest a value tried at a split, whatever their size.
 const SELECTORS: usize = 4;
 
 /// The most nodes walked from a value for those `select`s.
 const SELECTOR_WALK: usize = 4096;
+
+/// Hard upper bound on small-domain cut cardinality in [`Config::max_domain_values`].
+const HARD_MAX_DOMAIN_VALUES: u32 = 64;
 /// How far [`decompose`] splits, and what it may spend.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -64,6 +70,16 @@ pub struct Config {
     /// The most one simplification of a side may spend. [`Budget::fuel`]`(1 << 13)` by
     /// default.
     pub per_side: Budget,
+    /// Maximum distinct values of a multi-bit small-domain subexpression (e.g., `umulhi(mix, 10)`
+    /// or `x & 0xf`) tried for multi-value case decomposition (`0` disables; hard cap `64`;
+    /// default `16`). Emits balanced, run-grouped nested [`Case::Split`] trees.
+    pub max_domain_values: u32,
+    /// Maximum multi-bit small-domain cut candidates tried per node (deepest first). Default `4`.
+    pub max_domain_cuts: usize,
+    /// Whether splitting on a 1-bit guard also adds `guard == true/false` to branch assumptions
+    /// when simplifying each arm (enabling relational and fact propagation inside arms). Default
+    /// `true`.
+    pub assume_branch_guards: bool,
 }
 
 impl Default for Config {
@@ -75,6 +91,9 @@ impl Default for Config {
             candidates: 32,
             budget: Budget::fuel(1 << 18),
             per_side: Budget::fuel(1 << 13),
+            max_domain_values: 16,
+            max_domain_cuts: 4,
+            assume_branch_guards: true,
         }
     }
 }
@@ -86,6 +105,9 @@ setters!(Config {
     with_candidates: candidates: usize,
     with_budget: budget: Budget,
     with_per_side: per_side: Budget,
+    with_max_domain_values: max_domain_values: u32,
+    with_max_domain_cuts: max_domain_cuts: usize,
+    with_assume_branch_guards: assume_branch_guards: bool,
 });
 
 /// A value by cases (see the [module](self)).
@@ -164,6 +186,271 @@ impl Case {
             }
         }
     }
+
+    /// Like [`to_expr`](Self::to_expr), but when every leaf is a constant and every split tests
+    /// the same small-domain expression `d` (`2..=64` bits) whose mapping fits `b + a * (cast(d) & m)`,
+    /// emits that compact arithmetic form whenever it is strictly smaller than the `select` tree.
+    pub fn to_compact_expr(&self, cx: &mut Context) -> Result<Expr, Error> {
+        let plain = self.to_expr(cx)?;
+        if let Some(compact) = try_compact_bits_linear(self, cx, plain)? {
+            return Ok(compact);
+        }
+        Ok(plain)
+    }
+}
+
+/// Checks whether a constant-leaf `Case` over a single small-domain expression `d` collapses to
+/// `b + a * (cast(d) & m)` with strictly fewer DAG nodes than `plain`.
+fn try_compact_bits_linear(
+    case: &Case,
+    cx: &mut Context,
+    plain: Expr,
+) -> Result<Option<Expr>, Error> {
+    let out_w = cx.width(plain)?;
+    if !(2..=64).contains(&out_w.bits()) {
+        return Ok(None);
+    }
+    let leaves = case.leaves();
+    if leaves.len() < 2 {
+        return Ok(None);
+    }
+    for (_, leaf) in &leaves {
+        if cx.as_const(*leaf)?.is_none() {
+            return Ok(None);
+        }
+    }
+    // Find a single candidate expression `d` tested by every guard in the tree.
+    let mut subject: Option<Expr> = None;
+    let mut stack = vec![case];
+    while let Some(c) = stack.pop() {
+        if let Case::Split { guard, then, els } = c {
+            let Some(g_subj) = guard_subject(cx, *guard) else {
+                return Ok(None);
+            };
+            match subject {
+                None => subject = Some(g_subj),
+                Some(prev) if prev == g_subj => {}
+                Some(_) => return Ok(None),
+            }
+            stack.push(then);
+            stack.push(els);
+        }
+    }
+    let Some(d) = subject else {
+        return Ok(None);
+    };
+    let d_w = cx.width(d)?;
+    if !(2..=64).contains(&d_w.bits()) {
+        return Ok(None);
+    }
+    let Some(domain) = cx.facts(d)?.enumerate_values(HARD_MAX_DOMAIN_VALUES) else {
+        return Ok(None);
+    };
+    if domain.len() < 2 {
+        return Ok(None);
+    }
+    let mut pairs: Vec<(u64, u64)> = Vec::with_capacity(domain.len());
+    for bv in &domain {
+        let Some(dv) = bv.to_u64() else {
+            return Ok(None);
+        };
+        let Some(cv) = eval_case_at_subject(cx, case, d, dv) else {
+            return Ok(None);
+        };
+        pairs.push((dv, cv));
+    }
+    let Some((m, a, b)) = fit_bits_linear(&pairs, out_w.bits()) else {
+        return Ok(None);
+    };
+    let compact = build_bits_linear(cx, out_w, d, m, a, b)?;
+    let plain_sz = cx.dag_size(&[plain], 1024)?;
+    let compact_sz = cx.dag_size(&[compact], 1024)?;
+    match (compact_sz, plain_sz) {
+        (Bounded::Exact(cs), Bounded::Exact(ps)) if cs < ps => Ok(Some(compact)),
+        (Bounded::Exact(_), Bounded::AtLeast(_)) => Ok(Some(compact)),
+        _ => Ok(None),
+    }
+}
+
+/// Extracts the single expression `d` tested by a guard built from `d == k`, `d <=u k`,
+/// `k <=u d`, `d <u k`, `(d - lo) <=u span`, and `And`/`Or`/`Not` combinations thereof.
+fn guard_subject(cx: &Context, guard: Expr) -> Option<Expr> {
+    let mut subject: Option<u32> = None;
+    let mut stack = vec![guard.index()];
+    let mut steps = 0usize;
+    while let Some(id) = stack.pop() {
+        steps += 1;
+        if steps > 64 {
+            return None;
+        }
+        let n = cx.node(id);
+        match n.op {
+            OpCode::Not => stack.push(n.a),
+            OpCode::And | OpCode::Or => {
+                stack.push(n.a);
+                stack.push(n.b);
+            }
+            OpCode::Eq | OpCode::Ne | OpCode::Ult | OpCode::Ule => {
+                let side = if cx.node(n.a).op == OpCode::Const {
+                    n.b
+                } else if cx.node(n.b).op == OpCode::Const {
+                    n.a
+                } else {
+                    return None;
+                };
+                // Peel `(d - lo)` or `(d + (-lo))`.
+                let sn = cx.node(side);
+                let core = match sn.op {
+                    OpCode::Add | OpCode::Sub => {
+                        if cx.node(sn.b).op == OpCode::Const {
+                            sn.a
+                        } else if sn.op == OpCode::Add && cx.node(sn.a).op == OpCode::Const {
+                            sn.b
+                        } else {
+                            side
+                        }
+                    }
+                    _ => side,
+                };
+                match subject {
+                    None => subject = Some(core),
+                    Some(prev) if prev == core => {}
+                    Some(_) => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    subject.map(|id| cx.handle(id))
+}
+
+fn eval_guard_at_subject(cx: &Context, id: u32, subj: u32, val: u64) -> Option<u64> {
+    if id == subj {
+        return Some(val);
+    }
+    let n = cx.node(id);
+    let m = if n.width >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << n.width) - 1
+    };
+    match n.op {
+        OpCode::Const => cx.const_val(id)?.to_u64(),
+        OpCode::Not => Some((!eval_guard_at_subject(cx, n.a, subj, val)?) & m),
+        OpCode::And => {
+            let a = eval_guard_at_subject(cx, n.a, subj, val)?;
+            let b = eval_guard_at_subject(cx, n.b, subj, val)?;
+            Some((a & b) & m)
+        }
+        OpCode::Or => {
+            let a = eval_guard_at_subject(cx, n.a, subj, val)?;
+            let b = eval_guard_at_subject(cx, n.b, subj, val)?;
+            Some((a | b) & m)
+        }
+        OpCode::Add => {
+            let a = eval_guard_at_subject(cx, n.a, subj, val)?;
+            let b = eval_guard_at_subject(cx, n.b, subj, val)?;
+            Some(a.wrapping_add(b) & m)
+        }
+        OpCode::Sub => {
+            let a = eval_guard_at_subject(cx, n.a, subj, val)?;
+            let b = eval_guard_at_subject(cx, n.b, subj, val)?;
+            Some(a.wrapping_sub(b) & m)
+        }
+        OpCode::Eq => Some(u64::from(
+            eval_guard_at_subject(cx, n.a, subj, val)?
+                == eval_guard_at_subject(cx, n.b, subj, val)?,
+        )),
+        OpCode::Ne => Some(u64::from(
+            eval_guard_at_subject(cx, n.a, subj, val)?
+                != eval_guard_at_subject(cx, n.b, subj, val)?,
+        )),
+        OpCode::Ult => Some(u64::from(
+            eval_guard_at_subject(cx, n.a, subj, val)? < eval_guard_at_subject(cx, n.b, subj, val)?,
+        )),
+        OpCode::Ule => Some(u64::from(
+            eval_guard_at_subject(cx, n.a, subj, val)?
+                <= eval_guard_at_subject(cx, n.b, subj, val)?,
+        )),
+        _ => None,
+    }
+}
+
+fn eval_case_at_subject(cx: &Context, mut case: &Case, subj: Expr, val: u64) -> Option<u64> {
+    let subj_id = subj.index();
+    loop {
+        match case {
+            Case::Leaf(e) => return cx.as_const(*e).ok()??.to_u64(),
+            Case::Split { guard, then, els } => {
+                let g = eval_guard_at_subject(cx, guard.index(), subj_id, val)?;
+                case = if g & 1 != 0 { then } else { els };
+            }
+        }
+    }
+}
+
+/// Fits `c == b + a * (v & m) (mod 2^bits)` over all `(v, c)` in `cases`.
+fn fit_bits_linear(cases: &[(u64, u64)], bits: u16) -> Option<(u64, u64, u64)> {
+    let mask = if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
+    let wrap = |v: u64| v & mask;
+    let at = |v: u64| cases.iter().find(|&&(w, _)| w == v).map(|&(_, c)| c);
+    let b = wrap(at(0)?);
+    let used = cases.iter().fold(0u64, |acc, &(v, _)| acc | v);
+    let (mut m, mut a) = (0u64, None::<u64>);
+    for i in 0..(64 - used.leading_zeros()) {
+        if (used >> i) & 1 == 0 {
+            continue;
+        }
+        let step = wrap(at(1u64 << i)?.wrapping_sub(b));
+        if step == 0 {
+            continue;
+        }
+        match a {
+            None if step.trailing_zeros() >= i => a = Some(step >> i),
+            Some(k) if wrap(k << i) == step => {}
+            _ => return None,
+        }
+        m |= 1u64 << i;
+    }
+    let a = a?;
+    cases
+        .iter()
+        .all(|&(v, c)| wrap(b.wrapping_add(a.wrapping_mul(v & m))) == wrap(c))
+        .then_some((if m == used { u64::MAX } else { m }, a, b))
+}
+
+fn build_bits_linear(
+    cx: &mut Context,
+    out_w: Width,
+    d: Expr,
+    m: u64,
+    a: u64,
+    b: u64,
+) -> Result<Expr, Error> {
+    let from = cx.width(d)?.bits();
+    let to = out_w.bits();
+    let mut v = match from.cmp(&to) {
+        core::cmp::Ordering::Less => cx.zext(d, out_w)?,
+        core::cmp::Ordering::Greater => cx.trunc(d, out_w)?,
+        core::cmp::Ordering::Equal => d,
+    };
+    if m != u64::MAX {
+        let km = cx.constant(&BitVec::wrapping_from_u64(out_w, m))?;
+        v = cx.bin(BinOp::And, v, km)?;
+    }
+    if a != 1 {
+        let ka = cx.constant(&BitVec::wrapping_from_u64(out_w, a))?;
+        v = cx.bin(BinOp::Mul, v, ka)?;
+    }
+    if b != 0 {
+        let kb = cx.constant(&BitVec::wrapping_from_u64(out_w, b))?;
+        v = cx.bin(BinOp::Add, v, kb)?;
+    }
+    Ok(v)
 }
 
 /// What [`decompose`] found.
@@ -253,7 +540,8 @@ impl<'a> Splitter<'a> {
     }
 
     fn finish(mut self, cx: &mut Context, simplified: Expr) -> Result<Decomposition, Error> {
-        let cases = self.split(cx, simplified, 0)?;
+        let base_assumptions = self.assumptions.cloned();
+        let cases = self.split(cx, simplified, 0, base_assumptions.as_ref())?;
         Ok(Decomposition {
             simplified,
             cases,
@@ -264,6 +552,16 @@ impl<'a> Splitter<'a> {
 
 impl Splitter<'_> {
     fn simplify(&mut self, cx: &mut Context, e: Expr, per_call: Budget) -> Result<Expr, Error> {
+        self.simplify_under(cx, e, self.assumptions, per_call)
+    }
+
+    fn simplify_under(
+        &mut self,
+        cx: &mut Context,
+        e: Expr,
+        assumptions: Option<&Assumptions>,
+        per_call: Budget,
+    ) -> Result<Expr, Error> {
         let run = Run::default()
             .with_per_call(per_call)
             .with_allowance(&mut self.allowance);
@@ -271,7 +569,7 @@ impl Splitter<'_> {
             Some(d) => run.with_deadline(d),
             None => run,
         };
-        let run = match self.assumptions {
+        let run = match assumptions {
             Some(a) => run.with_assumptions(a),
             None => run,
         };
@@ -314,7 +612,13 @@ impl Splitter<'_> {
         }
     }
 
-    fn split(&mut self, cx: &mut Context, node: Expr, depth: u8) -> Result<Case, Error> {
+    fn split(
+        &mut self,
+        cx: &mut Context,
+        node: Expr,
+        depth: u8,
+        active: Option<&Assumptions>,
+    ) -> Result<Case, Error> {
         if cx.as_const(node)?.is_some()
             || depth >= self.cfg.max_depth
             || self.leaves >= self.cfg.max_leaves
@@ -322,15 +626,49 @@ impl Splitter<'_> {
         {
             return Ok(Case::Leaf(node));
         }
-        let Some(cut) = self.best_cut(cx, node)? else {
+        let best_bool = self.best_cut(cx, node, active)?;
+        if let Some(cut) = &best_bool
+            && cut.constants == 2
+        {
+            if cut.then == cut.els {
+                return Ok(Case::Leaf(cut.then));
+            }
+            self.leaves += 1;
+            return Ok(Case::Split {
+                guard: cut.guard,
+                then: Box::new(Case::Leaf(cut.then)),
+                els: Box::new(Case::Leaf(cut.els)),
+            });
+        }
+        // Try multi-value small-domain cuts (e.g., `umulhi(mix, 10)` or `x & 0xf`) when no
+        // 1-bit guard already settled both sides to constants.
+        if self.cfg.max_domain_values >= 2
+            && self.cfg.max_domain_cuts > 0
+            && !self.spent_out()
+            && let Some(case) = self.best_domain_cut(cx, node, active)?
+        {
+            return Ok(case);
+        }
+        let Some(cut) = best_bool else {
             return Ok(Case::Leaf(node));
         };
         if cut.then == cut.els {
             return Ok(Case::Leaf(cut.then));
         }
         self.leaves += 1;
-        let then = self.split(cx, cut.then, depth + 1)?;
-        let els = self.split(cx, cut.els, depth + 1)?;
+        let (then_a, els_a) = if self.cfg.assume_branch_guards {
+            let mut ta = active.cloned().unwrap_or_default();
+            ta.assume_true(cx, cut.guard)?;
+            let mut ea = active.cloned().unwrap_or_default();
+            ea.assume_false(cx, cut.guard)?;
+            (Some(ta), Some(ea))
+        } else {
+            (None, None)
+        };
+        let then_ref = then_a.as_ref().or(active);
+        let els_ref = els_a.as_ref().or(active);
+        let then = self.split(cx, cut.then, depth + 1, then_ref)?;
+        let els = self.split(cx, cut.els, depth + 1, els_ref)?;
         Ok(Case::Split {
             guard: cut.guard,
             then: Box::new(then),
@@ -409,7 +747,8 @@ impl Splitter<'_> {
         Ok((size, guards))
     }
 
-    /// `node` with `guard` replaced by `value`, simplified.
+    /// `node` with `guard` replaced by `value`, simplified (propagating `guard == value` into
+    /// branch assumptions when `cfg.assume_branch_guards` is enabled).
     fn side(
         &mut self,
         cx: &mut Context,
@@ -417,25 +756,53 @@ impl Splitter<'_> {
         size: u32,
         guard: Expr,
         value: bool,
-    ) -> Result<Option<Expr>, Error> {
+        active: Option<&Assumptions>,
+    ) -> Result<Option<(Expr, bool)>, Error> {
         if self.spent_out() || u64::from(size) > self.allowance.remaining().pass_work {
             return Ok(None);
         }
+        let branch_a = if self.cfg.assume_branch_guards {
+            let mut a = active.cloned().unwrap_or_default();
+            if value {
+                a.assume_true(cx, guard)?;
+            } else {
+                a.assume_false(cx, guard)?;
+            }
+            if a.is_infeasible() {
+                return Ok(Some((node, true)));
+            }
+            Some(a)
+        } else {
+            None
+        };
         self.charge_walk(size);
         let k = cx.bool(value)?;
         let s = cx.substitute(&[node], &[(guard, k)])?[0];
-        self.simplify(cx, s, self.cfg.per_side).map(Some)
+        let eff = branch_a.as_ref().or(active);
+        let out = self.simplify_under(cx, s, eff, self.cfg.per_side)?;
+        Ok(Some((out, false)))
     }
 
-    fn best_cut(&mut self, cx: &mut Context, node: Expr) -> Result<Option<Cut>, Error> {
+    fn best_cut(
+        &mut self,
+        cx: &mut Context,
+        node: Expr,
+        active: Option<&Assumptions>,
+    ) -> Result<Option<Cut>, Error> {
         let (size, guards) = self.guards(cx, node)?;
         let mut best: Option<Cut> = None;
         for guard in guards {
-            let Some(then) = self.side(cx, node, size, guard, true)? else {
+            let Some((then, then_dead)) = self.side(cx, node, size, guard, true, active)? else {
                 break;
             };
-            let Some(els) = self.side(cx, node, size, guard, false)? else {
+            let Some((els, els_dead)) = self.side(cx, node, size, guard, false, active)? else {
                 break;
+            };
+            let (then, els) = match (then_dead, els_dead) {
+                (true, false) => (els, els),
+                (false, true) => (then, then),
+                (true, true) => continue,
+                (false, false) => (then, els),
             };
             if then == els {
                 // Both branches simplified to the exact same term: if it shrank (or is constant),
@@ -481,6 +848,294 @@ impl Splitter<'_> {
         }
         Ok(best)
     }
+
+    /// Finds deepest multi-bit subexpressions (`2..=64` bits) with small exact `Facts` domain
+    /// (`2 <= |V| <= max_domain_values`) in `node` or shared-symbol `active` assumptions, evaluates
+    /// each feasible value, and returns a balanced, run-grouped nested [`Case::Split`] tree when
+    /// every feasible branch simplifies to a constant.
+    fn best_domain_cut(
+        &mut self,
+        cx: &mut Context,
+        node: Expr,
+        active: Option<&Assumptions>,
+    ) -> Result<Option<Case>, Error> {
+        let max_vals = self.cfg.max_domain_values.min(HARD_MAX_DOMAIN_VALUES);
+        if max_vals < 2 || self.spent_out() {
+            return Ok(None);
+        }
+        let walk_cap = self
+            .allowance
+            .remaining()
+            .pass_work
+            .min(SELECTOR_WALK as u64) as usize;
+        if walk_cap < 4 {
+            return Ok(None);
+        }
+        let root = cx.id(node)?;
+        let mut seen: crate::hash::IdMap<u32, ()> = crate::hash::IdMap::default();
+        let mut stack = vec![root];
+        let mut cand_ids: Vec<u32> = Vec::new();
+        while let Some(id) = stack.pop() {
+            if seen.len() >= walk_cap {
+                break;
+            }
+            if seen.insert(id, ()).is_some() {
+                continue;
+            }
+            let n = cx.node(id);
+            if id != root && (2..=64).contains(&n.width) && n.op != OpCode::Const {
+                cand_ids.push(id);
+            }
+            for c in n.children() {
+                if !seen.contains_key(&c) {
+                    stack.push(c);
+                }
+            }
+        }
+        // Also collect small-domain subexpressions from `active` constraints sharing a symbol with
+        // `node` (e.g., a PRNG draw mentioned in assumptions even if `node` spells it differently).
+        if let Some(a) = active
+            && !a.is_empty()
+            && seen.len() < walk_cap
+        {
+            let node_syms = cx.symbols_in(&[node])?;
+            if !node_syms.is_empty() {
+                for (_, ce, _) in a.constraints() {
+                    if seen.len() >= walk_cap {
+                        break;
+                    }
+                    let c_syms = cx.symbols_in(&[ce])?;
+                    if !c_syms.iter().any(|s| node_syms.contains(s)) {
+                        continue;
+                    }
+                    let mut cstack = vec![ce.index()];
+                    while let Some(id) = cstack.pop() {
+                        if seen.len() >= walk_cap {
+                            break;
+                        }
+                        if seen.insert(id, ()).is_some() {
+                            continue;
+                        }
+                        let n = cx.node(id);
+                        if (2..=64).contains(&n.width) && n.op != OpCode::Const {
+                            cand_ids.push(id);
+                        }
+                        for c in n.children() {
+                            if !seen.contains_key(&c) {
+                                cstack.push(c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.charge_walk(seen.len() as u32);
+
+        // Enumerate small domains for candidate nodes; prefer deepest from root (smallest height,
+        // closest to leaves), then smallest domain size, then lowest node id.
+        let mut cuts: Vec<(u32, usize, u32, Expr, Vec<BitVec>)> = Vec::new();
+        for id in cand_ids {
+            if self.spent_out() {
+                break;
+            }
+            let e = cx.handle(id);
+            let Some(vals) = cx.enumerate_values_under(e, active, max_vals)? else {
+                continue;
+            };
+            if vals.len() >= 2 {
+                let h = cx.height(e)?;
+                cuts.push((h, vals.len(), id, e, vals));
+            }
+        }
+        if cuts.is_empty() {
+            return Ok(None);
+        }
+        cuts.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        cuts.truncate(self.cfg.max_domain_cuts);
+
+        let Some(node_size) = self.size_within(cx, node, u32::MAX)? else {
+            return Ok(None);
+        };
+        let sample_cfg = crate::sample::Config::default()
+            .with_scope(crate::sample::Scope::Reaching)
+            .with_moves(crate::sample::Moves::OnSparse)
+            .with_base_points(4)
+            .with_max_candidates(32);
+
+        for (_, _, _, cut_expr, vals) in cuts {
+            if self.spent_out() {
+                break;
+            }
+            let mut feasible_rows: Vec<(BitVec, Expr)> = Vec::new();
+            let mut all_const = true;
+            for v in &vals {
+                if self.spent_out() || u64::from(node_size) > self.allowance.remaining().pass_work {
+                    all_const = false;
+                    break;
+                }
+                let mut under = active.cloned().unwrap_or_default();
+                under.assume(cx, cut_expr, Facts::constant(v))?;
+                if under.is_infeasible() {
+                    continue;
+                }
+                self.charge_walk(node_size);
+                let kv = cx.constant(v)?;
+                let sub = cx.substitute(&[node], &[(cut_expr, kv)])?[0];
+                if cx.as_const(sub)?.is_none() {
+                    // Fast variance screen: if two concrete assignments under `under` produce
+                    // distinct values for `sub`, this branch cannot be a constant.
+                    let ss = crate::sample::collect_until(
+                        cx,
+                        &[sub],
+                        Some(&under),
+                        &sample_cfg,
+                        self.deadline,
+                    )?;
+                    if ss.varies(cx, sub)? {
+                        all_const = false;
+                        break;
+                    }
+                }
+                let simp = self.simplify_under(cx, sub, Some(&under), self.cfg.per_side)?;
+                if cx.as_const(simp)?.is_none() {
+                    all_const = false;
+                    break;
+                }
+                feasible_rows.push((*v, simp));
+            }
+            if !all_const || feasible_rows.is_empty() {
+                continue;
+            }
+            // Collapse adjacent values sharing the same constant into contiguous `(lo, hi, leaf)` runs.
+            let mut runs: Vec<(BitVec, BitVec, Expr)> = Vec::new();
+            for (v, leaf) in &feasible_rows {
+                if let Some(last) = runs.last_mut()
+                    && last.2 == *leaf
+                {
+                    last.1 = *v;
+                } else {
+                    runs.push((*v, *v, *leaf));
+                }
+            }
+            if runs.len() == 1 {
+                return Ok(Some(Case::Leaf(runs[0].2)));
+            }
+            // Check distinct constant count against remaining leaf allowance.
+            let mut distinct_leaves: Vec<Expr> = Vec::new();
+            for &(_, _, leaf) in &runs {
+                if !distinct_leaves.contains(&leaf) {
+                    distinct_leaves.push(leaf);
+                }
+            }
+            let needed_leaves = if distinct_leaves.len() == 2 {
+                2
+            } else {
+                runs.len()
+            };
+            if self.leaves + needed_leaves - 1 > self.cfg.max_leaves {
+                continue;
+            }
+            self.leaves += needed_leaves - 1;
+            let tree = if distinct_leaves.len() == 2 {
+                // Two distinct constants (possibly interleaved runs): single `Case::Split` with a
+                // compact run-grouped OR guard over the smaller set of runs!
+                let (c0, c1) = (distinct_leaves[0], distinct_leaves[1]);
+                let r0: Vec<usize> = runs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.2 == c0)
+                    .map(|(i, _)| i)
+                    .collect();
+                let r1: Vec<usize> = runs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| r.2 == c1)
+                    .map(|(i, _)| i)
+                    .collect();
+                let (guard_runs, then_leaf, els_leaf) = if r0.len() <= r1.len() {
+                    (r0, c0, c1)
+                } else {
+                    (r1, c1, c0)
+                };
+                let guard = build_runs_guard(cx, cut_expr, &runs, &guard_runs)?;
+                Case::Split {
+                    guard,
+                    then: Box::new(Case::Leaf(then_leaf)),
+                    els: Box::new(Case::Leaf(els_leaf)),
+                }
+            } else {
+                build_balanced_run_tree(cx, cut_expr, &runs)?
+            };
+            return Ok(Some(tree));
+        }
+        Ok(None)
+    }
+}
+
+/// Builds a compact 1-bit guard testing whether `d` lies in any of the runs at `indices` within
+/// the complete sorted partition `runs`.
+fn build_runs_guard(
+    cx: &mut Context,
+    d: Expr,
+    runs: &[(BitVec, BitVec, Expr)],
+    indices: &[usize],
+) -> Result<Expr, Error> {
+    let mut out: Option<Expr> = None;
+    for &idx in indices {
+        let (lo, hi, _) = runs[idx];
+        let g = if lo == hi {
+            let k = cx.constant(&lo)?;
+            cx.cmp(CmpOp::Eq, d, k)?
+        } else if idx == 0 {
+            let k = cx.constant(&hi)?;
+            cx.cmp(CmpOp::Ule, d, k)?
+        } else if idx + 1 == runs.len() {
+            let k = cx.constant(&lo)?;
+            cx.cmp(CmpOp::Ule, k, d)?
+        } else {
+            let klo = cx.constant(&lo)?;
+            let span = BitVec::apply_bin(BinOp::Sub, &hi, &lo)?;
+            let kspan = cx.constant(&span)?;
+            let delta = cx.bin(BinOp::Sub, d, klo)?;
+            cx.cmp(CmpOp::Ule, delta, kspan)?
+        };
+        out = Some(match out {
+            None => g,
+            Some(prev) => cx.bin(BinOp::Or, prev, g)?,
+        });
+    }
+    Ok(out.expect("non-empty run indices"))
+}
+
+/// Emits a balanced nested `Case::Split` binary tree over sorted contiguous runs `(lo, hi, leaf)`.
+fn build_balanced_run_tree(
+    cx: &mut Context,
+    d: Expr,
+    runs: &[(BitVec, BitVec, Expr)],
+) -> Result<Case, Error> {
+    debug_assert!(!runs.is_empty());
+    if runs.len() == 1 {
+        return Ok(Case::Leaf(runs[0].2));
+    }
+    let mid = runs.len() / 2;
+    let guard = if mid == 1 && runs[0].0 == runs[0].1 {
+        let k = cx.constant(&runs[0].0)?;
+        cx.cmp(CmpOp::Eq, d, k)?
+    } else {
+        let k = cx.constant(&runs[mid - 1].1)?;
+        cx.cmp(CmpOp::Ule, d, k)?
+    };
+    let then = build_balanced_run_tree(cx, d, &runs[..mid])?;
+    let els = build_balanced_run_tree(cx, d, &runs[mid..])?;
+    Ok(Case::Split {
+        guard,
+        then: Box::new(then),
+        els: Box::new(els),
+    })
 }
 
 #[cfg(test)]
@@ -617,5 +1272,87 @@ mod tests {
         values.sort_unstable();
         assert_eq!(values, [0x10, 0x20]);
         exact(&mut cx, e, &d.cases, &[0, 1, 0x1d3c_5b7a, u64::MAX]);
+    }
+
+    #[test]
+    fn small_domain_cut_decomposes_umulhi_draw_and_prunes_infeasible_branches() {
+        let mut cx = Context::new();
+        // `d = umulhi(mix, 10)` has exact facts domain `0..=9`; combine with cancelling noise `y ^ y`
+        // and non-trivial arithmetic `(d * d + 3) & 0xff`.
+        let e = parse(
+            &mut cx,
+            "((umulhi(mix, 10) * umulhi(mix, 10) + 3) & 0xff) + ((y | z) - (y & z) - (y ^ z))",
+        );
+        let d = decompose(&mut cx, &Engine::standard(), e, None, &Config::default()).unwrap();
+        let vals: Vec<u64> = d
+            .cases
+            .values(&cx)
+            .expect("all leaves must be constants")
+            .iter()
+            .map(|v| v.to_u64().unwrap())
+            .collect();
+        let expected: Vec<u64> = (0u64..10).map(|i| (i * i + 3) & 0xff).collect();
+        assert_eq!(vals, expected);
+        assert!(d.cases.depth() <= 4, "balanced tree must have depth <= 4");
+        exact(
+            &mut cx,
+            e,
+            &d.cases,
+            &[0, 1, 0x1999_9999_9999_999a, 0x8000_0000_0000_0000, u64::MAX],
+        );
+
+        // With assumption `umulhi(mix, 10) <u 4`, infeasible branches `4..=9` are pruned!
+        let mut a = Assumptions::new();
+        let guard = parse(&mut cx, "umulhi(mix, 10) <u 4");
+        a.assume_true(&mut cx, guard).unwrap();
+        let d2 = decompose(
+            &mut cx,
+            &Engine::standard(),
+            e,
+            Some(&a),
+            &Config::default(),
+        )
+        .unwrap();
+        let vals2: Vec<u64> = d2
+            .cases
+            .values(&cx)
+            .expect("pruned leaves must be constants")
+            .iter()
+            .map(|v| v.to_u64().unwrap())
+            .collect();
+        assert_eq!(vals2, vec![3, 4, 7, 12]);
+    }
+
+    #[test]
+    fn to_compact_expr_collapses_linear_small_domain_table() {
+        let mut cx = Context::new();
+        // `d = x & 5` takes `{0, 1, 4, 5}`; map `d -> 0x100 + 7 * d` via a multi-branch select tree
+        // and verify `to_compact_expr` recovers the smaller linear expression `0x100 + 7 * d`.
+        let d = parse(&mut cx, "x & 5");
+        let e = parse(
+            &mut cx,
+            "select((x & 5) == 0, 0x100:64, select((x & 5) == 1, 0x107, select((x & 5) == 4, 0x11c, 0x123)))",
+        );
+        let dec = decompose(&mut cx, &Engine::standard(), e, None, &Config::default()).unwrap();
+        let plain = dec.cases.to_expr(&mut cx).unwrap();
+        let compact = dec.cases.to_compact_expr(&mut cx).unwrap();
+        let ps = match cx.dag_size(&[plain], 1024).unwrap() {
+            Bounded::Exact(n) => n,
+            Bounded::AtLeast(n) => n,
+        };
+        let cs = match cx.dag_size(&[compact], 1024).unwrap() {
+            Bounded::Exact(n) => n,
+            Bounded::AtLeast(n) => n,
+        };
+        assert!(cs < ps, "expected compact ({cs}) < plain ({ps})");
+        let _ = d;
+        for v in 0u64..16 {
+            let env = FnEnv(|_: &SymbolKey, w: Width| Some(BitVec::wrapping_from_u64(w, v)));
+            assert_eq!(
+                cx.eval(&[e], &env).unwrap(),
+                cx.eval(&[compact], &env).unwrap(),
+                "mismatch at {v}"
+            );
+        }
     }
 }

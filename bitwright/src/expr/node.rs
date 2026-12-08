@@ -92,6 +92,16 @@ pub(crate) enum OpCode {
     FFromU,
     FToS,
     FToU,
+    // Arrays (QF_ABV): appended after floating-point opcodes so every earlier discriminant is
+    // unchanged. `ArrSym`..=`ArrIte` produce array-sorted nodes (`width` = elem_w; for `ArrSym`
+    // and `ArrConst`, `b` = idx_w); `ArrSelect` produces an `elem_w`-bit BV; `ArrEq` produces a
+    // 1-bit BV.
+    ArrSym,
+    ArrConst,
+    ArrStore,
+    ArrIte,
+    ArrSelect,
+    ArrEq,
 }
 
 /// The extension opcodes, by `(arity - 1) * 8 + output`.
@@ -240,7 +250,7 @@ impl OpCode {
     }
 
     /// Every opcode, in discriminant order (a new opcode is appended to both).
-    pub(crate) const ALL: [OpCode; 80] = [
+    pub(crate) const ALL: [OpCode; 86] = [
         OpCode::Const,
         OpCode::Sym,
         OpCode::Not,
@@ -321,7 +331,21 @@ impl OpCode {
         OpCode::FFromU,
         OpCode::FToS,
         OpCode::FToU,
+        OpCode::ArrSym,
+        OpCode::ArrConst,
+        OpCode::ArrStore,
+        OpCode::ArrIte,
+        OpCode::ArrSelect,
+        OpCode::ArrEq,
     ];
+
+    /// Bitmask of all array opcodes in `Meta::ops`.
+    pub(crate) const ARR_OPS_MASK: u128 = (1u128 << (OpCode::ArrSym as u8))
+        | (1u128 << (OpCode::ArrConst as u8))
+        | (1u128 << (OpCode::ArrStore as u8))
+        | (1u128 << (OpCode::ArrIte as u8))
+        | (1u128 << (OpCode::ArrSelect as u8))
+        | (1u128 << (OpCode::ArrEq as u8));
 
     /// Number of child nodes: one load (`children` asks it of every node it walks).
     pub(crate) const fn arity(self) -> usize {
@@ -330,7 +354,7 @@ impl OpCode {
 
     const fn arity_of(self) -> usize {
         match self {
-            OpCode::Const | OpCode::Sym => 0,
+            OpCode::Const | OpCode::Sym | OpCode::ArrSym => 0,
             OpCode::Not
             | OpCode::Neg
             | OpCode::Popcnt
@@ -340,8 +364,10 @@ impl OpCode {
             | OpCode::BitRev
             | OpCode::Zext
             | OpCode::Sext
-            | OpCode::Extract => 1,
-            OpCode::Select => 3,
+            | OpCode::Extract
+            | OpCode::ArrConst => 1,
+            OpCode::Select | OpCode::ArrStore | OpCode::ArrIte => 3,
+            OpCode::ArrSelect | OpCode::ArrEq => 2,
             op if op.is_fp() => match crate::fp::node::Kind::of(op) {
                 Some(k) => k.arity(),
                 None => 2,
@@ -353,9 +379,23 @@ impl OpCode {
         }
     }
 
-    /// Whether this is a floating-point opcode: those come after every other.
+    /// Whether this is a floating-point opcode.
     pub(crate) const fn is_fp(self) -> bool {
-        self as u8 > OpCode::Ext3o7 as u8
+        let raw = self as u8;
+        raw >= OpCode::FAdd as u8 && raw <= OpCode::FToU as u8
+    }
+
+    /// Whether this is any array opcode (`ArrSym..=ArrEq`).
+    pub(crate) const fn is_arr(self) -> bool {
+        let raw = self as u8;
+        raw >= OpCode::ArrSym as u8 && raw <= OpCode::ArrEq as u8
+    }
+
+    /// Whether this opcode produces an array-sorted node (`ArrSym`, `ArrConst`, `ArrStore`,
+    /// `ArrIte`), as opposed to a bit-vector (`ArrSelect`, `ArrEq`, and all non-array ops).
+    pub(crate) const fn is_array_sort(self) -> bool {
+        let raw = self as u8;
+        raw >= OpCode::ArrSym as u8 && raw <= OpCode::ArrIte as u8
     }
 }
 

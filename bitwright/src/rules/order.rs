@@ -28,7 +28,7 @@ use crate::expr::{Context, OpCode};
 /// Precedence rank of an operator; higher is "bigger". Leaves are 0.
 pub(crate) fn op_rank(op: OpCode) -> u8 {
     match op {
-        OpCode::Const | OpCode::Sym => 0,
+        OpCode::Const | OpCode::Sym | OpCode::ArrSym => 0,
         OpCode::Eq => 10,
         OpCode::Ne => 11,
         OpCode::Ult => 12,
@@ -86,6 +86,11 @@ pub(crate) fn op_rank(op: OpCode) -> u8 {
         OpCode::FFromU => 84,
         OpCode::FToS => 85,
         OpCode::FToU => 86,
+        OpCode::ArrConst => 87,
+        OpCode::ArrStore => 88,
+        OpCode::ArrIte => 89,
+        OpCode::ArrSelect => 90,
+        OpCode::ArrEq => 91,
         // Extension outputs: opaque to rules, ranked above everything built in. Listed one by
         // one, so a new built-in opcode must be given its own rank.
         OpCode::Ext1o0
@@ -133,6 +138,7 @@ fn op_commutative(op: OpCode) -> bool {
             | OpCode::FMin
             | OpCode::FMax
             | OpCode::FEq
+            | OpCode::ArrEq
     )
 }
 

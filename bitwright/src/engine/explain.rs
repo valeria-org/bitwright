@@ -63,6 +63,14 @@ pub enum Explanation {
         /// The values, as disjoint unsigned intervals `[lo, hi]`, ascending.
         set: Vec<(BitVec, BitVec)>,
     },
+    /// The compares pass minimized a multi-variable Boolean combination of interval comparisons
+    /// over their induced atomic-interval grid.
+    IntervalBool {
+        /// The distinct 1-bit flags and interval-tested expressions in the grid.
+        vars: Vec<Expr>,
+        /// Total atomic classes across `vars`.
+        classes: usize,
+    },
     /// The linear MBA pass read the node as a linear combination of bitwise functions of its
     /// atoms, determined by its values at the 2^t corners where each atom is all zeros or all
     /// ones.
@@ -199,6 +207,7 @@ pub(super) fn exprs(why: &Explanation, f: &mut dyn FnMut(Expr)) {
             f(*y);
         }
         Explanation::Intervals { x, .. } => f(*x),
+        Explanation::IntervalBool { vars, .. } => vars.iter().for_each(|&e| f(e)),
         Explanation::Shuffle { bits } => {
             for b in bits {
                 if let Source::Bit { of, .. } | Source::NotBit { of, .. } = b {
@@ -298,6 +307,11 @@ pub(super) fn write(out: &mut String, why: &Explanation, id: &dyn Fn(Expr) -> u6
                 o.out.push(']');
             }
             o.out.push(']');
+        }
+        Explanation::IntervalBool { vars, classes } => {
+            o.str("kind", "interval_bool");
+            ids(&mut o, "vars", vars);
+            o.num("classes", *classes as u64);
         }
         Explanation::LinearMba {
             atoms,

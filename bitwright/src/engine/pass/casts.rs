@@ -2137,6 +2137,9 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                 }
             }
         }
+        if let Some(step) = concat_sign_extend(r, cx, n)? {
+            return Ok(step);
+        }
         if let Some(step) = super::bitwise::packed_lane_add(r, cx, n)? {
             return Ok(step);
         }
@@ -2599,6 +2602,225 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
     finish(r, cx, PassKind::Casts, n, e, before, &st.stops, fin)
 }
 
+/// Recognizes a 1-bit predicate `cond` that tests a single bit `j` of some node `src`, returning
+/// `Some((src, j, inv))` when `cond == bit_j(src) ^ inv` for all inputs.
+fn single_bit_cond(cx: &Context, cond: u32, depth: u8) -> Option<(u32, u16, bool)> {
+    if depth == 0 || cx.wid(cond) != 1 {
+        return None;
+    }
+    let n = cx.node(cond);
+    match n.op {
+        OpCode::Not => {
+            let (src, bit, inv) = single_bit_cond(cx, n.a, depth - 1)?;
+            Some((src, bit, !inv))
+        }
+        OpCode::Extract => Some((n.a, n.b as u16, false)),
+        OpCode::Ult => {
+            let wa = cx.width_of(n.a);
+            if cx.const_val(n.b) == Some(BitVec::smin(wa)) {
+                Some((n.a, wa.bits() - 1, true))
+            } else {
+                None
+            }
+        }
+        OpCode::Ule => {
+            let wa = cx.width_of(n.a);
+            if cx.const_val(n.a) == Some(BitVec::smin(wa)) {
+                Some((n.b, wa.bits() - 1, false))
+            } else if cx.const_val(n.b) == Some(BitVec::smax(wa)) {
+                Some((n.a, wa.bits() - 1, true))
+            } else {
+                None
+            }
+        }
+        OpCode::Slt => {
+            let wa = cx.width_of(n.a);
+            if cx.const_val(n.b).is_some_and(|v| v.is_zero()) {
+                Some((n.a, wa.bits() - 1, false))
+            } else if cx.const_val(n.a).is_some_and(|v| v.is_ones()) {
+                Some((n.b, wa.bits() - 1, true))
+            } else {
+                None
+            }
+        }
+        OpCode::Sle => {
+            let wa = cx.width_of(n.a);
+            if cx.const_val(n.a).is_some_and(|v| v.is_zero()) {
+                Some((n.b, wa.bits() - 1, true))
+            } else if cx.const_val(n.b).is_some_and(|v| v.is_ones()) {
+                Some((n.a, wa.bits() - 1, false))
+            } else {
+                None
+            }
+        }
+        OpCode::Eq | OpCode::Ne => {
+            let eq_zero = n.op == OpCode::Eq;
+            let other = if cx.const_val(n.b).is_some_and(|v| v.is_zero()) {
+                n.a
+            } else if cx.const_val(n.a).is_some_and(|v| v.is_zero()) {
+                n.b
+            } else {
+                return None;
+            };
+            let on = cx.node(other);
+            match on.op {
+                OpCode::Extract if on.width == 1 => Some((on.a, on.b as u16, eq_zero)),
+                OpCode::And => {
+                    let (src, mask) = match (cx.const_val(on.a), cx.const_val(on.b)) {
+                        (None, Some(k)) => (on.a, k),
+                        (Some(k), None) => (on.b, k),
+                        _ => return None,
+                    };
+                    if crate::facts::known::count_ones(&mask) == 1 {
+                        let bit = crate::facts::known::trailing_zeros(&mask) as u16;
+                        Some((src, bit, eq_zero))
+                    } else {
+                        None
+                    }
+                }
+                OpCode::LShr => {
+                    let wx = cx.wid(on.a);
+                    if cx.const_val(on.b).and_then(|v| v.to_u64()) == Some(u64::from(wx - 1)) {
+                        Some((on.a, wx - 1, eq_zero))
+                    } else {
+                        None
+                    }
+                }
+                _ if on.width == 1 => {
+                    let (src, bit, inv) = single_bit_cond(cx, other, depth - 1)?;
+                    Some((src, bit, inv ^ eq_zero))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Recognizes a uniform bit-replicated fill (`0` or `-1`) driven by a single bit `j` of `src`,
+/// returning `Some((src, j, inv, select_node))` when every bit of `id` equals `bit_j(src) ^ inv`,
+/// with `select_node` naming the matched `Select` if the fill came from one.
+fn bit_fill_of(cx: &Context, id: u32, depth: u8) -> Option<(u32, u16, bool, Option<u32>)> {
+    if depth == 0 {
+        return None;
+    }
+    let n = cx.node(id);
+    match n.op {
+        OpCode::Extract => bit_fill_of(cx, n.a, depth - 1),
+        OpCode::Sext => {
+            if cx.wid(n.a) == 1 {
+                let (src, bit, inv) = single_bit_cond(cx, n.a, depth - 1)?;
+                Some((src, bit, inv, None))
+            } else {
+                bit_fill_of(cx, n.a, depth - 1)
+            }
+        }
+        OpCode::AShr => {
+            if cx.const_val(n.b).and_then(|v| v.to_u64()) == Some(u64::from(n.width - 1)) {
+                Some((n.a, n.width - 1, false, None))
+            } else {
+                None
+            }
+        }
+        OpCode::Select => {
+            let (t, f) = (cx.const_val(n.b)?, cx.const_val(n.c)?);
+            let flip = if t.is_zero() && f.is_ones() {
+                true
+            } else if t.is_ones() && f.is_zero() {
+                false
+            } else {
+                return None;
+            };
+            let (src, bit, inv) = single_bit_cond(cx, n.a, depth - 1)?;
+            Some((src, bit, inv ^ flip, Some(id)))
+        }
+        _ => None,
+    }
+}
+
+/// Whether bit `bit` of `src` is identical to the sign bit (MSB) of `target`.
+fn sign_bit_matches(cx: &Context, src: u32, bit: u16, target: u32) -> bool {
+    let wt = cx.wid(target);
+    if src == target && bit + 1 == wt {
+        return true;
+    }
+    let tn = cx.node(target);
+    if tn.op == OpCode::Extract && tn.a == src && u32::from(bit) + 1 == tn.b + u32::from(tn.width) {
+        return true;
+    }
+    let sn = cx.node(src);
+    sn.op == OpCode::Extract && sn.a == target && sn.b + u32::from(bit) + 1 == u32::from(wt)
+}
+
+/// Rewrites `concat(sign_fill(x), x)` to `sext(x)`, `concat(sign_fill(x), concat(x, 0:s))` to
+/// `sext(x) << s`, and `concat(sign_fill(x), concat(x, tail))` to `concat(sext(x), tail)` when
+/// strictly smaller, eliminating select/comparison-encoded sign extensions.
+fn concat_sign_extend(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+) -> Result<Option<Step>, Stop> {
+    let node = cx.node(n);
+    let w = node.width;
+    let Some((src, bit, false, sel)) = bit_fill_of(cx, node.a, 8) else {
+        return Ok(None);
+    };
+    // If the fill comes from a `Select` that is shared with other consumers, rewriting this
+    // `concat` cannot eliminate the select and may break downstream sharing.
+    if let Some(sel_id) = sel {
+        super::refresh_uses(r, cx)?;
+        if r.life.live.uses(sel_id).is_some_and(|u| u > 1) {
+            return Ok(None);
+        }
+    }
+    let lo = node.b;
+    if sign_bit_matches(cx, src, bit, lo) {
+        let before = cx.len() as u32;
+        let e = r.build(cx, |cx| cx.c_sext(lo, w))?;
+        return match finish(r, cx, PassKind::Casts, n, e, before, &[lo], Fin::FINAL)? {
+            Step::Normal(_) => Ok(None),
+            done => Ok(Some(done)),
+        };
+    }
+    let ln = cx.node(lo);
+    if ln.op == OpCode::Concat && sign_bit_matches(cx, src, bit, ln.a) {
+        let mid = ln.a;
+        let tail = ln.b;
+        let s = cx.wid(tail);
+        let before = cx.len() as u32;
+        if cx.const_val(tail).is_some_and(|v| v.is_zero()) {
+            let e = r.build(cx, |cx| {
+                let ext = cx.c_sext(mid, w)?;
+                let sh = cx.mk_const_u64(w, u64::from(s))?;
+                cx.c_bin(BinOp::Shl, ext, sh)
+            })?;
+            return match finish(r, cx, PassKind::Casts, n, e, before, &[mid], Fin::FINAL)? {
+                Step::Normal(_) => Ok(None),
+                done => Ok(Some(done)),
+            };
+        }
+        let ext_w = w - s;
+        let e = r.build(cx, |cx| {
+            let ext = cx.c_sext(mid, ext_w)?;
+            cx.c_concat(ext, tail)
+        })?;
+        return match finish(
+            r,
+            cx,
+            PassKind::Casts,
+            n,
+            e,
+            before,
+            &[mid, tail],
+            Fin::FINAL,
+        )? {
+            Step::Normal(_) => Ok(None),
+            done => Ok(Some(done)),
+        };
+    }
+    Ok(None)
+}
+
 #[cfg(all(test, feature = "prove"))]
 mod extra_tests {
     use crate::{Context, ParseOptions, Width};
@@ -2653,5 +2875,62 @@ mod extra_tests {
                 "expected Refuted for {text}, got {out:?}"
             );
         }
+    }
+
+    #[test]
+    fn concat_sign_extend_collapses_select_fill_and_respects_sharing() {
+        use crate::engine::{Budget, Engine, Run, Strategy};
+
+        let engine = Engine::builder()
+            .builtin()
+            .strategy(Strategy::deobfuscate())
+            .build()
+            .unwrap();
+        let o32 = ParseOptions::width(Width::W32);
+
+        // 1. Shifted select-encoded sign extension collapses to `sext<64>(x) << 5` (no `select`).
+        let mut cx = Context::new();
+        let shifted = cx
+            .parse(
+                "concat(select(x <u 0x80000000:32, 0:27, -1:27), concat(x, 0:5))",
+                &o32,
+            )
+            .unwrap();
+        let (out_sh, deriv_sh) = engine
+            .derive(
+                &mut cx,
+                shifted,
+                Run::default().with_per_call(Budget::fuel(1 << 13)),
+            )
+            .unwrap();
+        let rendered_sh = cx.display(out_sh.expr).to_string();
+        assert!(
+            !rendered_sh.contains("select") && rendered_sh.contains("sext"),
+            "expected select-free sext shift, got: {rendered_sh}"
+        );
+        let rep_sh = deriv_sh.check(&crate::prove::Config::default()).unwrap();
+        assert!(
+            rep_sh.certified() && rep_sh.unproved.is_empty(),
+            "{rep_sh:?}"
+        );
+
+        // 2. Direct select-encoded sign extension collapses to `sext<64>(x)`.
+        let direct = cx
+            .parse("concat(select(x <u 0x80000000:32, 0:32, -1:32), x)", &o32)
+            .unwrap();
+        let (out_dir, deriv_dir) = engine
+            .derive(
+                &mut cx,
+                direct,
+                Run::default().with_per_call(Budget::fuel(1 << 13)),
+            )
+            .unwrap();
+        let rendered_dir = cx.display(out_dir.expr).to_string();
+        assert_eq!(rendered_dir, "sext<64>(x)");
+        let rep_dir = deriv_dir.check(&crate::prove::Config::default()).unwrap();
+        assert!(
+            rep_dir.certified() && rep_dir.unproved.is_empty(),
+            "{rep_dir:?}"
+        );
     }
 }

@@ -343,6 +343,7 @@ impl PartialEq for Store {
             && self.classes == o.classes
             && self.infeasible == o.infeasible
             && self.truncated == o.truncated
+            && self.declaration_revision == o.declaration_revision
     }
 }
 
@@ -445,6 +446,7 @@ impl Assumptions {
                 changed: Vec::new(),
                 steps: STEPS,
                 closure_steps: 512,
+                zone_steps: 512,
                 store,
                 work: Vec::new(),
                 rel_queue: Vec::new(),
@@ -659,6 +661,8 @@ pub(crate) struct Env {
     pub(crate) fp_assumed: IdMap<u32, (crate::fp::FpFormat, super::fp::Floats, Reliance)>,
     /// Assumed IEEE-754 orderings between two classes of format `f`, keyed by `(lo, hi, f)` (`lo < hi`).
     pub(crate) fp_relations: IdMap<(u32, u32, crate::fp::FpFormat), (u8, Reliance)>,
+    /// Bounded difference-bound / zone tables (`U(x) - U(y) <= c` and `S(x) - S(y) <= c`).
+    pub(crate) zones: super::zone::ZoneTable,
 }
 
 impl Default for Env {
@@ -673,6 +677,7 @@ impl Default for Env {
             offset_rels: Vec::new(),
             fp_assumed: IdMap::default(),
             fp_relations: IdMap::default(),
+            zones: super::zone::ZoneTable::default(),
             min: u32::MAX,
             infeasible: None,
         }
@@ -684,9 +689,11 @@ impl Env {
         self.assumed.is_empty()
             && self.relations.is_empty()
             && self.root.is_empty()
+            && self.slice_rels.is_empty()
             && self.offset_rels.is_empty()
             && self.fp_assumed.is_empty()
             && self.fp_relations.is_empty()
+            && self.zones.is_empty()
     }
 
     /// The IEEE-754 worlds left for `(a, b)` in format `f`, and what they rely on.
@@ -863,6 +870,8 @@ struct Propagation<'p> {
     steps: u32,
     /// Separate budget for transitive ordering closure so it cannot starve backward steps.
     closure_steps: u32,
+    /// Separate budget for difference-bound zone closure steps.
+    zone_steps: u32,
     store: &'p mut Store,
     /// Pending requirements: node, facts it must satisfy, and what they rely on.
     work: Vec<(u32, Facts, Reliance)>,
@@ -918,11 +927,76 @@ impl Propagation<'_> {
             let rel = rel | cur_rel;
             self.record(cx, n, new, rel);
             changed = true;
+            if !self.record_zone_unary(cx, n, new, rel) {
+                return Ok(true);
+            }
             if !self.backward(cx, n, new, rel)? {
                 return Ok(true);
             }
         }
         Ok(changed)
+    }
+
+    /// Feeds unary bounds of `n` into any existing zone tracking `n` and refreshes wrap-safe
+    /// offset links in case new bounds unlocked a no-wrap proof.
+    fn record_zone_unary(&mut self, cx: &Context, n: u32, f: Facts, rel: Reliance) -> bool {
+        if self.store.env.zones.is_empty() {
+            return true;
+        }
+        let (rep, rep_rel) = self.store.env.find(n);
+        let mut derived = super::zone::ZoneDerived::default();
+        let step = self.store.env.zones.record_unary_facts(
+            rep,
+            &f,
+            rel | rep_rel,
+            &mut self.zone_steps,
+            &mut derived,
+        );
+        if !self.handle_zone_step(step, derived) {
+            return false;
+        }
+        let mut derived2 = super::zone::ZoneDerived::default();
+        let step2 = super::zone::ZoneTable::refresh_offset_links(
+            cx,
+            &mut self.store.env,
+            f.width(),
+            rel | rep_rel,
+            &mut self.zone_steps,
+            &mut derived2,
+        );
+        self.handle_zone_step(step2, derived2)
+    }
+
+    fn handle_zone_step(
+        &mut self,
+        step: super::zone::ZoneStep,
+        derived: super::zone::ZoneDerived,
+    ) -> bool {
+        use super::zone::ZoneStep;
+        match step {
+            ZoneStep::Infeasible(r) => {
+                self.infeasible(r);
+                return false;
+            }
+            ZoneStep::Truncated => {
+                self.store.truncated = true;
+            }
+            ZoneStep::Updated | ZoneStep::Unchanged => {}
+        }
+        for (node, f, r) in derived.unary {
+            self.work.push((node, f, r));
+        }
+        for (op, a, b, r) in derived.relations {
+            if !self.relate(op, a, b, true, r) {
+                return false;
+            }
+        }
+        for (a, b, off, r) in derived.offsets {
+            if !self.add_offset_rel(a, b, off, r) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Stores refined facts for `n`.
@@ -1233,6 +1307,23 @@ impl Propagation<'_> {
             if !self.relate(cmp, kids[0], kids[1], holds, all) {
                 return Ok(false);
             }
+            if !matches!(cmp, CmpOp::Eq | CmpOp::Ne) {
+                let mut z_derived = super::zone::ZoneDerived::default();
+                let z_step = super::zone::ZoneTable::record_cmp(
+                    cx,
+                    &mut self.store.env,
+                    cmp,
+                    kids[0],
+                    kids[1],
+                    holds,
+                    all,
+                    &mut self.zone_steps,
+                    &mut z_derived,
+                );
+                if !self.handle_zone_step(z_step, z_derived) {
+                    return Ok(false);
+                }
+            }
             if matches!(cmp, CmpOp::Eq | CmpOp::Ne) {
                 let is_eq = (cmp == CmpOp::Eq) == holds;
                 let (mut px, mut py) = (kids[0], kids[1]);
@@ -1277,9 +1368,11 @@ impl Propagation<'_> {
                         mask,
                         xor_diff,
                     } => {
-                        if !self.store.env.slice_rels.iter().any(|(h, l, m, x, _)| {
-                            *h == hi && *l == lo && *m == mask && *x == xor_diff
-                        }) {
+                        if self.store.env.slice_rels.len() < 128
+                            && !self.store.env.slice_rels.iter().any(|(h, l, m, x, _)| {
+                                *h == hi && *l == lo && *m == mask && *x == xor_diff
+                            })
+                        {
                             self.store.env.min = self.store.env.min.min(hi.min(lo));
                             self.store
                                 .env
@@ -1574,14 +1667,23 @@ impl Propagation<'_> {
         self.store.env.min = self.store.env.min.min(lo);
         self.invalidate_from(lo);
         // Rewrite any existing entry whose base was `hi` so all offsets point directly to `lo`.
-        for entry in &mut self.store.env.offset_rels {
+        // Any entry whose resulting offset collapses to zero becomes an exact equality class merge.
+        let mut zero_merges: Vec<(u32, u32, Reliance)> = Vec::new();
+        self.store.env.offset_rels.retain_mut(|entry| {
             if entry.1 == hi && entry.2.width() == w {
                 entry.1 = lo;
                 entry.2 = BitVec::bin_unchecked(BinOp::Add, &entry.2, &hi_off);
                 entry.3 |= all;
+                if entry.2.is_zero() {
+                    zero_merges.push((entry.0, lo, entry.3));
+                    return false;
+                }
             }
+            true
+        });
+        if self.store.env.offset_rels.len() < 128 {
+            self.store.env.offset_rels.push((hi, lo, hi_off, all));
         }
-        self.store.env.offset_rels.push((hi, lo, hi_off, all));
         if let Some(&(f_lo, r_lo)) = self.store.env.assumed.get(&lo) {
             self.work
                 .push((hi, super::backward::plus_const(&f_lo, &hi_off), all | r_lo));
@@ -1590,6 +1692,11 @@ impl Propagation<'_> {
             let neg_off = BitVec::un_unchecked(UnOp::Neg, &hi_off);
             self.work
                 .push((lo, super::backward::plus_const(&f_hi, &neg_off), all | r_hi));
+        }
+        for (member, base, mrel) in zero_merges {
+            if !self.relate(CmpOp::Eq, member, base, true, mrel) {
+                return false;
+            }
         }
         true
     }
@@ -1644,6 +1751,18 @@ impl Propagation<'_> {
                 self.narrow(y, x, worlds::swap(m), rel)
             };
             if !ok {
+                return false;
+            }
+        }
+        // Rekey difference-bound zones referencing `hi` onto `lo`.
+        if !self.store.env.zones.is_empty() {
+            let mut z_derived = super::zone::ZoneDerived::default();
+            let z_step =
+                self.store
+                    .env
+                    .zones
+                    .merge_nodes(lo, hi, rel, &mut self.zone_steps, &mut z_derived);
+            if !self.handle_zone_step(z_step, z_derived) {
                 return false;
             }
         }

@@ -234,6 +234,10 @@ pub(in crate::engine::pass) fn prove_equal(
         };
         let mut ok_eval = true;
         for &i in &nodes {
+            if cx.node(i).op.is_arr() {
+                ok_eval = false;
+                break;
+            }
             let w_i = cx.width_of(i);
             let seed = cx.meta[i as usize].shash;
             let declared = cx.declared_at(i);

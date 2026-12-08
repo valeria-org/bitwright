@@ -2837,14 +2837,16 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
 /// Fold an `Or` or `Concat` of disjoint contiguous bit-lanes adding constants to one word `x`
 /// (`((x + C_1) & M_1) | ((x + C_2) & M_2) | … | (x & M_0)` or slice `concat` equivalents where
 /// each `C_i` has zero bits below `M_i`) into SWAR carry-barrier form
-/// `((x & L) + K_L) ^ ((x & H) ^ K_H)`.
+/// `((x & L) + K_L) ^ ((x & H) ^ K_H)` (or for 2-variable uniform SWAR `concat(x_i ± y_i)`:
+/// `((x & ~H) + (y & ~H)) ^ ((x ^ y) & H)` and `((x | H) - (y & ~H)) ^ ((x ^ ~y) & H)`),
+/// supporting full widths up to 512 bits.
 pub(super) fn packed_lane_add(
     r: &mut Runner<'_, '_>,
     cx: &mut Context,
     n: u32,
 ) -> Result<Option<Step>, Stop> {
     let wb = cx.wid(n);
-    if !(4..=128).contains(&wb) {
+    if !(4..=512).contains(&wb) {
         return Ok(None);
     }
     if r.chain_parent
@@ -2853,32 +2855,69 @@ pub(super) fn packed_lane_add(
     {
         return Ok(None);
     }
-    let mask_of = |bits: u16| -> u128 {
-        if bits == 0 {
-            0
-        } else {
-            u128::MAX >> (128 - u32::from(bits))
-        }
+    if cx.node(n).op == OpCode::Concat
+        && let Some(step) = packed_lane_bin(r, cx, n)?
+    {
+        return Ok(Some(step));
+    }
+    let w = cx.width_of(n);
+    let mask_of = |w_cur: crate::Width, bits: u16| -> BitVec {
+        crate::facts::known::low_mask(w_cur, u32::from(bits))
     };
-    let full = mask_of(wb);
-    let mut stack: Vec<(u32, i32, u128)> = vec![(n, 0, full)];
+    let shift_mask_to_root = |m_cur: &BitVec, bit_off: i32| -> Option<BitVec> {
+        // Place `m_cur` at bit offset `bit_off` inside width `w`.
+        let shifted = if bit_off >= 0 {
+            let wide = if m_cur.width().bits() < wb {
+                m_cur.zext(w).ok()?
+            } else if m_cur.width().bits() > wb {
+                m_cur.trunc(w).ok()?
+            } else {
+                *m_cur
+            };
+            crate::facts::known::bv_shl(&wide, bit_off as u32)
+        } else {
+            let s = (-bit_off) as u32;
+            let shrunk = crate::facts::known::bv_lshr(m_cur, s);
+            if shrunk.width().bits() < wb {
+                shrunk.zext(w).ok()?
+            } else if shrunk.width().bits() > wb {
+                shrunk.trunc(w).ok()?
+            } else {
+                shrunk
+            }
+        };
+        Some(shifted)
+    };
+    let mut stack: Vec<(u32, i32, BitVec)> = vec![(n, 0, BitVec::ones(w))];
     let mut base_id: Option<u32> = None;
     let mut active_inverted: Option<bool> = None;
-    let mut add_lanes: Vec<(u128, u128, u32, u32)> = Vec::new();
-    let mut passthrough: Vec<(bool, u128, u128)> = Vec::new();
+    let mut add_lanes: Vec<(BitVec, BitVec, u32, u32)> = Vec::new();
+    let mut passthrough: Vec<(bool, BitVec, BitVec)> = Vec::new();
     let mut visited = 0usize;
     while let Some((cur, bit_off, m)) = stack.pop() {
         let cw = cx.wid(cur);
-        if cw == 0 || cw > 128 {
+        if cw == 0 || cw > 512 {
             return Ok(None);
         }
-        let cfull = mask_of(cw);
-        let m = m & cfull;
-        if m == 0 {
+        let w_cur = cx.width_of(cur);
+        let m = if m.width() == w_cur {
+            m
+        } else if m.width().bits() > cw {
+            let Ok(t) = m.trunc(w_cur) else {
+                return Ok(None);
+            };
+            t
+        } else {
+            let Ok(z) = m.zext(w_cur) else {
+                return Ok(None);
+            };
+            z
+        };
+        if m.is_zero() {
             continue;
         }
         visited += 1;
-        if visited > 64 {
+        if visited > 128 {
             return Ok(None);
         }
         let cn = cx.node(cur);
@@ -2891,33 +2930,50 @@ pub(super) fn packed_lane_add(
             OpCode::Concat => {
                 let lw = cx.wid(cn.b);
                 let hw = cx.wid(cn.a);
-                let m_lo = m & mask_of(lw);
-                let m_hi = (m >> u32::from(lw)) & mask_of(hw);
+                let Ok(m_lo) = m.extract(0, cx.width_of(cn.b)) else {
+                    return Ok(None);
+                };
+                let Ok(m_hi) = m.extract(lw, cx.width_of(cn.a)) else {
+                    return Ok(None);
+                };
+                let _ = hw;
                 stack.push((cn.b, bit_off, m_lo));
                 stack.push((cn.a, bit_off + i32::from(lw), m_hi));
                 continue;
             }
             OpCode::Extract => {
                 let sw = cx.wid(cn.a);
-                if sw > 128 {
+                if sw > 512 {
                     return Ok(None);
                 }
                 let lo = cn.b;
-                stack.push((cn.a, bit_off - lo as i32, (m & mask_of(cn.width)) << lo));
+                let w_src = cx.width_of(cn.a);
+                let Ok(m_wide) = m.zext(w_src) else {
+                    return Ok(None);
+                };
+                stack.push((
+                    cn.a,
+                    bit_off - lo as i32,
+                    crate::facts::known::bv_shl(&m_wide, lo),
+                ));
                 continue;
             }
             OpCode::Zext => {
                 let sw = cx.wid(cn.a);
-                stack.push((cn.a, bit_off, m & mask_of(sw)));
+                let Ok(m_s) = m.extract(0, cx.width_of(cn.a)) else {
+                    return Ok(None);
+                };
+                let _ = sw;
+                stack.push((cn.a, bit_off, m_s));
                 continue;
             }
             OpCode::And => {
-                if let Some(c) = cx.const_val(cn.b).and_then(|v| v.to_u128()) {
-                    stack.push((cn.a, bit_off, m & c));
+                if let Some(c) = cx.const_val(cn.b) {
+                    stack.push((cn.a, bit_off, crate::facts::known::bv_and(&m, &c)));
                     continue;
                 }
-                if let Some(c) = cx.const_val(cn.a).and_then(|v| v.to_u128()) {
-                    stack.push((cn.b, bit_off, m & c));
+                if let Some(c) = cx.const_val(cn.a) {
+                    stack.push((cn.b, bit_off, crate::facts::known::bv_and(&m, &c)));
                     continue;
                 }
             }
@@ -2925,7 +2981,11 @@ pub(super) fn packed_lane_add(
                 if let Some(s) = cx.const_val(cn.b).and_then(|v| v.to_u64())
                     && s < u64::from(cw)
                 {
-                    stack.push((cn.a, bit_off + s as i32, m >> (s as u32)));
+                    stack.push((
+                        cn.a,
+                        bit_off + s as i32,
+                        crate::facts::known::bv_lshr(&m, s as u32),
+                    ));
                     continue;
                 }
             }
@@ -2933,14 +2993,15 @@ pub(super) fn packed_lane_add(
                 if let Some(s) = cx.const_val(cn.b).and_then(|v| v.to_u64())
                     && s < u64::from(cw)
                 {
-                    stack.push((cn.a, bit_off - s as i32, (m << (s as u32)) & cfull));
+                    stack.push((
+                        cn.a,
+                        bit_off - s as i32,
+                        crate::facts::known::bv_shl(&m, s as u32),
+                    ));
                     continue;
                 }
             }
             _ => {}
-        }
-        if bit_off != 0 || cw != wb {
-            return Ok(None);
         }
         let set_base = |base_id: &mut Option<u32>, x: u32| -> bool {
             match *base_id {
@@ -2951,40 +3012,66 @@ pub(super) fn packed_lane_add(
                 Some(prev) => prev == x,
             }
         };
+        // Also recognize narrow per-lane arithmetic `extract<bit_off, cw>(base) + c` inside `Concat`.
+        let peel_narrow_base = |cx: &Context, id: u32, off: i32, len: u16| -> Option<u32> {
+            if off == 0 && len == wb {
+                return Some(id);
+            }
+            if off < 0 {
+                return None;
+            }
+            let en = cx.node(id);
+            if en.op == OpCode::Extract
+                && en.width == len
+                && en.b == off as u32
+                && cx.wid(en.a) == wb
+            {
+                Some(en.a)
+            } else {
+                None
+            }
+        };
         let as_add = match cn.op {
-            OpCode::Add => match (
-                cx.const_val(cn.a).and_then(|v| v.to_u128()),
-                cx.const_val(cn.b).and_then(|v| v.to_u128()),
-            ) {
-                (None, Some(c)) => Some((cn.a, false, c & full)),
-                (Some(c), None) => Some((cn.b, false, c & full)),
+            OpCode::Add => match (cx.const_val(cn.a), cx.const_val(cn.b)) {
+                (None, Some(c)) => Some((cn.a, false, c)),
+                (Some(c), None) => Some((cn.b, false, c)),
                 _ => None,
             },
-            OpCode::Sub => match (
-                cx.const_val(cn.a).and_then(|v| v.to_u128()),
-                cx.const_val(cn.b).and_then(|v| v.to_u128()),
-            ) {
-                (None, Some(c)) => Some((cn.a, false, c.wrapping_neg() & full)),
-                (Some(k), None) => Some((cn.b, true, k.wrapping_add(1) & full)),
+            OpCode::Sub => match (cx.const_val(cn.a), cx.const_val(cn.b)) {
+                (None, Some(c)) => Some((cn.a, false, BitVec::un_unchecked(UnOp::Neg, &c))),
+                (Some(k), None) => Some((
+                    cn.b,
+                    true,
+                    BitVec::bin_unchecked(BinOp::Add, &k, &BitVec::one(w_cur)),
+                )),
                 _ => None,
             },
             _ => None,
         };
-        if let Some((x, inv, c)) = as_add {
-            let tz = m.trailing_zeros();
-            let lz = m.leading_zeros();
-            let span = 128 - lz - tz;
-            let contig = (u128::MAX >> (128 - span)) << tz;
-            if m != contig {
+        if let Some((raw_x, inv, c_cur)) = as_add {
+            let Some(x) = peel_narrow_base(cx, raw_x, bit_off, cw) else {
+                return Ok(None);
+            };
+            let Some(m_root) = shift_mask_to_root(&m, bit_off) else {
+                return Ok(None);
+            };
+            let Some(c_root) = shift_mask_to_root(&c_cur, bit_off) else {
+                return Ok(None);
+            };
+            let tz = crate::facts::known::trailing_zeros(&m_root);
+            let lz = crate::facts::known::leading_zeros(&m_root);
+            let span = u32::from(wb) - lz - tz;
+            let contig = crate::facts::known::bv_shl(&mask_of(w, span as u16), tz);
+            if m_root != contig {
                 return Ok(None);
             }
-            let low = if tz == 0 { 0 } else { (1u128 << tz) - 1 };
-            if (c & low) != 0 || !set_base(&mut base_id, x) {
+            let low = mask_of(w, tz as u16);
+            if !crate::facts::known::bv_and(&c_root, &low).is_zero() || !set_base(&mut base_id, x) {
                 return Ok(None);
             }
-            let cm = c & m;
-            if cm == 0 || span == 1 {
-                passthrough.push((inv, m, cm));
+            let cm = crate::facts::known::bv_and(&c_root, &m_root);
+            if cm.is_zero() || span == 1 {
+                passthrough.push((inv, m_root, cm));
             } else {
                 if let Some(prev_inv) = active_inverted {
                     if prev_inv != inv {
@@ -2993,26 +3080,32 @@ pub(super) fn packed_lane_add(
                 } else {
                     active_inverted = Some(inv);
                 }
-                add_lanes.push((m, cm, tz, tz + span));
+                add_lanes.push((m_root, cm, tz, tz + span));
             }
             continue;
         }
-        let (x, inv, xor_c) = match cn.op {
-            OpCode::Not => (cn.a, true, 0u128),
-            OpCode::Xor => match (
-                cx.const_val(cn.a).and_then(|v| v.to_u128()),
-                cx.const_val(cn.b).and_then(|v| v.to_u128()),
-            ) {
-                (None, Some(c)) => (cn.a, false, c & m),
-                (Some(c), None) => (cn.b, false, c & m),
-                _ => (cur, false, 0u128),
+        let (raw_x, inv, xor_cur) = match cn.op {
+            OpCode::Not => (cn.a, true, BitVec::zero(w_cur)),
+            OpCode::Xor => match (cx.const_val(cn.a), cx.const_val(cn.b)) {
+                (None, Some(c)) => (cn.a, false, crate::facts::known::bv_and(&c, &m)),
+                (Some(c), None) => (cn.b, false, crate::facts::known::bv_and(&c, &m)),
+                _ => (cur, false, BitVec::zero(w_cur)),
             },
-            _ => (cur, false, 0u128),
+            _ => (cur, false, BitVec::zero(w_cur)),
+        };
+        let Some(x) = peel_narrow_base(cx, raw_x, bit_off, cw) else {
+            return Ok(None);
+        };
+        let Some(m_root) = shift_mask_to_root(&m, bit_off) else {
+            return Ok(None);
+        };
+        let Some(xc_root) = shift_mask_to_root(&xor_cur, bit_off) else {
+            return Ok(None);
         };
         if !set_base(&mut base_id, x) {
             return Ok(None);
         }
-        passthrough.push((inv, m, xor_c));
+        passthrough.push((inv, m_root, xc_root));
     }
     let Some(base) = base_id else {
         return Ok(None);
@@ -3021,33 +3114,33 @@ pub(super) fn packed_lane_add(
         return Ok(None);
     }
     let use_not = active_inverted.unwrap_or(false);
-    let mut claimed = 0u128;
-    let mut mask_l = 0u128;
-    let mut konst_l = 0u128;
-    let mut mask_h = 0u128;
-    let mut konst_h = 0u128;
-    for &(m, cm, _, hi) in &add_lanes {
-        if (claimed & m) != 0 {
+    let mut claimed = BitVec::zero(w);
+    let mut mask_l = BitVec::zero(w);
+    let mut konst_l = BitVec::zero(w);
+    let mut mask_h = BitVec::zero(w);
+    let mut konst_h = BitVec::zero(w);
+    for (m, cm, _, hi) in &add_lanes {
+        if !crate::facts::known::bv_and(&claimed, m).is_zero() {
             return Ok(None);
         }
-        claimed |= m;
-        let msb = 1u128 << (hi - 1);
-        let lo_m = m ^ msb;
-        mask_l |= lo_m;
-        konst_l |= cm & lo_m;
-        mask_h |= msb;
-        konst_h |= cm & msb;
+        claimed = crate::facts::known::bv_or(&claimed, m);
+        let msb = crate::facts::known::bv_shl(&BitVec::one(w), hi - 1);
+        let lo_m = crate::facts::known::bv_xor(m, &msb);
+        mask_l = crate::facts::known::bv_or(&mask_l, &lo_m);
+        konst_l = crate::facts::known::bv_or(&konst_l, &crate::facts::known::bv_and(cm, &lo_m));
+        mask_h = crate::facts::known::bv_or(&mask_h, &msb);
+        konst_h = crate::facts::known::bv_or(&konst_h, &crate::facts::known::bv_and(cm, &msb));
     }
-    for &(inv, m, xc) in &passthrough {
-        if (claimed & m) != 0 {
+    for (inv, m, xc) in &passthrough {
+        if !crate::facts::known::bv_and(&claimed, m).is_zero() {
             return Ok(None);
         }
-        claimed |= m;
-        mask_h |= m;
-        let flip = if inv != use_not { m } else { 0 };
-        konst_h |= (xc ^ flip) & m;
+        claimed = crate::facts::known::bv_or(&claimed, m);
+        mask_h = crate::facts::known::bv_or(&mask_h, m);
+        let flip = if *inv != use_not { *m } else { BitVec::zero(w) };
+        let term = crate::facts::known::bv_and(&crate::facts::known::bv_xor(xc, &flip), m);
+        konst_h = crate::facts::known::bv_or(&konst_h, &term);
     }
-    let w = cx.width_of(n);
     let before = cx.len() as u32;
     let e = r.build(cx, |cx| {
         let u = if use_not {
@@ -3055,10 +3148,10 @@ pub(super) fn packed_lane_add(
         } else {
             base
         };
-        let ml = cx.mk_const(&BitVec::wrapping_from_u128(w, mask_l))?;
-        let kl = cx.mk_const(&BitVec::wrapping_from_u128(w, konst_l))?;
-        let mh = cx.mk_const(&BitVec::wrapping_from_u128(w, mask_h))?;
-        let kh = cx.mk_const(&BitVec::wrapping_from_u128(w, konst_h))?;
+        let ml = cx.mk_const(&mask_l)?;
+        let kl = cx.mk_const(&konst_l)?;
+        let mh = cx.mk_const(&mask_h)?;
+        let kh = cx.mk_const(&konst_h)?;
         let ul = cx.c_bin(BinOp::And, u, ml)?;
         let sum_l = cx.c_bin(BinOp::Add, ul, kl)?;
         let uh = cx.c_bin(BinOp::And, u, mh)?;
@@ -3070,6 +3163,140 @@ pub(super) fn packed_lane_add(
     } else {
         Vec::new()
     };
+    finish(r, cx, PassKind::Bitwise, n, e, before, &stops, Fin::FINAL).map(Some)
+}
+
+/// Folds 2-variable uniform SWAR lane arithmetic `concat(extract_i(x) ± extract_i(y), ...)`
+/// across `N >= 3` uniform lanes of width `L >= 2` (up to 512 bits) into carry-barrier form:
+/// - Add: `((x & ~H) + (y & ~H)) ^ ((x ^ y) & H)`
+/// - Sub: `((x | H) - (y & ~H)) ^ ((x ^ ~y) & H)`
+fn packed_lane_bin(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Option<Step>, Stop> {
+    let wb = cx.wid(n);
+    let w = cx.width_of(n);
+    // Flatten `Concat` chain LSB-first.
+    let mut lanes: Vec<(u32, u16, u16)> = Vec::new();
+    let mut stack: Vec<(u32, u16)> = vec![(n, 0)];
+    while let Some((cur, off)) = stack.pop() {
+        let cn = cx.node(cur);
+        if cn.op == OpCode::Concat {
+            let lw = cx.wid(cn.b);
+            stack.push((cn.a, off + lw));
+            stack.push((cn.b, off));
+        } else {
+            lanes.push((cur, off, cx.wid(cur)));
+            if lanes.len() > 64 {
+                return Ok(None);
+            }
+        }
+    }
+    if lanes.len() < 3 {
+        return Ok(None);
+    }
+    let lane_w = lanes[0].2;
+    if lane_w < 2 || lanes.iter().any(|&(_, _, lw)| lw != lane_w) {
+        return Ok(None);
+    }
+    // Unwrap `trunc<L>(x ± y)` (`Extract(Add|Sub(x, y), 0, L)`) at lane 0, which rules/casts fold
+    // `extract<0, L>(x) ± extract<0, L>(y)` into.
+    let unwrap_lane = |cx: &Context,
+                       lane_node: u32,
+                       off: u16,
+                       lw: u16|
+     -> Option<(OpCode, u32, u32)> {
+        let ln = cx.node(lane_node);
+        if off == 0 && ln.op == OpCode::Extract && ln.b == 0 && ln.width == lw && cx.wid(ln.a) == wb
+        {
+            let inner = cx.node(ln.a);
+            if matches!(inner.op, OpCode::Add | OpCode::Sub) {
+                return Some((inner.op, inner.a, inner.b));
+            }
+        }
+        if !matches!(ln.op, OpCode::Add | OpCode::Sub) {
+            return None;
+        }
+        let extract_src = |id: u32| -> Option<u32> {
+            let en = cx.node(id);
+            if en.op == OpCode::Extract
+                && en.width == lw
+                && en.b == u32::from(off)
+                && cx.wid(en.a) == wb
+            {
+                Some(en.a)
+            } else {
+                None
+            }
+        };
+        Some((ln.op, extract_src(ln.a)?, extract_src(ln.b)?))
+    };
+    let Some((first_op, _, _)) = unwrap_lane(cx, lanes[0].0, lanes[0].1, lanes[0].2) else {
+        return Ok(None);
+    };
+    let is_sub = first_op == OpCode::Sub;
+    let mut x_id: Option<u32> = None;
+    let mut y_id: Option<u32> = None;
+    for &(lane_node, off, lw) in &lanes {
+        let Some((op, sa, sb)) = unwrap_lane(cx, lane_node, off, lw) else {
+            return Ok(None);
+        };
+        if op != first_op {
+            return Ok(None);
+        }
+        match (x_id, y_id) {
+            (None, None) => {
+                x_id = Some(sa);
+                y_id = Some(sb);
+            }
+            (Some(x), Some(y)) => {
+                if (sa == x && sb == y) || (!is_sub && sa == y && sb == x) {
+                    continue;
+                }
+                return Ok(None);
+            }
+            _ => return Ok(None),
+        }
+    }
+    let (Some(x), Some(y)) = (x_id, y_id) else {
+        return Ok(None);
+    };
+    if x == y {
+        return Ok(None);
+    }
+    // Build lane-MSB mask `H`.
+    let mut h_mask = BitVec::zero(w);
+    let mut bit = u32::from(lane_w) - 1;
+    while bit < u32::from(wb) {
+        h_mask =
+            crate::facts::known::bv_or(&h_mask, &crate::facts::known::bv_shl(&BitVec::one(w), bit));
+        bit += u32::from(lane_w);
+    }
+    let l_mask = crate::facts::known::bv_not(&h_mask);
+    let before = cx.len() as u32;
+    let e = r.build(cx, |cx| {
+        let h = cx.mk_const(&h_mask)?;
+        let l = cx.mk_const(&l_mask)?;
+        let yl = cx.c_bin(BinOp::And, y, l)?;
+        if !is_sub {
+            let xl = cx.c_bin(BinOp::And, x, l)?;
+            let sum_l = cx.c_bin(BinOp::Add, xl, yl)?;
+            let xy = cx.c_bin(BinOp::Xor, x, y)?;
+            let hi = cx.c_bin(BinOp::And, xy, h)?;
+            cx.c_bin(BinOp::Xor, sum_l, hi)
+        } else {
+            let xh = cx.c_bin(BinOp::Or, x, h)?;
+            let diff_l = cx.c_bin(BinOp::Sub, xh, yl)?;
+            let not_y = cx.c_un(UnOp::Not, y)?;
+            let xny = cx.c_bin(BinOp::Xor, x, not_y)?;
+            let hi = cx.c_bin(BinOp::And, xny, h)?;
+            cx.c_bin(BinOp::Xor, diff_l, hi)
+        }
+    })?;
+    let mut stops = Vec::with_capacity(2);
+    if x < before && !cx.is_const(x) {
+        stops.push(x);
+    }
+    if y < before && !cx.is_const(y) && !stops.contains(&y) {
+        stops.push(y);
+    }
     finish(r, cx, PassKind::Bitwise, n, e, before, &stops, Fin::FINAL).map(Some)
 }
 

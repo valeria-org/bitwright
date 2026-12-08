@@ -290,9 +290,7 @@ fn known(r: &mut Runner<'_, '_>, cx: &mut Context, m: &Model) -> Result<(Known, 
                 if ri == rj {
                     kn.le[i][j] = true;
                     fin = fin.and(Fin::relying(rli | rlj));
-                } else if m.signed.is_some()
-                    && let Some((worlds, rel)) = a.store.env.relation(ai, aj)
-                {
+                } else if let Some((worlds, rel)) = a.store.env.relation(ai, aj) {
                     if crate::facts::constraint::worlds::decide(worlds, lt_op) == Some(true) {
                         kn.lt[i][j] = true;
                         kn.le[i][j] = true;

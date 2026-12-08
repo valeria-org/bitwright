@@ -109,7 +109,11 @@ pub mod memory;
 mod ops;
 #[cfg(feature = "prove")]
 pub mod prove;
+#[cfg(feature = "prove")]
+pub mod recover;
+pub mod rtl;
 pub mod rules;
+pub mod sample;
 #[cfg(feature = "smtlib")]
 pub mod smtlib;
 #[cfg(feature = "prove")]
@@ -186,8 +190,9 @@ mod value;
 pub use error::{Error, ParseError, ValueError, WidthError};
 pub use expr::traps;
 pub use expr::{
-    ArenaCounters, Bounded, Checkpoint, Context, ContextConfig, Env, Expr, ExprMap, ExprSet, FnEnv,
-    Mark, Substitution, SymbolId, SymbolKey, View,
+    ArenaCounters, ArrayExpr, ArrayModel, ArraySymbolId, Bounded, Checkpoint, ConcreteArray,
+    Context, ContextConfig, Env, Expr, ExprMap, ExprSet, FnEnv, Mark, Substitution, SymbolId,
+    SymbolKey, View,
 };
 pub use facts::{
     Assumptions, ConstraintId, Facts, KnownBits, Proof, Query, Reliance, SRange, Truth, URange,

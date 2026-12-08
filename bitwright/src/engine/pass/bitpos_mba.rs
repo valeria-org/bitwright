@@ -1,0 +1,5038 @@
+#![cfg_attr(not(feature = "mba"), allow(dead_code))]
+//! Bit-position-by-bit-position arbitrary-mask linear MBA normalization, constant proving, and
+//! hidden-operand XOR completion (`xorsum`), operating directly on [`Context`] node indices.
+//!
+//! Unlike mask-partitioning solvers (which explode when many distinct constant masks fragment the
+//! bit positions), every algorithm here treats constant bit masks as zero-cost per-bit constants:
+//!
+//! 1. **Bit-position constant proof** ([`decide_linear_const`]): when every output bit of a
+//!    bitwise term reads its leaves at most at one leaf bit position, any linear combination
+//!    satisfies `f(L) - f(0) == sum_j (f(L_j) - f(0)) (mod 2^W)`, proving constancy exactly in
+//!    `1 + span * (2^n - 1)` evaluations with zero false positives and no SAT solver.
+//! 2. **Bit-parallel arbitrary-mask normalizer** ([`normalize_linear`], [`normalize_linear_mod`]):
+//!    bit-slices up to 8 variable slots (with `select` conditions, structural disjoint-bit-range
+//!    slot packing, complement-sum folding, carry-free `add`/`sub`, and reverse-topological
+//!    frontier cuts), runs a per-bit Möbius transform, and rebuilds constants, pure bitwise
+//!    expressions, scaled bitwise forms `k + s * W`, or strictly smaller masked sums.
+//! 3. **Hidden-operand XOR completion** ([`complete_xorsum`]): proves `S == ~p` (or `S == p`) on
+//!    the contiguous low bits `q` may set via bit-position linear proving so `t + q - 2 * (S & q)`
+//!    rewrites `S & q -> t & q` (and `~q & K -> K - q`), exposing `t ^ q`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
+
+use crate::error::{Error, WidthError};
+use crate::expr::{Context, Expr, OpCode};
+use crate::hash::{IdMap, IdSet};
+use crate::ops::{BinOp, UnOp};
+use crate::value::BitVec;
+
+/// Maximum supported variable slots for bit-parallel normalization (`2^8 = 256` truth-table entries).
+const HARD_MAX_VARS: u8 = 8;
+/// Stack-allocated fast-path slot limit (`2^5 = 32` entries = 256 bytes per table).
+const STACK_VARS: usize = 5;
+const STACK_SLOTS: usize = 1 << STACK_VARS;
+/// Maximum leaves allowed during classification before pruning to live root cone.
+const MAX_SEEN_LEAVES: usize = 64;
+/// Maximum DAG size for recursive sub-constant queries.
+const MAX_OWN_NODES: usize = 512;
+/// Maximum bases tried by affine reparametrization (`u = base + b0`).
+const MAX_REPARAMS: usize = 4;
+/// Depth bound for `sum_form` affine-form inspection.
+const SUM_DEPTH: u32 = 16;
+/// Frontier cut search step limit and slack above `max_vars`.
+const FRONTIER_STEPS: usize = 128;
+const FRONTIER_SLACK: usize = 8;
+/// Maximum `and` / `xor` candidates inspected by `complete_xorsum`.
+const XORSUM_MAX_CANDIDATES: usize = 64;
+/// Random sample points required before constructing a proof term in `complete_xorsum`.
+const XORSUM_SAMPLES: u64 = 8;
+
+/// Bit-position sentinel: bit reads no leaf bits (constant).
+const POS_CONST: i16 = i16::MIN;
+/// Bit-position sentinel: bit combines >= 2 distinct leaf bit positions.
+const POS_MIXED: i16 = i16::MAX;
+
+/// Configuration and deterministic budgets for single-pass bit-position linear MBA.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct LinearConfig {
+    /// Maximum non-constant variable slots for bit-parallel normalization (`1..=8`, default `5`).
+    pub max_vars: u8,
+    /// Maximum independent leaves for bit-position constant proving (`1..=8`, default `4`).
+    pub max_proof_leaves: u8,
+    /// Maximum DAG nodes visited in a single call (default `4096`).
+    pub max_nodes: u32,
+    /// Deterministic work budget in evaluation / Möbius units (default `1 << 16`).
+    pub max_work: u64,
+    /// Descend through carry-free `add`/`sub`, constant shifts, and disjoint-bit slot packing
+    /// (default `true`).
+    pub expand_carry_free: bool,
+    /// Run reverse-topological frontier cut search when full expansion overflows `max_vars`
+    /// (default `true`).
+    pub frontier_cuts: bool,
+    /// Attempt hidden-operand `xorsum` completion (`S == ~p` on `mask(q)`) (default `true`).
+    pub xorsum: bool,
+    /// Maximum recursive sub-constant proof depth (`0` disables recursion; default `32`).
+    pub max_proof_depth: u16,
+    /// Maximum distinct masked terms emitted by normalization (default `16`).
+    pub max_emitted_terms: u16,
+}
+
+setters!(LinearConfig {
+    with_max_vars: max_vars: u8,
+    with_max_proof_leaves: max_proof_leaves: u8,
+    with_max_nodes: max_nodes: u32,
+    with_max_work: max_work: u64,
+    with_expand_carry_free: expand_carry_free: bool,
+    with_frontier_cuts: frontier_cuts: bool,
+    with_xorsum: xorsum: bool,
+    with_max_proof_depth: max_proof_depth: u16,
+    with_max_emitted_terms: max_emitted_terms: u16,
+});
+
+impl Default for LinearConfig {
+    fn default() -> Self {
+        LinearConfig {
+            max_vars: 5,
+            max_proof_leaves: 4,
+            max_nodes: 4096,
+            max_work: 1 << 16,
+            expand_carry_free: true,
+            frontier_cuts: true,
+            xorsum: true,
+            max_proof_depth: 32,
+            max_emitted_terms: 16,
+        }
+    }
+}
+
+/// Reusable scratch buffers and depth-deterministic constant-proof memo for hot symbolic loops.
+///
+/// Automatically clears cached proofs if passed to a different [`Context`] or after a rollback.
+#[derive(Debug, Default)]
+pub struct LinearWorkspace {
+    ctx_tag: Option<NonZeroU32>,
+    last_len: usize,
+    /// Depth-independent constant proofs: `node -> (answer_u64, proof_tree_height)`.
+    const_memo: IdMap<u32, (Option<u64>, u16)>,
+    /// Cached bounded DAG sizes (up to `MAX_OWN_NODES + 1`).
+    size_memo: IdMap<u32, u16>,
+    /// Reusable evaluation registers for flat compiled programs.
+    eval_vals: Vec<u64>,
+}
+
+impl LinearWorkspace {
+    /// Creates an empty reusable workspace.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears cached constant proofs and bounded DAG sizes while retaining allocated capacity.
+    pub fn clear(&mut self) {
+        self.ctx_tag = None;
+        self.last_len = 0;
+        self.const_memo.clear();
+        self.size_memo.clear();
+        self.eval_vals.clear();
+    }
+
+    fn sync_context(&mut self, cx: &Context) {
+        let tag = cx.context_tag();
+        let len = cx.len();
+        if self.ctx_tag != Some(tag) || len < self.last_len {
+            self.const_memo.clear();
+            self.size_memo.clear();
+            self.ctx_tag = Some(tag);
+        }
+        self.last_len = len;
+    }
+
+    fn own_size(&mut self, cx: &Context, n: u32) -> usize {
+        if let Some(&sz) = self.size_memo.get(&n) {
+            return usize::from(sz);
+        }
+        let sz = dag_size_u32(cx, n, MAX_OWN_NODES + 1);
+        self.size_memo.insert(n, sz as u16);
+        sz
+    }
+}
+
+/// Result of a single-pass [`normalize_linear`] call.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LinearOutcome {
+    /// Simplified expression (equals the input when unchanged).
+    pub expr: Expr,
+    /// `true` iff `expr != input`.
+    pub changed: bool,
+    /// Deterministic work units spent.
+    pub work: u64,
+}
+
+// ============================================================================
+// Public entry points (re-exported by `bitwright::mba`)
+// ============================================================================
+
+/// Single-pass bit-position arbitrary-mask linear MBA normalization on `e` (with optional
+/// `xorsum` completion, `mba_mul_mod`, and frontier cut search).
+///
+/// Operates directly on `cx` without running a multi-round `Engine` or SAT solver. Returned
+/// expressions are guaranteed equivalent to `e` for all inputs and strictly smaller in DAG size
+/// whenever `changed == true`.
+pub fn normalize_linear(
+    cx: &mut Context,
+    e: Expr,
+    cfg: &LinearConfig,
+    ws: &mut LinearWorkspace,
+) -> Result<LinearOutcome, Error> {
+    let id = cx.id(e)?;
+    let (out, work) = normalize_linear_id(cx, id, cfg, ws)?;
+    Ok(LinearOutcome {
+        expr: cx.handle(out),
+        changed: out != id,
+        work,
+    })
+}
+
+/// Single-pass bit-position linear MBA normalization valid modulo `2^valid_bits`
+/// (`1 <= valid_bits <= width(e)`).
+///
+/// Returns `Ok(Some(simplified))` when `e` collapses modulo `2^valid_bits` (for instance, a
+/// multiplier factor `(x << tz) * rhs` only needs `rhs` modulo `2^(W - tz)`).
+pub fn normalize_linear_mod(
+    cx: &mut Context,
+    e: Expr,
+    valid_bits: u16,
+    cfg: &LinearConfig,
+    ws: &mut LinearWorkspace,
+) -> Result<Option<Expr>, Error> {
+    let id = cx.id(e)?;
+    let w = cx.wid(id);
+    if valid_bits == 0 || valid_bits > w {
+        return Ok(None);
+    }
+    let mut work = 0u64;
+    let res = normalize_linear_mod_id(cx, id, valid_bits, cfg, ws, &mut work)?;
+    Ok(res.map(|out| cx.handle(out)))
+}
+
+/// Exact bit-position constant proof (`f(L) - f(0) == sum_j (f(L_j) - f(0))`) with outer mask
+/// peeling, affine reparametrization (`Reparam`), `MaskedSums`, and optional `xorsum` completion.
+///
+/// Returns `Ok(Some(c))` only with a zero-false-positive proof that `e == c` for every assignment
+/// of its symbols; `Ok(None)` means undecided. Rolls back any temporary probe nodes built in `cx`.
+pub fn decide_linear_const(
+    cx: &mut Context,
+    e: Expr,
+    cfg: &LinearConfig,
+    ws: &mut LinearWorkspace,
+) -> Result<Option<BitVec>, Error> {
+    let id = cx.id(e)?;
+    let mut work = 0u64;
+    decide_linear_const_id(cx, id, cfg, ws, &mut work)
+}
+
+/// Fast exact bit-position linear MBA equivalence check for `a == b` (or `(a & mask) == (b & mask)`).
+///
+/// Proves `(a - b) & mask == 0` without leaving temporary probe nodes in `cx`.
+pub fn decide_linear_equal(
+    cx: &mut Context,
+    a: Expr,
+    b: Expr,
+    mask: Option<&BitVec>,
+    cfg: &LinearConfig,
+    ws: &mut LinearWorkspace,
+) -> Result<bool, Error> {
+    let (ia, ib) = (cx.id(a)?, cx.id(b)?);
+    let (wa, wb) = (cx.wid(ia), cx.wid(ib));
+    if wa != wb {
+        return Err(WidthError::Mismatch {
+            left: wa,
+            right: wb,
+        }
+        .into());
+    }
+    if let Some(m) = mask
+        && m.width().bits() != wa
+    {
+        return Err(WidthError::Mismatch {
+            left: wa,
+            right: m.width().bits(),
+        }
+        .into());
+    }
+    let mut work = 0u64;
+    decide_linear_equal_id(cx, ia, ib, mask, cfg, ws, &mut work)
+}
+
+/// Standalone hidden-operand XOR completion (`S & q -> t & q` and `~q & K -> K - q`).
+///
+/// Returns `Ok(Some(rewritten))` when at least one hidden-operand XOR product was proved via
+/// bit-position linear proving and rewritten.
+pub fn complete_xorsum(
+    cx: &mut Context,
+    e: Expr,
+    cfg: &LinearConfig,
+    ws: &mut LinearWorkspace,
+) -> Result<Option<Expr>, Error> {
+    let id = cx.id(e)?;
+    let mut work = 0u64;
+    let out = complete_xorsum_id(cx, id, cfg, ws, &mut work)?;
+    Ok(out.map(|n| cx.handle(n)))
+}
+
+// ============================================================================
+// Internal helpers & shared utilities
+// ============================================================================
+
+#[inline]
+fn low_u64(bits: u16) -> u64 {
+    if bits == 0 {
+        0
+    } else if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    }
+}
+
+#[inline]
+fn const_u64(cx: &Context, id: u32) -> Option<u64> {
+    let w = cx.wid(id);
+    if w == 0 || w > 64 {
+        return None;
+    }
+    cx.const_val(id)
+        .and_then(|v| v.to_u64())
+        .map(|v| v & low_u64(w))
+}
+
+#[inline]
+fn node_kids(cx: &Context, id: u32) -> ([u32; 3], usize) {
+    let mut out = [0u32; 3];
+    let mut len = 0usize;
+    for c in cx.node(id).children() {
+        out[len] = c;
+        len += 1;
+    }
+    (out, len)
+}
+
+/// Counts distinct reachable nodes in `cx` starting from `root`, stopping at `cap`.
+fn dag_size_u32(cx: &Context, root: u32, cap: usize) -> usize {
+    let mut seen: IdSet<u32> = IdSet::default();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        if seen.len() >= cap {
+            return cap;
+        }
+        let node = cx.node(n);
+        for c in node.children() {
+            if !seen.contains(&c) {
+                stack.push(c);
+            }
+        }
+    }
+    seen.len()
+}
+
+/// Lightweight pure-`u64` known-bits domain for unconditional soundness inside classification
+/// (leaves are always `Kb::unknown(w)` — never reading external `declared_known` or `Assumptions`).
+#[derive(Copy, Clone, Debug)]
+struct Kb {
+    zero: u64,
+    one: u64,
+}
+
+impl Kb {
+    #[inline]
+    fn unknown(_w: u16) -> Self {
+        Kb { zero: 0, one: 0 }
+    }
+
+    #[inline]
+    fn constant(v: u64, w: u16) -> Self {
+        let m = low_u64(w);
+        let v = v & m;
+        Kb {
+            zero: (!v) & m,
+            one: v,
+        }
+    }
+
+    #[inline]
+    fn known(self, w: u16) -> u64 {
+        (self.zero | self.one) & low_u64(w)
+    }
+
+    #[inline]
+    fn may_one(self, w: u16) -> u64 {
+        (!self.zero) & low_u64(w)
+    }
+
+    #[inline]
+    fn as_const(self, w: u16) -> Option<u64> {
+        let m = low_u64(w);
+        ((self.zero | self.one) & m == m).then_some(self.one & m)
+    }
+}
+
+/// Sound pure-`u64` known-bits transfer over unconstrained leaves.
+fn kb_transfer(cx: &Context, id: u32, a_kb: &[Kb]) -> Kb {
+    let n = cx.node(id);
+    let w = n.width;
+    let m = low_u64(w);
+    match n.op {
+        OpCode::Not => {
+            let a = a_kb[0];
+            Kb {
+                zero: a.one & m,
+                one: a.zero & m,
+            }
+        }
+        OpCode::And => {
+            let (a, b) = (a_kb[0], a_kb[1]);
+            Kb {
+                zero: (a.zero | b.zero) & m,
+                one: (a.one & b.one) & m,
+            }
+        }
+        OpCode::Or => {
+            let (a, b) = (a_kb[0], a_kb[1]);
+            Kb {
+                zero: (a.zero & b.zero) & m,
+                one: (a.one | b.one) & m,
+            }
+        }
+        OpCode::Xor => {
+            let (a, b) = (a_kb[0], a_kb[1]);
+            Kb {
+                zero: ((a.zero & b.zero) | (a.one & b.one)) & m,
+                one: ((a.zero & b.one) | (a.one & b.zero)) & m,
+            }
+        }
+        OpCode::Add => kb_add(a_kb[0], a_kb[1], false, w),
+        OpCode::Sub => {
+            let nb = Kb {
+                zero: a_kb[1].one & m,
+                one: a_kb[1].zero & m,
+            };
+            kb_add(a_kb[0], nb, true, w)
+        }
+        OpCode::Neg => {
+            let na = Kb {
+                zero: a_kb[0].one & m,
+                one: a_kb[0].zero & m,
+            };
+            kb_add(Kb::constant(0, w), na, true, w)
+        }
+        OpCode::Mul => {
+            if let Some(c) = a_kb[1].as_const(w) {
+                kb_mul_const(a_kb[0], c, w)
+            } else if let Some(c) = a_kb[0].as_const(w) {
+                kb_mul_const(a_kb[1], c, w)
+            } else {
+                let tz =
+                    (a_kb[0].zero.trailing_ones() + a_kb[1].zero.trailing_ones()).min(u32::from(w));
+                Kb {
+                    zero: low_u64(tz as u16),
+                    one: 0,
+                }
+            }
+        }
+        OpCode::Shl => {
+            if let Some(s) = a_kb[1].as_const(w) {
+                if s >= u64::from(w) {
+                    Kb::constant(0, w)
+                } else {
+                    let s = s as u32;
+                    Kb {
+                        zero: ((a_kb[0].zero << s) | low_u64(s as u16)) & m,
+                        one: (a_kb[0].one << s) & m,
+                    }
+                }
+            } else {
+                Kb::unknown(w)
+            }
+        }
+        OpCode::LShr => {
+            if let Some(s) = a_kb[1].as_const(w) {
+                if s >= u64::from(w) {
+                    Kb::constant(0, w)
+                } else {
+                    let s = s as u32;
+                    let hi_zero = m & !low_u64(w - s as u16);
+                    Kb {
+                        zero: ((a_kb[0].zero >> s) | hi_zero) & m,
+                        one: (a_kb[0].one >> s) & m,
+                    }
+                }
+            } else {
+                Kb::unknown(w)
+            }
+        }
+        OpCode::AShr => {
+            if let Some(s) = a_kb[1].as_const(w) {
+                let aw = w;
+                let s = s.min(u64::from(aw - 1)) as u32;
+                let sign = aw - 1;
+                let hi_mask = m & !low_u64(aw - s as u16);
+                let sz = if (a_kb[0].zero >> sign) & 1 == 1 {
+                    hi_mask
+                } else {
+                    0
+                };
+                let so = if (a_kb[0].one >> sign) & 1 == 1 {
+                    hi_mask
+                } else {
+                    0
+                };
+                Kb {
+                    zero: ((a_kb[0].zero >> s) | sz) & m,
+                    one: ((a_kb[0].one >> s) | so) & m,
+                }
+            } else {
+                Kb::unknown(w)
+            }
+        }
+        OpCode::RotL | OpCode::RotR => {
+            if let Some(s) = a_kb[1].as_const(w) {
+                let r = (s % u64::from(w)) as u32;
+                let r = if n.op == OpCode::RotL {
+                    r
+                } else {
+                    (u32::from(w) - r) % u32::from(w)
+                };
+                let rot = |v: u64| {
+                    if r == 0 {
+                        v & m
+                    } else {
+                        ((v << r) | (v >> (u32::from(w) - r))) & m
+                    }
+                };
+                Kb {
+                    zero: rot(a_kb[0].zero),
+                    one: rot(a_kb[0].one),
+                }
+            } else {
+                Kb::unknown(w)
+            }
+        }
+        OpCode::Bswap if w.is_multiple_of(8) => {
+            let sh = 64 - u32::from(w);
+            Kb {
+                zero: (a_kb[0].zero.swap_bytes() >> sh) & m,
+                one: (a_kb[0].one.swap_bytes() >> sh) & m,
+            }
+        }
+        OpCode::BitRev => {
+            let sh = 64 - u32::from(w);
+            Kb {
+                zero: (a_kb[0].zero.reverse_bits() >> sh) & m,
+                one: (a_kb[0].one.reverse_bits() >> sh) & m,
+            }
+        }
+        OpCode::Zext => {
+            let aw = cx.wid(n.a);
+            let hi_zero = m & !low_u64(aw);
+            Kb {
+                zero: (a_kb[0].zero | hi_zero) & m,
+                one: a_kb[0].one & low_u64(aw),
+            }
+        }
+        OpCode::Sext => {
+            let aw = cx.wid(n.a);
+            let hi_mask = m & !low_u64(aw);
+            let sign = aw - 1;
+            let sz = if (a_kb[0].zero >> sign) & 1 == 1 {
+                hi_mask
+            } else {
+                0
+            };
+            let so = if (a_kb[0].one >> sign) & 1 == 1 {
+                hi_mask
+            } else {
+                0
+            };
+            Kb {
+                zero: (a_kb[0].zero | sz) & m,
+                one: (a_kb[0].one | so) & m,
+            }
+        }
+        OpCode::Extract => {
+            let lo = n.b;
+            if lo >= 64 {
+                Kb::constant(0, w)
+            } else {
+                Kb {
+                    zero: (a_kb[0].zero >> lo) & m,
+                    one: (a_kb[0].one >> lo) & m,
+                }
+            }
+        }
+        OpCode::Concat => {
+            let lw = cx.wid(n.b);
+            Kb {
+                zero: ((a_kb[0].zero << lw) | a_kb[1].zero) & m,
+                one: ((a_kb[0].one << lw) | a_kb[1].one) & m,
+            }
+        }
+        OpCode::Select => Kb {
+            zero: (a_kb[1].zero & a_kb[2].zero) & m,
+            one: (a_kb[1].one & a_kb[2].one) & m,
+        },
+        _ => Kb::unknown(w),
+    }
+}
+
+#[inline]
+fn kb_add(a: Kb, b: Kb, carry_in: bool, w: u16) -> Kb {
+    let m = low_u64(w);
+    let cin = u64::from(carry_in);
+    let a_max = (!a.zero) & m;
+    let b_max = (!b.zero) & m;
+    let sum_min = a.one.wrapping_add(b.one).wrapping_add(cin);
+    let sum_max = a_max.wrapping_add(b_max).wrapping_add(cin);
+    let known_same = !(sum_min ^ sum_max);
+    // Bits where inputs are known and carries cannot vary:
+    let a_unk = !(a.zero | a.one) & m;
+    let b_unk = !(b.zero | b.one) & m;
+    let carry_var = (sum_min ^ a.one ^ b.one) ^ (sum_max ^ a_max ^ b_max);
+    let known = known_same & !a_unk & !b_unk & !carry_var & m;
+    Kb {
+        zero: known & !sum_min,
+        one: known & sum_min,
+    }
+}
+
+fn kb_mul_const(a: Kb, c: u64, w: u16) -> Kb {
+    let m = low_u64(w);
+    let c = c & m;
+    if c == 0 {
+        return Kb::constant(0, w);
+    }
+    if c.is_power_of_two() {
+        let s = c.trailing_zeros();
+        return Kb {
+            zero: ((a.zero << s) | low_u64(s as u16)) & m,
+            one: (a.one << s) & m,
+        };
+    }
+    if let Some(av) = a.as_const(w) {
+        return Kb::constant(av.wrapping_mul(c), w);
+    }
+    let tz = (c.trailing_zeros() + a.zero.trailing_ones()).min(u32::from(w));
+    Kb {
+        zero: low_u64(tz as u16),
+        one: 0,
+    }
+}
+
+/// Checks if `a + k (mod 2^valid_bits)` is strictly bitwise (deterministic carry into every bit
+/// `0..valid_bits`, with the top bit `valid_bits - 1` permitted to flip since its carry-out is
+/// discarded). Returns `(keep, flip, set)` such that `(a + k) & m == ((a & keep) ^ flip) | set`.
+fn add_const_bitwise(ka: Kb, k: u64, valid_bits: u16) -> Option<(u64, u64, u64)> {
+    let (mut keep, mut flip, mut set) = (0u64, 0u64, 0u64);
+    let mut carry = 0u8;
+    for i in 0..valid_bits {
+        let bit = 1u64 << i;
+        let kb = ((k >> i) & 1) as u8;
+        let a_is_0 = (ka.zero & bit) != 0;
+        let a_is_1 = (ka.one & bit) != 0;
+        if a_is_0 || a_is_1 {
+            let ab = u8::from(a_is_1);
+            let s = ab + kb + carry;
+            if (s & 1) != 0 {
+                set |= bit;
+            }
+            carry = s >> 1;
+        } else {
+            let kc = kb + carry;
+            if i + 1 == valid_bits {
+                keep |= bit;
+                if (kc & 1) != 0 {
+                    flip |= bit;
+                }
+                carry = 0;
+            } else {
+                match kc {
+                    0 => {
+                        keep |= bit;
+                        carry = 0;
+                    }
+                    2 => {
+                        keep |= bit;
+                        carry = 1;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+    }
+    Some((keep, flip, set))
+}
+
+// ============================================================================
+// Part 1: Bit-Position Constant Prover (`decide_linear_const`)
+// ============================================================================
+
+#[derive(Clone)]
+enum Part {
+    Const(u64),
+    /// Per output bit `j`, the offset `d` such that bit `j` reads leaf bit `j + d`, or
+    /// `POS_CONST` (constant) / `POS_MIXED` (mixes >= 2 leaf bit positions).
+    Bitwise(Vec<i16>),
+    /// Valid linear MBA on the low `.0` bits.
+    Linear(u16),
+    /// Free variable leaf.
+    Leaf,
+    /// Affine reparametrization base (`base = u - b0`).
+    Base,
+}
+
+impl Part {
+    fn local(&self) -> bool {
+        match self {
+            Part::Const(_) | Part::Leaf => true,
+            Part::Bitwise(bits) => bits.iter().all(|&d| d == POS_CONST || d == 0),
+            Part::Linear(_) | Part::Base => false,
+        }
+    }
+
+    fn upward(&self) -> bool {
+        match self {
+            Part::Bitwise(bits) => bits.iter().all(|&d| d == POS_CONST || d <= 0),
+            _ => true,
+        }
+    }
+
+    fn bits(&self, w: u16) -> Option<Vec<i16>> {
+        match self {
+            Part::Const(_) => Some(vec![POS_CONST; usize::from(w)]),
+            Part::Leaf => Some(vec![0; usize::from(w)]),
+            Part::Bitwise(b) => Some(b.clone()),
+            Part::Linear(_) | Part::Base => None,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+enum ProgOp {
+    Const(u64),
+    Leaf,
+    Copy(usize),
+    Not(usize),
+    Neg(usize),
+    And(usize, usize),
+    Or(usize, usize),
+    Xor(usize, usize),
+    Add(usize, usize),
+    Sub(usize, usize),
+    Mul(usize, usize),
+    Shl(usize, usize, u16),
+    LShr(usize, usize, u16),
+    AShr(usize, usize, u16),
+    RotL(usize, usize, u16),
+    RotR(usize, usize, u16),
+    Bswap(usize, u16),
+    BitRev(usize, u16),
+    Zext(usize),
+    Sext(usize, u16),
+    Extract(usize, u32),
+    Concat(usize, usize, u16),
+}
+
+#[inline]
+fn eval_prog(prog: &[(ProgOp, u64)], vals: &mut [u64]) -> u64 {
+    for (slot, &(op, mask)) in prog.iter().enumerate() {
+        let v = match op {
+            ProgOp::Const(k) => k,
+            ProgOp::Leaf => continue,
+            ProgOp::Copy(a) => vals[a],
+            ProgOp::Not(a) => !vals[a],
+            ProgOp::Neg(a) => vals[a].wrapping_neg(),
+            ProgOp::And(a, b) => vals[a] & vals[b],
+            ProgOp::Or(a, b) => vals[a] | vals[b],
+            ProgOp::Xor(a, b) => vals[a] ^ vals[b],
+            ProgOp::Add(a, b) => vals[a].wrapping_add(vals[b]),
+            ProgOp::Sub(a, b) => vals[a].wrapping_sub(vals[b]),
+            ProgOp::Mul(a, b) => vals[a].wrapping_mul(vals[b]),
+            ProgOp::Shl(a, b, w) => {
+                let s = vals[b];
+                if s >= u64::from(w) { 0 } else { vals[a] << s }
+            }
+            ProgOp::LShr(a, b, w) => {
+                let s = vals[b];
+                if s >= u64::from(w) { 0 } else { vals[a] >> s }
+            }
+            ProgOp::AShr(a, b, w) => {
+                let s = vals[b];
+                let sh = 64 - u32::from(w);
+                let signed = ((vals[a] << sh) as i64) >> sh;
+                let eff = s.min(u64::from(w - 1)) as u32;
+                (signed >> eff) as u64
+            }
+            ProgOp::RotL(a, b, w) => {
+                let r = (vals[b] % u64::from(w)) as u32;
+                if r == 0 {
+                    vals[a]
+                } else {
+                    (vals[a] << r) | (vals[a] >> (u32::from(w) - r))
+                }
+            }
+            ProgOp::RotR(a, b, w) => {
+                let r = (vals[b] % u64::from(w)) as u32;
+                if r == 0 {
+                    vals[a]
+                } else {
+                    (vals[a] >> r) | (vals[a] << (u32::from(w) - r))
+                }
+            }
+            ProgOp::Bswap(a, w) => vals[a].swap_bytes() >> (64 - u32::from(w)),
+            ProgOp::BitRev(a, w) => vals[a].reverse_bits() >> (64 - u32::from(w)),
+            ProgOp::Zext(a) => vals[a],
+            ProgOp::Sext(a, aw) => {
+                let sh = 64 - u32::from(aw);
+                (((vals[a] << sh) as i64) >> sh) as u64
+            }
+            ProgOp::Extract(a, lo) => {
+                if lo >= 64 {
+                    0
+                } else {
+                    vals[a] >> lo
+                }
+            }
+            ProgOp::Concat(hi, lo, lw) => (vals[hi] << lw) | vals[lo],
+        };
+        vals[slot] = v & mask;
+    }
+    *vals.last().unwrap_or(&0)
+}
+
+struct Ask<'a> {
+    ws: &'a mut LinearWorkspace,
+    cfg: &'a LinearConfig,
+    work: &'a mut u64,
+    depth: u16,
+    deepest: u16,
+    cut: bool,
+    cut_answers: IdMap<(u32, u16), (Option<u64>, u16)>,
+}
+
+impl Ask<'_> {
+    fn constant(&mut self, cx: &Context, e: u32) -> Option<u64> {
+        let w = cx.wid(e);
+        if w == 0 || w > 64 {
+            return None;
+        }
+        if let Some(k) = const_u64(cx, e) {
+            return Some(k);
+        }
+        let max_depth = self.cfg.max_proof_depth;
+        if let Some(&(r, height)) = self.ws.const_memo.get(&e)
+            && self.depth.saturating_add(height) <= max_depth
+        {
+            self.deepest = self
+                .deepest
+                .max(self.depth.saturating_add(height).saturating_sub(1));
+            return r;
+        }
+        if self.depth >= max_depth || *self.work >= self.cfg.max_work {
+            self.cut = true;
+            return None;
+        }
+        let at = self.depth;
+        if let Some(&(r, deepest)) = self.cut_answers.get(&(e, at)) {
+            self.cut = true;
+            self.deepest = self.deepest.max(deepest);
+            return r;
+        }
+        let outer_cut = core::mem::replace(&mut self.cut, false);
+        let outer_deepest = core::mem::replace(&mut self.deepest, at);
+        self.depth += 1;
+        let r = linear_constant_new(cx, e, self);
+        self.depth -= 1;
+        if self.cut {
+            self.cut_answers.insert((e, at), (r, self.deepest));
+        } else {
+            let h = self.deepest.saturating_sub(at).saturating_add(1);
+            self.ws.const_memo.insert(e, (r, h));
+        }
+        self.cut |= outer_cut;
+        self.deepest = self.deepest.max(outer_deepest);
+        r
+    }
+}
+
+pub(crate) fn prove_linear_constant_u64(
+    cx: &Context,
+    e: u32,
+    cfg: &LinearConfig,
+    ws: &mut LinearWorkspace,
+    work: &mut u64,
+) -> Option<u64> {
+    let w = cx.wid(e);
+    if w == 0 || w > 64 {
+        return None;
+    }
+    if let Some(k) = const_u64(cx, e) {
+        return Some(k);
+    }
+    ws.sync_context(cx);
+    let mut ask = Ask {
+        ws,
+        cfg,
+        work,
+        depth: 0,
+        deepest: 0,
+        cut: false,
+        cut_answers: IdMap::default(),
+    };
+    ask.constant(cx, e)
+}
+
+pub(crate) fn decide_linear_const_id(
+    cx: &mut Context,
+    id: u32,
+    cfg: &LinearConfig,
+    ws: &mut LinearWorkspace,
+    work: &mut u64,
+) -> Result<Option<BitVec>, Error> {
+    let w = cx.wid(id);
+    if w == 0 || w > 64 {
+        return Ok(None);
+    }
+    let width = cx.width_of(id);
+    if let Some(v) = prove_linear_constant_u64(cx, id, cfg, ws, work) {
+        return Ok(Some(BitVec::wrapping_from_u64(width, v)));
+    }
+    if cfg.xorsum && *work < cfg.max_work {
+        let cp = cx.checkpoint();
+        let completed = complete_xorsum_id(cx, id, cfg, ws, work)?;
+        let ans = completed.and_then(|c| prove_linear_constant_u64(cx, c, cfg, ws, work));
+        cx.rollback(cp)?;
+        ws.sync_context(cx);
+        if let Some(v) = ans {
+            return Ok(Some(BitVec::wrapping_from_u64(width, v)));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn decide_linear_equal_id(
+    cx: &mut Context,
+    a: u32,
+    b: u32,
+    mask: Option<&BitVec>,
+    cfg: &LinearConfig,
+    ws: &mut LinearWorkspace,
+    work: &mut u64,
+) -> Result<bool, Error> {
+    if a == b {
+        return Ok(true);
+    }
+    let w = cx.wid(a);
+    if w == 0 || w > 64 {
+        return Ok(false);
+    }
+    let cp = cx.checkpoint();
+    let res = (|| -> Result<bool, Error> {
+        let diff = cx.c_bin(BinOp::Sub, a, b)?;
+        let target = match mask {
+            Some(m) => {
+                let mc = cx.mk_const(m)?;
+                cx.c_bin(BinOp::And, diff, mc)?
+            }
+            None => diff,
+        };
+        if let Some(v) = prove_linear_constant_u64(cx, target, cfg, ws, work) {
+            return Ok(v == 0);
+        }
+        if cfg.xorsum
+            && *work < cfg.max_work
+            && let Some(c) = complete_xorsum_id(cx, target, cfg, ws, work)?
+            && let Some(v) = prove_linear_constant_u64(cx, c, cfg, ws, work)
+        {
+            return Ok(v == 0);
+        }
+        Ok(false)
+    })();
+    cx.rollback(cp)?;
+    ws.sync_context(cx);
+    res
+}
+
+fn linear_constant_new(cx: &Context, e: u32, ask: &mut Ask<'_>) -> Option<u64> {
+    if let Some(k) = const_u64(cx, e) {
+        return Some(k);
+    }
+    let mut tried = None;
+    for prove_masks in [true, false] {
+        let (chain, core, need) = peel(cx, e, prove_masks, ask)?;
+        if need == 0 {
+            return apply_peel(cx, &chain, 0);
+        }
+        if tried == Some(core) {
+            break;
+        }
+        if let Some(v) = core_constant(cx, core, need, ask) {
+            return apply_peel(cx, &chain, v);
+        }
+        tried = Some(core);
+    }
+    None
+}
+
+fn core_constant(cx: &Context, core: u32, need: u64, ask: &mut Ask<'_>) -> Option<u64> {
+    for strict in [false, true] {
+        if let Some((order, parts)) = classify(cx, core, ask, (None, None), strict)
+            && let Some(v) = test_constant(cx, core, need, &order, &parts, (None, None), ask)
+        {
+            return Some(v);
+        }
+    }
+    if *ask.work < ask.cfg.max_work {
+        for r in find_reparams(cx, core, ask.cfg.max_nodes as usize).unwrap_or_default() {
+            for strict in [false, true] {
+                if let Some((order, parts)) = classify(cx, core, ask, (Some(&r), None), strict)
+                    && let Some(v) =
+                        test_constant(cx, core, need, &order, &parts, (Some(&r), None), ask)
+                {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    if *ask.work < ask.cfg.max_work
+        && let Some(sums) = find_masked_sums(
+            cx,
+            core,
+            ask.cfg.max_nodes as usize,
+            usize::from(ask.cfg.max_proof_leaves.clamp(1, HARD_MAX_VARS)),
+        )
+    {
+        for strict in [false, true] {
+            if let Some((order, parts)) = classify(cx, core, ask, (None, Some(&sums)), strict)
+                && let Some(v) =
+                    test_constant(cx, core, need, &order, &parts, (None, Some(&sums)), ask)
+            {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+type PeelChain = (Vec<(u32, u64)>, u32, u64);
+
+fn peel(cx: &Context, e: u32, prove_masks: bool, ask: &mut Ask<'_>) -> Option<PeelChain> {
+    let mut n = e;
+    let w0 = cx.wid(n);
+    if w0 == 0 || w0 > 64 {
+        return None;
+    }
+    let mut need = low_u64(w0);
+    let mut chain = Vec::new();
+    loop {
+        let node = cx.node(n);
+        let w = node.width;
+        if w == 0 || w > 64 {
+            break;
+        }
+        let inner = match node.op {
+            OpCode::Not => Some((node.a, need, low_u64(w))),
+            OpCode::And | OpCode::Or | OpCode::Xor => {
+                let (ka, kb) = (const_u64(cx, node.a), const_u64(cx, node.b));
+                let mut either = match (ka, kb) {
+                    (Some(c), None) => Some((node.b, c)),
+                    (None, Some(c)) => Some((node.a, c)),
+                    _ => None,
+                };
+                if either.is_none() && ka.is_none() && kb.is_none() && prove_masks {
+                    let sa = ask.ws.own_size(cx, node.a);
+                    let sb = ask.ws.own_size(cx, node.b);
+                    let (first, second) = if sa <= sb {
+                        ((node.a, sa), (node.b, sb))
+                    } else {
+                        ((node.b, sb), (node.a, sa))
+                    };
+                    if first.1 <= MAX_OWN_NODES
+                        && let Some(c) = ask.constant(cx, first.0)
+                    {
+                        either = Some((second.0, c));
+                    } else if second.1 <= MAX_OWN_NODES
+                        && let Some(c) = ask.constant(cx, second.0)
+                    {
+                        either = Some((first.0, c));
+                    }
+                }
+                either.map(|(other, c)| match node.op {
+                    OpCode::And => (other, need & c, c),
+                    OpCode::Or => (other, need & !c, c),
+                    _ => (other, need, c),
+                })
+            }
+            OpCode::LShr => const_u64(cx, node.b).and_then(|sh| {
+                let aw = cx.wid(node.a);
+                if aw == 0 || aw > 64 {
+                    return None;
+                }
+                if sh >= u64::from(w) {
+                    Some((node.a, 0, sh))
+                } else {
+                    Some((node.a, (need << sh) & low_u64(aw), sh))
+                }
+            }),
+            OpCode::Extract => {
+                let aw = cx.wid(node.a);
+                let lo = node.b;
+                if aw == 0 || aw > 64 || lo >= 64 {
+                    None
+                } else {
+                    Some((node.a, (need << lo) & low_u64(aw), u64::from(lo)))
+                }
+            }
+            OpCode::Zext => {
+                let aw = cx.wid(node.a);
+                if aw == 0 || aw > 64 {
+                    None
+                } else {
+                    Some((node.a, need & low_u64(aw), 0))
+                }
+            }
+            _ => None,
+        };
+        let Some((next, next_need, c)) = inner else {
+            break;
+        };
+        chain.push((n, c));
+        n = next;
+        need = next_need;
+        if need == 0 {
+            break;
+        }
+    }
+    Some((chain, n, need))
+}
+
+fn apply_peel(cx: &Context, chain: &[(u32, u64)], mut v: u64) -> Option<u64> {
+    for &(n, c) in chain.iter().rev() {
+        let node = cx.node(n);
+        let w = node.width;
+        if w == 0 || w > 64 {
+            return None;
+        }
+        v = match node.op {
+            OpCode::Not => !v,
+            OpCode::And => v & c,
+            OpCode::Or => v | c,
+            OpCode::Xor => v ^ c,
+            OpCode::LShr => {
+                if c >= u64::from(w) {
+                    0
+                } else {
+                    v >> c
+                }
+            }
+            OpCode::Extract => {
+                if c >= 64 {
+                    0
+                } else {
+                    v >> c
+                }
+            }
+            OpCode::Zext => v,
+            _ => return None,
+        } & low_u64(w);
+    }
+    Some(v)
+}
+
+struct Reparam {
+    base: u32,
+    b0: u64,
+    forms: IdMap<u32, (u64, u64)>,
+}
+
+fn negated_of(cx: &Context, n: u32) -> Option<u32> {
+    let node = cx.node(n);
+    let w = node.width;
+    if w == 0 || w > 64 {
+        return None;
+    }
+    match node.op {
+        OpCode::Neg => Some(node.a),
+        OpCode::Mul => {
+            let all = low_u64(w);
+            if const_u64(cx, node.a) == Some(all) {
+                Some(node.b)
+            } else if const_u64(cx, node.b) == Some(all) {
+                Some(node.a)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Recognizes `id` as `-(base << s)` (`0 <= s < w`) when `id` is `Mul(base, (-1) << s)` or
+/// `Neg(y)` with `y` having `s` structural trailing zeros. Returns `Some((base, s))` where
+/// `id == -(base << s) (mod 2^w)` (with `s == 0` for plain `-base`).
+fn neg_shifted_of(cx: &Context, id: u32, w: u16) -> Option<(u32, u16)> {
+    let m = low_u64(w);
+    let n = cx.node(id);
+    match n.op {
+        OpCode::Neg => Some((n.a, 0)),
+        OpCode::Mul => {
+            for (val, k) in [(n.a, n.b), (n.b, n.a)] {
+                if let Some(c) = const_u64(cx, k) {
+                    let c = c & m;
+                    if c == 0 {
+                        continue;
+                    }
+                    let tz = c.trailing_zeros() as u16;
+                    if tz < w && (c >> tz) == low_u64(w - tz) {
+                        return Some((val, tz));
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn is_sum_node(cx: &Context, mut n: u32) -> bool {
+    loop {
+        let node = cx.node(n);
+        match node.op {
+            OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Neg => return true,
+            OpCode::Not => n = node.a,
+            _ => return false,
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn affine_forms(
+    cx: &Context,
+    core: u32,
+    max_nodes: usize,
+) -> Option<(Vec<u32>, IdMap<u32, (Option<u32>, u64, u64)>)> {
+    let w = cx.wid(core);
+    if w == 0 || w > 64 {
+        return None;
+    }
+    let mask = low_u64(w);
+    let mut aff: IdMap<u32, (Option<u32>, u64, u64)> = IdMap::default();
+    let mut order = Vec::new();
+    let mut stack = vec![(core, false)];
+    while let Some((n, expanded)) = stack.pop() {
+        if aff.contains_key(&n) {
+            continue;
+        }
+        if order.len() >= max_nodes {
+            return None;
+        }
+        if let Some(k) = const_u64(cx, n) {
+            aff.insert(n, (None, 0, k & mask));
+            continue;
+        }
+        let node = cx.node(n);
+        let (kids_arr, kids_len) = node_kids(cx, n);
+        let kids = &kids_arr[..kids_len];
+        if kids.is_empty() {
+            aff.insert(n, (Some(n), 1, 0));
+            order.push(n);
+            continue;
+        }
+        if !expanded {
+            stack.push((n, true));
+            for &c in kids {
+                if !aff.contains_key(&c) {
+                    stack.push((c, false));
+                }
+            }
+            continue;
+        }
+        let same = node.width == w && kids.iter().all(|&c| cx.wid(c) == w);
+        let join = |p: (Option<u32>, u64, u64), q: (Option<u32>, u64, u64), sign: u64| {
+            let t = match (p.0, q.0) {
+                (Some(a), Some(b)) if a != b => return None,
+                (a, b) => a.or(b),
+            };
+            Some((
+                t,
+                p.1.wrapping_add(q.1.wrapping_mul(sign)) & mask,
+                p.2.wrapping_add(q.2.wrapping_mul(sign)) & mask,
+            ))
+        };
+        let form = if !same {
+            None
+        } else {
+            match node.op {
+                OpCode::Add => join(*aff.get(&node.a)?, *aff.get(&node.b)?, 1),
+                OpCode::Sub => join(*aff.get(&node.a)?, *aff.get(&node.b)?, u64::MAX),
+                OpCode::Neg => aff
+                    .get(&node.a)
+                    .map(|&(t, a, b)| (t, a.wrapping_neg() & mask, b.wrapping_neg() & mask)),
+                OpCode::Not => aff.get(&node.a).map(|&(t, a, b)| {
+                    (
+                        t,
+                        a.wrapping_neg() & mask,
+                        b.wrapping_neg().wrapping_sub(1) & mask,
+                    )
+                }),
+                OpCode::Mul => match (const_u64(cx, node.a), const_u64(cx, node.b)) {
+                    (Some(c), _) => aff
+                        .get(&node.b)
+                        .map(|&(t, a, b)| (t, a.wrapping_mul(c) & mask, b.wrapping_mul(c) & mask)),
+                    (_, Some(c)) => aff
+                        .get(&node.a)
+                        .map(|&(t, a, b)| (t, a.wrapping_mul(c) & mask, b.wrapping_mul(c) & mask)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        aff.insert(n, form.unwrap_or((Some(n), 1, 0)));
+        order.push(n);
+    }
+    Some((order, aff))
+}
+
+fn find_reparams(cx: &Context, core: u32, max_nodes: usize) -> Option<Vec<Reparam>> {
+    let w = cx.wid(core);
+    if w == 0 || w > 64 {
+        return None;
+    }
+    let mask = low_u64(w);
+    let (order, aff) = affine_forms(cx, core, max_nodes)?;
+    let mut seen: Vec<(u32, u64)> = Vec::new();
+    let minus = mask;
+    for &n in &order {
+        let node = cx.node(n);
+        if !matches!(node.op, OpCode::And | OpCode::Or | OpCode::Xor) {
+            continue;
+        }
+        for a in [node.a, node.b] {
+            let Some(&(Some(t), ca, cb)) = aff.get(&a) else {
+                continue;
+            };
+            if !is_sum_node(cx, a) {
+                continue;
+            }
+            let this = if ca == 1 {
+                cb
+            } else if ca == minus {
+                cb.wrapping_neg().wrapping_sub(1) & mask
+            } else {
+                continue;
+            };
+            if !seen.contains(&(t, this)) {
+                seen.push((t, this));
+            }
+        }
+    }
+    seen.truncate(MAX_REPARAMS);
+    let out: Vec<Reparam> = seen
+        .into_iter()
+        .map(|(base, b0)| Reparam {
+            base,
+            b0,
+            forms: aff
+                .iter()
+                .filter_map(|(&n, &(t, a, b))| {
+                    (t == Some(base) && n != base).then_some((n, (a, b)))
+                })
+                .collect(),
+        })
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
+struct MaskedSums {
+    leaves: Vec<u32>,
+    /// `sum_node -> (canonical_leaf, is_complement)`.
+    of: IdMap<u32, (u32, bool)>,
+}
+
+type ClearedTerm = (u32, u8);
+type SumForm = (Option<ClearedTerm>, u64, u64);
+
+fn cleared_term(cx: &Context, form: SumForm, w: u16) -> SumForm {
+    let (Some((n, 0)), a, b) = form else {
+        return form;
+    };
+    let node = cx.node(n);
+    if !matches!(node.op, OpCode::LShr | OpCode::RotR | OpCode::RotL) {
+        return form;
+    }
+    let Some(by) = const_u64(cx, node.b) else {
+        return form;
+    };
+    let w64 = u64::from(w);
+    let k = match node.op {
+        OpCode::LShr | OpCode::RotR if by < w64 => by,
+        OpCode::RotL if by < w64 => (w64 - by) % w64,
+        _ => return form,
+    };
+    if k == 0 || k >= 64 || cx.wid(node.a) != w || a & low_u64(k as u16) != 0 {
+        return form;
+    }
+    let sh = 64 - u32::from(w);
+    let shifted = ((((a << sh) as i64) >> sh) >> (k as u32)) as u64 & low_u64(w);
+    (Some((node.a, k as u8)), shifted, b)
+}
+
+fn sum_form(cx: &Context, n: u32, w: u16, depth: u32) -> SumForm {
+    let mask = low_u64(w);
+    if let Some(k) = const_u64(cx, n) {
+        return (None, 0, k & mask);
+    }
+    let own = (Some((n, 0)), 1, 0);
+    let node = cx.node(n);
+    let (kids_arr, kids_len) = node_kids(cx, n);
+    let kids = &kids_arr[..kids_len];
+    if depth == 0 || kids.is_empty() || !kids.iter().all(|&c| cx.wid(c) == w) {
+        return own;
+    }
+    if node.op == OpCode::And
+        && let Some((v, m)) = match (const_u64(cx, node.a), const_u64(cx, node.b)) {
+            (Some(m), None) => Some((node.b, m & mask)),
+            (None, Some(m)) => Some((node.a, m & mask)),
+            _ => None,
+        }
+        && let k = (!m & mask).trailing_ones() as u16
+        && (1..w).contains(&k)
+        && m == mask & !low_u64(k)
+    {
+        return (Some((v, k as u8)), 1, 0);
+    }
+    let scaled = |(t, a, b): SumForm, c: u64| -> SumForm {
+        (t, a.wrapping_mul(c) & mask, b.wrapping_mul(c) & mask)
+    };
+    let join = |p: SumForm, q: SumForm| -> Option<SumForm> {
+        match (p.0, q.0) {
+            (Some(s), Some(t)) if s != t => None,
+            (s, t) => Some((
+                s.or(t),
+                p.1.wrapping_add(q.1) & mask,
+                p.2.wrapping_add(q.2) & mask,
+            )),
+        }
+    };
+    let form = match node.op {
+        OpCode::Add => join(
+            sum_form(cx, node.a, w, depth - 1),
+            sum_form(cx, node.b, w, depth - 1),
+        ),
+        OpCode::Sub => join(
+            sum_form(cx, node.a, w, depth - 1),
+            scaled(sum_form(cx, node.b, w, depth - 1), u64::MAX),
+        ),
+        OpCode::Neg => Some(scaled(sum_form(cx, node.a, w, depth - 1), u64::MAX)),
+        OpCode::Not => {
+            let (t, a, b) = scaled(sum_form(cx, node.a, w, depth - 1), u64::MAX);
+            Some((t, a, b.wrapping_sub(1) & mask))
+        }
+        OpCode::Mul => match (const_u64(cx, node.a), const_u64(cx, node.b)) {
+            (Some(c), _) => Some(cleared_term(
+                cx,
+                scaled(sum_form(cx, node.b, w, depth - 1), c),
+                w,
+            )),
+            (_, Some(c)) => Some(cleared_term(
+                cx,
+                scaled(sum_form(cx, node.a, w, depth - 1), c),
+                w,
+            )),
+            _ => None,
+        },
+        _ => None,
+    };
+    form.unwrap_or(own)
+}
+
+fn find_masked_sums(
+    cx: &Context,
+    core: u32,
+    max_nodes: usize,
+    max_leaves: usize,
+) -> Option<MaskedSums> {
+    let mut sums: Vec<(u32, u16, (ClearedTerm, u64, u64))> = Vec::new();
+    let mut seen: IdSet<u32> = IdSet::default();
+    let mut stack = vec![core];
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        if seen.len() > max_nodes {
+            return None;
+        }
+        let node = cx.node(n);
+        for c in node.children() {
+            if !seen.contains(&c) {
+                stack.push(c);
+            }
+        }
+        if !matches!(node.op, OpCode::And | OpCode::Or | OpCode::Xor) {
+            continue;
+        }
+        for a in [node.a, node.b] {
+            let w = cx.wid(a);
+            if w == 0 || w > 64 {
+                continue;
+            }
+            if cx.node(a).op == OpCode::Not || !is_sum_node(cx, a) || sums.iter().any(|s| s.0 == a)
+            {
+                continue;
+            }
+            if let (Some(t), ca, cb) = sum_form(cx, a, w, SUM_DEPTH)
+                && t != (a, 0)
+            {
+                sums.push((a, w, (t, ca, cb)));
+            }
+        }
+    }
+    sums.sort_unstable_by_key(|s| s.0);
+    let mut out = MaskedSums {
+        leaves: Vec::new(),
+        of: IdMap::default(),
+    };
+    let mut kept: Vec<(u32, u16, (ClearedTerm, u64, u64))> = Vec::new();
+    for &(q, w, (t, a, b)) in &sums {
+        let mask = low_u64(w);
+        let of = kept.iter().find_map(|&(p, pw, (pt, pa, pb))| {
+            if pw != w || pt != t {
+                None
+            } else if (pa, pb) == (a, b) {
+                Some((p, false))
+            } else if pa.wrapping_neg() & mask == a && pb.wrapping_neg().wrapping_sub(1) & mask == b
+            {
+                Some((p, true))
+            } else {
+                None
+            }
+        });
+        match of {
+            Some(of) => {
+                out.of.insert(q, of);
+            }
+            None => {
+                kept.push((q, w, (t, a, b)));
+                out.leaves.push(q);
+            }
+        }
+    }
+    for &(_, _, ((t, cleared), ..)) in &kept {
+        if cleared == 0 && cx.node(t).children().next().is_some() && !out.leaves.contains(&t) {
+            out.leaves.push(t);
+        }
+    }
+    let mut seen_sorted: Vec<u32> = seen.into_iter().collect();
+    seen_sorted.sort_unstable();
+    for n in seen_sorted {
+        let node = cx.node(n);
+        if !matches!(node.op, OpCode::LShr | OpCode::RotR | OpCode::RotL) {
+            continue;
+        }
+        let w = node.width;
+        if w == 0 || w > 64 {
+            continue;
+        }
+        let Some(by) = const_u64(cx, node.b) else {
+            continue;
+        };
+        let k = match node.op {
+            OpCode::LShr | OpCode::RotR => by,
+            OpCode::RotL if by <= u64::from(w) => u64::from(w) - by,
+            _ => continue,
+        };
+        if kept
+            .iter()
+            .any(|&(_, kw, ((t, cleared), ..))| kw == w && t == node.a && u64::from(cleared) == k)
+            && !out.leaves.contains(&n)
+        {
+            out.leaves.push(n);
+        }
+    }
+    out.leaves.sort_unstable();
+    (!out.leaves.is_empty() && out.leaves.len() <= max_leaves).then_some(out)
+}
+
+fn is_supported_linear_op(op: OpCode) -> bool {
+    matches!(
+        op,
+        OpCode::And
+            | OpCode::Or
+            | OpCode::Xor
+            | OpCode::Not
+            | OpCode::Add
+            | OpCode::Sub
+            | OpCode::Neg
+            | OpCode::Mul
+            | OpCode::Shl
+            | OpCode::LShr
+            | OpCode::AShr
+            | OpCode::RotL
+            | OpCode::RotR
+            | OpCode::Bswap
+            | OpCode::BitRev
+            | OpCode::Zext
+            | OpCode::Sext
+            | OpCode::Extract
+            | OpCode::Concat
+    )
+}
+
+fn classify(
+    cx: &Context,
+    e: u32,
+    ask: &mut Ask<'_>,
+    (r, sums): (Option<&Reparam>, Option<&MaskedSums>),
+    strict: bool,
+) -> Option<(Vec<u32>, IdMap<u32, Part>)> {
+    let root_w = cx.wid(e);
+    if root_w == 0 || root_w > 64 {
+        return None;
+    }
+    let root = strict.then_some(root_w);
+    let max_nodes = ask.cfg.max_nodes as usize;
+    let mut parts: IdMap<u32, Part> = IdMap::default();
+    let mut abs: IdMap<u32, Kb> = IdMap::default();
+    let mut order = Vec::new();
+    let mut leaves = 0usize;
+    let mut stack = vec![(e, false)];
+    while let Some((n, expanded)) = stack.pop() {
+        if parts.contains_key(&n) {
+            continue;
+        }
+        if order.len() >= max_nodes {
+            return None;
+        }
+        let w = cx.wid(n);
+        if w == 0 || w > 64 {
+            return None;
+        }
+        if let Some(k) = const_u64(cx, n) {
+            parts.insert(n, Part::Const(k));
+            abs.insert(n, Kb::constant(k, w));
+            order.push(n);
+            continue;
+        }
+        if r.is_some_and(|r| r.base == n) {
+            parts.insert(n, Part::Base);
+            abs.insert(n, Kb::unknown(w));
+            order.push(n);
+            continue;
+        }
+        if sums.is_some_and(|m| m.leaves.contains(&n)) {
+            parts.insert(n, Part::Leaf);
+            abs.insert(n, Kb::unknown(w));
+            order.push(n);
+            leaves += 1;
+            continue;
+        }
+        if let Some(&(of, _)) = sums.and_then(|m| m.of.get(&n)) {
+            if !parts.contains_key(&of) {
+                stack.push((n, expanded));
+                stack.push((of, false));
+                continue;
+            }
+            parts.insert(n, Part::Bitwise(vec![0; usize::from(w)]));
+            abs.insert(n, Kb::unknown(w));
+            order.push(n);
+            continue;
+        }
+        let node = cx.node(n);
+        let (kids_arr, kids_len) = node_kids(cx, n);
+        let kids = &kids_arr[..kids_len];
+        if kids.is_empty() {
+            parts.insert(n, Part::Leaf);
+            abs.insert(n, Kb::unknown(w));
+            order.push(n);
+            leaves += 1;
+            if leaves > MAX_SEEN_LEAVES {
+                return None;
+            }
+            continue;
+        }
+        let supported = is_supported_linear_op(node.op)
+            && kids.iter().all(|&c| {
+                let cw = cx.wid(c);
+                cw > 0 && cw <= 64
+            });
+        if supported && !expanded {
+            stack.push((n, true));
+            for &c in kids {
+                if !parts.contains_key(&c) {
+                    stack.push((c, false));
+                }
+            }
+            continue;
+        }
+        let affine = r.and_then(|r| r.forms.get(&n).map(|&f| (r, f)));
+        let part = match affine {
+            Some((r, (a, b))) if a == 1 && b == (r.b0 & low_u64(w)) => {
+                Some(Part::Bitwise(vec![0; usize::from(w)]))
+            }
+            Some((r, (a, b)))
+                if a == low_u64(w) && b == (r.b0.wrapping_neg().wrapping_sub(1) & low_u64(w)) =>
+            {
+                Some(Part::Bitwise(vec![0; usize::from(w)]))
+            }
+            Some(_) => Some(Part::Linear(w)),
+            None if supported => part_of(cx, n, w, &parts, &abs, root).or_else(|| {
+                let mut changed = false;
+                for &c in kids {
+                    if matches!(parts.get(&c), Some(Part::Linear(_)))
+                        && ask.ws.own_size(cx, c) <= MAX_OWN_NODES
+                        && let Some(k) = ask.constant(cx, c)
+                    {
+                        let cw = cx.wid(c);
+                        parts.insert(c, Part::Const(k & low_u64(cw)));
+                        abs.insert(c, Kb::constant(k & low_u64(cw), cw));
+                        changed = true;
+                    }
+                }
+                changed
+                    .then(|| part_of(cx, n, w, &parts, &abs, root))
+                    .flatten()
+            }),
+            None => None,
+        };
+        let own_ok = supported && n != e && ask.ws.own_size(cx, n) <= MAX_OWN_NODES;
+        let part = match part {
+            Some(p) => p,
+            None => match own_ok.then(|| ask.constant(cx, n)).flatten() {
+                Some(k) => Part::Const(k & low_u64(w)),
+                None => {
+                    leaves += 1;
+                    if leaves > MAX_SEEN_LEAVES {
+                        return None;
+                    }
+                    Part::Leaf
+                }
+            },
+        };
+        let kb = match &part {
+            Part::Const(k) => Kb::constant(*k, w),
+            Part::Leaf | Part::Base => Kb::unknown(w),
+            _ => {
+                let mut ck = [Kb::unknown(w); 3];
+                let mut ok = true;
+                for (i, &c) in kids.iter().enumerate() {
+                    if let Some(&k) = abs.get(&c) {
+                        ck[i] = k;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    kb_transfer(cx, n, &ck[..kids.len()])
+                } else {
+                    Kb::unknown(w)
+                }
+            }
+        };
+        let part = match (kb.as_const(w), part) {
+            (Some(v), Part::Bitwise(_) | Part::Linear(_)) => Part::Const(v),
+            (_, p) => p,
+        };
+        parts.insert(n, part);
+        abs.insert(n, kb);
+        order.push(n);
+    }
+    let mut live: IdSet<u32> = IdSet::default();
+    let mut todo = vec![e];
+    while let Some(n) = todo.pop() {
+        if !live.insert(n) {
+            continue;
+        }
+        if let Some(&(of, _)) = sums.and_then(|m| m.of.get(&n)) {
+            todo.push(of);
+            continue;
+        }
+        if matches!(parts.get(&n), Some(Part::Bitwise(_) | Part::Linear(_))) {
+            for c in cx.node(n).children() {
+                todo.push(c);
+            }
+        }
+    }
+    order.retain(|n| live.contains(n));
+    Some((order, parts))
+}
+
+fn part_of(
+    cx: &Context,
+    n: u32,
+    w: u16,
+    parts: &IdMap<u32, Part>,
+    abs: &IdMap<u32, Kb>,
+    strict: Option<u16>,
+) -> Option<Part> {
+    let node = cx.node(n);
+    let at_root = strict.is_none_or(|root| w == root);
+    let p = |id: u32| parts.get(&id);
+    let k = |id: u32| match p(id) {
+        Some(Part::Const(v)) => Some(*v),
+        _ => None,
+    };
+    let linear_ok = |id: u32| match (p(id)?, strict) {
+        (Part::Linear(v), _) => Some(*v),
+        (Part::Base, _) => Some(w),
+        (part, Some(root)) => (part.local() && cx.wid(id) == root).then_some(w),
+        (Part::Bitwise(bits), None) if bits.contains(&POS_MIXED) => None,
+        _ => Some(w),
+    };
+    let known = |id: u32, m: u64| abs.get(&id).is_some_and(|a| a.known(w) & m == m);
+    let wu = usize::from(w);
+    match node.op {
+        OpCode::And | OpCode::Or | OpCode::Xor => {
+            let (pa, pb) = (p(node.a)?, p(node.b)?);
+            if let (Some(av), Some(bv)) = (pa.bits(w), pb.bits(w)) {
+                let (ka, kb) = (k(node.a), k(node.b));
+                let bits = (0..wu)
+                    .map(|j| {
+                        let fixed = |kv: Option<u64>| {
+                            kv.is_some_and(|v| match node.op {
+                                OpCode::And => (v >> j) & 1 == 0,
+                                OpCode::Or => (v >> j) & 1 == 1,
+                                _ => false,
+                            })
+                        };
+                        if fixed(ka) || fixed(kb) {
+                            return POS_CONST;
+                        }
+                        match (av[j], bv[j]) {
+                            (POS_CONST, d) | (d, POS_CONST) => d,
+                            (d, e) if d == e => d,
+                            _ => POS_MIXED,
+                        }
+                    })
+                    .collect();
+                return Some(Part::Bitwise(bits));
+            }
+            if !at_root {
+                return None;
+            }
+            let (other, m) = match (k(node.a), k(node.b)) {
+                (Some(v), None) => (node.b, v),
+                (None, Some(v)) => (node.a, v),
+                _ => return None,
+            };
+            let touched = match node.op {
+                OpCode::And => !m & low_u64(w),
+                _ => m & low_u64(w),
+            };
+            match p(other) {
+                Some(Part::Linear(v)) if known(other, touched) => Some(Part::Linear(*v)),
+                _ => None,
+            }
+        }
+        OpCode::Not => match p(node.a)? {
+            Part::Linear(v) if at_root => Some(Part::Linear(*v)),
+            part => Some(Part::Bitwise(part.bits(w)?)),
+        },
+        OpCode::Add | OpCode::Sub
+            if let (Some(av), Some(bv)) = (p(node.a)?.bits(w), p(node.b)?.bits(w))
+                && {
+                    let ones = |id: u32| abs.get(&id).map_or(low_u64(w), |a| a.may_one(w));
+                    match node.op {
+                        OpCode::Add => ones(node.a) & ones(node.b) == 0,
+                        _ => k(node.a).is_some_and(|c| ones(node.b) & !c == 0),
+                    }
+                } =>
+        {
+            Some(Part::Bitwise(
+                av.iter()
+                    .zip(&bv)
+                    .map(|(&d, &e)| match (d, e) {
+                        (POS_CONST, x) | (x, POS_CONST) => x,
+                        (x, y) if x == y => x,
+                        _ => POS_MIXED,
+                    })
+                    .collect(),
+            ))
+        }
+        OpCode::Add
+            if let Some((c, y)) = match (k(node.a), k(node.b)) {
+                (Some(c), None) => negated_of(cx, node.b).map(|y| (c, y)),
+                (None, Some(c)) => negated_of(cx, node.a).map(|y| (c, y)),
+                _ => None,
+            } && let Some(bits) = parts.get(&y).and_then(|p| p.bits(w))
+                && abs.get(&y).is_some_and(|a| a.may_one(w) & !c == 0) =>
+        {
+            Some(Part::Bitwise(bits))
+        }
+        // Carry-free `a + K` / `a - K` via deterministic carry analysis (`(b | 6) - 6 == b & !6`).
+        OpCode::Add | OpCode::Sub
+            if let Some((base, kv)) = match node.op {
+                OpCode::Add => match (k(node.a), k(node.b)) {
+                    (None, Some(c)) => Some((node.a, c)),
+                    (Some(c), None) => Some((node.b, c)),
+                    _ => None,
+                },
+                OpCode::Sub => k(node.b).map(|c| (node.a, c.wrapping_neg())),
+                _ => None,
+            } && let Some(kb_base) = abs.get(&base).copied()
+                && let Some((keep, _, _)) = add_const_bitwise(kb_base, kv, w)
+                && let Some(bits) = p(base).and_then(|pb| pb.bits(w)) =>
+        {
+            Some(Part::Bitwise(
+                bits.into_iter()
+                    .enumerate()
+                    .map(|(j, d)| if (keep >> j) & 1 != 0 { d } else { POS_CONST })
+                    .collect(),
+            ))
+        }
+        OpCode::Add | OpCode::Sub if at_root => {
+            Some(Part::Linear(linear_ok(node.a)?.min(linear_ok(node.b)?)))
+        }
+        OpCode::Neg if at_root => Some(Part::Linear(linear_ok(node.a)?)),
+        OpCode::Mul if at_root => match (k(node.a), k(node.b)) {
+            (Some(_), _) => Some(Part::Linear(linear_ok(node.b)?)),
+            (_, Some(_)) => Some(Part::Linear(linear_ok(node.a)?)),
+            _ => None,
+        },
+        OpCode::Zext if strict.is_none() && matches!(p(node.a), Some(Part::Linear(_))) => {
+            let Some(Part::Linear(v)) = p(node.a) else {
+                unreachable!()
+            };
+            Some(Part::Linear((*v).min(w)))
+        }
+        OpCode::Extract
+            if strict.is_none() && node.b == 0 && matches!(p(node.a), Some(Part::Linear(_))) =>
+        {
+            let Some(Part::Linear(v)) = p(node.a) else {
+                unreachable!()
+            };
+            Some(Part::Linear((*v).min(w)))
+        }
+        OpCode::Shl
+            if strict.is_none()
+                && matches!(p(node.a), Some(Part::Linear(_)))
+                && let Some(c) = k(node.b).filter(|&c| c < u64::from(w)) =>
+        {
+            let Some(Part::Linear(v)) = p(node.a) else {
+                unreachable!()
+            };
+            Some(Part::Linear(v.saturating_add(c as u16).min(w)))
+        }
+        OpCode::Zext => {
+            let aw = cx.wid(node.a);
+            let mut bits = p(node.a)?.bits(aw)?;
+            bits.resize(wu, POS_CONST);
+            Some(Part::Bitwise(bits))
+        }
+        OpCode::Sext => {
+            let aw = cx.wid(node.a);
+            let awu = usize::from(aw);
+            let bits = p(node.a)?.bits(aw)?;
+            let sign_d = bits[awu - 1];
+            let mut out = Vec::with_capacity(wu);
+            out.extend_from_slice(&bits);
+            for j in awu..wu {
+                let d = if sign_d == POS_CONST || sign_d == POS_MIXED {
+                    sign_d
+                } else {
+                    (awu - 1) as i16 + sign_d - j as i16
+                };
+                out.push(d);
+            }
+            Some(Part::Bitwise(out))
+        }
+        OpCode::Extract => {
+            let off = node.b as usize;
+            let aw = cx.wid(node.a);
+            let bits = p(node.a)?.bits(aw)?;
+            Some(Part::Bitwise(
+                (0..wu)
+                    .map(|j| match bits.get(j + off) {
+                        Some(&d) if d != POS_CONST && d != POS_MIXED => d + off as i16,
+                        Some(&d) => d,
+                        None => POS_CONST,
+                    })
+                    .collect(),
+            ))
+        }
+        OpCode::Concat => {
+            let hw = cx.wid(node.a);
+            let lw = cx.wid(node.b);
+            let hbits = p(node.a)?.bits(hw)?;
+            let lbits = p(node.b)?.bits(lw)?;
+            let mut out = Vec::with_capacity(wu);
+            out.extend_from_slice(&lbits);
+            for &d in &hbits {
+                out.push(if d == POS_CONST || d == POS_MIXED {
+                    d
+                } else {
+                    d - lw as i16
+                });
+            }
+            Some(Part::Bitwise(out))
+        }
+        OpCode::Shl | OpCode::LShr => {
+            let s = usize::try_from(k(node.b)?).ok().filter(|&s| s < wu)?;
+            let bits = p(node.a)?.bits(w)?;
+            Some(Part::Bitwise(
+                (0..wu)
+                    .map(|j| {
+                        let from = if node.op == OpCode::Shl {
+                            j.checked_sub(s)
+                        } else {
+                            Some(j + s)
+                        };
+                        match from.and_then(|f| bits.get(f)) {
+                            Some(&d) if d != POS_CONST && d != POS_MIXED => {
+                                d + if node.op == OpCode::Shl {
+                                    -(s as i16)
+                                } else {
+                                    s as i16
+                                }
+                            }
+                            Some(&d) => d,
+                            None => POS_CONST,
+                        }
+                    })
+                    .collect(),
+            ))
+        }
+        OpCode::AShr => {
+            let s = usize::try_from(k(node.b)?).ok()?;
+            let bits = p(node.a)?.bits(w)?;
+            let eff = s.min(wu - 1);
+            Some(Part::Bitwise(
+                (0..wu)
+                    .map(|j| {
+                        let src = (j + eff).min(wu - 1);
+                        let d = bits[src];
+                        if d == POS_CONST || d == POS_MIXED {
+                            d
+                        } else {
+                            src as i16 + d - j as i16
+                        }
+                    })
+                    .collect(),
+            ))
+        }
+        OpCode::RotL | OpCode::RotR => {
+            let r = (k(node.b)? % u64::from(w)) as usize;
+            let bits = p(node.a)?.bits(w)?;
+            Some(Part::Bitwise(
+                (0..wu)
+                    .map(|j| {
+                        let src = if node.op == OpCode::RotL {
+                            (j + wu - r) % wu
+                        } else {
+                            (j + r) % wu
+                        };
+                        let d = bits[src];
+                        if d == POS_CONST || d == POS_MIXED {
+                            d
+                        } else {
+                            src as i16 + d - j as i16
+                        }
+                    })
+                    .collect(),
+            ))
+        }
+        OpCode::Bswap if w.is_multiple_of(8) => {
+            let bits = p(node.a)?.bits(w)?;
+            let bytes = wu / 8;
+            Some(Part::Bitwise(
+                (0..wu)
+                    .map(|j| {
+                        let src = (bytes - 1 - j / 8) * 8 + (j % 8);
+                        let d = bits[src];
+                        if d == POS_CONST || d == POS_MIXED {
+                            d
+                        } else {
+                            src as i16 + d - j as i16
+                        }
+                    })
+                    .collect(),
+            ))
+        }
+        OpCode::BitRev => {
+            let bits = p(node.a)?.bits(w)?;
+            Some(Part::Bitwise(
+                (0..wu)
+                    .map(|j| {
+                        let src = wu - 1 - j;
+                        let d = bits[src];
+                        if d == POS_CONST || d == POS_MIXED {
+                            d
+                        } else {
+                            src as i16 + d - j as i16
+                        }
+                    })
+                    .collect(),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn compile_prog_op(cx: &Context, id: u32, idx: &IdMap<u32, usize>) -> Option<ProgOp> {
+    let n = cx.node(id);
+    let w = n.width;
+    match n.op {
+        OpCode::Not => Some(ProgOp::Not(*idx.get(&n.a)?)),
+        OpCode::Neg => Some(ProgOp::Neg(*idx.get(&n.a)?)),
+        OpCode::And => Some(ProgOp::And(*idx.get(&n.a)?, *idx.get(&n.b)?)),
+        OpCode::Or => Some(ProgOp::Or(*idx.get(&n.a)?, *idx.get(&n.b)?)),
+        OpCode::Xor => Some(ProgOp::Xor(*idx.get(&n.a)?, *idx.get(&n.b)?)),
+        OpCode::Add => Some(ProgOp::Add(*idx.get(&n.a)?, *idx.get(&n.b)?)),
+        OpCode::Sub => Some(ProgOp::Sub(*idx.get(&n.a)?, *idx.get(&n.b)?)),
+        OpCode::Mul => Some(ProgOp::Mul(*idx.get(&n.a)?, *idx.get(&n.b)?)),
+        OpCode::Shl => Some(ProgOp::Shl(*idx.get(&n.a)?, *idx.get(&n.b)?, w)),
+        OpCode::LShr => Some(ProgOp::LShr(*idx.get(&n.a)?, *idx.get(&n.b)?, w)),
+        OpCode::AShr => Some(ProgOp::AShr(*idx.get(&n.a)?, *idx.get(&n.b)?, w)),
+        OpCode::RotL => Some(ProgOp::RotL(*idx.get(&n.a)?, *idx.get(&n.b)?, w)),
+        OpCode::RotR => Some(ProgOp::RotR(*idx.get(&n.a)?, *idx.get(&n.b)?, w)),
+        OpCode::Bswap if w.is_multiple_of(8) => Some(ProgOp::Bswap(*idx.get(&n.a)?, w)),
+        OpCode::BitRev => Some(ProgOp::BitRev(*idx.get(&n.a)?, w)),
+        OpCode::Zext => Some(ProgOp::Zext(*idx.get(&n.a)?)),
+        OpCode::Sext => Some(ProgOp::Sext(*idx.get(&n.a)?, cx.wid(n.a))),
+        OpCode::Extract => Some(ProgOp::Extract(*idx.get(&n.a)?, n.b)),
+        OpCode::Concat => Some(ProgOp::Concat(
+            *idx.get(&n.a)?,
+            *idx.get(&n.b)?,
+            cx.wid(n.b),
+        )),
+        _ => None,
+    }
+}
+
+fn test_constant(
+    cx: &Context,
+    core: u32,
+    need: u64,
+    order: &[u32],
+    parts: &IdMap<u32, Part>,
+    (r, sums): (Option<&Reparam>, Option<&MaskedSums>),
+    ask: &mut Ask<'_>,
+) -> Option<u64> {
+    let top = (64 - need.leading_zeros()) as u16;
+    match &parts[&core] {
+        Part::Const(k) => return Some(*k),
+        Part::Linear(v) if top <= *v => {}
+        part @ Part::Bitwise(_) if part.local() => {}
+        _ => return None,
+    }
+    let vars: Vec<(usize, bool)> = order
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| match parts[n] {
+            Part::Leaf => Some((i, false)),
+            Part::Base => Some((i, true)),
+            _ => None,
+        })
+        .collect();
+    let n = vars.len();
+    let max_leaves = usize::from(ask.cfg.max_proof_leaves.clamp(1, HARD_MAX_VARS));
+    if n == 0 || n > max_leaves {
+        return None;
+    }
+    let mut index: IdMap<u32, usize> = IdMap::default();
+    for (i, &id) in order.iter().enumerate() {
+        index.insert(id, i);
+    }
+    let mut prog: Vec<(ProgOp, u64)> = Vec::with_capacity(order.len());
+    for &id in order {
+        let w = cx.wid(id);
+        let m = low_u64(w);
+        let op = match &parts[&id] {
+            Part::Const(k) => ProgOp::Const(*k & m),
+            Part::Leaf | Part::Base => ProgOp::Leaf,
+            _ if sums.is_some_and(|ms| ms.of.contains_key(&id)) => {
+                let (of, complement) = sums?.of[&id];
+                let slot = *index.get(&of)?;
+                if complement {
+                    ProgOp::Not(slot)
+                } else {
+                    ProgOp::Copy(slot)
+                }
+            }
+            _ => compile_prog_op(cx, id, &index)?,
+        };
+        prog.push((op, m));
+    }
+    let masks: Vec<u64> = vars
+        .iter()
+        .map(|&(i, _)| low_u64(cx.wid(order[i])))
+        .collect();
+    let span = if order.iter().all(|id| parts[id].upward()) {
+        top.min(cx.wid(core))
+    } else {
+        (64 - masks.iter().fold(0u64, |a, &m| a | m).leading_zeros()) as u16
+    };
+    let evals = (u64::from(span))
+        .saturating_mul((1u64 << n) - 1)
+        .saturating_add(1);
+    let cost = evals.saturating_add(order.len() as u64);
+    if ask.work.saturating_add(cost) > ask.cfg.max_work {
+        ask.cut = true;
+        return None;
+    }
+    *ask.work = ask.work.saturating_add(cost);
+
+    let b0 = r.map_or(0, |r| r.b0);
+    let vals = &mut ask.ws.eval_vals;
+    vals.clear();
+    vals.resize(order.len(), 0);
+    for (k, &(slot, is_base)) in vars.iter().enumerate() {
+        vals[slot] = if is_base { 0u64.wrapping_sub(b0) } else { 0 } & masks[k];
+    }
+    let first = eval_prog(&prog, vals);
+    let below = low_u64(top);
+    let mut flips = 0u64;
+    let (mut up, mut down) = (0u64, 0u64);
+    for j in 0..span {
+        let bit = 1u64 << j;
+        for b in 1u32..(1u32 << n) {
+            for (k, &(slot, is_base)) in vars.iter().enumerate() {
+                let v = u64::from((b >> k) & 1) << j;
+                vals[slot] = if is_base { v.wrapping_sub(b0) } else { v } & masks[k];
+            }
+            let d = eval_prog(&prog, vals).wrapping_sub(first) & below;
+            if d == 0 {
+                continue;
+            }
+            if d == bit && (first & bit) == 0 {
+                up |= bit;
+            } else if d == (bit.wrapping_neg() & below) && (first & bit) != 0 {
+                down |= bit;
+            } else {
+                return None;
+            }
+            flips |= bit;
+        }
+    }
+    (up & down == 0 && flips & need == 0).then_some(first)
+}
+
+// ============================================================================
+// Part 2: Hidden-Operand XOR Completion (`complete_xorsum`)
+// ============================================================================
+
+fn flatten_xor(cx: &Context, id: u32, out: &mut Vec<u32>) {
+    let mut stack = vec![id];
+    while let Some(n) = stack.pop() {
+        let node = cx.node(n);
+        if node.op == OpCode::Xor {
+            stack.push(node.b);
+            stack.push(node.a);
+        } else {
+            out.push(n);
+        }
+    }
+}
+
+fn may_set_u64(cx: &mut Context, id: u32) -> Option<u64> {
+    let w = cx.wid(id);
+    if w == 0 || w > 64 {
+        return None;
+    }
+    let f = cx.facts(cx.handle(id)).ok()?;
+    let z = f.known().known_zero().to_u64()?;
+    Some((!z) & low_u64(w))
+}
+
+fn xorsum_sample_env(
+    cx: &mut Context,
+    roots: &[u32],
+    seed: u64,
+) -> Vec<(crate::SymbolKey, BitVec)> {
+    let handles: Vec<Expr> = roots.iter().map(|&r| cx.handle(r)).collect();
+    let Ok(syms) = cx.symbols_in(&handles) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(syms.len());
+    for sym in syms {
+        let (Some(k), Some(w)) = (cx.symbol_key(sym).cloned(), cx.symbol_width(sym)) else {
+            continue;
+        };
+        let h = k.structural_hash() ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let limbs: [u64; 8] = core::array::from_fn(|limb| {
+            crate::hash::mix64(h ^ (limb as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+        });
+        let mut v = BitVec::wrapping_from_limbs(w, &limbs);
+        if let Some(sh) = cx.find_symbol(&k)
+            && let Ok(Some(kb)) = cx.declared_known(sh)
+        {
+            v = kb.fit(&v);
+        }
+        out.push((k, v));
+    }
+    out
+}
+
+pub(crate) fn complete_xorsum_id(
+    cx: &mut Context,
+    e: u32,
+    cfg: &LinearConfig,
+    ws: &mut LinearWorkspace,
+    work: &mut u64,
+) -> Result<Option<u32>, Error> {
+    complete_xorsum_inner(cx, e, cfg, ws, work, true)
+}
+
+pub(crate) fn complete_xorsum_engine(
+    cx: &mut Context,
+    e: u32,
+    cfg: &LinearConfig,
+    ws: &mut LinearWorkspace,
+    work: &mut u64,
+) -> Result<Option<u32>, Error> {
+    complete_xorsum_inner(cx, e, cfg, ws, work, false)
+}
+
+fn complete_xorsum_inner(
+    cx: &mut Context,
+    e: u32,
+    cfg: &LinearConfig,
+    ws: &mut LinearWorkspace,
+    work: &mut u64,
+    allow_rollback: bool,
+) -> Result<Option<u32>, Error> {
+    let max_nodes = cfg.max_nodes as usize;
+    if dag_size_u32(cx, e, max_nodes + 1) > max_nodes {
+        return Ok(None);
+    }
+    let mut ands: Vec<u32> = Vec::new();
+    let mut xors: Vec<u32> = Vec::new();
+    let mut seen: IdSet<u32> = IdSet::default();
+    let mut stack = vec![e];
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        let node = cx.node(n);
+        if node.op.as_cmp().is_some() {
+            continue;
+        }
+        match node.op {
+            OpCode::And => ands.push(n),
+            OpCode::Xor => xors.push(n),
+            OpCode::Select => {
+                // Only inspect value arms of `Select`; never rewrite inside its 1-bit guard.
+                for c in [node.b, node.c] {
+                    if !seen.contains(&c) {
+                        stack.push(c);
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        for c in node.children() {
+            if !seen.contains(&c) {
+                stack.push(c);
+            }
+        }
+    }
+    if ands.is_empty()
+        || xors.is_empty()
+        || ands.len() > XORSUM_MAX_CANDIDATES
+        || xors.len() > XORSUM_MAX_CANDIDATES
+    {
+        return Ok(None);
+    }
+    ands.sort_unstable();
+    xors.sort_unstable();
+
+    let mut map: IdMap<u32, u32> = IdMap::default();
+    let mut replaced: Vec<u32> = Vec::new();
+    for &n in &ands {
+        if *work >= cfg.max_work {
+            break;
+        }
+        let node = cx.node(n);
+        let w = node.width;
+        if w == 0 || w > 64 {
+            continue;
+        }
+        let (a, b) = (node.a, node.b);
+        'sides: for (q, s_orig) in [(a, b), (b, a)] {
+            if cx.is_const(q) || cx.is_const(s_orig) {
+                continue;
+            }
+            let Some(m) = may_set_u64(cx, q).filter(|&m| m != 0 && (m.wrapping_add(1) & m) == 0)
+            else {
+                continue;
+            };
+            // Cycle guard: skip if `s` is already an XOR chain containing `q`.
+            let mut held = Vec::new();
+            flatten_xor(cx, s_orig, &mut held);
+            if held.len() >= 2 && held.contains(&q) {
+                continue;
+            }
+            for &t in &xors {
+                if cx.wid(t) != w {
+                    continue;
+                }
+                let mut terms = Vec::new();
+                flatten_xor(cx, t, &mut terms);
+                if terms.len() < 2 || terms.iter().filter(|&&o| o == q).count() != 1 {
+                    continue;
+                }
+                let rest: Vec<u32> = terms.into_iter().filter(|&o| o != q).collect();
+                // Skip trivial `p & q -> ~(p ^ q) & q` and `~p & q -> (p ^ q) & q` rewrites:
+                // those increase DAG size and ping-pong with the `bitwise` pass.
+                if rest.len() == 1 {
+                    let p0 = rest[0];
+                    let sn = cx.node(s_orig);
+                    if p0 == s_orig
+                        || (sn.op == OpCode::Not && sn.a == p0)
+                        || (cx.node(p0).op == OpCode::Not && cx.node(p0).a == s_orig)
+                    {
+                        continue;
+                    }
+                }
+                // Zero-allocation sample filter checking both `S == ~p` (neg) and `S == p` (pos).
+                let mut neg_ok = true;
+                let mut pos_ok = true;
+                let mut eval_roots = Vec::with_capacity(1 + rest.len());
+                eval_roots.push(cx.handle(s_orig));
+                for &o in &rest {
+                    eval_roots.push(cx.handle(o));
+                }
+                let mut raw_roots = Vec::with_capacity(1 + rest.len());
+                raw_roots.push(s_orig);
+                raw_roots.extend_from_slice(&rest);
+                for sample_i in 0..XORSUM_SAMPLES {
+                    let env = xorsum_sample_env(cx, &raw_roots, sample_i + 1);
+                    let Ok(vals) = cx.eval(&eval_roots, &env[..]) else {
+                        neg_ok = false;
+                        pos_ok = false;
+                        break;
+                    };
+                    let Some(vs) = vals[0].to_u64() else {
+                        neg_ok = false;
+                        pos_ok = false;
+                        break;
+                    };
+                    let mut vp = 0u64;
+                    let mut ok = true;
+                    for bv in &vals[1..] {
+                        if let Some(v) = bv.to_u64() {
+                            vp ^= v;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        neg_ok = false;
+                        pos_ok = false;
+                        break;
+                    }
+                    if vs.wrapping_add(vp).wrapping_add(1) & m != 0 {
+                        neg_ok = false;
+                    }
+                    if vs.wrapping_sub(vp) & m != 0 {
+                        pos_ok = false;
+                    }
+                    if !neg_ok && !pos_ok {
+                        break;
+                    }
+                }
+                if !neg_ok && !pos_ok {
+                    continue;
+                }
+                // Strip outer masks `s = inner & K` where `K & m == m`.
+                let mut s = s_orig;
+                while cx.node(s).op == OpCode::And {
+                    let sn = cx.node(s);
+                    if let Some(k) = const_u64(cx, sn.b)
+                        && (k & m) == m
+                    {
+                        s = sn.a;
+                    } else if let Some(k) = const_u64(cx, sn.a)
+                        && (k & m) == m
+                    {
+                        s = sn.b;
+                    } else {
+                        break;
+                    }
+                }
+                // Also skip if stripping outer masks leaves `s` trivially equal to `p` or `~p`.
+                if rest.len() == 1 {
+                    let p0 = rest[0];
+                    let sn = cx.node(s);
+                    if p0 == s
+                        || (sn.op == OpCode::Not && sn.a == p0)
+                        || (cx.node(p0).op == OpCode::Not && cx.node(p0).a == s)
+                    {
+                        continue;
+                    }
+                }
+                for (is_neg, ok_flag) in [(true, neg_ok), (false, pos_ok)] {
+                    if !ok_flag {
+                        continue;
+                    }
+                    let cp = allow_rollback.then(|| cx.checkpoint());
+                    let proved = (|| -> Result<bool, Error> {
+                        let mut p = rest[0];
+                        for &o in &rest[1..] {
+                            p = cx.c_bin(BinOp::Xor, p, o)?;
+                        }
+                        let diff = if is_neg {
+                            let sum = cx.c_bin(BinOp::Add, s, p)?;
+                            let one = cx.mk_const_u64(w, 1)?;
+                            cx.c_bin(BinOp::Add, sum, one)?
+                        } else {
+                            cx.c_bin(BinOp::Sub, s, p)?
+                        };
+                        let mk = cx.mk_const_u64(w, m)?;
+                        let question = cx.c_bin(BinOp::And, diff, mk)?;
+                        Ok(prove_linear_constant_u64(cx, question, cfg, ws, work) == Some(0))
+                    })()?;
+                    if let Some(cp) = cp {
+                        cx.rollback(cp)?;
+                        ws.sync_context(cx);
+                    }
+                    if proved {
+                        let replacement = if is_neg {
+                            cx.c_bin(BinOp::And, t, q)?
+                        } else {
+                            let nt = cx.c_un(UnOp::Not, t)?;
+                            cx.c_bin(BinOp::And, nt, q)?
+                        };
+                        map.insert(n, replacement);
+                        if !replaced.contains(&q) {
+                            replaced.push(q);
+                        }
+                        break 'sides;
+                    }
+                }
+            }
+        }
+    }
+    if map.is_empty() {
+        return Ok(None);
+    }
+    // Companion rewrite: `~q & K -> K - q` where `K` covers `may_set(q)` for each completed `q`.
+    for &n in &ands {
+        if map.contains_key(&n) {
+            continue;
+        }
+        let node = cx.node(n);
+        let w = node.width;
+        if w == 0 || w > 64 {
+            continue;
+        }
+        for (nq, k_id) in [(node.a, node.b), (node.b, node.a)] {
+            let Some(k) = const_u64(cx, k_id) else {
+                continue;
+            };
+            let nqn = cx.node(nq);
+            if nqn.op != OpCode::Not {
+                continue;
+            }
+            let q = nqn.a;
+            if !replaced.contains(&q) || may_set_u64(cx, q).is_none_or(|m| (m & !k) != 0) {
+                continue;
+            }
+            let sub = cx.c_bin(BinOp::Sub, k_id, q)?;
+            map.insert(n, sub);
+            break;
+        }
+    }
+    // Bottom-up rebuild substituting `map`, normalizing any `Add`/`Sub` ancestor whose operand
+    // changed so newly exposed `t + q - 2 * (t & q)` sums collapse immediately to `t ^ q`.
+    let mut order: Vec<u32> = Vec::new();
+    let mut visited: IdMap<u32, u8> = IdMap::default();
+    let mut bstack = vec![(e, false)];
+    while let Some((n, done)) = bstack.pop() {
+        if done {
+            if visited.get(&n) == Some(&1) {
+                visited.insert(n, 2);
+                order.push(n);
+            }
+            continue;
+        }
+        if visited.contains_key(&n) {
+            continue;
+        }
+        if map.contains_key(&n) {
+            visited.insert(n, 2);
+            continue;
+        }
+        visited.insert(n, 1);
+        bstack.push((n, true));
+        for c in cx.node(n).children() {
+            if !visited.contains_key(&c) {
+                bstack.push((c, false));
+            }
+        }
+    }
+    let mut cur = map;
+    for n in order {
+        let node = cx.node(n);
+        let (kids_arr, kids_len) = node_kids(cx, n);
+        let kids = &kids_arr[..kids_len];
+        if !kids.iter().any(|k| cur.get(k).is_some_and(|&v| v != *k)) {
+            continue;
+        }
+        let m = |id: u32| cur.get(&id).copied().unwrap_or(id);
+        let mut rebuilt = match node.op {
+            OpCode::Not => cx.c_un(UnOp::Not, m(node.a))?,
+            OpCode::Neg => cx.c_un(UnOp::Neg, m(node.a))?,
+            OpCode::Bswap => cx.c_un(UnOp::Bswap, m(node.a))?,
+            OpCode::BitRev => cx.c_un(UnOp::BitRev, m(node.a))?,
+            OpCode::Popcnt => cx.c_un(UnOp::Popcnt, m(node.a))?,
+            OpCode::Clz => cx.c_un(UnOp::Clz, m(node.a))?,
+            OpCode::Ctz => cx.c_un(UnOp::Ctz, m(node.a))?,
+            OpCode::Add => cx.c_bin(BinOp::Add, m(node.a), m(node.b))?,
+            OpCode::Sub => cx.c_bin(BinOp::Sub, m(node.a), m(node.b))?,
+            OpCode::Mul => cx.c_bin(BinOp::Mul, m(node.a), m(node.b))?,
+            OpCode::And => cx.c_bin(BinOp::And, m(node.a), m(node.b))?,
+            OpCode::Or => cx.c_bin(BinOp::Or, m(node.a), m(node.b))?,
+            OpCode::Xor => cx.c_bin(BinOp::Xor, m(node.a), m(node.b))?,
+            OpCode::Shl => cx.c_bin(BinOp::Shl, m(node.a), m(node.b))?,
+            OpCode::LShr => cx.c_bin(BinOp::LShr, m(node.a), m(node.b))?,
+            OpCode::AShr => cx.c_bin(BinOp::AShr, m(node.a), m(node.b))?,
+            OpCode::RotL => cx.c_bin(BinOp::RotL, m(node.a), m(node.b))?,
+            OpCode::RotR => cx.c_bin(BinOp::RotR, m(node.a), m(node.b))?,
+            OpCode::UDiv => cx.c_bin(BinOp::UDiv, m(node.a), m(node.b))?,
+            OpCode::URem => cx.c_bin(BinOp::URem, m(node.a), m(node.b))?,
+            OpCode::SDiv => cx.c_bin(BinOp::SDiv, m(node.a), m(node.b))?,
+            OpCode::SRem => cx.c_bin(BinOp::SRem, m(node.a), m(node.b))?,
+            OpCode::UMulHi => cx.c_bin(BinOp::UMulHi, m(node.a), m(node.b))?,
+            OpCode::SMulHi => cx.c_bin(BinOp::SMulHi, m(node.a), m(node.b))?,
+            OpCode::Pdep => cx.c_bin(BinOp::Pdep, m(node.a), m(node.b))?,
+            OpCode::Pext => cx.c_bin(BinOp::Pext, m(node.a), m(node.b))?,
+            OpCode::Eq => cx.c_cmp(crate::CmpOp::Eq, m(node.a), m(node.b))?,
+            OpCode::Ne => cx.c_cmp(crate::CmpOp::Ne, m(node.a), m(node.b))?,
+            OpCode::Ult => cx.c_cmp(crate::CmpOp::Ult, m(node.a), m(node.b))?,
+            OpCode::Ule => cx.c_cmp(crate::CmpOp::Ule, m(node.a), m(node.b))?,
+            OpCode::Slt => cx.c_cmp(crate::CmpOp::Slt, m(node.a), m(node.b))?,
+            OpCode::Sle => cx.c_cmp(crate::CmpOp::Sle, m(node.a), m(node.b))?,
+            OpCode::Zext => cx.c_zext(m(node.a), node.width)?,
+            OpCode::Sext => cx.c_sext(m(node.a), node.width)?,
+            OpCode::Extract => cx.c_extract(m(node.a), node.b as u16, node.width)?,
+            OpCode::Concat => cx.c_concat(m(node.a), m(node.b))?,
+            OpCode::Select => cx.c_select(m(node.a), m(node.b), m(node.c))?,
+            _ => {
+                // Fall back to `Context::substitute` for Fp / Ext / Array ops.
+                let pairs: Vec<(Expr, Expr)> = cur
+                    .iter()
+                    .map(|(&k, &v)| (cx.handle(k), cx.handle(v)))
+                    .collect();
+                let out = cx.substitute(&[cx.handle(e)], &pairs)?[0];
+                let out_id = cx.id(out)?;
+                return Ok((out_id != e).then_some(out_id));
+            }
+        };
+        if matches!(cx.node(rebuilt).op, OpCode::Add | OpCode::Sub)
+            && *work < cfg.max_work
+            && let Some(folded) = normalize_linear_mod_inner(
+                cx,
+                rebuilt,
+                cx.wid(rebuilt),
+                cfg,
+                ws,
+                work,
+                allow_rollback,
+            )?
+        {
+            rebuilt = folded;
+        }
+        cur.insert(n, rebuilt);
+    }
+    let out_id = cur.get(&e).copied().unwrap_or(e);
+    Ok((out_id != e).then_some(out_id))
+}
+
+// ============================================================================
+// Part 3: Bit-Parallel Arbitrary-Mask Linear MBA Normalizer
+// ============================================================================
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum BpVar {
+    Word(u32),
+    Cond(u32),
+}
+
+#[derive(Clone, Debug)]
+struct BpSlot {
+    members: Vec<(BpVar, u64)>,
+    used: u64,
+}
+
+impl BpSlot {
+    fn single(var: BpVar, live: u64) -> Self {
+        BpSlot {
+            members: vec![(var, live)],
+            used: live,
+        }
+    }
+}
+
+/// Bit-sliced truth table supporting up to 8 slots (`<= 256` entries), stack-inline for `<= 5`
+/// slots (`32` entries) and `Vec`-backed only when `max_vars > 5`.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
+enum BpTable {
+    Small([u64; STACK_SLOTS]),
+    Wide(Vec<u64>),
+}
+
+impl BpTable {
+    fn zeros(cap_slots: usize) -> Self {
+        if cap_slots <= STACK_SLOTS {
+            BpTable::Small([0u64; STACK_SLOTS])
+        } else {
+            BpTable::Wide(vec![0u64; cap_slots])
+        }
+    }
+
+    fn splat(v: u64, cap_slots: usize) -> Self {
+        if cap_slots <= STACK_SLOTS {
+            BpTable::Small([v; STACK_SLOTS])
+        } else {
+            BpTable::Wide(vec![v; cap_slots])
+        }
+    }
+
+    fn var_table(var_idx: usize, live_mask: u64, cap_slots: usize) -> Self {
+        let mut t = Self::zeros(cap_slots);
+        let bit = 1usize << var_idx;
+        let sl = t.as_mut_slice();
+        for (i, slot) in sl.iter_mut().enumerate() {
+            if (i & bit) != 0 {
+                *slot = live_mask;
+            }
+        }
+        t
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            BpTable::Small(a) => a,
+            BpTable::Wide(v) => v,
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u64] {
+        match self {
+            BpTable::Small(a) => a,
+            BpTable::Wide(v) => v,
+        }
+    }
+}
+
+/// Conservative structural mask of bits of `e` that may be non-zero using ONLY widths, constants,
+/// shifts, masks, and trailing-zero scales (never external `declared_known` or `Assumptions`).
+fn structural_live_bits(cx: &Context, id: u32, depth: u8) -> u64 {
+    let w = cx.wid(id);
+    if w == 0 || w > 64 {
+        return u64::MAX;
+    }
+    let m = low_u64(w);
+    if depth == 0 {
+        return m;
+    }
+    if let Some(v) = const_u64(cx, id) {
+        return v;
+    }
+    let n = cx.node(id);
+    match n.op {
+        OpCode::Zext => structural_live_bits(cx, n.a, depth - 1) & low_u64(cx.wid(n.a)) & m,
+        OpCode::Extract => {
+            let aw = cx.wid(n.a);
+            if aw == 0 || aw > 64 || n.b >= u32::from(aw) {
+                0
+            } else {
+                (structural_live_bits(cx, n.a, depth - 1) >> n.b) & m
+            }
+        }
+        OpCode::Concat => {
+            let lw = cx.wid(n.b);
+            let lo = structural_live_bits(cx, n.b, depth - 1) & low_u64(lw);
+            let hi = structural_live_bits(cx, n.a, depth - 1) & low_u64(cx.wid(n.a));
+            ((hi << lw) | lo) & m
+        }
+        OpCode::Shl => const_u64(cx, n.b).map_or(m, |sh| {
+            if sh >= u64::from(w) {
+                0
+            } else {
+                (structural_live_bits(cx, n.a, depth - 1) << sh) & m
+            }
+        }),
+        OpCode::LShr => const_u64(cx, n.b).map_or(m, |sh| {
+            if sh >= u64::from(w) {
+                0
+            } else {
+                (structural_live_bits(cx, n.a, depth - 1) >> sh) & m
+            }
+        }),
+        OpCode::Mul => {
+            for (val, k) in [(n.a, n.b), (n.b, n.a)] {
+                if let Some(c) = const_u64(cx, k) {
+                    if c == 0 {
+                        return 0;
+                    }
+                    if c.is_power_of_two() {
+                        let sh = c.trailing_zeros();
+                        return (structural_live_bits(cx, val, depth - 1) << sh) & m;
+                    }
+                    let tz = c.trailing_zeros()
+                        + structural_live_bits(cx, val, depth - 1).trailing_zeros();
+                    return if tz >= u32::from(w) {
+                        0
+                    } else {
+                        (!low_u64(tz as u16)) & m
+                    };
+                }
+            }
+            let tz = structural_live_bits(cx, n.a, depth - 1).trailing_zeros()
+                + structural_live_bits(cx, n.b, depth - 1).trailing_zeros();
+            if tz >= u32::from(w) {
+                0
+            } else {
+                (!low_u64(tz as u16)) & m
+            }
+        }
+        OpCode::Add | OpCode::Sub => {
+            let tz = structural_live_bits(cx, n.a, depth - 1)
+                .trailing_zeros()
+                .min(structural_live_bits(cx, n.b, depth - 1).trailing_zeros());
+            if tz >= u32::from(w) {
+                0
+            } else {
+                (!low_u64(tz as u16)) & m
+            }
+        }
+        OpCode::And => {
+            structural_live_bits(cx, n.a, depth - 1) & structural_live_bits(cx, n.b, depth - 1) & m
+        }
+        OpCode::Or | OpCode::Xor => {
+            (structural_live_bits(cx, n.a, depth - 1) | structural_live_bits(cx, n.b, depth - 1))
+                & m
+        }
+        OpCode::Select => {
+            (structural_live_bits(cx, n.b, depth - 1) | structural_live_bits(cx, n.c, depth - 1))
+                & m
+        }
+        _ => m,
+    }
+}
+
+/// Pure structural `Kb` up to small depth (never reads external `declared_known` / `Assumptions`).
+fn structural_kb(cx: &Context, id: u32, depth: u8) -> Kb {
+    let w = cx.wid(id);
+    if w == 0 || w > 64 {
+        return Kb::unknown(64);
+    }
+    if let Some(v) = const_u64(cx, id) {
+        return Kb::constant(v, w);
+    }
+    if depth == 0 {
+        return Kb::unknown(w);
+    }
+    let (kids_arr, kids_len) = node_kids(cx, id);
+    let kids = &kids_arr[..kids_len];
+    if kids.is_empty() {
+        return Kb::unknown(w);
+    }
+    let mut ck = [Kb::unknown(w); 3];
+    for (i, &c) in kids.iter().enumerate() {
+        let cw = cx.wid(c);
+        if cw == 0 || cw > 64 {
+            return Kb::unknown(w);
+        }
+        ck[i] = structural_kb(cx, c, depth - 1);
+    }
+    kb_transfer(cx, id, &ck[..kids.len()])
+}
+
+/// Checks if `a + b == -1 (mod 2^w)` via simple 1-variable affine forms (so `b == ~a`).
+fn are_complement_sums(cx: &Context, a: u32, b: u32, w: u16) -> bool {
+    if a == b || cx.wid(a) != w || cx.wid(b) != w {
+        return false;
+    }
+    let fa = sum_form(cx, a, w, 6);
+    let fb = sum_form(cx, b, w, 6);
+    let mask = low_u64(w);
+    match (fa, fb) {
+        ((Some(ta), aa, ba), (Some(tb), ab, bb)) => {
+            ta == tb && aa.wrapping_add(ab) & mask == 0 && ba.wrapping_add(bb) & mask == mask
+        }
+        _ => false,
+    }
+}
+
+fn unwrap_not_cond(cx: &Context, cond: u32, yes: u32, no: u32) -> (u32, u32, u32) {
+    let n = cx.node(cond);
+    match n.op {
+        OpCode::Not => (n.a, no, yes),
+        OpCode::Xor if const_u64(cx, n.a) == Some(1) => (n.b, no, yes),
+        OpCode::Xor if const_u64(cx, n.b) == Some(1) => (n.a, no, yes),
+        _ => (cond, yes, no),
+    }
+}
+
+/// Flattens an `Add`/`Sub`/`Neg`/`Mul(const, _)` sum at width `w` into `(terms, konst)`.
+fn collect_linear_terms(
+    cx: &Context,
+    root: u32,
+    w: u16,
+    max_terms: usize,
+) -> Option<(Vec<(u32, u64)>, u64)> {
+    let m = low_u64(w);
+    let mut map: IdMap<u32, u64> = IdMap::default();
+    let mut k = 0u64;
+    let mut stack: Vec<(u32, u64)> = vec![(root, 1)];
+    let mut steps = 0usize;
+    while let Some((id, coeff)) = stack.pop() {
+        let c = coeff & m;
+        if c == 0 {
+            continue;
+        }
+        steps += 1;
+        if steps > max_terms * 8 {
+            return None;
+        }
+        if let Some(v) = const_u64(cx, id) {
+            k = k.wrapping_add(v.wrapping_mul(c)) & m;
+            continue;
+        }
+        let n = cx.node(id);
+        match n.op {
+            OpCode::Add => {
+                stack.push((n.b, c));
+                stack.push((n.a, c));
+            }
+            OpCode::Sub => {
+                stack.push((n.b, c.wrapping_neg() & m));
+                stack.push((n.a, c));
+            }
+            OpCode::Neg => {
+                stack.push((n.a, c.wrapping_neg() & m));
+            }
+            OpCode::Mul => {
+                if let Some(kv) = const_u64(cx, n.a) {
+                    stack.push((n.b, c.wrapping_mul(kv) & m));
+                } else if let Some(kv) = const_u64(cx, n.b) {
+                    stack.push((n.a, c.wrapping_mul(kv) & m));
+                } else {
+                    *map.entry(id).or_default() =
+                        map.get(&id).copied().unwrap_or(0).wrapping_add(c) & m;
+                }
+            }
+            _ => {
+                *map.entry(id).or_default() =
+                    map.get(&id).copied().unwrap_or(0).wrapping_add(c) & m;
+            }
+        }
+        if map.len() > max_terms {
+            return None;
+        }
+    }
+    let mut sorted: Vec<(u32, u64)> = map.into_iter().filter(|&(_, c)| (c & m) != 0).collect();
+    sorted.sort_unstable_by_key(|&(id, _)| id);
+    Some((sorted, k & m))
+}
+
+fn cast_to_width(cx: &mut Context, e: u32, target_w: u16) -> Result<u32, Error> {
+    let w = cx.wid(e);
+    if w == target_w {
+        Ok(e)
+    } else if w < target_w {
+        cx.c_zext(e, target_w)
+    } else {
+        cx.c_extract(e, 0, target_w)
+    }
+}
+
+fn unwrap_bit_slice(cx: &Context, mut e: u32, mut off: u16, mut avail: u16) -> (u32, u16, u16) {
+    for _ in 0..8 {
+        if avail == 0 {
+            break;
+        }
+        let n = cx.node(e);
+        match n.op {
+            OpCode::Extract => {
+                let aw = cx.wid(n.a);
+                if aw == 0 || aw > 64 {
+                    break;
+                }
+                let lo = n.b as u16;
+                let inner_avail = n.width.saturating_sub(off);
+                avail = avail
+                    .min(inner_avail)
+                    .min(aw.saturating_sub(lo.saturating_add(off)));
+                off = off.saturating_add(lo);
+                e = n.a;
+            }
+            OpCode::Zext => {
+                let aw = cx.wid(n.a);
+                if aw == 0 || aw > 64 {
+                    break;
+                }
+                avail = avail.min(aw.saturating_sub(off));
+                e = n.a;
+            }
+            OpCode::LShr => {
+                if let Some(sh) = const_u64(cx, n.b)
+                    && sh < u64::from(n.width)
+                {
+                    let sh = sh as u16;
+                    avail = avail.min(n.width.saturating_sub(off.saturating_add(sh)));
+                    off = off.saturating_add(sh);
+                    e = n.a;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    (e, off, avail)
+}
+
+fn sliced_at_width(
+    cx: &mut Context,
+    base: u32,
+    total_off: u16,
+    target_w: u16,
+) -> Result<Option<(u32, u16)>, Error> {
+    let bw = cx.wid(base);
+    if bw == 0 || bw > 64 || total_off >= bw {
+        return Ok(None);
+    }
+    let non_zero = (bw - total_off).min(target_w);
+    let shifted = if total_off == 0 {
+        cast_to_width(cx, base, target_w)?
+    } else if bw == target_w {
+        let sh = cx.mk_const_u64(target_w, u64::from(total_off))?;
+        cx.c_bin(BinOp::LShr, base, sh)?
+    } else {
+        let ext = cx.c_extract(base, total_off, non_zero)?;
+        cast_to_width(cx, ext, target_w)?
+    };
+    Ok(Some((shifted, non_zero)))
+}
+
+struct BpCtx<'a> {
+    max_vars: usize,
+    cap_slots: usize,
+    root_w: u16,
+    vars: Vec<BpSlot>,
+    memo: IdMap<(u32, u16, u16), BpTable>,
+    has_special: bool,
+    stop: Option<&'a IdSet<u32>>,
+    expand_add: bool,
+}
+
+impl BpCtx<'_> {
+    fn bp_var(&mut self, cx: &Context, var: BpVar, vm: u64) -> Option<BpTable> {
+        let full = low_u64(self.root_w);
+        let live = match var {
+            BpVar::Word(w) if self.expand_add => structural_live_bits(cx, w, 8) & full,
+            _ => full,
+        };
+        if (live & vm) == 0 {
+            return Some(BpTable::zeros(self.cap_slots));
+        }
+        if let Some((j, m_live)) = self.vars.iter().enumerate().find_map(|(j, sl)| {
+            sl.members
+                .iter()
+                .find(|(v, _)| *v == var)
+                .map(|&(_, l)| (j, l))
+        }) {
+            return Some(BpTable::var_table(j, vm & m_live, self.cap_slots));
+        }
+        if let BpVar::Word(n) = var
+            && live == full
+            && let Some(j) = self.vars.iter().position(|sl| {
+                sl.members.len() == 1
+                    && sl.used == full
+                    && matches!(sl.members[0].0, BpVar::Word(w) if are_complement_sums(cx, n, w, self.root_w))
+            })
+        {
+            let mut t = BpTable::var_table(j, vm, self.cap_slots);
+            for slot in t.as_mut_slice() {
+                *slot = (!*slot) & vm;
+            }
+            self.has_special = true;
+            return Some(t);
+        }
+        if self.expand_add
+            && matches!(var, BpVar::Word(_))
+            && live != full
+            && let Some(j) = self.vars.iter().position(|sl| {
+                (sl.used & live) == 0 && sl.members.iter().all(|(v, _)| matches!(v, BpVar::Word(_)))
+            })
+        {
+            self.vars[j].members.push((var, live));
+            self.vars[j].used |= live;
+            self.has_special = true;
+            return Some(BpTable::var_table(j, vm & live, self.cap_slots));
+        }
+        if self.vars.len() < self.max_vars {
+            let j = self.vars.len();
+            self.vars.push(BpSlot::single(var, live));
+            Some(BpTable::var_table(j, vm & live, self.cap_slots))
+        } else {
+            None
+        }
+    }
+
+    fn bp_leaf(
+        &mut self,
+        cx: &mut Context,
+        e: u32,
+        out_shift: u16,
+        vm: u64,
+    ) -> Result<Option<BpTable>, Error> {
+        let c = cast_to_width(cx, e, self.root_w)?;
+        let w = if out_shift == 0 {
+            c
+        } else {
+            let s = cx.mk_const_u64(self.root_w, u64::from(out_shift))?;
+            cx.c_bin(BinOp::Shl, c, s)?
+        };
+        Ok(self.bp_var(cx, BpVar::Word(w), vm))
+    }
+
+    fn bp_table(
+        &mut self,
+        cx: &mut Context,
+        e: u32,
+        valid_bits: u16,
+        out_shift: u16,
+    ) -> Result<Option<BpTable>, Error> {
+        if valid_bits == 0 || out_shift >= self.root_w {
+            return Ok(Some(BpTable::zeros(self.cap_slots)));
+        }
+        let valid_bits = valid_bits.min(self.root_w - out_shift);
+        if let Some(t) = self.memo.get(&(e, valid_bits, out_shift)) {
+            return Ok(Some(t.clone()));
+        }
+        let vm = low_u64(valid_bits) << out_shift;
+        if let Some(kv) = const_u64(cx, e) {
+            let mv = (kv << out_shift) & vm;
+            if mv != 0 && mv != vm {
+                self.has_special = true;
+            }
+            let t = BpTable::splat(mv, self.cap_slots);
+            self.memo.insert((e, valid_bits, out_shift), t.clone());
+            return Ok(Some(t));
+        }
+        let ew = cx.wid(e);
+        if ew == 0 || ew > 64 {
+            return Ok(None);
+        }
+        if self.stop.is_some_and(|st| st.contains(&e)) {
+            let Some(t) = self.bp_leaf(cx, e, out_shift, vm)? else {
+                return Ok(None);
+            };
+            self.memo.insert((e, valid_bits, out_shift), t.clone());
+            return Ok(Some(t));
+        }
+        let node = cx.node(e);
+        let table = match node.op {
+            OpCode::Not => {
+                let Some(mut t) = self.bp_table(cx, node.a, valid_bits, out_shift)? else {
+                    return Ok(None);
+                };
+                for slot in t.as_mut_slice() {
+                    *slot = (!*slot) & vm;
+                }
+                t
+            }
+            OpCode::And | OpCode::Or | OpCode::Xor => {
+                let Some(mut ta) = self.bp_table(cx, node.a, valid_bits, out_shift)? else {
+                    return Ok(None);
+                };
+                let Some(tb) = self.bp_table(cx, node.b, valid_bits, out_shift)? else {
+                    return Ok(None);
+                };
+                match node.op {
+                    OpCode::And => {
+                        for (a, &b) in ta.as_mut_slice().iter_mut().zip(tb.as_slice()) {
+                            *a = (*a & b) & vm;
+                        }
+                    }
+                    OpCode::Or => {
+                        for (a, &b) in ta.as_mut_slice().iter_mut().zip(tb.as_slice()) {
+                            *a = (*a | b) & vm;
+                        }
+                    }
+                    OpCode::Xor => {
+                        for (a, &b) in ta.as_mut_slice().iter_mut().zip(tb.as_slice()) {
+                            *a = (*a ^ b) & vm;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                ta
+            }
+            OpCode::Select if cx.wid(node.a) == 1 => {
+                self.has_special = true;
+                let (c, yes, no) = unwrap_not_cond(cx, node.a, node.b, node.c);
+                let Some(cm) = self.bp_var(cx, BpVar::Cond(c), vm) else {
+                    return Ok(None);
+                };
+                let Some(yt) = self.bp_table(cx, yes, valid_bits, out_shift)? else {
+                    return Ok(None);
+                };
+                let Some(nt) = self.bp_table(cx, no, valid_bits, out_shift)? else {
+                    return Ok(None);
+                };
+                let mut out = BpTable::zeros(self.cap_slots);
+                for (((o, &cv), &yv), &nv) in out
+                    .as_mut_slice()
+                    .iter_mut()
+                    .zip(cm.as_slice())
+                    .zip(yt.as_slice())
+                    .zip(nt.as_slice())
+                {
+                    *o = ((cv & yv) | (!cv & nv)) & vm;
+                }
+                out
+            }
+            OpCode::Zext => {
+                let aw = cx.wid(node.a);
+                if aw == 0 || aw > 64 {
+                    return Ok(None);
+                }
+                let inner_bits = valid_bits.min(aw);
+                if inner_bits < valid_bits {
+                    self.has_special = true;
+                }
+                let Some(t) = self.bp_table(cx, node.a, inner_bits, out_shift)? else {
+                    return Ok(None);
+                };
+                t
+            }
+            OpCode::Concat => {
+                let lw = cx.wid(node.b);
+                let hw = cx.wid(node.a);
+                if lw == 0 || hw == 0 || lw + hw > 64 {
+                    return Ok(None);
+                }
+                self.has_special = true;
+                let lo_bits = valid_bits.min(lw);
+                let Some(mut tlo) = self.bp_table(cx, node.b, lo_bits, out_shift)? else {
+                    return Ok(None);
+                };
+                if valid_bits > lw {
+                    let hi_bits = (valid_bits - lw).min(hw);
+                    let Some(thi) = self.bp_table(cx, node.a, hi_bits, out_shift + lw)? else {
+                        return Ok(None);
+                    };
+                    for (a, &b) in tlo.as_mut_slice().iter_mut().zip(thi.as_slice()) {
+                        *a = (*a | b) & vm;
+                    }
+                }
+                tlo
+            }
+            OpCode::Shl if self.expand_add => {
+                if let Some(s) = const_u64(cx, node.b)
+                    && s < u64::from(ew)
+                {
+                    let s = s as u16;
+                    self.has_special = true;
+                    if s >= valid_bits {
+                        BpTable::zeros(self.cap_slots)
+                    } else {
+                        let Some(t) = self.bp_table(cx, node.a, valid_bits - s, out_shift + s)?
+                        else {
+                            return Ok(None);
+                        };
+                        t
+                    }
+                } else {
+                    let Some(t) = self.bp_leaf(cx, e, out_shift, vm)? else {
+                        return Ok(None);
+                    };
+                    t
+                }
+            }
+            OpCode::Mul if self.expand_add => {
+                let pow2_shift =
+                    [(node.a, node.b), (node.b, node.a)]
+                        .into_iter()
+                        .find_map(|(val, k)| {
+                            let c = const_u64(cx, k)?;
+                            (c.is_power_of_two() && c > 1)
+                                .then_some((val, c.trailing_zeros() as u16))
+                        });
+                if let Some((val, s)) = pow2_shift {
+                    self.has_special = true;
+                    if s >= valid_bits {
+                        BpTable::zeros(self.cap_slots)
+                    } else {
+                        let Some(t) = self.bp_table(cx, val, valid_bits - s, out_shift + s)? else {
+                            return Ok(None);
+                        };
+                        t
+                    }
+                } else {
+                    let Some(t) = self.bp_leaf(cx, e, out_shift, vm)? else {
+                        return Ok(None);
+                    };
+                    t
+                }
+            }
+            OpCode::Extract => {
+                let off = node.b as u16;
+                let aw = cx.wid(node.a);
+                if aw == 0 || aw > 64 {
+                    return Ok(None);
+                }
+                if off == 0 {
+                    let Some(t) = self.bp_table(cx, node.a, valid_bits, out_shift)? else {
+                        return Ok(None);
+                    };
+                    t
+                } else if self.expand_add && off == out_shift {
+                    let avail = valid_bits.min(aw.saturating_sub(off));
+                    if avail == 0 {
+                        BpTable::zeros(self.cap_slots)
+                    } else {
+                        self.has_special = true;
+                        let Some(mut t) = self.bp_table(cx, node.a, off + avail, 0)? else {
+                            return Ok(None);
+                        };
+                        let keep = low_u64(avail) << out_shift;
+                        for slot in t.as_mut_slice() {
+                            *slot &= keep;
+                        }
+                        t
+                    }
+                } else {
+                    let (base, total_off, avail) =
+                        unwrap_bit_slice(cx, node.a, off, aw.saturating_sub(off));
+                    let avail = avail.min(valid_bits);
+                    if avail == 0 {
+                        BpTable::zeros(self.cap_slots)
+                    } else if let Some((shifted, sh_non_zero)) =
+                        sliced_at_width(cx, base, total_off, self.root_w)?
+                    {
+                        let eff_avail = avail.min(sh_non_zero);
+                        let Some(mut t) = self.bp_leaf(cx, shifted, out_shift, vm)? else {
+                            return Ok(None);
+                        };
+                        if eff_avail < valid_bits {
+                            self.has_special = true;
+                            let am = low_u64(eff_avail) << out_shift;
+                            for slot in t.as_mut_slice() {
+                                *slot &= am;
+                            }
+                        }
+                        t
+                    } else {
+                        let Some(t) = self.bp_leaf(cx, e, out_shift, vm)? else {
+                            return Ok(None);
+                        };
+                        t
+                    }
+                }
+            }
+            OpCode::LShr if self.expand_add && const_u64(cx, node.b).is_some() => {
+                let sh = const_u64(cx, node.b).unwrap_or(u64::MAX);
+                if sh == u64::from(out_shift) && sh < u64::from(ew) {
+                    let avail = valid_bits.min(ew.saturating_sub(out_shift));
+                    if avail == 0 {
+                        BpTable::zeros(self.cap_slots)
+                    } else {
+                        self.has_special = true;
+                        let Some(mut t) = self.bp_table(cx, node.a, out_shift + avail, 0)? else {
+                            return Ok(None);
+                        };
+                        let keep = low_u64(avail) << out_shift;
+                        for slot in t.as_mut_slice() {
+                            *slot &= keep;
+                        }
+                        t
+                    }
+                } else {
+                    let (base, total_off, avail) = unwrap_bit_slice(cx, e, 0, valid_bits);
+                    if avail == 0 {
+                        BpTable::zeros(self.cap_slots)
+                    } else if let Some((shifted, sh_non_zero)) =
+                        sliced_at_width(cx, base, total_off, self.root_w)?
+                    {
+                        let eff_avail = avail.min(sh_non_zero);
+                        let Some(mut t) = self.bp_leaf(cx, shifted, out_shift, vm)? else {
+                            return Ok(None);
+                        };
+                        if eff_avail < valid_bits {
+                            self.has_special = true;
+                            let am = low_u64(eff_avail) << out_shift;
+                            for slot in t.as_mut_slice() {
+                                *slot &= am;
+                            }
+                        }
+                        t
+                    } else {
+                        let Some(t) = self.bp_leaf(cx, e, out_shift, vm)? else {
+                            return Ok(None);
+                        };
+                        t
+                    }
+                }
+            }
+            OpCode::RotL | OpCode::RotR if self.expand_add && const_u64(cx, node.b).is_some() => {
+                let r = (const_u64(cx, node.b).unwrap_or(0) % u64::from(ew)) as u16;
+                let left_r = if node.op == OpCode::RotL {
+                    r
+                } else {
+                    (ew - r) % ew
+                };
+                if ew == self.root_w && (left_r + out_shift).is_multiple_of(ew) {
+                    self.has_special = true;
+                    let Some(mut t) = self.bp_table(cx, node.a, out_shift + valid_bits, 0)? else {
+                        return Ok(None);
+                    };
+                    for slot in t.as_mut_slice() {
+                        *slot &= vm;
+                    }
+                    t
+                } else {
+                    let Some(t) = self.bp_leaf(cx, e, out_shift, vm)? else {
+                        return Ok(None);
+                    };
+                    t
+                }
+            }
+            OpCode::Neg if self.expand_add => {
+                // `-(x * (-1 << s)) == x << s` (exact modular identity for any `s < w`).
+                if let Some((base, s)) = neg_shifted_of(cx, node.a, ew)
+                    && cx.node(node.a).op == OpCode::Mul
+                {
+                    self.has_special = true;
+                    if s >= valid_bits {
+                        BpTable::zeros(self.cap_slots)
+                    } else {
+                        let Some(t) = self.bp_table(cx, base, valid_bits - s, out_shift + s)?
+                        else {
+                            return Ok(None);
+                        };
+                        t
+                    }
+                } else {
+                    let Some(t) = self.bp_leaf(cx, e, out_shift, vm)? else {
+                        return Ok(None);
+                    };
+                    t
+                }
+            }
+            OpCode::Add | OpCode::Sub if self.expand_add => {
+                match self.bp_add_table(cx, e, valid_bits, out_shift)? {
+                    Some(Some(t)) => t,
+                    Some(None) => {
+                        let Some(t) = self.bp_leaf(cx, e, out_shift, vm)? else {
+                            return Ok(None);
+                        };
+                        t
+                    }
+                    None => return Ok(None),
+                }
+            }
+            _ => {
+                let Some(t) = self.bp_leaf(cx, e, out_shift, vm)? else {
+                    return Ok(None);
+                };
+                t
+            }
+        };
+        self.memo.insert((e, valid_bits, out_shift), table.clone());
+        Ok(Some(table))
+    }
+
+    /// Evaluates carry-free `add`/`sub` inside `bp_table`:
+    /// `Ok(Some(Some(t)))` = carry-free table; `Ok(Some(None))` = not carry-free (treat as leaf);
+    /// `Ok(None)` = overflowed `max_vars`.
+    fn bp_add_table(
+        &mut self,
+        cx: &mut Context,
+        e: u32,
+        valid_bits: u16,
+        out_shift: u16,
+    ) -> Result<Option<Option<BpTable>>, Error> {
+        let node = cx.node(e);
+        let ew = node.width;
+        let low_m = low_u64(valid_bits);
+        let vm = low_m << out_shift;
+        // 1. `base + K` or `base - K` with deterministic carries.
+        let const_case = match node.op {
+            OpCode::Add => match (const_u64(cx, node.a), const_u64(cx, node.b)) {
+                (None, Some(k)) => Some((node.a, k)),
+                (Some(k), None) => Some((node.b, k)),
+                _ => None,
+            },
+            OpCode::Sub => const_u64(cx, node.b).map(|k| (node.a, k.wrapping_neg())),
+            _ => None,
+        };
+        if let Some((base, k)) = const_case {
+            let ka = structural_kb(cx, base, 6);
+            if let Some((keep, flip, set)) = add_const_bitwise(ka, k, valid_bits) {
+                let Some(mut ta) = self.bp_table(cx, base, valid_bits, out_shift)? else {
+                    return Ok(None);
+                };
+                self.has_special = true;
+                let (keep, flip, set) = (keep << out_shift, flip << out_shift, set << out_shift);
+                for slot in ta.as_mut_slice() {
+                    *slot = (((*slot & keep) ^ flip) | set) & vm;
+                }
+                return Ok(Some(Some(ta)));
+            }
+        }
+        // 2. `k - sum_i w_i == k & ~(or_i w_i)` when `w_i` are pairwise disjoint subsets of `k`.
+        if let Some((k_m, neg_terms)) = bp_disjoint_neg_sum(cx, e, ew, valid_bits)? {
+            let mut acc = BpTable::zeros(self.cap_slots);
+            for w_term in neg_terms {
+                let Some(tw) = self.bp_table(cx, w_term, valid_bits, out_shift)? else {
+                    return Ok(None);
+                };
+                for (dst, &src) in acc.as_mut_slice().iter_mut().zip(tw.as_slice()) {
+                    *dst |= src;
+                }
+            }
+            self.has_special = true;
+            let ks = k_m << out_shift;
+            for slot in acc.as_mut_slice() {
+                *slot = (ks & !*slot) & vm;
+            }
+            return Ok(Some(Some(acc)));
+        }
+        // 2b. `a + (-(base << s))` or `a - y` (where `y` has `s` trailing zeros) when `a` has all
+        // bits `s..valid_bits` known 1: `(a & low(s)) | ((~(base << s)) & hi_mask)` with zero carry.
+        let neg_shift_case: Option<(u32, u32, u16)> = match node.op {
+            OpCode::Add => neg_shifted_of(cx, node.b, ew)
+                .map(|(base, s)| (node.a, base, s))
+                .or_else(|| neg_shifted_of(cx, node.a, ew).map(|(base, s)| (node.b, base, s))),
+            OpCode::Sub => Some((node.a, node.b, 0)),
+            _ => None,
+        };
+        if let Some((a_id, base_id, mut s)) = neg_shift_case {
+            if s == 0 {
+                s = (structural_live_bits(cx, base_id, 6) & low_m).trailing_zeros() as u16;
+            }
+            if s < valid_bits {
+                let hi_m = low_m & !low_u64(s);
+                let ka = structural_kb(cx, a_id, 6);
+                if hi_m != 0 && (ka.one & hi_m) == hi_m {
+                    let lo_m = low_u64(s);
+                    let ta = if s == 0 {
+                        BpTable::zeros(self.cap_slots)
+                    } else {
+                        let Some(t) = self.bp_table(cx, a_id, s, out_shift)? else {
+                            return Ok(None);
+                        };
+                        t
+                    };
+                    let ty = if cx
+                        .node(
+                            if node.op == OpCode::Sub || neg_shifted_of(cx, node.b, ew).is_some() {
+                                node.b
+                            } else {
+                                node.a
+                            },
+                        )
+                        .op
+                        == OpCode::Mul
+                    {
+                        let Some(t) = self.bp_table(cx, base_id, valid_bits - s, out_shift + s)?
+                        else {
+                            return Ok(None);
+                        };
+                        t
+                    } else {
+                        let Some(t) = self.bp_table(cx, base_id, valid_bits, out_shift)? else {
+                            return Ok(None);
+                        };
+                        t
+                    };
+                    self.has_special = true;
+                    let lo_vm = lo_m << out_shift;
+                    let hi_vm = hi_m << out_shift;
+                    let mut out = BpTable::zeros(self.cap_slots);
+                    for ((o, &av), &yv) in out
+                        .as_mut_slice()
+                        .iter_mut()
+                        .zip(ta.as_slice())
+                        .zip(ty.as_slice())
+                    {
+                        *o = ((av & lo_vm) | ((!yv) & hi_vm)) & vm;
+                    }
+                    return Ok(Some(Some(out)));
+                }
+            }
+        }
+        // 3. Borrowless subset subtraction `a - b` (`b & ~a == 0` across all assignments).
+        let sub_pair = match node.op {
+            OpCode::Sub => Some((node.a, node.b)),
+            OpCode::Add => negated_of(cx, node.b)
+                .map(|rhs| (node.a, rhs))
+                .or_else(|| negated_of(cx, node.a).map(|rhs| (node.b, rhs))),
+            _ => None,
+        };
+        if let Some((lhs, rhs)) = sub_pair {
+            let saved_vars = self.vars.clone();
+            let saved_memo = self.memo.clone();
+            let saved_special = self.has_special;
+            let trial = (|| -> Result<Option<BpTable>, Error> {
+                let Some(ta) = self.bp_table(cx, lhs, valid_bits, out_shift)? else {
+                    return Ok(None);
+                };
+                let Some(tb) = self.bp_table(cx, rhs, valid_bits, out_shift)? else {
+                    return Ok(None);
+                };
+                let slots = 1usize << self.vars.len();
+                if (0..slots).all(|i| (tb.as_slice()[i] & !ta.as_slice()[i] & vm) == 0) {
+                    let mut out = BpTable::zeros(self.cap_slots);
+                    for ((o, &av), &bv) in out
+                        .as_mut_slice()
+                        .iter_mut()
+                        .zip(ta.as_slice())
+                        .zip(tb.as_slice())
+                    {
+                        *o = (av & !bv) & vm;
+                    }
+                    Ok(Some(out))
+                } else {
+                    Ok(None)
+                }
+            })()?;
+            if let Some(out) = trial {
+                self.has_special = true;
+                return Ok(Some(Some(out)));
+            }
+            self.vars = saved_vars;
+            self.memo = saved_memo;
+            self.has_special = saved_special;
+        }
+        // 4. Disjoint `add(a, b)` -> `a | b`.
+        if node.op == OpCode::Add {
+            let la = structural_live_bits(cx, node.a, 6);
+            let lb = structural_live_bits(cx, node.b, 6);
+            if (la & lb & low_m) == 0 {
+                let Some(mut ta) = self.bp_table(cx, node.a, valid_bits, out_shift)? else {
+                    return Ok(None);
+                };
+                let Some(tb) = self.bp_table(cx, node.b, valid_bits, out_shift)? else {
+                    return Ok(None);
+                };
+                self.has_special = true;
+                for (a, &b) in ta.as_mut_slice().iter_mut().zip(tb.as_slice()) {
+                    *a = (*a | b) & vm;
+                }
+                return Ok(Some(Some(ta)));
+            }
+        }
+        Ok(Some(None))
+    }
+}
+
+fn bp_disjoint_neg_sum(
+    cx: &mut Context,
+    e: u32,
+    ew: u16,
+    valid_bits: u16,
+) -> Result<Option<(u64, Vec<u32>)>, Error> {
+    let vm = low_u64(valid_bits);
+    let Some((sorted, k)) = collect_linear_terms(cx, e, ew, 4) else {
+        return Ok(None);
+    };
+    let k_m = k & vm;
+    if k_m == 0 || sorted.is_empty() || sorted.len() > 4 {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(sorted.len());
+    let mut used = 0u64;
+    for (t, c) in sorted {
+        let c = c & vm;
+        let w_term = if c == vm {
+            t
+        } else {
+            let tz = c.trailing_zeros() as u16;
+            if tz == 0 || tz >= valid_bits || (c >> tz) != low_u64(valid_bits - tz) {
+                return Ok(None);
+            }
+            let sc = cx.mk_const_u64(ew, 1u64 << tz)?;
+            cx.c_bin(BinOp::Mul, t, sc)?
+        };
+        let live = structural_live_bits(cx, w_term, 6) & vm;
+        if (used & live) != 0 || (live & !k_m) != 0 {
+            return Ok(None);
+        }
+        used |= live;
+        out.push(w_term);
+    }
+    Ok(Some((k_m, out)))
+}
+
+fn slot_word_for_mask(
+    cx: &mut Context,
+    slot: &BpSlot,
+    active_bits: u64,
+) -> Result<Option<u32>, Error> {
+    let mut acc: Option<u32> = None;
+    for &(var, live) in &slot.members {
+        if (live & active_bits) == 0 {
+            continue;
+        }
+        let BpVar::Word(we) = var else {
+            return Ok(None);
+        };
+        acc = Some(match acc {
+            None => we,
+            Some(prev) => cx.c_bin(BinOp::Or, prev, we)?,
+        });
+    }
+    Ok(acc)
+}
+
+/// Builds a Boolean function of 0..=2 variables from its 4-bit truth table.
+fn build_bool_fn2(cx: &mut Context, w: u16, vars: &[u32], tt: u8) -> Result<Option<u32>, Error> {
+    let m = low_u64(w);
+    match vars.len() {
+        0 => Ok(Some(cx.mk_const_u64(w, if tt & 1 != 0 { m } else { 0 })?)),
+        1 => {
+            let x = vars[0];
+            Ok(Some(match tt & 0b11 {
+                0b00 => cx.mk_const_u64(w, 0)?,
+                0b01 => cx.c_un(UnOp::Not, x)?,
+                0b10 => x,
+                0b11 => cx.mk_const_u64(w, m)?,
+                _ => unreachable!(),
+            }))
+        }
+        2 => {
+            let (x, y) = (vars[0], vars[1]);
+            let e = match tt & 0b1111 {
+                0b0000 => cx.mk_const_u64(w, 0)?,
+                0b1111 => cx.mk_const_u64(w, m)?,
+                0b1010 => x,
+                0b1100 => y,
+                0b0101 => cx.c_un(UnOp::Not, x)?,
+                0b0011 => cx.c_un(UnOp::Not, y)?,
+                0b1000 => cx.c_bin(BinOp::And, x, y)?,
+                0b1110 => cx.c_bin(BinOp::Or, x, y)?,
+                0b0110 => cx.c_bin(BinOp::Xor, x, y)?,
+                0b0010 => {
+                    let ny = cx.c_un(UnOp::Not, y)?;
+                    cx.c_bin(BinOp::And, x, ny)?
+                }
+                0b0100 => {
+                    let nx = cx.c_un(UnOp::Not, x)?;
+                    cx.c_bin(BinOp::And, nx, y)?
+                }
+                0b0001 => {
+                    let o = cx.c_bin(BinOp::Or, x, y)?;
+                    cx.c_un(UnOp::Not, o)?
+                }
+                0b0111 => {
+                    let a = cx.c_bin(BinOp::And, x, y)?;
+                    cx.c_un(UnOp::Not, a)?
+                }
+                0b1001 => {
+                    let xr = cx.c_bin(BinOp::Xor, x, y)?;
+                    cx.c_un(UnOp::Not, xr)?
+                }
+                0b1011 => {
+                    let ny = cx.c_un(UnOp::Not, y)?;
+                    cx.c_bin(BinOp::Or, x, ny)?
+                }
+                0b1101 => {
+                    let nx = cx.c_un(UnOp::Not, x)?;
+                    cx.c_bin(BinOp::Or, nx, y)?
+                }
+                _ => unreachable!(),
+            };
+            Ok(Some(e))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Builds a simple Boolean function of 3..=8 variables (constant, single cube, De Morgan OR/NAND,
+/// or affine parity XOR/~XOR) from its `[u64; 4]` truth table.
+fn build_bool_wide(
+    cx: &mut Context,
+    w: u16,
+    vars: &[u32],
+    tt: [u64; 4],
+) -> Result<Option<u32>, Error> {
+    let n = vars.len();
+    let slots = 1usize << n;
+    let get = |a: usize| ((tt[a >> 6] >> (a & 63)) & 1) != 0;
+    let ones: usize = (0..slots).filter(|&a| get(a)).count();
+    if ones == 0 {
+        return Ok(Some(cx.mk_const_u64(w, 0)?));
+    }
+    if ones == slots {
+        return Ok(Some(cx.mk_const_u64(w, low_u64(w))?));
+    }
+    // Single cube (`ones == 1`) or De Morgan complement (`ones == slots - 1`).
+    let single_cube = |want: bool| -> Option<usize> {
+        let mut hit = None;
+        for a in 0..slots {
+            if get(a) == want {
+                if hit.is_some() {
+                    return None;
+                }
+                hit = Some(a);
+            }
+        }
+        hit
+    };
+    if let Some(a) = single_cube(true) {
+        let mut acc: Option<u32> = None;
+        for (j, &v) in vars.iter().enumerate() {
+            let lit = if (a >> j) & 1 != 0 {
+                v
+            } else {
+                cx.c_un(UnOp::Not, v)?
+            };
+            acc = Some(match acc {
+                None => lit,
+                Some(p) => cx.c_bin(BinOp::And, p, lit)?,
+            });
+        }
+        return Ok(acc);
+    }
+    if let Some(a) = single_cube(false) {
+        let mut acc: Option<u32> = None;
+        for (j, &v) in vars.iter().enumerate() {
+            let lit = if (a >> j) & 1 == 0 {
+                v
+            } else {
+                cx.c_un(UnOp::Not, v)?
+            };
+            acc = Some(match acc {
+                None => lit,
+                Some(p) => cx.c_bin(BinOp::Or, p, lit)?,
+            });
+        }
+        return Ok(acc);
+    }
+    // Affine parity (`XOR` / `~XOR`).
+    let base = get(0);
+    let mut par_mask = 0usize;
+    for j in 0..n {
+        if get(1 << j) != base {
+            par_mask |= 1 << j;
+        }
+    }
+    if (0..slots).all(|a| get(a) == (base ^ (((a & par_mask).count_ones() & 1) == 1))) {
+        let mut acc: Option<u32> = None;
+        for (j, &v) in vars.iter().enumerate() {
+            if (par_mask >> j) & 1 == 0 {
+                continue;
+            }
+            acc = Some(match acc {
+                None => v,
+                Some(p) => cx.c_bin(BinOp::Xor, p, v)?,
+            });
+        }
+        let mut out = acc.unwrap_or(cx.mk_const_u64(w, 0)?);
+        if base {
+            out = cx.c_un(UnOp::Not, out)?;
+        }
+        return Ok(Some(out));
+    }
+    Ok(None)
+}
+
+fn build_bp_bitwise_union(
+    cx: &mut Context,
+    w: u16,
+    m: u64,
+    vars: &[BpSlot],
+    by_tt: &BTreeMap<[u64; 4], u64>,
+) -> Result<Option<u32>, Error> {
+    let slots = 1usize << vars.len();
+    let mut acc: Option<u32> = None;
+    for (&tt, &bit_mask) in by_tt {
+        let get = |a: usize| ((tt[a >> 6] >> (a & 63)) & 1) != 0;
+        let mut active_idx = Vec::new();
+        for j in 0..vars.len() {
+            let step = 1usize << j;
+            let depends = (0..slots)
+                .filter(|a| (a & step) == 0)
+                .any(|a| get(a) != get(a | step));
+            if depends {
+                active_idx.push(j);
+            }
+        }
+        let mut active_vars = Vec::with_capacity(active_idx.len());
+        for &j in &active_idx {
+            let Some(v) = slot_word_for_mask(cx, &vars[j], bit_mask)? else {
+                return Ok(None);
+            };
+            active_vars.push(v);
+        }
+        let sub_slots = 1usize << active_vars.len();
+        let mut sub_tt = [0u64; 4];
+        for sa in 0..sub_slots {
+            let mut full_a = 0usize;
+            for (k, &j) in active_idx.iter().enumerate() {
+                if (sa >> k) & 1 != 0 {
+                    full_a |= 1usize << j;
+                }
+            }
+            if get(full_a) {
+                sub_tt[sa >> 6] |= 1u64 << (sa & 63);
+            }
+        }
+        let Some(expr) = (if active_vars.len() <= 2 {
+            build_bool_fn2(cx, w, &active_vars, sub_tt[0] as u8)?
+        } else {
+            build_bool_wide(cx, w, &active_vars, sub_tt)?
+        }) else {
+            return Ok(None);
+        };
+        let piece = if bit_mask == m {
+            expr
+        } else {
+            let bm = cx.mk_const_u64(w, bit_mask)?;
+            cx.c_bin(BinOp::And, expr, bm)?
+        };
+        acc = Some(match acc {
+            None => piece,
+            Some(prev) => cx.c_bin(BinOp::Or, prev, piece)?,
+        });
+    }
+    Ok(acc)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bp_rebuild_scaled_bitwise(
+    cx: &mut Context,
+    w: u16,
+    bits: u16,
+    old_size: usize,
+    vars: &[BpSlot],
+    groups: &[Vec<(u64, u64)>],
+    k_in: u64,
+    max_terms: usize,
+) -> Result<Option<u32>, Error> {
+    let m = low_u64(bits);
+    if !vars
+        .iter()
+        .all(|sl| sl.members.iter().all(|(v, _)| matches!(v, BpVar::Word(_))))
+    {
+        return Ok(None);
+    }
+    let Some(scale) = groups[1..]
+        .iter()
+        .flat_map(|g| g.iter())
+        .min_by_key(|&&(_, pos)| pos.trailing_zeros())
+        .map(|&(g, _)| g)
+    else {
+        return Ok(None);
+    };
+    if scale == 1 || scale == m {
+        return Ok(None);
+    }
+    let neg_scale = scale.wrapping_neg() & m;
+    let matches_scaled = |g: u64, pos: u64, target: u64| -> bool {
+        let at = pos.trailing_zeros() as u16;
+        at < bits && ((g << at) & m) == ((target << at) & m)
+    };
+    if !groups[1..]
+        .iter()
+        .flat_map(|g| g.iter())
+        .all(|&(g, pos)| matches_scaled(g, pos, scale) || matches_scaled(g, pos, neg_scale))
+    {
+        return Ok(None);
+    }
+    let slots = 1usize << vars.len();
+    let mut best: Option<(usize, u32)> = None;
+    let mut vals = vec![0i32; slots];
+    for s_try in [scale, neg_scale] {
+        let mut by_tt: BTreeMap<[u64; 4], u64> = BTreeMap::new();
+        let mut ok = true;
+        for at in 0..bits {
+            vals.fill(0);
+            for (s, of) in groups.iter().enumerate().skip(1) {
+                for &(g, pos) in of {
+                    if (pos >> at) & 1 == 0 {
+                        continue;
+                    }
+                    let delta = if matches_scaled(g, pos, s_try) { 1 } else { -1 };
+                    for (a, slot) in vals.iter_mut().enumerate() {
+                        if (a & s) == s {
+                            *slot += delta;
+                        }
+                    }
+                }
+            }
+            let lo = *vals.iter().min().unwrap_or(&0);
+            let hi = *vals.iter().max().unwrap_or(&0);
+            if lo == 0 && hi == 0 {
+                continue;
+            }
+            if lo == 0 && hi == 1 {
+                let mut tt = [0u64; 4];
+                for (a, &v) in vals.iter().enumerate() {
+                    if v == 1 {
+                        tt[a >> 6] |= 1u64 << (a & 63);
+                    }
+                }
+                *by_tt.entry(tt).or_default() |= 1u64 << at;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || by_tt.is_empty() || by_tt.len() > max_terms {
+            continue;
+        }
+        let Some(w_expr) = build_bp_bitwise_union(cx, w, m, vars, &by_tt)? else {
+            continue;
+        };
+        let sc = cx.mk_const_u64(w, s_try)?;
+        let prod = cx.c_bin(BinOp::Mul, sc, w_expr)?;
+        let acc = if k_in == 0 {
+            prod
+        } else {
+            let kc = cx.mk_const_u64(w, k_in)?;
+            cx.c_bin(BinOp::Add, kc, prod)?
+        };
+        let sz = dag_size_u32(cx, acc, old_size);
+        if sz < old_size && best.is_none_or(|(bsz, _)| sz < bsz) {
+            best = Some((sz, acc));
+        }
+    }
+    Ok(best.map(|(_, e)| e))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bp_rebuild(
+    cx: &mut Context,
+    w: u16,
+    bits: u16,
+    old: u32,
+    old_size: usize,
+    vars: &[BpSlot],
+    groups: &mut [Vec<(u64, u64)>],
+    mut k: u64,
+    expand_add: bool,
+) -> Result<Option<u32>, Error> {
+    let root_m = low_u64(w);
+    let m = low_u64(bits);
+    let top = 1u64 << (bits - 1);
+    let mut terms: Vec<(u32, u64, u64, u64)> = Vec::new();
+    for (s, of) in groups.iter_mut().enumerate().skip(1) {
+        if of.is_empty() {
+            continue;
+        }
+        of.reverse();
+        while let Some((g, positions)) = of.pop() {
+            let negated = g.wrapping_neg() & m;
+            let pair = of
+                .iter()
+                .position(|(h, _)| *h == negated)
+                .map(|p| of.remove(p).1);
+            let (coeff, kept, flipped) = match pair {
+                Some(other) if g & top != 0 => {
+                    k = k.wrapping_sub(negated.wrapping_mul(positions)) & m;
+                    (negated, other, positions)
+                }
+                Some(other) => {
+                    k = k.wrapping_sub(g.wrapping_mul(other)) & m;
+                    (g, positions, other)
+                }
+                None if g == m && (k & positions) == positions => {
+                    k &= !positions;
+                    (1, 0, positions)
+                }
+                None => (g, positions, 0),
+            };
+            let active_bits = kept | flipped;
+            let mut conj: Option<u32> = None;
+            for (i, sl) in vars.iter().enumerate() {
+                if (s >> i) & 1 == 0 {
+                    continue;
+                }
+                let Some(we) = slot_word_for_mask(cx, sl, active_bits)? else {
+                    return Ok(None);
+                };
+                conj = Some(match conj {
+                    None => we,
+                    Some(prev) => cx.c_bin(BinOp::And, prev, we)?,
+                });
+            }
+            let Some(conj) = conj else {
+                return Ok(None);
+            };
+            terms.push((conj, coeff, kept, flipped));
+        }
+    }
+    if k == top
+        && terms.len() == 1
+        && let Some((_, _, kept, flipped)) = terms.iter_mut().find(|(_, g, kept, flipped)| {
+            (g & 1) == 1 && ((*kept | *flipped) & top) != 0 && (*flipped | *kept) != top
+        })
+    {
+        *kept ^= top;
+        *flipped ^= top;
+        k ^= top;
+    }
+    // Pure bitwise path: pairwise-disjoint unit-coefficient terms (disjoint from `k`).
+    let mut disjoint_used = k;
+    let all_disjoint_unit = !terms.is_empty()
+        && terms.iter().all(|&(_, g, kept, flipped)| {
+            let mask_bits = kept | flipped;
+            let ok = g == 1 && (disjoint_used & mask_bits) == 0;
+            disjoint_used |= mask_bits;
+            ok
+        });
+    if all_disjoint_unit {
+        let acc = if let &[(conj, 1, 0, flipped)] = terms.as_slice()
+            && flipped != 0
+            && k != 0
+        {
+            let c = cx.mk_const_u64(w, flipped)?;
+            let masked = cx.c_bin(BinOp::And, conj, c)?;
+            let kc = cx.mk_const_u64(w, k | flipped)?;
+            cx.c_bin(BinOp::Xor, masked, kc)?
+        } else {
+            let mut acc: Option<u32> = if k != 0 {
+                Some(cx.mk_const_u64(w, k)?)
+            } else {
+                None
+            };
+            for &(conj, _, kept, flipped) in &terms {
+                let value = if flipped == 0 {
+                    conj
+                } else {
+                    let c = cx.mk_const_u64(w, flipped)?;
+                    cx.c_bin(BinOp::Xor, conj, c)?
+                };
+                let mask_bits = kept | flipped;
+                let value = if mask_bits == m
+                    || (terms.len() == 1 && flipped == 0 && (mask_bits | k) == m)
+                {
+                    value
+                } else {
+                    let c = cx.mk_const_u64(w, mask_bits)?;
+                    cx.c_bin(BinOp::And, value, c)?
+                };
+                acc = Some(match acc {
+                    None => value,
+                    Some(prev) => cx.c_bin(BinOp::Or, prev, value)?,
+                });
+            }
+            let Some(a) = acc else {
+                return Ok(None);
+            };
+            a
+        };
+        return Ok((dag_size_u32(cx, acc, old_size) < old_size).then_some(acc));
+    }
+    if expand_add
+        && (vars.iter().any(|sl| sl.members.len() > 1)
+            || terms.len() > 2
+            || terms.iter().any(|&(_, g, _, _)| g != 1 && g != m))
+    {
+        return Ok(None);
+    }
+    let mut acc = cx.mk_const_u64(w, k)?;
+    for (conj, g, kept, flipped) in terms {
+        let value = if flipped == 0 {
+            conj
+        } else {
+            let c = cx.mk_const_u64(w, flipped)?;
+            cx.c_bin(BinOp::Xor, conj, c)?
+        };
+        let value = if (kept | flipped) == m {
+            value
+        } else {
+            let c = cx.mk_const_u64(w, kept | flipped)?;
+            cx.c_bin(BinOp::And, value, c)?
+        };
+        let g_emit = if g == m { root_m } else { g };
+        let term = if g_emit == 1 {
+            value
+        } else {
+            let c = cx.mk_const_u64(w, g_emit)?;
+            cx.c_bin(BinOp::Mul, value, c)?
+        };
+        acc = cx.c_bin(BinOp::Add, acc, term)?;
+    }
+    let old_kb = structural_kb(cx, old, 6);
+    let acc_kb = structural_kb(cx, acc, 6);
+    if (old_kb.known(w) & !acc_kb.known(w) & m) != 0 {
+        return Ok(None);
+    }
+    Ok((dag_size_u32(cx, acc, old_size) < old_size).then_some(acc))
+}
+
+fn is_carry_free_add_node(cx: &Context, id: u32) -> bool {
+    let n = cx.node(id);
+    let w = n.width;
+    if w == 0 || w > 64 {
+        return false;
+    }
+    match n.op {
+        OpCode::Add => {
+            if let Some(k) = const_u64(cx, n.b) {
+                add_const_bitwise(structural_kb(cx, n.a, 4), k, w).is_some()
+            } else if let Some(k) = const_u64(cx, n.a) {
+                add_const_bitwise(structural_kb(cx, n.b, 4), k, w).is_some()
+            } else {
+                (structural_live_bits(cx, n.a, 4) & structural_live_bits(cx, n.b, 4) & low_u64(w))
+                    == 0
+            }
+        }
+        OpCode::Sub => const_u64(cx, n.b).is_some_and(|k| {
+            add_const_bitwise(structural_kb(cx, n.a, 4), k.wrapping_neg(), w).is_some()
+        }),
+        _ => false,
+    }
+}
+
+fn frontier_expandable(cx: &Context, id: u32, include_select: bool) -> bool {
+    let n = cx.node(id);
+    match n.op {
+        OpCode::And | OpCode::Or | OpCode::Xor | OpCode::Not | OpCode::Zext | OpCode::Concat => {
+            true
+        }
+        OpCode::Extract => n.b == 0,
+        OpCode::Select => include_select && cx.wid(n.a) == 1,
+        OpCode::Add | OpCode::Sub if include_select => is_carry_free_add_node(cx, id),
+        _ => false,
+    }
+}
+
+fn frontier_delta(
+    cx: &Context,
+    u: u32,
+    frontier: &BTreeSet<u32>,
+    conds: &BTreeSet<u32>,
+    include_select: bool,
+) -> isize {
+    let mut delta = -1isize;
+    let mut added: Vec<u32> = Vec::new();
+    let n = cx.node(u);
+    if include_select && n.op == OpCode::Select {
+        let (c, yes, no) = unwrap_not_cond(cx, n.a, n.b, n.c);
+        if !conds.contains(&c) {
+            delta += 1;
+        }
+        for a in [yes, no] {
+            if !cx.is_const(a) && !frontier.contains(&a) && !added.contains(&a) {
+                added.push(a);
+                delta += 1;
+            }
+        }
+        return delta;
+    }
+    for a in n.children() {
+        if !cx.is_const(a) && !frontier.contains(&a) && !added.contains(&a) {
+            added.push(a);
+            delta += 1;
+        }
+    }
+    delta
+}
+
+/// Finds a compact shared-subexpression cut of `roots` by repeatedly expanding the highest-ID
+/// expandable node (reverse topological order in `Context`).
+fn find_frontier(
+    cx: &Context,
+    roots: &[u32],
+    max_vars: usize,
+    include_select: bool,
+) -> Option<IdSet<u32>> {
+    let mut frontier: BTreeSet<u32> = BTreeSet::new();
+    let mut conds: BTreeSet<u32> = BTreeSet::new();
+    for &r in roots {
+        if !cx.is_const(r) {
+            frontier.insert(r);
+        }
+    }
+    let ceiling = frontier.len().max(max_vars) + FRONTIER_SLACK;
+    let mut best: Option<(BTreeSet<u32>, usize)> = None;
+    let mut expanded_any = false;
+    for _ in 0..FRONTIER_STEPS {
+        let cur_vars = frontier.len() + conds.len();
+        if expanded_any
+            && cur_vars <= max_vars
+            && best.as_ref().is_none_or(|(_, bv)| cur_vars <= *bv)
+        {
+            best = Some((frontier.clone(), cur_vars));
+        }
+        if cur_vars > ceiling {
+            break;
+        }
+        let next = frontier
+            .iter()
+            .copied()
+            .filter(|&e| frontier_expandable(cx, e, include_select))
+            .min_by_key(|&e| {
+                let d = frontier_delta(cx, e, &frontier, &conds, include_select);
+                (d.max(0), core::cmp::Reverse(e))
+            });
+        let Some(u) = next else {
+            break;
+        };
+        frontier.remove(&u);
+        expanded_any = true;
+        let n = cx.node(u);
+        if include_select && n.op == OpCode::Select {
+            let (c, yes, no) = unwrap_not_cond(cx, n.a, n.b, n.c);
+            conds.insert(c);
+            for a in [yes, no] {
+                if !cx.is_const(a) {
+                    frontier.insert(a);
+                }
+            }
+        } else {
+            for a in n.children() {
+                if !cx.is_const(a) {
+                    frontier.insert(a);
+                }
+            }
+        }
+    }
+    let cur_vars = frontier.len() + conds.len();
+    if expanded_any && cur_vars <= max_vars && best.as_ref().is_none_or(|(_, bv)| cur_vars <= *bv) {
+        best = Some((frontier, cur_vars));
+    }
+    best.map(|(f, _)| f.into_iter().collect())
+}
+
+/// Returns an exact shift `sh` (`0 < sh <= tz`) that aligns a right-shifted/rotated/extracted
+/// term `t` back to its underlying word when scaled by a multiplier with `tz` trailing zeros.
+fn term_align_shift(cx: &Context, id: u32, tz: u16, root_w: u16) -> Option<u16> {
+    let n = cx.node(id);
+    match n.op {
+        OpCode::And | OpCode::Or | OpCode::Xor => {
+            if cx.is_const(n.b) {
+                term_align_shift(cx, n.a, tz, root_w)
+            } else if cx.is_const(n.a) {
+                term_align_shift(cx, n.b, tz, root_w)
+            } else {
+                None
+            }
+        }
+        OpCode::Not | OpCode::Zext => term_align_shift(cx, n.a, tz, root_w),
+        OpCode::LShr => {
+            let sh = const_u64(cx, n.b)?;
+            (sh > 0 && sh <= u64::from(tz) && sh < u64::from(root_w)).then_some(sh as u16)
+        }
+        OpCode::Extract => {
+            let off = n.b as u16;
+            (off > 0 && off <= tz && off < root_w).then_some(off)
+        }
+        OpCode::RotL | OpCode::RotR if n.width == root_w => {
+            let r = (const_u64(cx, n.b)? % u64::from(root_w)) as u16;
+            let need = if n.op == OpCode::RotL {
+                (root_w - r) % root_w
+            } else {
+                r
+            };
+            (need > 0 && need <= tz).then_some(need)
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bit_parallel(
+    cx: &mut Context,
+    root: u32,
+    sorted: &[(u32, u64)],
+    k_in: u64,
+    valid_bits: u16,
+    max_vars: usize,
+    stop: Option<&IdSet<u32>>,
+    expand_add: bool,
+    cfg: &LinearConfig,
+    work: &mut u64,
+) -> Result<Option<u32>, Error> {
+    let root_w = cx.wid(root);
+    if valid_bits == 0 || valid_bits > root_w || root_w > 64 {
+        return Ok(None);
+    }
+    let m = low_u64(valid_bits);
+    let cap_slots = 1usize << max_vars;
+    let mut bctx = BpCtx {
+        max_vars,
+        cap_slots,
+        root_w,
+        vars: Vec::with_capacity(max_vars),
+        memo: IdMap::default(),
+        has_special: valid_bits < root_w,
+        stop,
+        expand_add,
+    };
+    let mut collected: Vec<(BpTable, u64)> = Vec::with_capacity(sorted.len());
+    if expand_add {
+        let mut ordered: Vec<(u32, u32, u64)> = sorted
+            .iter()
+            .filter_map(|&(t, c)| {
+                let c_m = c & m;
+                (c_m != 0).then_some((c_m.trailing_zeros(), t, c_m))
+            })
+            .collect();
+        ordered.sort_unstable_by_key(|&(tz, t, _)| (tz, t));
+        for (tz, t, c_m) in ordered {
+            let matched_shift = if tz > 0 && tz < u32::from(valid_bits) {
+                bctx.vars
+                    .iter()
+                    .flat_map(|sl| sl.members.iter())
+                    .find_map(|&(v, _)| match v {
+                        BpVar::Word(w_id) => {
+                            let wn = cx.node(w_id);
+                            if wn.op == OpCode::Shl
+                                && wn.a == t
+                                && let Some(sh) = const_u64(cx, wn.b)
+                                && sh > 0
+                                && sh <= u64::from(tz)
+                            {
+                                return Some(sh as u16);
+                            }
+                            if wn.op == OpCode::Mul {
+                                for (base, ck) in [(wn.a, wn.b), (wn.b, wn.a)] {
+                                    if base == t
+                                        && let Some(sc) = const_u64(cx, ck)
+                                        && sc.is_power_of_two()
+                                        && sc > 1
+                                        && sc.trailing_zeros() <= tz
+                                    {
+                                        return Some(sc.trailing_zeros() as u16);
+                                    }
+                                }
+                            }
+                            None
+                        }
+                        BpVar::Cond(_) => None,
+                    })
+                    .or_else(|| {
+                        bctx.memo
+                            .keys()
+                            .filter_map(|&(me, _, sh)| {
+                                (me == t && sh > 0 && u32::from(sh) <= tz).then_some(sh)
+                            })
+                            .min()
+                    })
+                    .or_else(|| term_align_shift(cx, t, tz as u16, root_w))
+            } else {
+                None
+            };
+            let (tb, eff_c) = if let Some(sh) = matched_shift {
+                bctx.has_special = true;
+                let Some(tb) = bctx.bp_table(cx, t, valid_bits - sh, sh)? else {
+                    return Ok(None);
+                };
+                (tb, c_m >> sh)
+            } else {
+                let Some(tb) = bctx.bp_table(cx, t, valid_bits, 0)? else {
+                    return Ok(None);
+                };
+                (tb, c_m)
+            };
+            collected.push((tb, eff_c));
+        }
+    } else {
+        for &(t, c) in sorted {
+            let c_m = c & m;
+            if c_m == 0 {
+                continue;
+            }
+            let Some(tb) = bctx.bp_table(cx, t, valid_bits, 0)? else {
+                return Ok(None);
+            };
+            collected.push((tb, c_m));
+        }
+    }
+    let nvars = bctx.vars.len();
+    let slots = 1usize << nvars;
+    let mobius_cost = (u64::from(valid_bits)).saturating_mul(
+        (slots as u64).saturating_mul((nvars as u64).max(1) + collected.len() as u64),
+    ) / 8
+        + 1;
+    if work.saturating_add(mobius_cost) > cfg.max_work {
+        return Ok(None);
+    }
+    *work = work.saturating_add(mobius_cost);
+
+    let mut groups: Vec<Vec<(u64, u64)>> = vec![Vec::new(); slots];
+    let mut poly = vec![0u64; slots];
+    let mut k = k_in;
+    // Track whether every bit position `at` is a pure Boolean function `val[a] - base ∈ {0, 1}`
+    // (unit-scale, e.g. `t + q - 2 * (t & q) -> t ^ q` or mixed per-bit masked Boolean ops).
+    let mut unit_bw_ok = bctx
+        .vars
+        .iter()
+        .all(|sl| sl.members.iter().all(|(v, _)| matches!(v, BpVar::Word(_))));
+    let mut unit_bw_k = k_in;
+    let mut unit_by_tt: BTreeMap<[u64; 4], u64> = BTreeMap::new();
+    for at in 0..valid_bits {
+        poly.fill(0);
+        for (tb, c) in &collected {
+            let sl = tb.as_slice();
+            for (a, slot) in poly.iter_mut().enumerate() {
+                if (sl[a] >> at) & 1 == 1 {
+                    *slot = slot.wrapping_add(*c);
+                }
+            }
+        }
+        if unit_bw_ok {
+            let left_m = low_u64(valid_bits - at);
+            let v0 = poly[0] & left_m;
+            let mut all_01 = true;
+            let mut all_0m1 = true;
+            for &va in &poly {
+                let d = va.wrapping_sub(v0) & left_m;
+                if d != 0 && d != 1 {
+                    all_01 = false;
+                }
+                if d != 0 && d != left_m {
+                    all_0m1 = false;
+                }
+                if !all_01 && !all_0m1 {
+                    break;
+                }
+            }
+            if all_01 {
+                unit_bw_k = unit_bw_k.wrapping_add(v0 << at);
+                let mut tt = [0u64; 4];
+                let mut any_one = false;
+                for (a, &va) in poly.iter().enumerate() {
+                    if (va.wrapping_sub(v0) & left_m) == 1 {
+                        tt[a >> 6] |= 1u64 << (a & 63);
+                        any_one = true;
+                    }
+                }
+                if any_one {
+                    *unit_by_tt.entry(tt).or_default() |= 1u64 << at;
+                }
+            } else if all_0m1 {
+                let base = v0.wrapping_sub(1) & left_m;
+                unit_bw_k = unit_bw_k.wrapping_add(base << at);
+                let mut tt = [0u64; 4];
+                let mut any_one = false;
+                for (a, &va) in poly.iter().enumerate() {
+                    if (va.wrapping_sub(base) & left_m) == 1 {
+                        tt[a >> 6] |= 1u64 << (a & 63);
+                        any_one = true;
+                    }
+                }
+                if any_one {
+                    *unit_by_tt.entry(tt).or_default() |= 1u64 << at;
+                }
+            } else {
+                unit_bw_ok = false;
+            }
+        }
+        for i in 0..nvars {
+            let bit = 1usize << i;
+            for s in 0..slots {
+                if (s & bit) != 0 {
+                    poly[s] = poly[s].wrapping_sub(poly[s ^ bit]);
+                }
+            }
+        }
+        k = k.wrapping_add(poly[0] << at);
+        for s in 1..slots {
+            let here = (poly[s] << at) & m;
+            if here == 0 {
+                continue;
+            }
+            match groups[s].iter_mut().find(|(g, _)| (*g << at) & m == here) {
+                Some((_, positions)) => *positions |= 1u64 << at,
+                None => {
+                    let left = valid_bits - at;
+                    let low = poly[s] & low_u64(left);
+                    let g = if low == low_u64(left) {
+                        m
+                    } else if low == 1 {
+                        1
+                    } else {
+                        poly[s] & m
+                    };
+                    groups[s].push((g, 1u64 << at));
+                }
+            }
+        }
+    }
+    k &= m;
+    unit_bw_k &= m;
+    let total: usize = groups[1..slots].iter().map(Vec::len).sum();
+    if total == 0 {
+        return Ok(Some(cx.mk_const_u64(root_w, k)?));
+    }
+    if valid_bits < root_w || total > usize::from(cfg.max_emitted_terms) {
+        return Ok(None);
+    }
+    let max_nodes = cfg.max_nodes as usize;
+    let old_size = dag_size_u32(cx, root, max_nodes);
+    if old_size >= max_nodes || total >= old_size {
+        return Ok(None);
+    }
+    if unit_bw_ok
+        && !unit_by_tt.is_empty()
+        && unit_by_tt.len() <= usize::from(cfg.max_emitted_terms)
+        && let Some(w_expr) = build_bp_bitwise_union(cx, root_w, m, &bctx.vars, &unit_by_tt)?
+    {
+        let used_bits: u64 = unit_by_tt.values().copied().fold(0, |a, b| a | b);
+        let acc = if unit_bw_k == 0 {
+            w_expr
+        } else if (unit_bw_k & used_bits) == 0 {
+            let kc = cx.mk_const_u64(root_w, unit_bw_k)?;
+            cx.c_bin(BinOp::Or, w_expr, kc)?
+        } else {
+            let kc = cx.mk_const_u64(root_w, unit_bw_k)?;
+            cx.c_bin(BinOp::Add, kc, w_expr)?
+        };
+        if dag_size_u32(cx, acc, old_size) < old_size {
+            return Ok(Some(acc));
+        }
+    }
+    if total >= 2
+        && let Some(scaled) = bp_rebuild_scaled_bitwise(
+            cx,
+            root_w,
+            valid_bits,
+            old_size,
+            &bctx.vars,
+            &groups,
+            k,
+            usize::from(cfg.max_emitted_terms),
+        )?
+    {
+        return Ok(Some(scaled));
+    }
+    bp_rebuild(
+        cx,
+        root_w,
+        valid_bits,
+        root,
+        old_size,
+        &bctx.vars,
+        &mut groups,
+        k,
+        expand_add,
+    )
+}
+
+/// Core bit-parallel normalization modulo `2^valid_bits` on node `id` (rolls back temporary
+/// candidates on failure).
+pub(crate) fn normalize_linear_mod_id(
+    cx: &mut Context,
+    id: u32,
+    valid_bits: u16,
+    cfg: &LinearConfig,
+    ws: &mut LinearWorkspace,
+    work: &mut u64,
+) -> Result<Option<u32>, Error> {
+    normalize_linear_mod_inner(cx, id, valid_bits, cfg, ws, work, true)
+}
+
+/// Engine-safe variant of [`normalize_linear_mod_id`] that never invokes `Context::rollback`
+/// (avoiding clearing `cx.memo` inside an active `Engine` run; the caller discards via `pass::discard`).
+pub(crate) fn normalize_linear_mod_engine(
+    cx: &mut Context,
+    id: u32,
+    valid_bits: u16,
+    cfg: &LinearConfig,
+    ws: &mut LinearWorkspace,
+    work: &mut u64,
+) -> Result<Option<u32>, Error> {
+    normalize_linear_mod_inner(cx, id, valid_bits, cfg, ws, work, false)
+}
+
+fn normalize_linear_mod_inner(
+    cx: &mut Context,
+    id: u32,
+    valid_bits: u16,
+    cfg: &LinearConfig,
+    ws: &mut LinearWorkspace,
+    work: &mut u64,
+    allow_rollback: bool,
+) -> Result<Option<u32>, Error> {
+    let w = cx.wid(id);
+    if w == 0 || w > 64 || valid_bits == 0 || valid_bits > w || cx.is_const(id) {
+        return Ok(None);
+    }
+    ws.sync_context(cx);
+    // Only engage on arithmetic sums/diffs/negs/not-of-sum (or bitwise roots at full width).
+    let (root_sum, outer_not) = match cx.node(id).op {
+        OpCode::Add | OpCode::Sub => (id, false),
+        OpCode::Not if matches!(cx.node(cx.node(id).a).op, OpCode::Add | OpCode::Sub) => {
+            (cx.node(id).a, true)
+        }
+        _ => return Ok(None),
+    };
+    let Some((mut sorted, mut k_in)) = collect_linear_terms(cx, root_sum, w, 128) else {
+        return Ok(None);
+    };
+    if sorted.is_empty() {
+        let v = if outer_not { !k_in } else { k_in } & low_u64(valid_bits);
+        return Ok(Some(cx.mk_const_u64(w, v)?));
+    }
+    if outer_not {
+        let m = low_u64(w);
+        for (_, c) in &mut sorted {
+            *c = c.wrapping_neg() & m;
+        }
+        k_in = k_in.wrapping_neg().wrapping_sub(1) & m;
+    }
+
+    let max_vars = usize::from(cfg.max_vars.clamp(1, HARD_MAX_VARS));
+    let var_tiers: &[usize] = if max_vars > STACK_VARS {
+        &[STACK_VARS, max_vars]
+    } else {
+        core::slice::from_ref(&max_vars)
+    };
+    let expand_modes: &[bool] = if cfg.expand_carry_free {
+        &[false, true]
+    } else {
+        &[false]
+    };
+
+    let mut best: Option<(usize, u32)> = None;
+    let max_nodes = cfg.max_nodes as usize;
+    for &mv in var_tiers {
+        for &expand_add in expand_modes {
+            if *work >= cfg.max_work {
+                break;
+            }
+            let cp = allow_rollback.then(|| cx.checkpoint());
+            let cand = run_bit_parallel(
+                cx, id, &sorted, k_in, valid_bits, mv, None, expand_add, cfg, work,
+            )?;
+            if let Some(res) = cand.filter(|&r| r != id) {
+                if cx.is_const(res) {
+                    return Ok(Some(res));
+                }
+                let sz = dag_size_u32(cx, res, max_nodes);
+                if best.is_none_or(|(bsz, _)| sz < bsz) {
+                    best = Some((sz, res));
+                    // Keep `res` alive in `cx` if it's our new best (do not rollback past it).
+                    continue;
+                }
+            }
+            if let Some(cp) = cp {
+                cx.rollback(cp)?;
+                ws.sync_context(cx);
+            }
+        }
+        if best.is_some() {
+            return Ok(best.map(|(_, r)| r));
+        }
+    }
+
+    if cfg.frontier_cuts && *work < cfg.max_work {
+        let roots: Vec<u32> = sorted.iter().map(|&(t, _)| t).collect();
+        for &include_select in expand_modes {
+            let Some(cut) = find_frontier(cx, &roots, max_vars, include_select) else {
+                continue;
+            };
+            let cp = allow_rollback.then(|| cx.checkpoint());
+            if let Some(res) = run_bit_parallel(
+                cx,
+                id,
+                &sorted,
+                k_in,
+                valid_bits,
+                max_vars,
+                Some(&cut),
+                include_select,
+                cfg,
+                work,
+            )? && res != id
+            {
+                return Ok(Some(res));
+            }
+            if let Some(cp) = cp {
+                cx.rollback(cp)?;
+                ws.sync_context(cx);
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Simplifies `(lhs * rhs)` where one factor has known trailing zero bits `tz > 0` by collapsing
+/// the other factor modulo `2^(W - tz)`.
+pub(crate) fn simplify_mul_mod_id(
+    cx: &mut Context,
+    id: u32,
+    cfg: &LinearConfig,
+    ws: &mut LinearWorkspace,
+    work: &mut u64,
+) -> Result<Option<u32>, Error> {
+    simplify_mul_mod_inner(cx, id, cfg, ws, work, true)
+}
+
+pub(crate) fn simplify_mul_mod_engine(
+    cx: &mut Context,
+    id: u32,
+    cfg: &LinearConfig,
+    ws: &mut LinearWorkspace,
+    work: &mut u64,
+) -> Result<Option<u32>, Error> {
+    simplify_mul_mod_inner(cx, id, cfg, ws, work, false)
+}
+
+fn simplify_mul_mod_inner(
+    cx: &mut Context,
+    id: u32,
+    cfg: &LinearConfig,
+    ws: &mut LinearWorkspace,
+    work: &mut u64,
+    allow_rollback: bool,
+) -> Result<Option<u32>, Error> {
+    let node = cx.node(id);
+    if node.op != OpCode::Mul {
+        return Ok(None);
+    }
+    let w = node.width;
+    if !(2..=64).contains(&w) {
+        return Ok(None);
+    }
+    for (shifted, other) in [(node.a, node.b), (node.b, node.a)] {
+        if !matches!(cx.node(other).op, OpCode::Add | OpCode::Sub) {
+            continue;
+        }
+        let tz = structural_live_bits(cx, shifted, 6).trailing_zeros() as u16;
+        if tz == 0 || tz >= w {
+            continue;
+        }
+        let valid_bits = w - tz;
+        if let Some(new_other) =
+            normalize_linear_mod_inner(cx, other, valid_bits, cfg, ws, work, allow_rollback)?
+            && new_other != other
+        {
+            let prod = cx.c_bin(BinOp::Mul, shifted, new_other)?;
+            let old_sz = dag_size_u32(cx, id, cfg.max_nodes as usize);
+            if dag_size_u32(cx, prod, old_sz) < old_sz {
+                return Ok(Some(prod));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn normalize_linear_id(
+    cx: &mut Context,
+    id: u32,
+    cfg: &LinearConfig,
+    ws: &mut LinearWorkspace,
+) -> Result<(u32, u64), Error> {
+    let mut work = 0u64;
+    let w = cx.wid(id);
+    if w == 0 || w > 64 || cx.is_const(id) {
+        return Ok((id, work));
+    }
+    ws.sync_context(cx);
+    // 1. Direct bit-position constant proof first (covers masks, peels, Reparam, MaskedSums).
+    if let Some(v) = prove_linear_constant_u64(cx, id, cfg, ws, &mut work) {
+        return Ok((cx.mk_const_u64(w, v)?, work));
+    }
+    // 2. `(lhs << tz) * rhs` modular reduction.
+    if cx.node(id).op == OpCode::Mul
+        && let Some(out) = simplify_mul_mod_id(cx, id, cfg, ws, &mut work)?
+    {
+        return Ok((out, work));
+    }
+    // 3. Bit-parallel arbitrary-mask linear MBA normalization.
+    if let Some(out) = normalize_linear_mod_id(cx, id, w, cfg, ws, &mut work)? {
+        return Ok((out, work));
+    }
+    // 4. Hidden-operand XOR completion (`xorsum`) followed by a single normalization/constant pass.
+    if cfg.xorsum
+        && work < cfg.max_work
+        && let Some(completed) = complete_xorsum_id(cx, id, cfg, ws, &mut work)?
+    {
+        if let Some(v) = prove_linear_constant_u64(cx, completed, cfg, ws, &mut work) {
+            return Ok((cx.mk_const_u64(w, v)?, work));
+        }
+        if let Some(out) = normalize_linear_mod_id(cx, completed, w, cfg, ws, &mut work)? {
+            return Ok((out, work));
+        }
+        let old_sz = dag_size_u32(cx, id, cfg.max_nodes as usize);
+        if dag_size_u32(cx, completed, old_sz) < old_sz {
+            return Ok((completed, work));
+        }
+    }
+    Ok((id, work))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ParseOptions;
+    use crate::value::Width;
+
+    #[test]
+    fn bitpos_proves_arbitrary_mask_constant_over_six_variables() {
+        let mut cx = Context::new();
+        let o64 = ParseOptions::width(Width::W64);
+        // 6 distinct variables with distinct arbitrary masks, canceling bit-by-bit to a constant.
+        let src = "\
+            ((a & 0x0123456789abcdef) + (~a & 0x0123456789abcdef)) \
+          + ((b & 0xfedcba9876543210) + (~b & 0xfedcba9876543210)) \
+          + ((c & 0x5555555555555555) + (~c & 0x5555555555555555)) \
+          + ((d & 0xaaaaaaaaaaaaaaaa) + (~d & 0xaaaaaaaaaaaaaaaa)) \
+          + ((e & 0x0f0f0f0f0f0f0f0f) + (~e & 0x0f0f0f0f0f0f0f0f)) \
+          + ((f & 0xf0f0f0f0f0f0f0f0) + (~f & 0xf0f0f0f0f0f0f0f0))";
+        let expr = cx.parse(src, &o64).unwrap();
+        let cfg = LinearConfig::default()
+            .with_max_proof_leaves(6)
+            .with_max_vars(6);
+        let mut ws = LinearWorkspace::new();
+        // Sum of 3 pairs of complementary full-word masks = 3 * 0xffff_ffff_ffff_ffff = -3.
+        let c = decide_linear_const(&mut cx, expr, &cfg, &mut ws).unwrap();
+        assert_eq!(
+            c,
+            Some(BitVec::wrapping_from_u64(Width::W64, (-3i64) as u64))
+        );
+        let norm = normalize_linear(&mut cx, expr, &cfg, &mut ws).unwrap();
+        assert!(norm.changed);
+        assert_eq!(
+            cx.as_const(norm.expr).unwrap(),
+            Some(BitVec::wrapping_from_u64(Width::W64, (-3i64) as u64))
+        );
+    }
+
+    #[test]
+    fn bitpos_constant_soundness_rejects_non_constant_and_reparam_works() {
+        let mut cx = Context::new();
+        let o64 = ParseOptions::width(Width::W64);
+        let cfg = LinearConfig::default();
+        let mut ws = LinearWorkspace::new();
+
+        // Non-constant with `(x & 1) * 2 - (x & 2)` must NOT be proved constant.
+        let nc = cx.parse("(x & 1) * 2 - (x & 2)", &o64).unwrap();
+        assert_eq!(
+            decide_linear_const(&mut cx, nc, &cfg, &mut ws).unwrap(),
+            None
+        );
+
+        // Reparametrization: `u = t + 0x1234`, `~u = -t - 0x1235`.
+        let rep = cx
+            .parse(
+                "((t + 0x1234) & 0x00ff00ff00ff00ff) + ((0xffffffffffffedcb - t) & 0x00ff00ff00ff00ff)",
+                &o64,
+            )
+            .unwrap();
+        assert_eq!(
+            decide_linear_const(&mut cx, rep, &cfg, &mut ws).unwrap(),
+            Some(BitVec::wrapping_from_u64(Width::W64, 0x00ff00ff00ff00ff))
+        );
+
+        // MaskedSums: `u = -8 * n`, `~u = 8 * n - 1` under distinct masks.
+        let ms = cx
+            .parse(
+                "((-8 * n) & 0x5555555555555555) + ((8 * n - 1) & 0x5555555555555555)",
+                &o64,
+            )
+            .unwrap();
+        assert_eq!(
+            decide_linear_const(&mut cx, ms, &cfg, &mut ws).unwrap(),
+            Some(BitVec::wrapping_from_u64(Width::W64, 0x5555555555555555))
+        );
+
+        // `decide_linear_equal` does not leak nodes into `cx`.
+        let a = cx
+            .parse("(x & 0xdeadbeef01234567) + (~x & 0xdeadbeef01234567)", &o64)
+            .unwrap();
+        let b = cx.parse("0xdeadbeef01234567", &o64).unwrap();
+        let before = cx.len();
+        assert!(decide_linear_equal(&mut cx, a, b, None, &cfg, &mut ws).unwrap());
+        assert_eq!(cx.len(), before);
+    }
+
+    #[test]
+    fn bitpos_xorsum_completes_hidden_operand_and_respects_cycle_guard() {
+        let mut cx = Context::new();
+        let o64 = ParseOptions::width(Width::W64);
+        let cfg = LinearConfig::default();
+        let mut ws = LinearWorkspace::new();
+
+        // Hidden-operand XOR completion: `q = zext<64>(trunc<32>(r))`, `p = (w & M) ^ C`,
+        // `t = p ^ q`, `S = ~p` (disguised as masked linear MBA on low 32 bits).
+        let src = "\
+            let q = zext<64>(trunc<32>(r)); \
+            let u = -((w ^ q)) + 0x36a251d5461cd0ef; \
+            let p_core = (u & 0x7ff7edbefdf7bff6) ^ 0x528b692912c99d39; \
+            let t = p_core ^ q; \
+            let nq_masked = (~q) & 0xffffffff; \
+            let s = (0xb03a620d8210f451 \
+                     + (u & 0x8020102084009) * 0x6f8a11d26cc86edb \
+                     + (u & 0x2d748496ed3622c6) * 0xef8a11d26cc86eda \
+                     + (w ^ q) * 0x6f8a11d26cc86edb \
+                     + (u & 0x5283692810c19d30) * 0xff8a11d26cc86edc) & 0xffffffff; \
+            let x3 = 0xffffffff + t - nq_masked - 2 * (q & s); \
+            0xfff000007c402b37 \
+              + (x3 & 0x8008120102084009) * 0xfff800003e20159c \
+              - (x3 ^ 0x7ff7edfefdf7bff6) \
+              + ((~x3) & 0x7ff7edfefdf7bff6) * 0xfff800003e20159b \
+              + (x3 ^ 0x8008120102084009) * 0xfff800003e20159a";
+        let e = cx.parse(src, &o64).unwrap();
+        let completed = complete_xorsum(&mut cx, e, &cfg, &mut ws).unwrap();
+        assert_eq!(
+            completed.and_then(|c| cx.as_const(c).ok().flatten()),
+            Some(BitVec::wrapping_from_u64(Width::W64, 0x1_4028_15a6))
+        );
+        let ans = decide_linear_const(&mut cx, e, &cfg, &mut ws).unwrap();
+        assert_eq!(
+            ans,
+            Some(BitVec::wrapping_from_u64(Width::W64, 0x1_4028_15a6))
+        );
+
+        // Cycle guard: already-completed product `t & q` beside another xor holding `q`.
+        let cyc = cx
+            .parse(
+                "let q = r1 & 0xffff; let s1 = r2 << 16; let t1 = q ^ s1; \
+                 let s2 = r3 << 16; let t2 = q ^ (~q ^ s2); (q & t1) + t2",
+                &o64,
+            )
+            .unwrap();
+        assert_eq!(complete_xorsum(&mut cx, cyc, &cfg, &mut ws).unwrap(), None);
+    }
+
+    #[test]
+    fn bitpos_normalizes_scaled_bitwise_disjoint_slots_and_mul_mod() {
+        let mut cx = Context::new();
+        let o64 = ParseOptions::width(Width::W64);
+        let cfg = LinearConfig::default();
+        let mut ws = LinearWorkspace::new();
+
+        // 8-byte concat packed into 1 disjoint `BpSlot` with arbitrary constant masks.
+        let concat_src = "\
+            let x = concat(b7:8, concat(b6:8, concat(b5:8, concat(b4:8, \
+                    concat(b3:8, concat(b2:8, concat(b1:8, b0:8))))))); \
+            (x & 0xd45e8a06a619d390) - (~x & 0x2ba175f959e62c6f) * 0x764a54eb3b553b4a \
+            - (x & 0x2ba175f959e62c6f) * 0x764a54eb3b553b4b + 0x4e1724930687e7a6";
+        let e_cat = cx.parse(concat_src, &o64).unwrap();
+        let out_cat = normalize_linear(&mut cx, e_cat, &cfg, &mut ws).unwrap();
+        assert!(
+            out_cat.changed,
+            "expected 8-byte concat masked MBA to collapse"
+        );
+
+        // `mba_mul_mod`: `(x << 32) * (1 + ((y & 0xffffffff) + (~y & 0xffffffff) + 1) * 5)` -> `x << 32`.
+        let mul_src = "(x << 32) * (1 + ((y & 0xffffffff) + (~y & 0xffffffff) + 1) * 5)";
+        let e_mul = cx.parse(mul_src, &o64).unwrap();
+        let out_mul = normalize_linear(&mut cx, e_mul, &cfg, &mut ws).unwrap();
+        let want_mul = cx.parse("x << 32", &o64).unwrap();
+        assert_eq!(out_mul.expr, want_mul);
+    }
+}

@@ -22,10 +22,14 @@ pub fn term(cx: &Context, e: Expr) -> Result<String, String> {
                 UnOp::Neg => format!("(-{a})"),
                 // Written with slices and concatenation, which bv_decide understands.
                 UnOp::Bswap if w % 8 == 0 => {
-                    let bytes: Vec<String> = (0..w / 8)
-                        .map(|i| format!("({a}.extractLsb' {} 8)", i * 8))
-                        .collect();
-                    format!("({})", bytes.join(" ++ "))
+                    if w <= 8 {
+                        a
+                    } else {
+                        let bytes: Vec<String> = (0..w / 8)
+                            .map(|i| format!("({a}.extractLsb' {} 8)", i * 8))
+                            .collect();
+                        format!("({})", bytes.join(" ++ "))
+                    }
                 }
                 UnOp::BitRev => {
                     let bits: Vec<String> =
@@ -33,12 +37,34 @@ pub fn term(cx: &Context, e: Expr) -> Result<String, String> {
                     format!("({})", bits.join(" ++ "))
                 }
                 UnOp::Popcnt => {
-                    let bits: Vec<String> = (0..w)
-                        .map(|i| format!("(({a}.extractLsb' {i} 1).zeroExtend {w})"))
-                        .collect();
-                    format!("({})", bits.join(" + "))
+                    if w == 1 {
+                        a
+                    } else {
+                        let bits: Vec<String> = (0..w)
+                            .map(|i| format!("(({a}.extractLsb' {i} 1).zeroExtend {w})"))
+                            .collect();
+                        format!("({})", bits.join(" + "))
+                    }
                 }
-                _ => return Err("a leading or trailing zero count".into()),
+                UnOp::Clz => {
+                    let mut acc = format!("{w}#{w}");
+                    for i in (0..w).rev() {
+                        let bit = w - 1 - i;
+                        acc = format!(
+                            "(if ({a}.extractLsb' {bit} 1) == 1#1 then {i}#{w} else {acc})"
+                        );
+                    }
+                    acc
+                }
+                UnOp::Ctz => {
+                    let mut acc = format!("{w}#{w}");
+                    for i in (0..w).rev() {
+                        acc =
+                            format!("(if ({a}.extractLsb' {i} 1) == 1#1 then {i}#{w} else {acc})");
+                    }
+                    acc
+                }
+                _ => return Err("an unsupported unary operation".into()),
             }
         }
         View::Bin(op, a, b) => {
@@ -72,7 +98,10 @@ pub fn term(cx: &Context, e: Expr) -> Result<String, String> {
                         "rotateRight"
                     };
                     match cx.as_const(b).map_err(|e| e.to_string())? {
-                        Some(k) => format!("({ta}.{f} {})", k.to_u64().unwrap_or(0) % u64::from(w)),
+                        Some(k) => {
+                            let rem = bv_mod_u16(&k, w);
+                            format!("({ta}.{f} {rem})")
+                        }
                         None => format!("({ta}.{f} ({tb}.toNat % {w}))"),
                     }
                 }
@@ -123,6 +152,17 @@ pub fn equation(cx: &mut Context, lhs: Expr, rhs: Expr) -> Result<String, String
     }
     let _ = write!(s, " :\n    {l}\n  = {r} := by\n  bv_decide\n");
     Ok(s)
+}
+
+/// Exact `k mod w` for arbitrary-width `BitVec`s (1..=512 bits).
+fn bv_mod_u16(k: &bw::BitVec, w: u16) -> u64 {
+    let m = u64::from(w);
+    let mut rem = 0u64;
+    for &limb in k.limbs().iter().rev() {
+        let combined = (u128::from(rem) << 64) | u128::from(limb);
+        rem = (combined % u128::from(m)) as u64;
+    }
+    rem
 }
 
 /// A symbol's name as a Lean identifier.

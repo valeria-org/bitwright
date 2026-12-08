@@ -81,6 +81,21 @@ impl PySolver {
         inner.solver.pop(scopes).or_raise()
     }
 
+    /// Clears all assertions, scopes, and cached models/cores so the solver can be reused.
+    fn reset(&self, py: Python<'_>) -> PyResult<()> {
+        lock(py, &self.cx)?.take();
+        let mut inner = lock(py, &self.s)?;
+        inner.checked_empty = false;
+        inner.solver.reset();
+        Ok(())
+    }
+
+    /// The current number of open `push()` scopes.
+    #[getter]
+    fn depth(&self, py: Python<'_>) -> PyResult<usize> {
+        Ok(lock(py, &self.s)?.solver.depth())
+    }
+
     /// Whether the assertions and the `assumptions` (of this check only) hold together:
     /// True, False, or None when not decided.
     #[pyo3(signature = (*assumptions))]
@@ -94,24 +109,29 @@ impl PySolver {
             lock(py, &self.s)?.checked_empty = true;
             return Ok(Some(true));
         };
-        let mut c = cx.bind(py).get().lock(py)?;
+        let cxb = cx.bind(py);
+        let cx_ref = cxb.get();
         let es: Vec<_> = assumptions.iter().map(|a| a.e).collect();
-        let mut inner = lock(py, &self.s)?;
-        inner.checked_empty = false;
-        Ok(
-            match (inner.solver.check_assuming(&mut c, &es)).or_raise()? {
-                Status::Sat => Some(true),
-                Status::Unsat => Some(false),
-                _ => None,
-            },
-        )
+        let status = py
+            .detach(|| {
+                let mut c = cx_ref.cx.lock().unwrap_or_else(|p| p.into_inner());
+                let mut inner = self.s.lock().unwrap_or_else(|p| p.into_inner());
+                inner.checked_empty = false;
+                inner.solver.check_assuming(&mut c, &es)
+            })
+            .or_raise()?;
+        Ok(match status {
+            Status::Sat => Some(true),
+            Status::Unsat => Some(false),
+            _ => None,
+        })
     }
 
     /// After a check answered True: the value of `e` in the model, as an int.
     fn value<'py>(&self, py: Python<'py>, e: PyRef<'_, PyExpr>) -> PyResult<Bound<'py, PyAny>> {
         self.context(py, Some(&e))?;
-        let mut inner = lock(py, &self.s)?;
         let mut c = e.cx.bind(py).get().lock(py)?;
+        let mut inner = lock(py, &self.s)?;
         if inner.checked_empty {
             inner.checked_empty = false;
             inner.solver.check(&mut c).or_raise()?;
@@ -129,8 +149,13 @@ impl PySolver {
     fn core(&self, py: Python<'_>) -> PyResult<Vec<(&'static str, usize)>> {
         let none = || PyValueError::new_err("no core: the last check was not False");
         let cx = self.context(py, None)?.ok_or_else(none)?;
-        let mut c = cx.bind(py).get().lock(py)?;
-        let core = (lock(py, &self.s)?.solver.unsat_core(&mut c))
+        let cx_ref = cx.bind(py).get();
+        let core = py
+            .detach(|| {
+                let mut c = cx_ref.cx.lock().unwrap_or_else(|p| p.into_inner());
+                let mut inner = self.s.lock().unwrap_or_else(|p| p.into_inner());
+                inner.solver.unsat_core(&mut c)
+            })
             .or_raise()?
             .ok_or_else(none)?;
         Ok((core.into_iter())
@@ -153,14 +178,17 @@ impl PySolver {
         limit: usize,
     ) -> PyResult<Option<(Vec<Bound<'py, PyAny>>, bool)>> {
         self.context(py, Some(&e))?;
-        let mut inner = lock(py, &self.s)?;
-        inner.checked_empty = false;
-        let mut c = e.cx.bind(py).get().lock(py)?;
-        match inner
-            .solver
-            .enumerate_values(&mut c, e.e, limit)
-            .or_raise()?
-        {
+        let cx_ref = e.cx.bind(py).get();
+        let expr = e.e;
+        let vals = py
+            .detach(|| {
+                let mut c = cx_ref.cx.lock().unwrap_or_else(|p| p.into_inner());
+                let mut inner = self.s.lock().unwrap_or_else(|p| p.into_inner());
+                inner.checked_empty = false;
+                inner.solver.enumerate_values(&mut c, expr, limit)
+            })
+            .or_raise()?;
+        match vals {
             Values::Exact(vs) => {
                 let ints = vs
                     .iter()
@@ -190,14 +218,20 @@ impl PySolver {
         signed: bool,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         self.context(py, Some(&e))?;
-        let mut inner = lock(py, &self.s)?;
-        inner.checked_empty = false;
-        let mut c = e.cx.bind(py).get().lock(py)?;
-        let opt = if signed {
-            inner.solver.minimize_signed(&mut c, e.e).or_raise()?
-        } else {
-            inner.solver.minimize(&mut c, e.e).or_raise()?
-        };
+        let cx_ref = e.cx.bind(py).get();
+        let expr = e.e;
+        let opt = py
+            .detach(|| {
+                let mut c = cx_ref.cx.lock().unwrap_or_else(|p| p.into_inner());
+                let mut inner = self.s.lock().unwrap_or_else(|p| p.into_inner());
+                inner.checked_empty = false;
+                if signed {
+                    inner.solver.minimize_signed(&mut c, expr)
+                } else {
+                    inner.solver.minimize(&mut c, expr)
+                }
+            })
+            .or_raise()?;
         match opt {
             Optimum::Found(v) => Ok(Some(if signed {
                 to_signed_int(py, &v)?
@@ -219,14 +253,20 @@ impl PySolver {
         signed: bool,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         self.context(py, Some(&e))?;
-        let mut inner = lock(py, &self.s)?;
-        inner.checked_empty = false;
-        let mut c = e.cx.bind(py).get().lock(py)?;
-        let opt = if signed {
-            inner.solver.maximize_signed(&mut c, e.e).or_raise()?
-        } else {
-            inner.solver.maximize(&mut c, e.e).or_raise()?
-        };
+        let cx_ref = e.cx.bind(py).get();
+        let expr = e.e;
+        let opt = py
+            .detach(|| {
+                let mut c = cx_ref.cx.lock().unwrap_or_else(|p| p.into_inner());
+                let mut inner = self.s.lock().unwrap_or_else(|p| p.into_inner());
+                inner.checked_empty = false;
+                if signed {
+                    inner.solver.maximize_signed(&mut c, expr)
+                } else {
+                    inner.solver.maximize(&mut c, expr)
+                }
+            })
+            .or_raise()?;
         match opt {
             Optimum::Found(v) => Ok(Some(if signed {
                 to_signed_int(py, &v)?
@@ -240,12 +280,16 @@ impl PySolver {
     /// Solver-tightened facts of `e` under the assertions, or None when unsatisfiable.
     fn tighten_facts(&self, py: Python<'_>, e: PyRef<'_, PyExpr>) -> PyResult<Option<Facts>> {
         self.context(py, Some(&e))?;
-        let mut inner = lock(py, &self.s)?;
-        inner.checked_empty = false;
-        let f = {
-            let mut c = e.cx.bind(py).get().lock(py)?;
-            inner.solver.tighten_facts(&mut c, e.e).or_raise()?
-        };
+        let cx_ref = e.cx.bind(py).get();
+        let expr = e.e;
+        let f = py
+            .detach(|| {
+                let mut c = cx_ref.cx.lock().unwrap_or_else(|p| p.into_inner());
+                let mut inner = self.s.lock().unwrap_or_else(|p| p.into_inner());
+                inner.checked_empty = false;
+                inner.solver.tighten_facts(&mut c, expr)
+            })
+            .or_raise()?;
         f.map(|f| py_facts(py, &f, e.width, Reliance::NONE))
             .transpose()
     }
@@ -263,20 +307,21 @@ impl PySolver {
             self.context(py, Some(inp))?;
         }
         let ins: Vec<_> = inputs.iter().map(|x| x.e).collect();
-        let mut inner = lock(py, &self.s)?;
-        inner.checked_empty = false;
-        let mut c = target.cx.bind(py).get().lock(py)?;
-        Ok(
-            match inner
-                .solver
-                .is_determined_by(&mut c, target.e, &ins)
-                .or_raise()?
-            {
-                Truth::True => Some(true),
-                Truth::False => Some(false),
-                Truth::Unknown => None,
-            },
-        )
+        let cx_ref = target.cx.bind(py).get();
+        let tgt = target.e;
+        let truth = py
+            .detach(|| {
+                let mut c = cx_ref.cx.lock().unwrap_or_else(|p| p.into_inner());
+                let mut inner = self.s.lock().unwrap_or_else(|p| p.into_inner());
+                inner.checked_empty = false;
+                inner.solver.is_determined_by(&mut c, tgt, &ins)
+            })
+            .or_raise()?;
+        Ok(match truth {
+            Truth::True => Some(true),
+            Truth::False => Some(false),
+            Truth::Unknown => None,
+        })
     }
 
     /// Closed-form expression over `inputs` proved equal to `target` under the assertions, or
@@ -293,15 +338,16 @@ impl PySolver {
         }
         let ins: Vec<_> = inputs.iter().map(|x| x.e).collect();
         let cxb = target.cx.bind(py);
-        let def = {
-            let mut inner = lock(py, &self.s)?;
-            inner.checked_empty = false;
-            let mut c = cxb.get().lock(py)?;
-            inner
-                .solver
-                .functional_def(&mut c, target.e, &ins)
-                .or_raise()?
-        };
+        let cx_ref = cxb.get();
+        let tgt = target.e;
+        let def = py
+            .detach(|| {
+                let mut c = cx_ref.cx.lock().unwrap_or_else(|p| p.into_inner());
+                let mut inner = self.s.lock().unwrap_or_else(|p| p.into_inner());
+                inner.checked_empty = false;
+                inner.solver.functional_def(&mut c, tgt, &ins)
+            })
+            .or_raise()?;
         let c = cxb.get().lock(py)?;
         def.map(|d| wrap(cxb, &c, d)).transpose()
     }

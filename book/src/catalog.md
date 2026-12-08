@@ -4541,7 +4541,45 @@ rule widen_narrow<E, S, F, T>(x: E + S, r: rm, q: rm) where E <= F, S <= T {
     }
 ```
 
-- `fp.convert.rne.f64.f32(fp.convert.rne.f32.f64(fp.from_sbv.rne.f32(i:16)))` → `fp.from_sbv.rne.f32(i:16)`
+- `fp.convert.rne.f64.f32(fp.convert.rne.f32.f64(fp.from_sbv.rne.f32(i:32)))` → `fp.from_sbv.rne.f32(i:32)`
+
+#### `convert_same` — rule
+
+Converting a format to itself is the identity on every non-NaN value.
+
+```text
+rule convert_same<E, S>(x: E + S, r: rm) {
+        fp.convert.r<E, S, E, S>(x) => x if fp.not_nan<E, S>(x)
+    }
+```
+
+- `fp.convert.rne.f32.f32(fp.from_sbv.rne.f32(i:32))` → `fp.from_sbv.rne.f32(i:32)`
+
+#### `fma_zero_prod` — rule
+
+`fma(x, +0, z)` is `z` when `x` is finite and `z` is non-NaN and non-zero.
+
+```text
+rule fma_zero_prod<E, S>(x: E + S, z: E + S, r: rm) {
+        fp.fma.r<E, S>(x, fp.zero<E, S>, z) => z
+        if fp.finite<E, S>(x) && fp.not_nan<E, S>(z) && fp.nonzero<E, S>(z)
+    }
+```
+
+- `fp.fma.rne.f32(fp.from_sbv.rne.f32(i:8), 0:32, fp.from_ubv.rne.f32(u:8 | 1))` → `fp.from_ubv.rne.f32(u:8 | 1)`
+
+#### `fma_nzero_prod` — rule
+
+`fma(x, -0, z)` is `z` when `x` is finite and `z` is non-NaN and non-zero.
+
+```text
+rule fma_nzero_prod<E, S>(x: E + S, z: E + S, r: rm) {
+        fp.fma.r<E, S>(x, fp.nzero<E, S>, z) => z
+        if fp.finite<E, S>(x) && fp.not_nan<E, S>(z) && fp.nonzero<E, S>(z)
+    }
+```
+
+- `fp.fma.rne.f32(fp.from_sbv.rne.f32(i:8), 0x80000000:32, fp.from_ubv.rne.f32(u:8 | 1))` → `fp.from_ubv.rne.f32(u:8 | 1)`
 
 ### core.float_values
 
@@ -4647,6 +4685,18 @@ rule widen_narrow<E, S, F, T>(x: E + S, r: rm, q: rm) where E <= F, S <= T {
 ```
 
 - `fp.convert.rne.f64.f32(fp.convert.rne.f32.f64(p:32))` → `p:32`
+
+#### `convert_same` — rule (`#[float_values]`: equal as floats, applied only on request)
+
+Converting a format to itself is `x` as a float.
+
+```text
+rule convert_same<E, S>(x: E + S, r: rm) {
+        fp.convert.r<E, S, E, S>(x) => x
+    }
+```
+
+- `fp.convert.rne.f32.f32(p:32)` → `p:32`
 
 ## `eqsat.bwr`
 

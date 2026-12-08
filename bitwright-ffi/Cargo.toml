@@ -18,7 +18,7 @@ crate-type = ["cdylib", "staticlib"]
 doc = false
 
 [dependencies]
-bw = { package = "bitwright", path = "../bitwright", features = ["check", "smtlib", "mba"] }
+bw = { package = "bitwright", path = "../bitwright", features = ["check", "smtlib", "mba", "eqsat"] }
 
 # The workspace forbids `unsafe`; a C API cannot avoid it, so this crate keeps it to pointer
 # reads and writes at the boundary.

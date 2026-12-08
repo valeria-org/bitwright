@@ -163,7 +163,10 @@ fn kb_add_carry(a: &KnownBits, b: &KnownBits, carry_one: bool) -> KnownBits {
     kb_add_carry_wide(a, b, carry_one)
 }
 
-fn kb_add_carry_wide(a: &KnownBits, b: &KnownBits, carry_one: bool) -> KnownBits {
+/// Returns `(carry_known_zero, carry_known_one)` bit masks for `a + b + carry_one` at any width
+/// `1..=512`. Bit `j` of `carry_known_zero` (resp. `carry_known_one`) is `1` iff the carry into
+/// bit `j` is guaranteed `0` (resp. `1`) for all values compatible with `a` and `b`.
+pub(crate) fn add_carry_known(a: &KnownBits, b: &KnownBits, carry_one: bool) -> (BitVec, BitVec) {
     let w = a.width();
     let carry = if carry_one {
         BitVec::one(w)
@@ -177,6 +180,19 @@ fn kb_add_carry_wide(a: &KnownBits, b: &KnownBits, carry_one: bool) -> KnownBits
         &b.known_zero(),
     ));
     let carry_known_one = bv_xor(&bv_xor(&possible_sum_one, &a.known_one()), &b.known_one());
+    (carry_known_zero, carry_known_one)
+}
+
+fn kb_add_carry_wide(a: &KnownBits, b: &KnownBits, carry_one: bool) -> KnownBits {
+    let w = a.width();
+    let carry = if carry_one {
+        BitVec::one(w)
+    } else {
+        BitVec::zero(w)
+    };
+    let possible_sum_zero = bv_add(&bv_add(&a.umax(), &b.umax()), &carry);
+    let possible_sum_one = bv_add(&bv_add(&a.umin(), &b.umin()), &carry);
+    let (carry_known_zero, carry_known_one) = add_carry_known(a, b, carry_one);
     let known = bv_and(
         &bv_and(&a.known(), &b.known()),
         &bv_or(&carry_known_zero, &carry_known_one),
