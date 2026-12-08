@@ -59,7 +59,7 @@
 //!
 //! [`ExtOp::invert`]: crate::ext::ExtOp::invert
 
-#[cfg(any(feature = "prove", test))]
+#[cfg(feature = "prove")]
 pub(crate) mod affine_bits;
 pub(crate) mod gf2;
 #[cfg(feature = "prove")]
