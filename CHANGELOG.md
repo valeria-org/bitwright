@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.32.41
+
+- **`0.32.40` panic fix (`xor`):** Guarded `inn.op` (`OpCode::Add` / `OpCode::Sub`) before evaluating `cx.const_val(inn.a)` / `cx.const_val(inn.b)` in `xor::step`'s `(p ± c) ^ k` constant-absorption rule so non-binary inner nodes whose payload slots are not node IDs (e.g., `Extract` bit offsets) never index out of bounds in small contexts.
+
 ## 0.32.40
 
 - **Scaled multiplicative sub-atom MBAs & algebraic certification:** Unified scalar-related `u * M_i` leaves (`M2 == -M1`, `M2 == 2^k * M1`, `M2 == k * M1`, `tz(M) >= 8`) across `bitpos_mba`, `linear_mba` (with bounded syntactic prefilter and per-call declined cache), and `mba::lower`, with construction-order-independent emission and structural live-bit pruning in `derive::corners_equal_given` for fast algebraic certification.
