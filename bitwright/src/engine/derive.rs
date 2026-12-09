@@ -369,6 +369,77 @@ pub(super) fn corners_equal(cx: &Context, a: Expr, b: Expr) -> Result<bool, Erro
     corners_equal_given(cx, a, b, &[])
 }
 
+/// Sound structural over-approximation of bits in `e` that can ever be 1 (modulo `mask + 1`).
+#[cfg(any(feature = "prove", feature = "mba"))]
+fn structural_live_bits(cx: &Context, e: Expr, mask: u64, depth: u8) -> Result<u64, Error> {
+    use crate::View;
+    use crate::ops::{BinOp, UnOp};
+    if depth == 0 || mask == 0 {
+        return Ok(mask);
+    }
+    let live = match cx.view(e)? {
+        View::Const(c) => c.to_u64().map_or(mask, |v| v & mask),
+        View::Bin(BinOp::And, x, y) => {
+            structural_live_bits(cx, x, mask, depth - 1)?
+                & structural_live_bits(cx, y, mask, depth - 1)?
+        }
+        View::Bin(BinOp::Or | BinOp::Xor, x, y) => {
+            structural_live_bits(cx, x, mask, depth - 1)?
+                | structural_live_bits(cx, y, mask, depth - 1)?
+        }
+        View::Bin(BinOp::Shl, x, k) => match cx.as_const(k)?.and_then(|v| v.to_u64()) {
+            Some(s) if s >= 64 => 0,
+            Some(s) => (structural_live_bits(cx, x, mask, depth - 1)? << s) & mask,
+            None => mask,
+        },
+        View::Bin(BinOp::LShr, x, k) => match cx.as_const(k)?.and_then(|v| v.to_u64()) {
+            Some(s) if s >= 64 => 0,
+            Some(s) => (structural_live_bits(cx, x, mask, depth - 1)? >> s) & mask,
+            None => mask,
+        },
+        View::Bin(BinOp::Mul, x, y) => {
+            let lx = structural_live_bits(cx, x, mask, depth - 1)?;
+            let ly = structural_live_bits(cx, y, mask, depth - 1)?;
+            if lx == 0 || ly == 0 {
+                0
+            } else {
+                let tz = lx.trailing_zeros().saturating_add(ly.trailing_zeros());
+                if tz >= 64 {
+                    0
+                } else {
+                    (!((1u64 << tz) - 1)) & mask
+                }
+            }
+        }
+        View::Bin(BinOp::Add | BinOp::Sub, x, y) => {
+            let lx = structural_live_bits(cx, x, mask, depth - 1)?;
+            let ly = structural_live_bits(cx, y, mask, depth - 1)?;
+            let tz = lx.trailing_zeros().min(ly.trailing_zeros());
+            if tz >= 64 {
+                0
+            } else {
+                (!((1u64 << tz) - 1)) & mask
+            }
+        }
+        View::Un(UnOp::Neg, x) => {
+            let lx = structural_live_bits(cx, x, mask, depth - 1)?;
+            let tz = lx.trailing_zeros();
+            if tz >= 64 {
+                0
+            } else {
+                (!((1u64 << tz) - 1)) & mask
+            }
+        }
+        View::Zext(x) => {
+            let xw = cx.width(x)?.bits();
+            let xm = if xw >= 64 { u64::MAX } else { (1u64 << xw) - 1 };
+            structural_live_bits(cx, x, xm, depth - 1)? & mask
+        }
+        _ => mask,
+    };
+    Ok(live & mask)
+}
+
 /// [`corners_equal`] where each of `zeros` is zero: bitwise functions of the atoms that are
 /// known to vanish (two atoms with no bit in common: their conjunction). A corner at which
 /// one of them is not zero is a value the atoms never have at any bit, and is not asked
@@ -605,6 +676,12 @@ pub(crate) fn corners_equal_given(
         }
         rel.is_empty()
     };
+    let mut atom_live = Vec::with_capacity(shape.atoms.len());
+    for &(ae, _) in &shape.atoms {
+        let l = structural_live_bits(cx, ae, mask, 6)?;
+        atom_live.push(if l == 0 { mask } else { l });
+    }
+    let has_dead_bits = atom_live.iter().any(|&l| l != mask);
     if !shape.masked {
         if !facts.is_empty() {
             for corner in 0..corners {
@@ -633,26 +710,32 @@ pub(crate) fn corners_equal_given(
             // At `ones = mask` (`-1 mod 2^w`), `c0 + c_i * (-1) == diff(1 << i)`.
             *slot = c0.wrapping_sub(diff_at(&at)) & mask;
         }
-        if !affine_syzygy_holds(c0, &coeffs) {
+        if affine_syzygy_holds(c0, &coeffs) {
+            let mut uniform_ok = true;
+            for corner in 1..corners {
+                if corner.is_power_of_two() {
+                    continue;
+                }
+                shape.values(&order, corner, mask, mask, &mut at)?;
+                let mut expected = c0;
+                let mut bits = corner;
+                while bits != 0 {
+                    let i = bits.trailing_zeros() as usize;
+                    expected = expected.wrapping_sub(coeffs[i]) & mask;
+                    bits &= bits - 1;
+                }
+                if diff_at(&at) != expected {
+                    uniform_ok = false;
+                    break;
+                }
+            }
+            if uniform_ok {
+                return Ok(true);
+            }
+        }
+        if !has_dead_bits {
             return Ok(false);
         }
-        for corner in 1..corners {
-            if corner.is_power_of_two() {
-                continue;
-            }
-            shape.values(&order, corner, mask, mask, &mut at)?;
-            let mut expected = c0;
-            let mut bits = corner;
-            while bits != 0 {
-                let i = bits.trailing_zeros() as usize;
-                expected = expected.wrapping_sub(coeffs[i]) & mask;
-                bits &= bits - 1;
-            }
-            if diff_at(&at) != expected {
-                return Ok(false);
-            }
-        }
-        return Ok(true);
     }
     if usize::from(w) * corners * order.len() > CORNER_WORK {
         return Ok(false);
@@ -668,16 +751,35 @@ pub(crate) fn corners_equal_given(
     let c0 = diff_at(&at);
     let mut coeffs = vec![0u64; shape.atoms.len()];
     for (i, slot) in coeffs.iter_mut().enumerate() {
-        shape.values(&order, 1usize << i, 1, mask, &mut at)?;
-        *slot = diff_at(&at).wrapping_sub(c0) & mask;
+        let b_i = atom_live[i].trailing_zeros();
+        let one_bit = 1u64 << b_i;
+        shape.values(&order, 1usize << i, one_bit, mask, &mut at)?;
+        let delta = diff_at(&at).wrapping_sub(c0) & mask;
+        if b_i > 0 && (delta & (one_bit - 1)) != 0 {
+            return Ok(false);
+        }
+        *slot = (delta >> b_i) & mask;
     }
     if !affine_syzygy_holds(c0, &coeffs) {
         return Ok(false);
     }
     for bit in 0..u32::from(w) {
         let one_bit = 1u64 << bit;
-        for corner in 1..corners {
-            if bit == 0 && corner.is_power_of_two() {
+        let mut live_atoms_mask = 0usize;
+        for (i, &l) in atom_live.iter().enumerate() {
+            if (l & one_bit) != 0 {
+                live_atoms_mask |= 1usize << i;
+            }
+        }
+        if live_atoms_mask == 0 {
+            continue;
+        }
+        let mut corner = live_atoms_mask;
+        while corner != 0 {
+            if corner.is_power_of_two()
+                && atom_live[corner.trailing_zeros() as usize].trailing_zeros() == bit
+            {
+                corner = (corner - 1) & live_atoms_mask;
                 continue;
             }
             shape.values(&order, corner, one_bit, mask, &mut at)?;
@@ -692,6 +794,7 @@ pub(crate) fn corners_equal_given(
             if diff_at(&at) != expected {
                 return Ok(false);
             }
+            corner = (corner - 1) & live_atoms_mask;
         }
     }
     Ok(true)

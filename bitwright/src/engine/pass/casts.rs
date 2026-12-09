@@ -159,6 +159,231 @@ fn carry_in(
     Ok((c, fin))
 }
 
+/// Whether `a + b` is provably free of unsigned overflow at their width (`umax(a) + umax(b) < 2^W`).
+fn add_no_uoverflow(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    a: u32,
+    b: u32,
+) -> Result<(bool, Fin), Stop> {
+    let (fa, fina) = super::facts(r, cx, a)?;
+    let (fb, finb) = super::facts(r, cx, b)?;
+    let fin = fina.and(finb);
+    let (Some(fa), Some(fb)) = (fa, fb) else {
+        return Ok((false, fin));
+    };
+    let hi_a = fa.urange().hi();
+    let hi_b = fb.urange().hi();
+    let sum = BitVec::bin_unchecked(BinOp::Add, &hi_a, &hi_b);
+    let nuw = BitVec::cmp_unchecked(crate::CmpOp::Ule, &hi_a, &sum);
+    Ok((nuw, fin))
+}
+
+/// Whether `a - b` is provably free of unsigned borrow at their width (`umin(a) >=u umax(b)`).
+fn sub_no_uborrow(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    a: u32,
+    b: u32,
+) -> Result<(bool, Fin), Stop> {
+    let (fa, fina) = super::facts(r, cx, a)?;
+    let (fb, finb) = super::facts(r, cx, b)?;
+    let fin = fina.and(finb);
+    let (Some(fa), Some(fb)) = (fa, fb) else {
+        return Ok((false, fin));
+    };
+    let lo_a = fa.urange().lo();
+    let hi_b = fb.urange().hi();
+    let no_borrow = BitVec::cmp_unchecked(crate::CmpOp::Ule, &hi_b, &lo_a);
+    Ok((no_borrow, fin))
+}
+
+/// Computes `zext<target_w>(x)` by pushing `zext` through width-preserving / no-unsigned-overflow
+/// operations up to `depth` and within `budget` visited nodes, recording boundary atoms in `stops`.
+fn widen_nuw_zext(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    x: u32,
+    target_w: crate::Width,
+    depth: u8,
+    budget: &mut u8,
+    stops: &mut Vec<u32>,
+) -> Result<(u32, Fin), Stop> {
+    r.meter.charge(Counter::PassWork, 1)?;
+    if let Some(c) = cx.const_val(x) {
+        let zc = c.zext(target_w).map_err(|e| Stop::Error(e.into()))?;
+        return Ok((r.build(cx, |cx| cx.mk_const(&zc))?, Fin::FINAL));
+    }
+    if depth == 0 || *budget == 0 {
+        stops.push(x);
+        return Ok((r.build(cx, |cx| cx.c_zext(x, target_w.bits()))?, Fin::FINAL));
+    }
+    *budget -= 1;
+    let node = cx.node(x);
+    let nw = node.width;
+    match node.op {
+        OpCode::Zext => {
+            stops.push(node.a);
+            Ok((
+                r.build(cx, |cx| cx.c_zext(node.a, target_w.bits()))?,
+                Fin::FINAL,
+            ))
+        }
+        OpCode::And | OpCode::Or | OpCode::Xor => {
+            let (wa, fa) = widen_nuw_zext(r, cx, node.a, target_w, depth - 1, budget, stops)?;
+            let (wb, fb) = widen_nuw_zext(r, cx, node.b, target_w, depth - 1, budget, stops)?;
+            let bin = node.op.as_bin().unwrap();
+            let e = r.build(cx, |cx| cx.c_bin(bin, wa, wb))?;
+            Ok((e, fa.and(fb)))
+        }
+        OpCode::Shl if cx.const_val(node.b).and_then(|v| v.to_u64()).is_some() => {
+            let s = cx.const_val(node.b).and_then(|v| v.to_u64()).unwrap();
+            if s >= u64::from(nw) {
+                return Ok((
+                    r.build(cx, |cx| cx.mk_const(&BitVec::zero(target_w)))?,
+                    Fin::FINAL,
+                ));
+            }
+            let s32 = s as u32;
+            let (kb_opt, kfin) = super::known(r, cx, node.a)?;
+            let w_in = cx.width_of(node.a);
+            let keep = crate::facts::known::low_mask(w_in, u32::from(nw) - s32);
+            let top = crate::facts::known::bv_not(&keep);
+            if kb_opt.is_some_and(|kb| crate::facts::known::bv_and(&kb.known_zero(), &top) == top) {
+                let (wa, fa) = widen_nuw_zext(r, cx, node.a, target_w, depth - 1, budget, stops)?;
+                let e = r.build(cx, |cx| {
+                    let sc = cx.mk_const(&BitVec::wrapping_from_u64(target_w, s))?;
+                    cx.c_bin(BinOp::Shl, wa, sc)
+                })?;
+                Ok((e, kfin.and(fa)))
+            } else {
+                stops.push(x);
+                Ok((
+                    r.build(cx, |cx| cx.c_zext(x, target_w.bits()))?,
+                    kfin.unchanged(),
+                ))
+            }
+        }
+        OpCode::LShr if cx.const_val(node.b).and_then(|v| v.to_u64()).is_some() => {
+            let s = cx.const_val(node.b).and_then(|v| v.to_u64()).unwrap();
+            if s >= u64::from(nw) {
+                return Ok((
+                    r.build(cx, |cx| cx.mk_const(&BitVec::zero(target_w)))?,
+                    Fin::FINAL,
+                ));
+            }
+            let (wa, fa) = widen_nuw_zext(r, cx, node.a, target_w, depth - 1, budget, stops)?;
+            let e = r.build(cx, |cx| {
+                let sc = cx.mk_const(&BitVec::wrapping_from_u64(target_w, s))?;
+                cx.c_bin(BinOp::LShr, wa, sc)
+            })?;
+            Ok((e, fa))
+        }
+        OpCode::Add => {
+            let (nuw, fn_) = add_no_uoverflow(r, cx, node.a, node.b)?;
+            if nuw {
+                let (wa, fa) = widen_nuw_zext(r, cx, node.a, target_w, depth - 1, budget, stops)?;
+                let (wb, fb) = widen_nuw_zext(r, cx, node.b, target_w, depth - 1, budget, stops)?;
+                let e = r.build(cx, |cx| cx.c_bin(BinOp::Add, wa, wb))?;
+                Ok((e, fn_.and(fa).and(fb)))
+            } else {
+                stops.push(x);
+                Ok((
+                    r.build(cx, |cx| cx.c_zext(x, target_w.bits()))?,
+                    fn_.unchanged(),
+                ))
+            }
+        }
+        OpCode::Sub => {
+            let (nob, fn_) = sub_no_uborrow(r, cx, node.a, node.b)?;
+            if nob {
+                let (wa, fa) = widen_nuw_zext(r, cx, node.a, target_w, depth - 1, budget, stops)?;
+                let (wb, fb) = widen_nuw_zext(r, cx, node.b, target_w, depth - 1, budget, stops)?;
+                let e = r.build(cx, |cx| cx.c_bin(BinOp::Sub, wa, wb))?;
+                Ok((e, fn_.and(fa).and(fb)))
+            } else {
+                stops.push(x);
+                Ok((
+                    r.build(cx, |cx| cx.c_zext(x, target_w.bits()))?,
+                    fn_.unchanged(),
+                ))
+            }
+        }
+        _ => {
+            stops.push(x);
+            Ok((r.build(cx, |cx| cx.c_zext(x, target_w.bits()))?, Fin::FINAL))
+        }
+    }
+}
+
+/// Computes `x >>u sh` while folding no-loss shifts `(a << k) >>u sh` and `(a >>u k) >>u sh`.
+fn lshr_nuw_operand(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    x: u32,
+    sh: u32,
+    w: crate::Width,
+    stops: &mut Vec<u32>,
+) -> Result<(u32, Fin), Stop> {
+    if let Some(c) = cx.const_val(x) {
+        let shifted = crate::facts::known::bv_lshr(&c, sh);
+        return Ok((r.build(cx, |cx| cx.mk_const(&shifted))?, Fin::FINAL));
+    }
+    let node = cx.node(x);
+    let wb = u32::from(w.bits());
+    let mut fallthrough_fin = Fin::FINAL;
+    if node.op == OpCode::Shl
+        && let Some(k) = cx.const_val(node.b).and_then(|v| v.to_u64())
+        && k > 0
+        && k < u64::from(wb)
+    {
+        let k32 = k as u32;
+        let (kb_opt, kfin) = super::known(r, cx, node.a)?;
+        let keep = crate::facts::known::low_mask(w, wb - k32);
+        let top = crate::facts::known::bv_not(&keep);
+        if kb_opt.is_some_and(|kb| crate::facts::known::bv_and(&kb.known_zero(), &top) == top) {
+            stops.push(node.a);
+            if k32 == sh {
+                return Ok((node.a, kfin));
+            } else if k32 > sh {
+                let d = u64::from(k32 - sh);
+                let e = r.build(cx, |cx| {
+                    let dc = cx.mk_const(&BitVec::wrapping_from_u64(w, d))?;
+                    cx.c_bin(BinOp::Shl, node.a, dc)
+                })?;
+                return Ok((e, kfin));
+            } else {
+                let d = u64::from(sh - k32);
+                let e = r.build(cx, |cx| {
+                    let dc = cx.mk_const(&BitVec::wrapping_from_u64(w, d))?;
+                    cx.c_bin(BinOp::LShr, node.a, dc)
+                })?;
+                return Ok((e, kfin));
+            }
+        }
+        fallthrough_fin = kfin.unchanged();
+    } else if node.op == OpCode::LShr
+        && let Some(k) = cx.const_val(node.b).and_then(|v| v.to_u64())
+    {
+        let total = k.saturating_add(u64::from(sh));
+        if total >= u64::from(wb) {
+            return Ok((r.build(cx, |cx| cx.mk_const(&BitVec::zero(w)))?, Fin::FINAL));
+        }
+        stops.push(node.a);
+        let e = r.build(cx, |cx| {
+            let tc = cx.mk_const(&BitVec::wrapping_from_u64(w, total))?;
+            cx.c_bin(BinOp::LShr, node.a, tc)
+        })?;
+        return Ok((e, Fin::FINAL));
+    }
+    stops.push(x);
+    let e = r.build(cx, |cx| {
+        let sc = cx.mk_const(&BitVec::wrapping_from_u64(w, u64::from(sh)))?;
+        cx.c_bin(BinOp::LShr, x, sc)
+    })?;
+    Ok((e, fallthrough_fin))
+}
+
 /// `x` read whole by a caller that compares spellings ([`spelled`]): a slice is pushed into
 /// its operand like one asked for, and the operands of the operators a slice passes through
 /// at any bit (`& | ^ ~`, extensions) are read the same way. `None` for anything else.
@@ -2140,10 +2365,64 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         if let Some(step) = concat_sign_extend(r, cx, n)? {
             return Ok(step);
         }
+        // `concat(hi_const, x + lo_const)` when `x + lo_const` cannot unsigned-overflow its
+        // narrow width `lw`: equals `zext<W>(x) + ((zext<W>(hi_const) << lw) | zext<W>(lo_const))`.
+        if let Some(hi_c) = cx.const_val(node.a)
+            && cx.node(node.b).op == OpCode::Add
+        {
+            let bn = cx.node(node.b);
+            let add_pair = match (cx.const_val(bn.a), cx.const_val(bn.b)) {
+                (None, Some(lo_c)) => Some((bn.a, lo_c)),
+                (Some(lo_c), None) => Some((bn.b, lo_c)),
+                _ => None,
+            };
+            if let Some((x, lo_c)) = add_pair {
+                let (nuw, f_nuw) = add_no_uoverflow(r, cx, bn.a, bn.b)?;
+                if nuw {
+                    let w = cx.width_of(n);
+                    let lw = cx.wid(node.b);
+                    if let (Ok(hi_w), Ok(lo_w)) = (hi_c.zext(w), lo_c.zext(w)) {
+                        let combined = crate::facts::known::bv_or(
+                            &crate::facts::known::bv_shl(&hi_w, u32::from(lw)),
+                            &lo_w,
+                        );
+                        let before = cx.len() as u32;
+                        let mut stops = Vec::new();
+                        let mut budget = 16u8;
+                        let (wx, f_widen) =
+                            widen_nuw_zext(r, cx, x, w, 6, &mut budget, &mut stops)?;
+                        let e = r.build(cx, |cx| {
+                            let cc = cx.mk_const(&combined)?;
+                            cx.c_bin(BinOp::Add, wx, cc)
+                        })?;
+                        stops.sort_unstable();
+                        stops.dedup();
+                        match finish(
+                            r,
+                            cx,
+                            PassKind::Casts,
+                            n,
+                            e,
+                            before,
+                            &stops,
+                            f_nuw.and(f_widen),
+                        )? {
+                            Step::Normal(f) => declined = declined.and(f),
+                            done => return Ok(done),
+                        }
+                    }
+                } else {
+                    declined = declined.and(f_nuw.unchanged());
+                }
+            }
+        }
         if let Some(step) = super::bitwise::packed_lane_add(r, cx, n)? {
             return Ok(step);
         }
-        return rejoined(r, cx, n);
+        return match rejoined(r, cx, n)? {
+            Step::Normal(f) => Ok(Step::Normal(declined.and(f))),
+            done => Ok(done),
+        };
     }
     if node.op == OpCode::Select {
         return hoisted(r, cx, n);
@@ -2475,6 +2754,61 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                 }
             }
         }
+        // Push `zext<W>` through a narrow no-unsigned-overflow `Add`/`Sub` (e.g.
+        // `zext<64>(((zext<36>(x32) ^ K) << 3) + C) -> ((zext<64>(x32) ^ K) << 3) + C`),
+        // eliminating redundant intermediate zero-extensions when the DAG strictly shrinks.
+        // Prefilter syntactically: pushing `zext` into `a ± b` can only shrink when at least one
+        // operand is a constant or directly wraps a `Zext` (avoiding `facts` queries on plain sums).
+        let can_merge_zext = |id: u32| -> bool {
+            let cn = cx.node(id);
+            match cn.op {
+                OpCode::Const | OpCode::Zext => true,
+                OpCode::Shl | OpCode::LShr | OpCode::And | OpCode::Or | OpCode::Xor => {
+                    matches!(cx.node(cn.a).op, OpCode::Zext)
+                        || matches!(cx.node(cn.b).op, OpCode::Zext)
+                }
+                _ => false,
+            }
+        };
+        if matches!(p.op, OpCode::Add | OpCode::Sub) && (can_merge_zext(p.a) || can_merge_zext(p.b))
+        {
+            let (safe, f_safe) = if p.op == OpCode::Add {
+                add_no_uoverflow(r, cx, p.a, p.b)?
+            } else {
+                sub_no_uborrow(r, cx, p.a, p.b)?
+            };
+            if safe {
+                let w = cx.width_of(n);
+                let before = cx.len() as u32;
+                let mut stops = Vec::new();
+                let mut budget = 16u8;
+                let (wa, fa) = widen_nuw_zext(r, cx, p.a, w, 6, &mut budget, &mut stops)?;
+                let (wb, fb) = widen_nuw_zext(r, cx, p.b, w, 6, &mut budget, &mut stops)?;
+                let bin = if p.op == OpCode::Add {
+                    BinOp::Add
+                } else {
+                    BinOp::Sub
+                };
+                let e = r.build(cx, |cx| cx.c_bin(bin, wa, wb))?;
+                stops.sort_unstable();
+                stops.dedup();
+                match finish(
+                    r,
+                    cx,
+                    PassKind::Casts,
+                    n,
+                    e,
+                    before,
+                    &stops,
+                    f_safe.and(fa).and(fb),
+                )? {
+                    Step::Normal(f) => declined = declined.and(f),
+                    done => return Ok(done),
+                }
+            } else {
+                declined = declined.and(f_safe.unchanged());
+            }
+        }
         return match zext_to_live_wide(r, cx, n)? {
             Step::Normal(f) => Ok(Step::Normal(declined.and(f))),
             done => Ok(done),
@@ -2519,6 +2853,48 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                     Step::Normal(f) => declined = declined.and(f),
                     done => return Ok(done),
                 }
+            }
+        } else if matches!(an.op, OpCode::Add | OpCode::Sub)
+            && (matches!(cx.node(an.a).op, OpCode::Shl | OpCode::LShr)
+                || matches!(cx.node(an.b).op, OpCode::Shl | OpCode::LShr))
+        {
+            // Push `>>u sh` through a no-unsigned-overflow `Add`/`Sub` when the carry/borrow
+            // into bit `sh` is provably constant (`((a << k) + C) >>u sh -> (a << (k - sh)) + (C >>u sh)`).
+            let sub = an.op == OpCode::Sub;
+            let (safe, f_safe) = if sub {
+                sub_no_uborrow(r, cx, an.a, an.b)?
+            } else {
+                add_no_uoverflow(r, cx, an.a, an.b)?
+            };
+            if safe {
+                let (carry, f_carry) = carry_in(r, cx, an.a, an.b, sh as u16, sub)?;
+                if let Some(c) = carry {
+                    let w = cx.width_of(n);
+                    let before = cx.len() as u32;
+                    let mut stops = Vec::new();
+                    let (sa, f_sa) = lshr_nuw_operand(r, cx, an.a, sh as u32, w, &mut stops)?;
+                    let (sb, f_sb) = lshr_nuw_operand(r, cx, an.b, sh as u32, w, &mut stops)?;
+                    let bin = if sub { BinOp::Sub } else { BinOp::Add };
+                    let mut e = r.build(cx, |cx| cx.c_bin(bin, sa, sb))?;
+                    if c != sub {
+                        let fix = if c { BinOp::Add } else { BinOp::Sub };
+                        e = r.build(cx, |cx| {
+                            let one = cx.mk_const(&BitVec::one(w))?;
+                            cx.c_bin(fix, e, one)
+                        })?;
+                    }
+                    stops.sort_unstable();
+                    stops.dedup();
+                    let fin = f_safe.and(f_carry).and(f_sa).and(f_sb);
+                    match finish(r, cx, PassKind::Casts, n, e, before, &stops, fin)? {
+                        Step::Normal(f) => declined = declined.and(f),
+                        done => return Ok(done),
+                    }
+                } else {
+                    declined = declined.and(f_safe.and(f_carry).unchanged());
+                }
+            } else {
+                declined = declined.and(f_safe.unchanged());
             }
         }
     }

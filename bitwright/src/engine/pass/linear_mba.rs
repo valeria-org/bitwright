@@ -211,6 +211,9 @@ pub(crate) struct Scratch {
     /// subsequent rounds avoids recomputing identical signatures and CoBRA decompositions while
     /// refcounts have not dropped.
     declined: IdMap<u32, (Vec<u32>, u32)>,
+    /// Nodes where `solve_bitpos_mba` found no smaller candidate in this call (purely syntactic,
+    /// so subsequent rounds need not re-run bit-parallel evaluation on the same node).
+    bitpos_none: crate::hash::IdSet<u32>,
     /// Reusable workspace for bit-position arbitrary-mask linear MBA proving & normalization.
     bitpos: super::bitpos_mba::LinearWorkspace,
 }
@@ -3857,6 +3860,7 @@ fn solve_bitpos_mba(
     cx: &mut Context,
     n: u32,
     max_sig_work: Option<u64>,
+    allow_tie: bool,
 ) -> Result<Option<Step>, Stop> {
     let w = cx.wid(n);
     if w == 0 || w > 64 {
@@ -3877,9 +3881,13 @@ fn solve_bitpos_mba(
     {
         return Ok(None);
     }
+    if r.linear_mba.bitpos_none.contains(&n) {
+        return Ok(None);
+    }
+    let cap_max = if allow_tie { 1 << 13 } else { 1 << 11 };
     let cap = (r.meter.left_in(|b| b.pass_work) / 32)
-        .min(max_sig_work.unwrap_or(1 << 13))
-        .min(1 << 13);
+        .min(max_sig_work.unwrap_or(cap_max))
+        .min(cap_max);
     if cap < 64 {
         return Ok(None);
     }
@@ -3952,6 +3960,7 @@ fn solve_bitpos_mba(
     };
     r.meter.charge(Counter::PassWork, work)?;
     let Some(e) = cand.filter(|&e| e != n) else {
+        r.linear_mba.bitpos_none.insert(n);
         super::discard(r, cx, before);
         return Ok(None);
     };
@@ -3970,7 +3979,7 @@ fn solve_bitpos_mba(
         }
     }
     let tree = |i: u32| cx.meta[i as usize].tree;
-    let tie = tree(n) != u32::MAX && tree(e) < tree(n);
+    let tie = allow_tie && tree(n) != u32::MAX && tree(e) < tree(n);
     match finish_with(
         r,
         cx,
@@ -3987,6 +3996,104 @@ fn solve_bitpos_mba(
     }
 }
 
+/// Cheap bounded check whether an `Add`/`Sub`/`Not(Add|Sub)` root contains a bit-position MBA
+/// candidate that `solve_bitpos_mba` can normalize when uniform-mask `linear_mba` returned
+/// `!reg.mixed`:
+/// - any constant-mask `pext`/`pdep` term, OR
+/// - at least 2 non-constant linear addends with either:
+///   - a non-power-of-two constant `Mul` inside a bitwise op (scaled multiplicative sub-atoms), or
+///   - at least 2 bitwise ops carrying non-uniform constant masks under small/power-of-2 scales.
+///
+/// Leaves schoolbook limb products (`(x & M) * K_large`) and single-mask sums to `words` with zero
+/// `PassWork`.
+fn has_bitpos_candidate(cx: &Context, root: u32) -> bool {
+    let start = match cx.node(root).op {
+        OpCode::Add | OpCode::Sub => root,
+        OpCode::Not if matches!(cx.node(cx.node(root).a).op, OpCode::Add | OpCode::Sub) => {
+            cx.node(root).a
+        }
+        _ => return false,
+    };
+    let is_non_uniform_const = |id: u32| -> bool {
+        cx.const_val(id)
+            .is_some_and(|c| !c.is_zero() && !c.is_ones())
+    };
+    let is_small_or_pow2_scale = |c: &BitVec| -> bool {
+        let neg_c = BitVec::un_unchecked(UnOp::Neg, c);
+        if crate::facts::known::count_ones(c) <= 1 || crate::facts::known::count_ones(&neg_c) <= 1 {
+            return true;
+        }
+        c.to_u64().is_some_and(|v| v <= 16) || neg_c.to_u64().is_some_and(|v| v <= 16)
+    };
+    let mut stack = vec![(start, false)];
+    let mut steps = 0usize;
+    let mut non_const_terms = 0u32;
+    let mut non_uniform_bw = 0u32;
+    let mut has_mul_in_bw = false;
+    while let Some((id, in_bw)) = stack.pop() {
+        steps += 1;
+        if steps > 32 {
+            return false;
+        }
+        let n = cx.node(id);
+        match n.op {
+            OpCode::Const => {}
+            OpCode::Add | OpCode::Sub if !in_bw => {
+                stack.push((n.b, false));
+                stack.push((n.a, false));
+            }
+            OpCode::Neg if !in_bw => stack.push((n.a, false)),
+            OpCode::Shl if !in_bw && cx.is_const(n.b) => stack.push((n.a, false)),
+            OpCode::Pext | OpCode::Pdep => return true,
+            OpCode::Mul => {
+                let const_side = match (cx.const_val(n.a), cx.const_val(n.b)) {
+                    (Some(c), None) => Some((c, n.b)),
+                    (None, Some(c)) => Some((c, n.a)),
+                    _ => None,
+                };
+                if let Some((c, other)) = const_side {
+                    if in_bw {
+                        let neg_c = BitVec::un_unchecked(UnOp::Neg, &c);
+                        if crate::facts::known::count_ones(&c) > 1
+                            && crate::facts::known::count_ones(&neg_c) > 1
+                        {
+                            has_mul_in_bw = true;
+                        }
+                    } else if is_small_or_pow2_scale(&c) {
+                        stack.push((other, false));
+                    } else {
+                        non_const_terms += 1;
+                    }
+                } else if !in_bw {
+                    non_const_terms += 1;
+                }
+            }
+            OpCode::And | OpCode::Or | OpCode::Xor => {
+                if !in_bw {
+                    non_const_terms += 1;
+                }
+                if is_non_uniform_const(n.a) || is_non_uniform_const(n.b) {
+                    non_uniform_bw += 1;
+                }
+                stack.push((n.b, true));
+                stack.push((n.a, true));
+            }
+            OpCode::Not => {
+                if !in_bw {
+                    non_const_terms += 1;
+                }
+                stack.push((n.a, true));
+            }
+            _ => {
+                if !in_bw {
+                    non_const_terms += 1;
+                }
+            }
+        }
+    }
+    non_const_terms >= 2 && (has_mul_in_bw || non_uniform_bw >= 2)
+}
+
 /// [`step`] when `commit`; else the form alone ([`normal`]).
 /// When `max_sig_work` is `Some(cap)`, skip evaluating signatures whose cost exceeds `cap`.
 fn solve(
@@ -3999,7 +4106,7 @@ fn solve(
     let op = cx.node(n).op;
     if commit
         && op == OpCode::Mul
-        && let Some(step @ Step::To(..)) = solve_bitpos_mba(r, cx, n, max_sig_work)?
+        && let Some(step @ Step::To(..)) = solve_bitpos_mba(r, cx, n, max_sig_work, true)?
     {
         return Ok((step, None));
     }
@@ -4035,15 +4142,23 @@ fn solve(
             if let Some(step @ Step::To(..)) = solve_split_components(r, cx, n, max_sig_work)? {
                 return Ok((step, None));
             }
-            if let Some(step @ Step::To(..)) = solve_bitpos_mba(r, cx, n, max_sig_work)? {
+            if let Some(step @ Step::To(..)) = solve_bitpos_mba(r, cx, n, max_sig_work, true)? {
                 return Ok((step, None));
             }
         }
         count(r).atomized += 1;
         return Ok((Step::Normal(Fin::FINAL), None));
     };
-    // Pure linear or pure bitwise regions belong to those passes.
+    // Pure linear or pure bitwise regions belong to those passes, except when a top-level sum
+    // contains non-uniform masked bitwise terms or constant-mask `pext`/`pdep` that `region`
+    // atomized (so `reg.mixed == false`) and `solve_bitpos_mba` can collapse directly.
     if !reg.mixed || reg.bounds.is_empty() {
+        if commit
+            && has_bitpos_candidate(cx, n)
+            && let Some(step @ Step::To(..)) = solve_bitpos_mba(r, cx, n, max_sig_work, false)?
+        {
+            return Ok((step, None));
+        }
         return Ok((Step::Normal(Fin::FINAL), None));
     }
     let w = cx.width_of(n);
@@ -4062,7 +4177,7 @@ fn solve(
             if let Some(step @ Step::To(..)) = solve_split_components(r, cx, n, max_sig_work)? {
                 return Ok((step, None));
             }
-            if let Some(step @ Step::To(..)) = solve_bitpos_mba(r, cx, n, max_sig_work)? {
+            if let Some(step @ Step::To(..)) = solve_bitpos_mba(r, cx, n, max_sig_work, true)? {
                 return Ok((step, None));
             }
         }
