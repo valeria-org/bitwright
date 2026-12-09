@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.32.40
+
+- **Scaled multiplicative sub-atom MBAs & algebraic certification:** Unified scalar-related `u * M_i` leaves (`M2 == -M1`, `M2 == 2^k * M1`, `M2 == k * M1`, `tz(M) >= 8`) across `bitpos_mba`, `linear_mba` (with bounded syntactic prefilter and per-call declined cache), and `mba::lower`, with construction-order-independent emission and structural live-bit pruning in `derive::corners_equal_given` for fast algebraic certification.
+- **MSB carry-free folding & low-bit carry/borrow barriers:** Added width-polymorphic (`1..=512`) `add_const_bitwise_xor`, unconditional `y ± 2^{w-1} -> y ^ 2^{w-1}`, multi-term XOR constant absorption in `linear::plain`, low-byte `(p + C) ^ K` cancellation in `xor`, and De Morgan constant-XOR push plus non-constant `And`/`Or` known-bits absorption in `bitwise`.
+- **Scaled rotations, overflow-free slice reassembly, and constant-mask `pext`/`pdep`:** Added `rotl`/`rotr(v * C, r)` reduction for trailing-zero scaled products in `shuffle`; overflow/borrow-free `zext`/`concat`/`lshr` widening and shift-through-add in `casts`; redundant low-mask stripping, same-mask `pext`/`pdep` distribution, and single-run `pext`/`pdep` lowering in `bitwise`; and grouped constant-mask `pext`/`pdep` bit-run support in `bitpos_mba`.
+- **Feature-gate fix:** Strictly gated `invert::affine_bits` behind `feature = "prove"` for `--no-default-features` test builds.
+
 ## 0.32.39
 
 - **`0.32.38` regression fixes:** Fixed `prove::Question::build` escalation threshold vs `solve_remaining` budget deduction so propagation/conflict-bounded queries reliably fire residual simplification, sampling, case splits, and `Unknown::Guarded`; anchored `linear_mba`'s `solve_masked_linear_mba` on the zero/dominant partition rather than bit 0 to eliminate dead-bit cancellation blowups; guarded `solve_split_components` equal-multiplier factoring and `PassWork` budgets; and preserved shared leaf-flip promotions in `gf2`.
