@@ -1535,6 +1535,109 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             true,
         );
     }
+    let mut pre_declined = Fin::FINAL;
+    // `rotl(v * C, left_r)` / `rotr(v * C, r)` where `s = tz(C) > 0` and `left_r >= W - s`:
+    // Writing `m = C >>s s` gives `v * C == (v * m) << s`, so rotating left by `W - s + q`
+    // yields `((v * m) & low_mask(W - s)) << q` (dropping the mask whenever `v * m` already
+    // fits in `W - s` bits, and folding `-(~y) == y + 1` when `m == -1`).
+    if matches!(node.op, OpCode::RotL | OpCode::RotR)
+        && let Some(r_bv) = cx.const_val(node.b)
+        && let Some(r_raw) = r_bv.to_u64()
+    {
+        let w = cx.width_of(n);
+        let wb = u32::from(w.bits());
+        let rem = (r_raw % u64::from(wb)) as u32;
+        let left_r = if node.op == OpCode::RotL {
+            rem
+        } else {
+            (wb - rem) % wb
+        };
+        let inner = cx.node(node.a);
+        if left_r > 0 && inner.op == OpCode::Mul {
+            let mul_pair = match (cx.const_val(inner.a), cx.const_val(inner.b)) {
+                (None, Some(c)) if !c.is_zero() => Some((inner.a, c)),
+                (Some(c), None) if !c.is_zero() => Some((inner.b, c)),
+                _ => None,
+            };
+            if let Some((v, c_bv)) = mul_pair {
+                let s = crate::facts::known::trailing_zeros(&c_bv);
+                if s > 0 && s < wb && left_r >= wb - s {
+                    let keep_bits = wb - s;
+                    let q = left_r - keep_bits;
+                    let s_bv = BitVec::wrapping_from_u64(w, u64::from(s));
+                    let m = BitVec::bin_unchecked(BinOp::AShr, &c_bv, &s_bv);
+                    let one = BitVec::one(w);
+                    let simple_m = m == one || m.is_ones();
+                    let before = cx.len() as u32;
+                    let (prod, stop_id) = if m == one {
+                        (v, v)
+                    } else if m.is_ones() {
+                        let vn = cx.node(v);
+                        if vn.op == OpCode::Not {
+                            let y = vn.a;
+                            let p = r.build(cx, |cx| {
+                                let one_c = cx.mk_const(&one)?;
+                                cx.c_bin(BinOp::Add, y, one_c)
+                            })?;
+                            (p, y)
+                        } else {
+                            let p = r.build(cx, |cx| cx.c_un(UnOp::Neg, v))?;
+                            (p, v)
+                        }
+                    } else {
+                        let p = r.build(cx, |cx| {
+                            let mc = cx.mk_const(&m)?;
+                            cx.c_bin(BinOp::Mul, v, mc)
+                        })?;
+                        (p, v)
+                    };
+                    let keep_mask = crate::facts::known::low_mask(w, keep_bits);
+                    let hi_mask = crate::facts::known::bv_not(&keep_mask);
+                    let (kb_opt, kfin) = super::known(r, cx, prod)?;
+                    let fits = kb_opt.is_some_and(|kb| {
+                        crate::facts::known::bv_and(&kb.known_zero(), &hi_mask) == hi_mask
+                    });
+                    if simple_m || fits {
+                        let masked = if fits {
+                            prod
+                        } else {
+                            r.build(cx, |cx| {
+                                let km = cx.mk_const(&keep_mask)?;
+                                cx.c_bin(BinOp::And, prod, km)
+                            })?
+                        };
+                        let e = if q == 0 {
+                            masked
+                        } else {
+                            r.build(cx, |cx| {
+                                let qc =
+                                    cx.mk_const(&BitVec::wrapping_from_u64(w, u64::from(q)))?;
+                                cx.c_bin(BinOp::Shl, masked, qc)
+                            })?
+                        };
+                        let fin = if fits { kfin } else { Fin::FINAL };
+                        match super::finish_with(
+                            r,
+                            cx,
+                            PassKind::Shuffle,
+                            n,
+                            e,
+                            before,
+                            &[stop_id],
+                            fin,
+                            simple_m,
+                        )? {
+                            Step::Normal(f) => pre_declined = pre_declined.and(f),
+                            done => return Ok(done),
+                        }
+                    } else {
+                        pre_declined = pre_declined.and(kfin.unchanged());
+                        super::discard(r, cx, before);
+                    }
+                }
+            }
+        }
+    }
     // Reordering the counts preserves saturating shifts and modular rotations even
     // at widths where adding the counts in their own bit width would wrap.
     if matches!(
@@ -1565,10 +1668,10 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         }
     }
     if node.width > MAX_WIDTH || !traced_op_emit(node.op) || node.op == OpCode::Const {
-        return Ok(Step::Normal(Fin::FINAL));
+        return Ok(Step::Normal(pre_declined));
     }
     let Some(bits) = bits_of(r, cx, n)? else {
-        return Ok(Step::Normal(Fin::FINAL));
+        return Ok(Step::Normal(pre_declined));
     };
     let mut atoms: Vec<u32> = bits
         .iter()
@@ -1580,15 +1683,15 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
     atoms.sort_unstable();
     atoms.dedup();
     if atoms.len() > MAX_PIECES || atoms == [n] {
-        return Ok(Step::Normal(Fin::FINAL));
+        return Ok(Step::Normal(pre_declined));
     }
     let before = cx.len() as u32;
     let (Some(e), emit_fin) = emit(r, cx, n, &bits)? else {
-        return Ok(Step::Normal(Fin::FINAL));
+        return Ok(Step::Normal(pre_declined));
     };
     if e == n {
         super::discard(r, cx, before);
-        return Ok(Step::Normal(emit_fin.unchanged()));
+        return Ok(Step::Normal(pre_declined.and(emit_fin.unchanged())));
     }
     r.explain_with(|| crate::engine::Explanation::Shuffle {
         bits: bits
@@ -1611,7 +1714,7 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         let tree = |i: u32| cx.meta[i as usize].tree;
         tree(e) < tree(n)
     };
-    super::finish_with(
+    match super::finish_with(
         r,
         cx,
         PassKind::Shuffle,
@@ -1621,7 +1724,10 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         &atoms,
         emit_fin,
         tie,
-    )
+    )? {
+        Step::Normal(f) => Ok(Step::Normal(pre_declined.and(f))),
+        done => Ok(done),
+    }
 }
 
 /// Whether `e` is `zext<N>(extract<lo, k>(x))` with `x` not `N` bits wide: a mask keeping the

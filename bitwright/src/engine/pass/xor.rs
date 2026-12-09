@@ -129,11 +129,12 @@ impl Form {
     }
 }
 
-fn xor_op(op: OpCode) -> bool {
+fn xor_node(cx: &Context, i: u32) -> bool {
+    let n = cx.node(i);
     matches!(
-        op,
+        n.op,
         OpCode::Xor | OpCode::Not | OpCode::And | OpCode::Or | OpCode::Const
-    )
+    ) || (matches!(n.op, OpCode::Add | OpCode::Sub) && (cx.is_const(n.a) || cx.is_const(n.b)))
 }
 
 pub(in crate::engine) fn form_of(
@@ -147,7 +148,7 @@ pub(in crate::engine) fn form_of(
             continue;
         }
         let node = cx.node(i);
-        if !xor_op(node.op) {
+        if !xor_node(cx, i) {
             r.xor.cache.insert(i, Form::atom(i, cx.width_of(i)));
             continue;
         }
@@ -224,6 +225,40 @@ fn compute(r: &mut Runner<'_, '_>, cx: &mut Context, i: u32) -> Result<(Form, bo
                 }
             }
         },
+        OpCode::Add | OpCode::Sub => {
+            let pair = match (node.op, cx.const_val(node.a), cx.const_val(node.b)) {
+                (OpCode::Add, None, Some(c)) => Some((node.a, c, false)),
+                (OpCode::Add, Some(c), None) => Some((node.b, c, false)),
+                (OpCode::Sub, None, Some(c)) => {
+                    Some((node.a, BitVec::un_unchecked(UnOp::Neg, &c), false))
+                }
+                (OpCode::Sub, Some(c), None) => Some((node.b, c, true)),
+                _ => None,
+            };
+            if let Some((var_id, c_bv, neg_var)) = pair {
+                let (kb_opt, kfin) = super::known(r, cx, var_id)?;
+                let kb = kb_opt.unwrap_or_else(|| crate::facts::KnownBits::unknown(w));
+                let flip_opt = if neg_var {
+                    let kb_not = crate::facts::KnownBits::new(kb.known_one(), kb.known_zero())
+                        .expect("known_one and known_zero are disjoint");
+                    super::linear::add_const_bitwise_xor(&kb_not, &c_bv, true).map(|f| bv_not(&f))
+                } else {
+                    super::linear::add_const_bitwise_xor(&kb, &c_bv, false)
+                };
+                if let Some(flip) = flip_opt {
+                    let mut f = get(r, var_id).xor_const(&flip);
+                    f.fin = f.fin.and(kfin);
+                    f
+                } else {
+                    Form {
+                        fin: kfin.unchanged(),
+                        ..Form::atom(i, w)
+                    }
+                }
+            } else {
+                Form::atom(i, w)
+            }
+        }
         _ => Form::atom(i, w),
     };
     Ok((form, false))
@@ -385,7 +420,74 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             None => {}
         }
     }
-    if !xor_op(op) || op == OpCode::Const {
+    if op == OpCode::Xor {
+        let node = cx.node(n);
+        let xor_pair = match (cx.const_val(node.a), cx.const_val(node.b)) {
+            (None, Some(k)) => Some((node.a, k)),
+            (Some(k), None) => Some((node.b, k)),
+            _ => None,
+        };
+        if let Some((inner, k_bv)) = xor_pair {
+            let inn = cx.node(inner);
+            let add_pair = match (inn.op, cx.const_val(inn.a), cx.const_val(inn.b)) {
+                (OpCode::Add, None, Some(c)) => Some((inn.a, c)),
+                (OpCode::Add, Some(c), None) => Some((inn.b, c)),
+                (OpCode::Sub, None, Some(c)) => Some((inn.a, BitVec::un_unchecked(UnOp::Neg, &c))),
+                _ => None,
+            };
+            if let Some((p, c_bv)) = add_pair
+                && !c_bv.is_ones()
+            {
+                let w = cx.width_of(n);
+                let (kb_opt, kfin) = super::known(r, cx, p)?;
+                if let Some(kb) = kb_opt {
+                    let tz = crate::facts::known::trailing_zeros(&bv_not(&kb.known_zero()));
+                    if tz > 0 && tz < u32::from(w.bits()) {
+                        let low = crate::facts::known::low_mask(w, tz);
+                        let c_lo = bv_and(&c_bv, &low);
+                        let c_hi = bv_and(&c_bv, &bv_not(&low));
+                        if !c_lo.is_zero() && !c_hi.is_zero() && bv_and(&k_bv, &low) == c_lo {
+                            let new_k = bv_xor(&k_bv, &c_lo);
+                            let before = cx.len() as u32;
+                            let e = r.build(cx, |cx| {
+                                let ch = cx.mk_const(&c_hi)?;
+                                let sum = cx.c_bin(BinOp::Add, p, ch)?;
+                                if new_k.is_zero() {
+                                    Ok(sum)
+                                } else if new_k.is_ones() {
+                                    cx.c_un(UnOp::Not, sum)
+                                } else {
+                                    let nk = cx.mk_const(&new_k)?;
+                                    cx.c_bin(BinOp::Xor, sum, nk)
+                                }
+                            })?;
+                            match super::finish_with(
+                                r,
+                                cx,
+                                PassKind::Xor,
+                                n,
+                                e,
+                                before,
+                                &[p],
+                                kfin,
+                                true,
+                            )? {
+                                Step::Normal(f) => declined = declined.and(f),
+                                step => return Ok(step),
+                            }
+                        } else {
+                            declined = declined.and(kfin.unchanged());
+                        }
+                    } else {
+                        declined = declined.and(kfin.unchanged());
+                    }
+                } else {
+                    declined = declined.and(kfin.unchanged());
+                }
+            }
+        }
+    }
+    if !matches!(op, OpCode::Xor | OpCode::Not | OpCode::And | OpCode::Or) {
         return Ok(Step::Normal(declined));
     }
     let form = form_of(r, cx, n)?;

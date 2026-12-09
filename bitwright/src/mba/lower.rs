@@ -409,6 +409,12 @@ pub(crate) fn lower_id_whole(
 }
 
 fn is_negated_pair(cx: &Context, a: u32, b: u32) -> bool {
+    if let (Some(ca), Some(cb)) = (cx.const_val(a), cx.const_val(b))
+        && !ca.is_zero()
+        && BitVec::bin_unchecked(BinOp::Add, &ca, &cb).is_zero()
+    {
+        return true;
+    }
     let na = cx.node(a);
     let nb = cx.node(b);
     if (na.op == OpCode::Neg && na.a == b) || (nb.op == OpCode::Neg && nb.a == a) {
@@ -794,27 +800,74 @@ fn deduplicate_peers(
                 continue;
             }
         }
-        // 4) Check if `aj` is negated relative to an earlier kept product atom `(K - X) * M` vs
-        // `(X - K) * M` (`aj == 0 - ai`).
+        // 4) Check if `aj` is negated or scalar-scaled relative to an earlier kept product atom:
+        //    `(K - X) * M` vs `(X - K) * M`, `u * (-M)` vs `u * M`, or `u * (k * M)` vs `u * M`.
         let nj = cx.node(aj);
         if nj.op == OpCode::Mul {
-            let neg_src = (0..j).find(|&i| {
+            let mul_peer = (0..j).find_map(|i| {
                 if !keep[i] || cx.wid(atoms[i]) != wj {
-                    return false;
+                    return None;
                 }
                 let ni = cx.node(atoms[i]);
-                ni.op == OpCode::Mul
-                    && ((nj.a == ni.a && is_negated_pair(cx, nj.b, ni.b))
-                        || (nj.b == ni.b && is_negated_pair(cx, nj.a, ni.a))
-                        || (nj.a == ni.b && is_negated_pair(cx, nj.b, ni.a))
-                        || (nj.b == ni.a && is_negated_pair(cx, nj.a, ni.b)))
+                if ni.op != OpCode::Mul {
+                    return None;
+                }
+                if (nj.a == ni.a && is_negated_pair(cx, nj.b, ni.b))
+                    || (nj.b == ni.b && is_negated_pair(cx, nj.a, ni.a))
+                    || (nj.a == ni.b && is_negated_pair(cx, nj.b, ni.a))
+                    || (nj.b == ni.a && is_negated_pair(cx, nj.a, ni.b))
+                {
+                    return Some((atoms[i], PeerOp::SubFrom(BitVec::zero(cx.width_of(aj)))));
+                }
+                // `u * M2` vs `u * M1` where `M2 == k * M1 (mod 2^w)` for a small/power-of-2 scalar `k`.
+                if wj <= 64 {
+                    let (uj, mj) = match (cx.const_val(nj.a), cx.const_val(nj.b)) {
+                        (None, Some(c)) => (nj.a, c.to_u64()?),
+                        (Some(c), None) => (nj.b, c.to_u64()?),
+                        _ => return None,
+                    };
+                    let (ui, mi) = match (cx.const_val(ni.a), cx.const_val(ni.b)) {
+                        (None, Some(c)) => (ni.a, c.to_u64()?),
+                        (Some(c), None) => (ni.b, c.to_u64()?),
+                        _ => return None,
+                    };
+                    let mask = u64::MAX >> (64 - wj);
+                    let (mi, mj) = (mi & mask, mj & mask);
+                    if uj == ui && mi != 0 && mj != 0 {
+                        let tzi = mi.trailing_zeros();
+                        let tzj = mj.trailing_zeros();
+                        if tzj >= tzi && tzi < u32::from(wj) {
+                            let eff_bits = wj - tzi as u16;
+                            let eff_m = u64::MAX >> (64 - eff_bits);
+                            let odd_i = mi >> tzi;
+                            let mut inv = 1u64;
+                            for _ in 0..5 {
+                                inv = inv.wrapping_mul(2u64.wrapping_sub(odd_i.wrapping_mul(inv)));
+                            }
+                            let mut q = ((mj >> tzi).wrapping_mul(inv)) & eff_m;
+                            if eff_bits < wj && (q >> (eff_bits - 1)) & 1 == 1 {
+                                q |= mask & !eff_m;
+                            }
+                            let q = q & mask;
+                            let mag = q.min(q.wrapping_neg() & mask);
+                            if mag > 0 && (mag <= 16 || mag.is_power_of_two()) {
+                                let w = cx.width_of(aj);
+                                return Some((
+                                    atoms[i],
+                                    PeerOp::Mul(BitVec::wrapping_from_u64(w, q)),
+                                ));
+                            }
+                        }
+                    }
+                }
+                None
             });
-            if let Some(i) = neg_src {
+            if let Some((src, op)) = mul_peer {
                 keep[j] = false;
                 peers.push(PeerSolved {
                     target: aj,
-                    source: atoms[i],
-                    op: PeerOp::SubFrom(BitVec::zero(cx.width_of(aj))),
+                    source: src,
+                    op,
                 });
                 continue;
             }
@@ -1083,6 +1136,7 @@ enum PeerOp {
     SubFrom(BitVec),
     And(BitVec),
     NotAnd(BitVec),
+    Mul(BitVec),
 }
 
 struct PeerSolved {
@@ -1276,6 +1330,10 @@ fn build_in(
                 let ns = m.push(MOp::Not, &[src]).map_err(bad)?;
                 let k = m.push(MOp::Const(c), &[]).map_err(bad)?;
                 m.push(MOp::And, &[ns, k]).map_err(bad)?
+            }
+            PeerOp::Mul(c) => {
+                let k = m.push(MOp::Const(c), &[]).map_err(bad)?;
+                m.push(MOp::Mul, &[src, k]).map_err(bad)?
             }
         };
         at.insert(p.target, v);
