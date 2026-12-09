@@ -649,3 +649,41 @@ fn xor_const_over_extract_does_not_index_bit_offset_as_node_id() {
         ));
     }
 }
+
+#[test]
+fn wide_128_bit_extract_in_linear_mba_is_sound() {
+    // Regression test for `structural_live_bits` returning 0 on `Extract` from >64-bit operands
+    // (128-bit wide mul / udiv), which caused `BpCtx::bp_var` to fold extracts to 0.
+    for (src, want) in [
+        (
+            "let h = extract<64, 64>(zext<128>(x) * zext<128>(y)); \
+             (h ^ 0x5555555555555555) + ((h & 0x5555555555555555) << 1)",
+            "umulhi(x, y) + 0x5555555555555555",
+        ),
+        (
+            "let h = extract<64, 64>(sext<128>(x) * sext<128>(y)); \
+             (h ^ 0xaaaaaaaaaaaaaaaa) + ((h & 0xaaaaaaaaaaaaaaaa) << 1)",
+            "smulhi(x, y) + 0xaaaaaaaaaaaaaaaa",
+        ),
+        (
+            "let q = extract<0, 64>(udiv(zext<128>(x), zext<128>(y) | 1:128)); \
+             ((q | 0xf0f0f0f000000000) << 1) - q - 0xf0f0f0f000000000",
+            "extract<0, 64>(udiv(zext<128>(x), zext<128>(y) | 1:128)) ^ 0xf0f0f0f000000000",
+        ),
+        (
+            "let h = extract<64, 64>(udiv(concat(a, b), 3:128)); \
+             ((h | 0x00ff00ff00ff00ff) << 1) - h - 0x00ff00ff00ff00ff",
+            "extract<64, 64>(udiv(concat(a, b), 3:128)) ^ 0x00ff00ff00ff00ff",
+        ),
+    ] {
+        for with_mba in [false, true] {
+            let (mut cx, _, out) = simplify_src(src, Width::W64, with_mba);
+            assert!(
+                cx.as_const(out).unwrap().is_none(),
+                "128-bit extract MBA (mba={with_mba}) unsoundly folded to constant: {}",
+                cx.display(out)
+            );
+            assert_proved_equal_src(&mut cx, out, want, Width::W64);
+        }
+    }
+}

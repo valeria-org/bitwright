@@ -565,8 +565,9 @@ fn kb_transfer(cx: &Context, id: u32, a_kb: &[Kb]) -> Kb {
         }
         OpCode::Extract => {
             let lo = n.b;
-            if lo >= 64 {
-                Kb::constant(0, w)
+            let aw = cx.wid(n.a);
+            if aw == 0 || aw > 64 || lo >= u32::from(aw) {
+                Kb::unknown(w)
             } else {
                 Kb {
                     zero: (a_kb[0].zero >> lo) & m,
@@ -2906,7 +2907,7 @@ fn structural_live_bits(cx: &Context, id: u32, depth: u8) -> u64 {
         OpCode::Extract => {
             let aw = cx.wid(n.a);
             if aw == 0 || aw > 64 || n.b >= u32::from(aw) {
-                0
+                m
             } else {
                 (structural_live_bits(cx, n.a, depth - 1) >> n.b) & m
             }
@@ -3637,9 +3638,11 @@ impl BpCtx<'_> {
                 let off = node.b as u16;
                 let aw = cx.wid(node.a);
                 if aw == 0 || aw > 64 {
-                    return Ok(None);
-                }
-                if off == 0 {
+                    let Some(t) = self.bp_leaf(cx, e, out_shift, vm)? else {
+                        return Ok(None);
+                    };
+                    t
+                } else if off == 0 {
                     let Some(t) = self.bp_table(cx, node.a, valid_bits, out_shift)? else {
                         return Ok(None);
                     };
@@ -4581,7 +4584,7 @@ fn frontier_expandable(cx: &Context, id: u32, include_select: bool) -> bool {
         OpCode::And | OpCode::Or | OpCode::Xor | OpCode::Not | OpCode::Zext | OpCode::Concat => {
             true
         }
-        OpCode::Extract => n.b == 0,
+        OpCode::Extract => n.b == 0 && cx.wid(n.a) <= 64,
         OpCode::Select => include_select && cx.wid(n.a) == 1,
         OpCode::Add | OpCode::Sub if include_select => is_carry_free_add_node(cx, id),
         _ => false,
@@ -5503,5 +5506,46 @@ mod tests {
         let out_mul = normalize_linear(&mut cx, e_mul, &cfg, &mut ws).unwrap();
         let want_mul = cx.parse("x << 32", &o64).unwrap();
         assert_eq!(out_mul.expr, want_mul);
+    }
+
+    #[test]
+    fn wide_128_bit_extract_is_conservatively_all_bits_live() {
+        let mut cx = Context::new();
+        let o64 = ParseOptions::width(Width::W64);
+        let cfg = LinearConfig::default();
+        let mut ws = LinearWorkspace::new();
+
+        // Extracts out of >64-bit values (e.g. 128-bit wide mul / udiv) must stay all-bits-live
+        // in `structural_live_bits` and never fold to 0 in `BpCtx::bp_var`.
+        for src in [
+            "let h = extract<64, 64>(zext<128>(x) * zext<128>(y)); \
+             ((h | 0xf0f0000000000000) << 1) - (h & 0xffffffff00000000) - (h & 0xffffffff) + 1",
+            "let h = extract<64, 64>(sext<128>(x) * sext<128>(y)); \
+             (h ^ 0x5555555555555555) + ((h & 0x5555555555555555) << 1)",
+            "let q = extract<0, 64>(udiv(zext<128>(x), zext<128>(y) | 1:128)); \
+             (q | 0x0f0f0f0f0f0f0f0f) + (q & 0x0f0f0f0f0f0f0f0f)",
+        ] {
+            let e = cx.parse(src, &o64).unwrap();
+            let out = normalize_linear(&mut cx, e, &cfg, &mut ws).unwrap();
+            assert!(
+                cx.as_const(out.expr).unwrap().is_none(),
+                "128-bit extract MBA must not collapse to a constant: `{src}` -> `{}`",
+                cx.display(out.expr)
+            );
+        }
+
+        let hi = cx
+            .parse("extract<64, 64>(zext<128>(x) * zext<128>(y))", &o64)
+            .unwrap();
+        assert_eq!(structural_live_bits(&cx, hi.index(), 8), u64::MAX);
+        let hi_kb = structural_kb(&cx, hi.index(), 8);
+        assert_eq!((hi_kb.zero, hi_kb.one), (0, 0));
+        let lo = cx
+            .parse("extract<0, 32>(zext<128>(x) * zext<128>(y))", &o64)
+            .unwrap();
+        assert_eq!(
+            structural_live_bits(&cx, lo.index(), 8),
+            u64::from(u32::MAX)
+        );
     }
 }
