@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.32.42
+
+- **Soundness fix (`bitpos_mba`):** Fixed `structural_live_bits` returning `0` instead of conservative `m` on `OpCode::Extract` from `> 64`-bit operands (e.g., 128-bit `smul_wide`/`umul_wide`/`udiv` extracts), which caused `BpCtx::bp_var` to fold wide extracts to `0`; also made `kb_transfer` return `Kb::unknown` and `bp_table`/`frontier_expandable` treat `> 64`-bit extracts as opaque leaves.
+
 ## 0.32.41
 
 - **`0.32.40` panic fix (`xor`):** Guarded `inn.op` (`OpCode::Add` / `OpCode::Sub`) before evaluating `cx.const_val(inn.a)` / `cx.const_val(inn.b)` in `xor::step`'s `(p ± c) ^ k` constant-absorption rule so non-binary inner nodes whose payload slots are not node IDs (e.g., `Extract` bit offsets) never index out of bounds in small contexts.
