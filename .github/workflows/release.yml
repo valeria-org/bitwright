@@ -79,7 +79,7 @@ jobs:
           - os: macos-15-intel
             target: x86_64
             manylinux: ""
-          - os: macos-14
+          - os: macos-15
             target: aarch64
             manylinux: ""
           - os: windows-latest
@@ -156,9 +156,6 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Generate SHA256SUMS
-        working-directory: dist
-        run: sha256sum *.whl *.tar.gz > SHA256SUMS.txt
       - name: Detect PyPI authentication mode
         id: auth
         env:
@@ -182,9 +179,13 @@ jobs:
           password: ${{ secrets.PYPI_API_TOKEN }}
           packages-dir: dist
           skip-existing: true
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: sha256sum *.whl *.tar.gz > SHA256SUMS.txt
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.validate.outputs.tag }}
         run: |
           set -euo pipefail
