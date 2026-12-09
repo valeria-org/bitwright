@@ -614,3 +614,38 @@ fn derivation_certificates_verify_every_gap() {
         );
     }
 }
+
+#[test]
+fn xor_const_over_extract_does_not_index_bit_offset_as_node_id() {
+    let engine = Engine::standard();
+    let mut cx = Context::new();
+    let x = cx.symbol("x", Width::W64).unwrap();
+    // `Extract` stores bit offset `32` in `Node.b`, larger than `cx.len()` (4 nodes).
+    let hi = cx.extract(x, 32, Width::W32).unwrap();
+    let c = cx
+        .constant(&BitVec::wrapping_from_u64(Width::W32, 0x1234))
+        .unwrap();
+    let e = cx.bin(BinOp::Xor, hi, c).unwrap();
+    let out = engine.simplify(&mut cx, e).unwrap().expr;
+    assert!(matches!(
+        prove::equal(&mut cx, e, out, &Default::default()).unwrap(),
+        Outcome::Proved(_)
+    ));
+
+    // Also verify other non-binary inner ops (`Sym`, `Not`, `Zext`, `Sext`) in tiny contexts.
+    for src in [
+        "extract<48, 16>(x:64) ^ 0x1234:16",
+        "x:32 ^ 0x1234:32",
+        "~x:32 ^ 0x1234:32",
+        "zext<64>(x:8) ^ 0x1234:64",
+        "sext<64>(x:8) ^ 0x1234:64",
+    ] {
+        let mut cx = Context::new();
+        let e = cx.parse(src, &ParseOptions::width(Width::W64)).unwrap();
+        let out = engine.simplify(&mut cx, e).unwrap().expr;
+        assert!(matches!(
+            prove::equal(&mut cx, e, out, &Default::default()).unwrap(),
+            Outcome::Proved(_)
+        ));
+    }
+}

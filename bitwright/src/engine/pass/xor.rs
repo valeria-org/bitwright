@@ -429,10 +429,16 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         };
         if let Some((inner, k_bv)) = xor_pair {
             let inn = cx.node(inner);
-            let add_pair = match (inn.op, cx.const_val(inn.a), cx.const_val(inn.b)) {
-                (OpCode::Add, None, Some(c)) => Some((inn.a, c)),
-                (OpCode::Add, Some(c), None) => Some((inn.b, c)),
-                (OpCode::Sub, None, Some(c)) => Some((inn.a, BitVec::un_unchecked(UnOp::Neg, &c))),
+            let add_pair = match inn.op {
+                OpCode::Add => match (cx.const_val(inn.a), cx.const_val(inn.b)) {
+                    (None, Some(c)) => Some((inn.a, c)),
+                    (Some(c), None) => Some((inn.b, c)),
+                    _ => None,
+                },
+                OpCode::Sub => cx
+                    .const_val(inn.b)
+                    .filter(|_| cx.const_val(inn.a).is_none())
+                    .map(|c| (inn.a, BitVec::un_unchecked(UnOp::Neg, &c))),
                 _ => None,
             };
             if let Some((p, c_bv)) = add_pair
@@ -561,4 +567,24 @@ fn plain(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32, form: Form) -> Result
         terms: form.terms.iter().map(|&(a, m)| (cx.handle(a), m)).collect(),
     });
     finish(r, cx, PassKind::Xor, n, e, before, &atoms, form.fin)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::engine::Engine;
+    use crate::{BinOp, BitVec, Context, Width};
+
+    #[test]
+    fn xor_const_over_extract_does_not_index_bit_offset_as_node_id() {
+        let engine = Engine::standard();
+        let mut cx = Context::new();
+        let x = cx.symbol("x", Width::W64).unwrap();
+        let hi = cx.extract(x, 32, Width::W32).unwrap();
+        let c = cx
+            .constant(&BitVec::wrapping_from_u64(Width::W32, 0x1234))
+            .unwrap();
+        let e = cx.bin(BinOp::Xor, hi, c).unwrap();
+        let out = engine.simplify(&mut cx, e).unwrap().expr;
+        assert_eq!(out, e);
+    }
 }
