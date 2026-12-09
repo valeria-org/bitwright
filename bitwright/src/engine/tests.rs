@@ -3535,6 +3535,98 @@ fn results_survive_a_change_of_engine_or_assumptions() {
     }
 }
 
+#[test]
+fn bit_zero_observations_cancel_shared_arithmetic_terms() {
+    let standard = Engine::standard();
+    for w in [Width::W8, Width::W32, Width::W512] {
+        let opt = ParseOptions::width(w);
+        for (src, want) in [
+            ("((x + z) ^ (y + z)) & 1", "(x ^ y) & 1"),
+            ("trunc<1>((x - z) ^ (y + z))", "trunc<1>(x ^ y)"),
+            ("((x * 3 + y) ^ (x - y)) & 1", "0"),
+            ("trunc<1>(~(x + z) ^ (y + z))", "trunc<1>(~(x ^ y))"),
+        ] {
+            let mut cx = Context::new();
+            let input = cx.parse(src, &opt).unwrap();
+            let want = cx.parse(want, &opt).unwrap();
+            let got = standard.simplify(&mut cx, input).unwrap().expr;
+            let expected = standard.simplify(&mut cx, want).unwrap().expr;
+            assert_eq!(got, expected, "{src} at {w:?} gave {}", cx.display(got));
+        }
+    }
+
+    // Both casts preserve bit zero, even though their source words have different widths.
+    let mut cx = Context::new();
+    let x = cx.symbol("x", Width::W32).unwrap();
+    let y = cx.symbol("y", Width::W1).unwrap();
+    let z = cx.symbol("z", Width::W8).unwrap();
+    let lo = cx.trunc(x, Width::W8).unwrap();
+    let hi = cx.zext(y, Width::W8).unwrap();
+    let left = cx.add(lo, z).unwrap();
+    let right = cx.sub(hi, z).unwrap();
+    let mixed = cx.xor(left, right).unwrap();
+    let bit = cx.trunc(mixed, Width::W1).unwrap();
+    let x_bit = cx.trunc(x, Width::W1).unwrap();
+    let expected = cx.xor(x_bit, y).unwrap();
+    assert_eq!(standard.simplify(&mut cx, bit).unwrap().expr, expected);
+
+    // At bit one the carries need not agree. x=0, y=1, z=1 separates 3 from 1.
+    let mut cx = Context::new();
+    let both = cx
+        .parse("((x + z) ^ (y + z)) & 3", &ParseOptions::width(Width::W8))
+        .unwrap();
+    let got = standard.simplify(&mut cx, both).unwrap().expr;
+    let env = FnEnv(|k: &SymbolKey, w| {
+        Some(BitVec::wrapping_from_u64(
+            w,
+            u64::from(k != &SymbolKey::from("x")),
+        ))
+    });
+    assert_eq!(cx.eval(&[got], &env).unwrap()[0].to_u64(), Some(3));
+}
+
+#[test]
+fn remembered_equalities_only_cross_contexts_without_declarations() {
+    let engine = Engine::standard();
+    let mut memory = Remembered::new();
+    let w = Width::W32;
+    let opt = ParseOptions::width(w);
+    let predicate = "(((x + 1) * 3) ^ 85) == 37115";
+    let mut declared = Context::new();
+    let x = declared.symbol("x", w).unwrap();
+    declared
+        .declare_known(x, KnownBits::constant(&BitVec::zero(w)))
+        .unwrap();
+    let root = declared.parse(predicate, &opt).unwrap();
+    let out = engine
+        .run_remembering(&mut declared, &[root], Run::default(), &mut memory)
+        .unwrap();
+    assert_eq!(out.roots[0].expr, declared.zero(Width::W1).unwrap());
+    assert!(memory.is_empty());
+
+    let mut free = Context::new();
+    let root_free = free.parse(predicate, &opt).unwrap();
+    let env = FnEnv(|_: &SymbolKey, w| Some(BitVec::wrapping_from_u64(w, 12345)));
+    let out = engine
+        .run_remembering(&mut free, &[root_free], Run::default(), &mut memory)
+        .unwrap();
+    assert_eq!(
+        free.eval(&[out.roots[0].expr], &env).unwrap(),
+        [BitVec::one(Width::W1)]
+    );
+    assert!(!memory.is_empty());
+
+    let saved = memory.to_text();
+    let mut restored = Remembered::from_text(&saved).unwrap();
+    engine
+        .run_remembering(&mut declared, &[root], Run::default(), &mut restored)
+        .unwrap();
+    assert_eq!(restored.hits(), 0);
+    assert_eq!(restored.to_text(), saved);
+    let legacy = saved.replacen("bitwright-remembered 2", "bitwright-remembered 1", 1);
+    assert!(Remembered::from_text(&legacy).unwrap().is_empty());
+}
+
 /// A store of results: a hit is the result, wherever and whenever; what does not fit (another
 /// engine, another version, a symbol at another width, a run under assumptions) is no hit and
 /// no harm.

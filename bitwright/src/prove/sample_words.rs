@@ -609,9 +609,9 @@ impl Program {
                         let key = (cx.wid(arg_k) == 64)
                             .then(|| cx.const_val(arg_k)?.to_u64())
                             .flatten()?;
-                        match ext_op.name() {
-                            super::mixer::ROUND_OP_NAME => Op::MixerRound(slots[&arg_x], key),
-                            super::mixer::UNROUND_OP_NAME if key & 1 == 1 => {
+                        match super::mixer::BuiltinMixer::of(ext_op)? {
+                            super::mixer::BuiltinMixer::Round => Op::MixerRound(slots[&arg_x], key),
+                            super::mixer::BuiltinMixer::Unround if key & 1 == 1 => {
                                 Op::MixerUnround(slots[&arg_x], key)
                             }
                             _ => return None,

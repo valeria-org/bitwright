@@ -23,6 +23,41 @@ mod sums;
 mod sweeping;
 
 #[test]
+fn forked_declarations_repropagate_shared_assumptions() {
+    let mut parent = Context::new();
+    let x = parent.symbol("x", Width::W1).unwrap();
+    let y = parent.symbol("y", Width::W16).unwrap();
+    let square = parent.mul(y, y).unwrap();
+    let target = parent.constant_u64(Width::W16, 0x5a90).unwrap();
+    let different = parent.ne(square, target).unwrap();
+    let no_x = parent.not(x).unwrap();
+    let goal = parent.or(no_x, different).unwrap();
+    let mut a = Assumptions::new();
+    a.assume_true(&mut parent, x).unwrap();
+    let mut child = parent.fork();
+    parent
+        .declare_known(x, crate::KnownBits::constant(&BitVec::zero(Width::W1)))
+        .unwrap();
+    child
+        .declare_known(x, crate::KnownBits::constant(&BitVec::one(Width::W1)))
+        .unwrap();
+    a.refresh(&mut parent).unwrap();
+    assert!(a.is_infeasible());
+
+    assert_eq!(
+        analyze_small_domain(&mut child, x, Some(&a), &SmallDomainConfig::default()).unwrap(),
+        Some(SmallDomain::Constant(BitVec::one(Width::W1)))
+    );
+    let Outcome::Refuted(model) =
+        valid_under(&mut child, goal, Some(&a), &Config::default()).unwrap()
+    else {
+        panic!("x=1, y=0x1234 refutes the claim in the child");
+    };
+    let values = child.eval(&[x, goal], &model[..]).unwrap();
+    assert!(values[0].is_ones() && values[1].is_zero());
+}
+
+#[test]
 fn small_domain_uses_current_declarations_for_feasibility() {
     let mut cx = Context::new();
     let x = cx.symbol("x", Width::W1).unwrap();

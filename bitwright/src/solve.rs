@@ -1648,14 +1648,8 @@ impl Solver {
         };
         let arrays = self.array_model.as_deref().unwrap_or(&[]);
         let map: HashMap<&crate::SymbolKey, BitVec> = m.iter().map(|(k, v)| (k, *v)).collect();
-        let env = FnEnv(|key: &crate::SymbolKey, w: Width| {
-            Some(
-                map.get(key)
-                    .copied()
-                    .filter(|v| v.width() == w)
-                    .unwrap_or_else(|| BitVec::zero(w)),
-            )
-        });
+        let root = cx.handle(cx.array_id(a)?);
+        let env = model_env(cx, &[root], &map)?;
         Ok(Some(cx.eval_array(a, &env, arrays)?))
     }
 
@@ -1717,10 +1711,11 @@ impl Solver {
             }
             Some(_) => {}
         }
-        if self.cfg.hensel && deadline.is_none_or(|d| d.clock.now_ticks() < d.at) {
-            let mut all_preds = Vec::with_capacity(self.assertions.len() + assumptions.len());
-            all_preds.extend_from_slice(&self.assertions);
-            all_preds.extend_from_slice(assumptions);
+        let all_preds: Vec<_> = self.assertions.iter().chain(assumptions).copied().collect();
+        let pred_ids = cx.ids(&all_preds)?;
+        let expr_id = cx.id(expr)?;
+        let has_arrays = cx.has_arrays(expr_id) || pred_ids.iter().any(|&p| cx.has_arrays(p));
+        if !has_arrays && self.cfg.hensel && deadline.is_none_or(|d| d.clock.now_ticks() < d.at) {
             if !all_preds.is_empty()
                 && let Some(exact) = crate::invert::hensel::enumerate(
                     cx,
@@ -1748,14 +1743,10 @@ impl Solver {
                 return Ok(Values::Exact(exact));
             }
         }
-        if self.cfg.prove.enumeration_work != 0
+        if !has_arrays
+            && self.cfg.prove.enumeration_work != 0
             && deadline.is_none_or(|d| d.clock.now_ticks() < d.at)
         {
-            let expr_id = cx.id(expr)?;
-            let mut pred_ids = Vec::with_capacity(self.assertions.len() + assumptions.len());
-            for &p in self.assertions.iter().chain(assumptions.iter()) {
-                pred_ids.push(cx.id(p)?);
-            }
             let scfg = crate::prove::SmallDomainConfig::default()
                 .with_max_bits(self.cfg.prove.early_enumeration_bits.min(12))
                 .with_max_evals(self.cfg.prove.enumeration_work.min(1 << 22))
@@ -1779,11 +1770,6 @@ impl Solver {
             let mut found: Vec<BitVec> = Vec::new();
             // Pre-seed reachable values via assumption-guided sampling (Global scope) so SAT only
             // needs to find missing values or prove completeness in one UNSAT check.
-            let has_arrays = self
-                .assertions
-                .iter()
-                .chain(core::iter::once(&expr))
-                .any(|&e| cx.id(e).ok().is_some_and(|id| cx.has_arrays(id)));
             if !has_arrays && deadline.is_none_or(|d| d.clock.now_ticks() < d.at) {
                 let mut assum = crate::Assumptions::new();
                 for &p in &self.assertions {
@@ -4575,6 +4561,15 @@ fn eval_in_map_with_arrays(
     map: &HashMap<&crate::SymbolKey, BitVec>,
     arrays: &[(crate::SymbolKey, crate::ConcreteArray)],
 ) -> Result<Vec<BitVec>, Error> {
+    let env = model_env(cx, es, map)?;
+    cx.eval_with_arrays(es, &env, arrays)
+}
+
+fn model_env<'a>(
+    cx: &mut Context,
+    es: &[Expr],
+    map: &'a HashMap<&'a crate::SymbolKey, BitVec>,
+) -> Result<impl crate::Env + use<'a>, Error> {
     let mut defaults: HashMap<crate::SymbolKey, BitVec> = HashMap::new();
     // (With nothing declared every default is zero: the symbols are not looked up.)
     if cx.any_declared() {
@@ -4587,7 +4582,7 @@ fn eval_in_map_with_arrays(
             }
         }
     }
-    let env = FnEnv(|key: &crate::SymbolKey, w: Width| {
+    Ok(FnEnv(move |key: &crate::SymbolKey, w: Width| {
         Some(
             map.get(key)
                 .copied()
@@ -4595,8 +4590,7 @@ fn eval_in_map_with_arrays(
                 .or_else(|| defaults.get(key).copied())
                 .unwrap_or_else(|| BitVec::zero(w)),
         )
-    });
-    cx.eval_with_arrays(es, &env, arrays)
+    }))
 }
 
 /// A model of `es` among `tries` assignments: every symbol all ones, then each symbol a
@@ -6658,6 +6652,48 @@ fn build_select_lut(
 mod tests {
     use super::*;
     use crate::ParseOptions;
+
+    #[test]
+    fn array_and_scalar_values_share_declared_model_defaults() {
+        let mut cx = Context::new();
+        let x = cx.symbol("x", Width::W8).unwrap();
+        let seven = BitVec::wrapping_from_u64(Width::W8, 7);
+        cx.declare_known(x, KnownBits::constant(&seven)).unwrap();
+        let array = cx.array_const(Width::W8, x).unwrap();
+        let zero = cx.zero(Width::W8).unwrap();
+        let read = cx.array_select(array, zero).unwrap();
+        let mut solver = Solver::default();
+        assert_eq!(solver.check(&mut cx).unwrap(), Status::Sat);
+        assert_eq!(solver.value(&mut cx, read).unwrap(), Some(seven));
+        assert_eq!(
+            solver
+                .array_value(&mut cx, array)
+                .unwrap()
+                .unwrap()
+                .get(&BitVec::zero(Width::W8)),
+            seven
+        );
+    }
+
+    #[test]
+    fn value_enumeration_handles_arrays_in_targets_and_premises() {
+        let mut cx = Context::new();
+        let array = cx.array_symbol("A", Width::W8, Width::W1).unwrap();
+        let zero = cx.zero(Width::W8).unwrap();
+        let read = cx.array_select(array, zero).unwrap();
+        let y = cx.symbol("y", Width::W1).unwrap();
+        let yes = cx.bool(true).unwrap();
+        let both = Values::Exact(vec![BitVec::zero(Width::W1), BitVec::one(Width::W1)]);
+        let mut solver = Solver::default();
+        solver.assert(&cx, yes).unwrap();
+        assert_eq!(solver.enumerate_values(&mut cx, read, 2).unwrap(), both);
+        assert_eq!(
+            solver
+                .enumerate_values_within(&mut cx, y, 2, &[read], None)
+                .unwrap(),
+            both
+        );
+    }
 
     #[test]
     fn reused_slices_preserve_the_updated_array_assignment() {

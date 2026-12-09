@@ -464,10 +464,9 @@ use bitwright::{Context, ParseOptions, Width};
 
 let mut cx = Context::new();
 let e = cx.parse("((x + y) & 1) ^ (x & 1)", &ParseOptions::width(Width::W32))?;
-// The simplifier moves the mask outward; parity reasoning is the synthesizer's.
-let out = Engine::standard().simplify(&mut cx, e)?;
-assert_eq!(cx.display(out.expr).to_string(), "(x + y ^ x) & 1");
-let s = synthesize(&mut cx, out.expr, &Config::default())?.unwrap();
+let s = synthesize(&mut cx, e, &Config::default())?.unwrap();
 assert_eq!(cx.display(s).to_string(), "y & 1");
+// At bit zero, addition is XOR. The standard simplifier cancels the two x terms too.
+assert_eq!(Engine::standard().simplify(&mut cx, e)?.expr, s);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```

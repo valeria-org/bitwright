@@ -24,7 +24,7 @@
 //! two sides (once the engine has simplified each) as one expression again, the choice as
 //! far down as the sides agree (see `Runner::strategy`).
 
-use crate::expr::{Context, OpCode};
+use crate::expr::{Context, Node, OpCode};
 use crate::facts::known::{bv_and, bv_lshr, bv_not, bv_or, bv_shl, bv_xor, count_ones, low_mask};
 use crate::hash::IdMap;
 use crate::ops::{BinOp, CmpOp, UnOp};
@@ -50,6 +50,10 @@ enum RelOp {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RelFact {
+    /// The two operands have no common set bit.
+    Disjoint { a: u32, b: u32 },
+    /// Every set bit of `subset` is set in `superset`.
+    Contained { subset: u32, superset: u32 },
     /// Full-width functional relation `hi == f(lo)` (`lo` is the preferred representative).
     Full { hi: u32, lo: u32, op: RelOp },
     /// Partial-mask congruence `(hi ^ lo) & mask == xor_diff` (`0 < mask < ones`).
@@ -466,6 +470,25 @@ fn fixes(cx: &Context, c: u32, want: bool, out: &mut GuardFacts, depth: u32) {
             });
             if (n.op == OpCode::Eq) != want {
                 return;
+            }
+            for (side, other) in [(n.a, n.b), (n.b, n.a)] {
+                let pair = cx.node(side);
+                if pair.op == OpCode::And && cx.const_val(other).is_some_and(|v| v.is_zero()) {
+                    out.rels.push(RelFact::Disjoint {
+                        a: pair.a,
+                        b: pair.b,
+                    });
+                } else if matches!(pair.op, OpCode::And | OpCode::Or)
+                    && (pair.a == other || pair.b == other)
+                {
+                    let rest = if pair.a == other { pair.b } else { pair.a };
+                    let (subset, superset) = if pair.op == OpCode::And {
+                        (other, rest)
+                    } else {
+                        (rest, other)
+                    };
+                    out.rels.push(RelFact::Contained { subset, superset });
+                }
             }
             match (cx.const_val(n.a), cx.const_val(n.b)) {
                 (None, Some(k)) => {
@@ -1060,6 +1083,41 @@ fn put_with(
     let mut slice_rels: Vec<(u32, u32, BitVec, BitVec)> = Vec::new();
     for rel in &gf.rels {
         match rel {
+            RelFact::Disjoint { a, b }
+            | RelFact::Contained {
+                subset: a,
+                superset: b,
+            } => {
+                if !in_cone.contains_key(a) || !in_cone.contains_key(b) {
+                    continue;
+                }
+                let (l, r) = if cx.order(*a, *b).is_gt() {
+                    (*b, *a)
+                } else {
+                    (*a, *b)
+                };
+                let w = cx.wid(l);
+                for op in [OpCode::And, OpCode::Or, OpCode::Xor, OpCode::Add] {
+                    let Some(site) = cx
+                        .find(&Node::new(op, w, l, r, 0))
+                        .filter(|s| in_cone.contains_key(s) && !repl.contains_key(s))
+                    else {
+                        continue;
+                    };
+                    let replacement = match (rel, op) {
+                        (RelFact::Contained { subset, .. }, OpCode::And) => *subset,
+                        (RelFact::Contained { superset, .. }, OpCode::Or) => *superset,
+                        (RelFact::Disjoint { .. }, OpCode::And) => {
+                            cx.mk_const(&BitVec::zero(Width::new(w)?))?
+                        }
+                        (RelFact::Disjoint { .. }, OpCode::Add | OpCode::Xor) => {
+                            cx.c_bin(BinOp::Or, l, r)?
+                        }
+                        _ => continue,
+                    };
+                    repl.insert(site, replacement);
+                }
+            }
             RelFact::Full { hi, lo, op } => {
                 if !in_cone.contains_key(hi) || repl.contains_key(hi) {
                     continue;
@@ -1417,17 +1475,19 @@ pub(super) fn push(cx: &mut Context, root: u32, max_new: u32) -> Result<Option<u
                             let tier = |idx: usize| -> u8 {
                                 let l = leaves[idx];
                                 let lf = &leaf_facts[idx];
-                                let fixes_sym = lf
-                                    .bits
-                                    .iter()
-                                    .any(|f| f.x != l && cx.node(f.x).op == OpCode::Sym)
-                                    || lf.rels.iter().any(|r| match r {
-                                        RelFact::Full { hi, lo, .. }
-                                        | RelFact::Slice { hi, lo, .. } => {
-                                            cx.node(*hi).op == OpCode::Sym
-                                                || cx.node(*lo).op == OpCode::Sym
-                                        }
-                                    });
+                                let fixes_sym =
+                                    lf.bits
+                                        .iter()
+                                        .any(|f| f.x != l && cx.node(f.x).op == OpCode::Sym)
+                                        || lf.rels.iter().any(|r| match r {
+                                            RelFact::Disjoint { .. }
+                                            | RelFact::Contained { .. } => false,
+                                            RelFact::Full { hi, lo, .. }
+                                            | RelFact::Slice { hi, lo, .. } => {
+                                                cx.node(*hi).op == OpCode::Sym
+                                                    || cx.node(*lo).op == OpCode::Sym
+                                            }
+                                        });
                                 if fixes_sym {
                                     0
                                 } else if lf.bits.iter().any(|f| f.x != l) || !lf.rels.is_empty() {

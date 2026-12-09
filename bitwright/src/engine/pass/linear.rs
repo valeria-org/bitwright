@@ -691,6 +691,84 @@ fn merge(cx: &Context, form: Form) -> Form {
     )
 }
 
+/// An operand selected by the sign mask of the other multiplicand.
+fn sign_correction(cx: &Context, atom: u32, sign_of: u32, value: u32) -> bool {
+    let node = cx.node(atom);
+    if node.op != OpCode::And {
+        return false;
+    }
+    let mask = if node.a == value {
+        node.b
+    } else if node.b == value {
+        node.a
+    } else {
+        return false;
+    };
+    let mask = cx.node(mask);
+    let sign_bit = cx.wid(sign_of) - 1;
+    match mask.op {
+        OpCode::AShr => {
+            mask.a == sign_of
+                && cx.const_val(mask.b).and_then(|v| v.to_u64()) == Some(u64::from(sign_bit))
+        }
+        OpCode::Sext => {
+            let bit = cx.node(mask.a);
+            bit.op == OpCode::Extract
+                && bit.width == 1
+                && bit.a == sign_of
+                && bit.b == u32::from(sign_bit)
+        }
+        _ => false,
+    }
+}
+
+/// Signed multiplication subtracts (sign(x) * y + sign(y) * x) from the high unsigned word.
+/// Match both corrections with their coefficients in the flattened sum, including x == y.
+fn corrected_high_product(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+    form: &Form,
+) -> Result<Option<Step>, Stop> {
+    for &(high, scale) in &form.terms {
+        let mul = cx.node(high);
+        let (op, correction) = match mul.op {
+            OpCode::SMulHi => (BinOp::UMulHi, scale),
+            OpCode::UMulHi => (BinOp::SMulHi, BitVec::un_unchecked(UnOp::Neg, &scale)),
+            _ => continue,
+        };
+        let coefficient = if mul.a == mul.b {
+            BitVec::bin_unchecked(BinOp::Add, &correction, &correction)
+        } else {
+            correction
+        };
+        let find = |sign_of, value| {
+            form.terms.iter().find_map(|&(atom, k)| {
+                (k == coefficient && sign_correction(cx, atom, sign_of, value)).then_some(atom)
+            })
+        };
+        r.meter
+            .charge(Counter::PassWork, 2 * form.terms.len() as u64)?;
+        let (Some(first), Some(second)) = (find(mul.a, mul.b), find(mul.b, mul.a)) else {
+            continue;
+        };
+        if first == second && mul.a != mul.b {
+            continue;
+        }
+        let before = cx.len() as u32;
+        let replacement = r.build(cx, |cx| cx.c_bin(op, mul.a, mul.b))?;
+        let mut rest = form.clone();
+        rest.terms
+            .retain(|(atom, _)| *atom != high && *atom != first && *atom != second);
+        let mut stops: Vec<_> = rest.terms.iter().map(|t| t.0).collect();
+        stops.extend([mul.a, mul.b]);
+        let result = rest.add(&Form::atom(replacement, scale.width()).scale(&scale));
+        let e = emit(r, cx, &result)?;
+        return finish(r, cx, PassKind::Linear, n, e, before, &stops, form.fin).map(Some);
+    }
+    Ok(None)
+}
+
 /// Two-limb unsigned multiply carry-associativity on linear forms:
 /// `k·B·umulhi(x, A) + k·umulhi(x·A, B) ≡ k·umulhi(A, B)·x + k·umulhi(x, (A·B) mod 2^W) (mod 2^W)`.
 /// When `(A·B) mod 2^W` is `0` or `1` (notably modular-inverse pairs `A·B ≡ 1`), `umulhi(x, L) = 0`,
@@ -2769,6 +2847,15 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         }
     }
     let form = form_of(r, cx, n)?;
+    if matches!(op, OpCode::Add | OpCode::Sub)
+        && form.terms.len() >= 2
+        && let Some(step) = corrected_high_product(r, cx, n, &form)?
+    {
+        match step {
+            Step::Normal(f) => declined = declined.and(f),
+            step => return Ok(step),
+        }
+    }
     #[cfg(feature = "mba")]
     if matches!(op, OpCode::Add | OpCode::Sub)
         && let Some(value) = super::mba::truncated_constant(r, cx, &form.terms, &form.konst)?

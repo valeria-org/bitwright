@@ -48,6 +48,33 @@ pub const ROUND_OP_NAME: &str = "mixer.round";
 /// Extension operation name for the inverse 64-bit mixer round `@mixer.unround(y, key)`.
 pub const UNROUND_OP_NAME: &str = "mixer.unround";
 
+/// The built-in implementations whose arithmetic the prover can evaluate directly.
+/// A host may register a different operation under the same name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BuiltinMixer {
+    Round,
+    Unround,
+}
+
+impl BuiltinMixer {
+    pub(super) fn of(op: &dyn ExtOp) -> Option<Self> {
+        let op = op as &dyn core::any::Any;
+        if op.is::<RoundOp>() {
+            Some(Self::Round)
+        } else if op.is::<UnroundOp>() {
+            Some(Self::Unround)
+        } else {
+            None
+        }
+    }
+}
+
+fn registered_round(cx: &Context) -> Option<crate::ext::ExtId> {
+    let registry = cx.registry()?;
+    let id = registry.id(ROUND_OP_NAME)?;
+    (BuiltinMixer::of(registry.op(id)?) == Some(BuiltinMixer::Round)).then_some(id)
+}
+
 /// Multiplicative inverse of an odd 64-bit integer modulo `2^64`, or `None` if `c` is even.
 #[inline(always)]
 #[must_use]
@@ -263,11 +290,11 @@ pub fn registry_expanded() -> Registry {
         .build()
 }
 
-/// Builds a mixer round `H(x, key)` in `cx`: uses `@mixer.round(x, key)` if registered in `cx`,
+/// Builds a mixer round `H(x, key)` in `cx`: uses [`RoundOp`] if registered in `cx`,
 /// otherwise constructs the primitive 64-bit arithmetic round.
 pub fn mk_round(cx: &mut Context, x: Expr, key: u64) -> Result<Expr, Error> {
     let key_expr = cx.constant_u64(Width::W64, key)?;
-    if let Some(id) = cx.registry.as_deref().and_then(|r| r.id(ROUND_OP_NAME)) {
+    if let Some(id) = registered_round(cx) {
         return Ok(cx.ext(id, &[x, key_expr])?[0]);
     }
     let xk = cx.xor(x, key_expr)?;
@@ -364,7 +391,7 @@ pub(crate) fn match_round_id(cx: &Context, id: u32) -> Option<(u32, u64)> {
             return None;
         }
         let op = cx.registry.as_deref()?.op_at(outer.aux)?;
-        if op.name() != ROUND_OP_NAME {
+        if BuiltinMixer::of(op) != Some(BuiltinMixer::Round) {
             return None;
         }
         let mut kids = outer.children();
@@ -424,7 +451,7 @@ const fn op_bit(op: OpCode) -> u128 {
 /// Rewrites written-out 64-bit mixer rounds below `root` into `@mixer.round(input, key)` calls
 /// (requires [`RoundOp`] to be registered in `cx`'s [`Registry`]).
 pub fn fold_rounds(cx: &mut Context, root: Expr) -> Result<Expr, Error> {
-    let Some(ext_id) = cx.registry.as_deref().and_then(|r| r.id(ROUND_OP_NAME)) else {
+    let Some(ext_id) = registered_round(cx) else {
         return Ok(root);
     };
     let root_id = cx.id(root)?;
@@ -453,7 +480,7 @@ pub fn fold_rounds(cx: &mut Context, root: Expr) -> Result<Expr, Error> {
     Ok(cx.handle(map[&root_id]))
 }
 
-/// Expands `@mixer.round(input, key)` calls below `root` into primitive 64-bit arithmetic.
+/// Expands built-in [`RoundOp`] calls below `root` into primitive 64-bit arithmetic.
 pub fn expand_rounds(cx: &mut Context, root: Expr) -> Result<Expr, Error> {
     let root_id = cx.id(root)?;
     let order = cx.post_order_ids(&[root_id]);
@@ -475,7 +502,8 @@ pub fn expand_rounds(cx: &mut Context, root: Expr) -> Result<Expr, Error> {
                 .registry
                 .as_deref()
                 .and_then(|r| r.op_at(cn.aux))
-                .is_some_and(|op| op.name() == ROUND_OP_NAME);
+                .and_then(BuiltinMixer::of)
+                == Some(BuiltinMixer::Round);
         let next = if is_ext_round {
             let mut ch = cn.children();
             let x = cx.handle(ch.next().unwrap());
@@ -2807,36 +2835,38 @@ fn rewrite_local_mixer(cx: &mut Context, id: u32) -> Result<Option<u32>, Error> 
     let n = cx.node(id);
     // Round-trip cancellation on `@mixer.unround(@mixer.round(x, C), C)` and `@mixer.round(@mixer.unround(y, C), C)`
     if let Some((_, 0)) = n.op.as_ext()
-        && let Some(op) = cx.registry.as_deref().and_then(|r| r.op_at(n.aux))
+        && let Some(kind) = cx
+            .registry
+            .as_deref()
+            .and_then(|r| r.op_at(n.aux))
+            .and_then(BuiltinMixer::of)
     {
-        let name = op.name();
-        if name == UNROUND_OP_NAME || name == ROUND_OP_NAME {
-            let mut ch = n.children();
-            let arg0 = ch.next().unwrap();
-            let key_id = ch.next().unwrap();
-            let key_odd = const_u64(cx, key_id).is_some_and(|k| k & 1 == 1);
-            if key_odd {
-                if name == UNROUND_OP_NAME
-                    && let Some((src, k2)) = match_round_id(cx, arg0)
-                    && Some(k2) == const_u64(cx, key_id)
+        let mut ch = n.children();
+        let arg0 = ch.next().unwrap();
+        let key_id = ch.next().unwrap();
+        let key_odd = const_u64(cx, key_id).is_some_and(|k| k & 1 == 1);
+        if key_odd {
+            if kind == BuiltinMixer::Unround
+                && let Some((src, k2)) = match_round_id(cx, arg0)
+                && Some(k2) == const_u64(cx, key_id)
+            {
+                return Ok(Some(src));
+            }
+            if kind == BuiltinMixer::Round {
+                let an = cx.node(arg0);
+                if an.op.as_ext().is_some_and(|(_, o)| o == 0)
+                    && cx
+                        .registry
+                        .as_deref()
+                        .and_then(|r| r.op_at(an.aux))
+                        .and_then(BuiltinMixer::of)
+                        == Some(BuiltinMixer::Unround)
                 {
-                    return Ok(Some(src));
-                }
-                if name == ROUND_OP_NAME {
-                    let an = cx.node(arg0);
-                    if an.op.as_ext().is_some_and(|(_, o)| o == 0)
-                        && cx
-                            .registry
-                            .as_deref()
-                            .and_then(|r| r.op_at(an.aux))
-                            .is_some_and(|iop| iop.name() == UNROUND_OP_NAME)
-                    {
-                        let mut ach = an.children();
-                        let inner_y = ach.next().unwrap();
-                        let inner_k = ach.next().unwrap();
-                        if inner_k == key_id {
-                            return Ok(Some(inner_y));
-                        }
+                    let mut ach = an.children();
+                    let inner_y = ach.next().unwrap();
+                    let inner_k = ach.next().unwrap();
+                    if inner_k == key_id {
+                        return Ok(Some(inner_y));
                     }
                 }
             }
@@ -3157,6 +3187,68 @@ mod tests {
     use super::*;
     use crate::{ContextConfig, ParseOptions};
     use std::sync::Arc;
+
+    #[test]
+    fn host_operations_named_like_mixers_keep_their_own_semantics() {
+        struct Zero(&'static str);
+        impl ExtOp for Zero {
+            fn name(&self) -> &str {
+                self.0
+            }
+            fn revision(&self) -> u32 {
+                2
+            }
+            fn signature(&self, args: &[Width]) -> Result<ExtSig, String> {
+                if args == [Width::W64, Width::W64] {
+                    Ok(ExtSig::new(&[("out", Width::W64)]))
+                } else {
+                    Err("requires two 64-bit arguments".into())
+                }
+            }
+            fn eval(&self, _: &[BitVec], out: &mut [BitVec]) {
+                out[0] = BitVec::zero(Width::W64);
+            }
+        }
+        let registry = Registry::builder()
+            .register(Zero(ROUND_OP_NAME))
+            .unwrap()
+            .register(Zero(UNROUND_OP_NAME))
+            .unwrap()
+            .build();
+        let round = registry.id(ROUND_OP_NAME).unwrap();
+        let unround = registry.id(UNROUND_OP_NAME).unwrap();
+        let mut cx = Context::with_registry(ContextConfig::default(), Arc::new(registry));
+        let b = cx.symbol("b", Width::W1).unwrap();
+        let x = cx.zext(b, Width::W64).unwrap();
+        let k = cx.constant_u64(Width::W64, 3).unwrap();
+        let zero = cx.zero(Width::W64).unwrap();
+        let host = cx.ext(round, &[x, k]).unwrap()[0];
+        let goal = cx.ne(host, zero).unwrap();
+        let crate::prove::Outcome::Refuted(model) =
+            crate::prove::valid(&mut cx, goal, &Default::default()).unwrap()
+        else {
+            panic!("the host round returns zero on every input");
+        };
+        assert!(cx.eval(&[goal], &model[..]).unwrap()[0].is_zero());
+        let domain =
+            crate::prove::analyze_small_domain(&mut cx, host, None, &Default::default()).unwrap();
+        assert!(
+            domain
+                .is_none_or(|d| d == crate::prove::SmallDomain::Constant(BitVec::zero(Width::W64)))
+        );
+        assert_eq!(match_round(&cx, host), None);
+        assert_eq!(expand_rounds(&mut cx, host).unwrap(), host);
+
+        let primitive = mk_round(&mut cx, x, 3).unwrap();
+        assert_eq!(fold_rounds(&mut cx, primitive).unwrap(), primitive);
+        let inverse = cx.ext(unround, &[primitive, k]).unwrap()[0];
+        let distinct = cx.ne(inverse, x).unwrap();
+        let simplified = simplify_predicate(&mut cx, distinct, None, 256).unwrap();
+        let env = [(crate::SymbolKey::from("b"), BitVec::one(Width::W1))];
+        let values = cx.eval(&[primitive, simplified], &env[..]).unwrap();
+        assert_eq!(values[0].to_u64(), Some(eval_round(1, 3)));
+        assert!(values[1].is_ones());
+    }
 
     #[test]
     fn round_and_inverse_are_exact_bijections_for_odd_keys() {

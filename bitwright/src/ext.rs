@@ -182,7 +182,7 @@ impl ExtInverse {
 }
 
 /// A host-defined operation. Every method must be deterministic; `eval` must be total.
-pub trait ExtOp: Send + Sync + 'static {
+pub trait ExtOp: Send + Sync + core::any::Any {
     /// A namespaced name: `acme.avgu`. Letters, digits, `_` and `.`, starting with a letter.
     fn name(&self) -> &str;
 

@@ -17,11 +17,10 @@ use crate::{BitVec, FnEnv, SymbolKey, Width};
 /// question about a piece of code cost what is new in it.
 ///
 /// An entry is an equality the engine established, for every value of the symbols: it is
-/// kept by the expression's [structural hash](Context::structural_hash), which is of the
-/// expression alone, and a hit is checked before use (the shape, the width, and the values
-/// of both sides at a few points), so a hash that is not the expression's does no harm.
+/// kept by the expression's [structural hash](Context::structural_hash). Before reuse, a
+/// hit must match the shape and width. A few evaluations can also reject a mismatched hit.
 /// Results are of an engine: a store filled by one is not read by another. It keeps nothing
-/// from runs under [assumptions](Run::assumptions) or [hooks](Run::hooks).
+/// from runs with declared symbol facts, [assumptions](Run::assumptions) or [hooks](Run::hooks).
 ///
 /// The store is a value: the host keeps it, shares it and writes it where it likes
 /// ([`to_text`](Self::to_text), [`from_text`](Self::from_text)); bitwright does no IO.
@@ -197,7 +196,7 @@ impl Remembered {
     pub fn to_text(&self) -> String {
         use core::fmt::Write;
         let mut out = format!(
-            "bitwright-remembered 1 hash {} crate {} engine {:032x}\n",
+            "bitwright-remembered 2 hash {} crate {} engine {:032x}\n",
             crate::HASH_VERSION,
             env!("CARGO_PKG_VERSION"),
             self.engine.unwrap_or(0),
@@ -221,7 +220,7 @@ impl Remembered {
         out
     }
 
-    /// A store from [`to_text`](Self::to_text). One written under another hash or crate
+    /// A store from [`to_text`](Self::to_text). One written under an older format or another hash or crate
     /// version reads as an empty store (its entries would never be found, or be of another
     /// engine's code); text that is not a store is an error.
     pub fn from_text(text: &str) -> Result<Self, Error> {
@@ -230,7 +229,7 @@ impl Remembered {
         let header: Vec<&str> = lines.next().unwrap_or_default().split(' ').collect();
         let &[
             "bitwright-remembered",
-            "1",
+            format @ ("1" | "2"),
             "hash",
             hash,
             "crate",
@@ -242,7 +241,11 @@ impl Remembered {
             return Err(bad("the header"));
         };
         let mut store = Remembered::new();
-        if hash.parse() != Ok(crate::HASH_VERSION) || version != env!("CARGO_PKG_VERSION") {
+        // Version 1 entries may depend on the symbol declarations of their source context.
+        if format == "1"
+            || hash.parse() != Ok(crate::HASH_VERSION)
+            || version != env!("CARGO_PKG_VERSION")
+        {
             return Ok(store);
         }
         let engine = u128::from_str_radix(engine, 16).map_err(|_| bad("the engine"))?;
@@ -288,7 +291,7 @@ impl Remembered {
 impl Engine {
     /// [`run`](Self::run), with a memory: subexpressions `memory` holds results for are
     /// replaced by them first, and what this run finds is added to it. The outcome answers
-    /// the roots as given. Under assumptions or hooks, or with a store of another engine,
+    /// the roots as given. With declared symbol facts, assumptions, hooks or a store of another engine,
     /// it is `run` and the store is left alone.
     pub fn run_remembering(
         &self,
@@ -300,6 +303,7 @@ impl Engine {
         let id = self.inner.id;
         if run.assumptions.is_some()
             || run.hooks.is_some()
+            || cx.any_declared()
             || memory.engine.is_some_and(|e| e != id)
         {
             return self.run(cx, roots, run);

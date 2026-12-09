@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.32.44
+
+- Fixed false proofs from assumptions shared between forks with different symbol declarations and from host-defined extensions named `mixer.round` or `mixer.unround`.
+- Prevented cross-context rewrite memory from retaining results that depend on declared symbol facts. Previously serialized rewrite memories are discarded on load.
+- Made scalar reads and whole-array model queries agree on declared scalar values. Array value enumeration now uses the array-aware solver when its target or assertions contain arrays.
+- Simplified comparisons through common multipliers and packed bit selections, recognized signed and unsigned high-product corrections, and cancelled arithmetic terms when only bit zero is observed.
+- Reduced unsigned quotient and remainder predicates to comparisons, used symbolic mask relationships within guarded branches, and simplified array reads and comparisons across stores with known address relationships.
+
 ## 0.32.43
 
 - Fixed incorrect MBA rewrites for scaled products and borrow-free subtraction, and invalidated cached proofs when a context rolls back or forks.

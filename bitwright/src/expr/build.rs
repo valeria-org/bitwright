@@ -23,6 +23,9 @@ use crate::error::{Error, WidthError};
 use crate::ops::{BinOp, CmpOp, CmpOpExt, UnOp};
 use crate::{BitVec, Width};
 
+/// Maximum constant-offset steps inspected per native array address.
+const ARRAY_OFFSET_STEPS: usize = 8;
+
 impl Context {
     // ----- predicates on stored nodes -------------------------------------------------------
 
@@ -315,7 +318,7 @@ impl Context {
                 }
             }
             BinOp::URem => {
-                if self.is_zero(b) {
+                if self.is_zero(a) || self.is_zero(b) {
                     return Ok(a);
                 }
                 if self.is_one(b) {
@@ -410,6 +413,42 @@ impl Context {
         };
         if a == b {
             return self.c_bool(matches!(op, CmpOp::Eq | CmpOp::Ule | CmpOp::Sle));
+        }
+        if matches!(op, CmpOp::Eq | CmpOp::Ne) {
+            for (id, other) in [(a, b), (b, a)] {
+                let n = self.node(id);
+                match n.op {
+                    // Division by zero returns all ones, so x <u 0 also gives the
+                    // correct result for the zero-quotient test.
+                    OpCode::UDiv if self.is_zero(other) => {
+                        return if op == CmpOp::Eq {
+                            self.c_cmp(CmpOp::Ult, n.a, n.b)
+                        } else {
+                            self.c_cmp(CmpOp::Ule, n.b, n.a)
+                        };
+                    }
+                    // With a nonzero divisor, the remainder changes x iff y <= x.
+                    // Subtracting zero leaves x unchanged; an unsigned borrow makes it
+                    // larger. This comparison therefore also handles the totalized y=0 case.
+                    OpCode::URem if n.a == other => {
+                        if self.is_const(n.b) {
+                            // urem(x, 0) has already folded to x.
+                            return if op == CmpOp::Eq {
+                                self.c_cmp(CmpOp::Ult, n.a, n.b)
+                            } else {
+                                self.c_cmp(CmpOp::Ule, n.b, n.a)
+                            };
+                        }
+                        let difference = self.c_bin(BinOp::Sub, n.a, n.b)?;
+                        return if op == CmpOp::Eq {
+                            self.c_cmp(CmpOp::Ule, n.a, difference)
+                        } else {
+                            self.c_cmp(CmpOp::Ult, difference, n.a)
+                        };
+                    }
+                    _ => {}
+                }
+            }
         }
         let smin = |v: &BitVec| *v == BitVec::smin(v.width());
         let smax = |v: &BitVec| *v == BitVec::smax(v.width());
@@ -1509,9 +1548,8 @@ impl Context {
     }
 
     pub(crate) fn c_array_select(&mut self, mut arr: u32, idx: u32) -> Result<u32, Error> {
-        let idx_const = self.const_val(idx);
-        // Bounded O(chain) fold through `ArrConst` and `ArrStore` with syntactically equal or
-        // provably distinct constant indices.
+        let mut read_address = None;
+        // Walk past writes at distinct modular offsets of the same address base.
         for _ in 0..4096 {
             let n = self.node(arr);
             match n.op {
@@ -1520,9 +1558,27 @@ impl Context {
                     if n.b == idx {
                         return Ok(n.c);
                     }
-                    if let (Some(ic), Some(jc)) = (idx_const, self.const_val(n.b))
-                        && ic != jc
-                    {
+                    let (base, offset) = match read_address {
+                        Some(address) => address,
+                        None => {
+                            let address = crate::memory::Memory::split_bounded(
+                                self,
+                                self.handle(idx),
+                                ARRAY_OFFSET_STEPS,
+                            )?;
+                            read_address = Some(address);
+                            address
+                        }
+                    };
+                    let (store_base, store_offset) = crate::memory::Memory::split_bounded(
+                        self,
+                        self.handle(n.b),
+                        ARRAY_OFFSET_STEPS,
+                    )?;
+                    if base == store_base {
+                        if offset == store_offset {
+                            return Ok(n.c);
+                        }
                         arr = n.a;
                         continue;
                     }
@@ -1540,6 +1596,23 @@ impl Context {
             return self.mk_const_u64(1, 1);
         }
         let (na, nb) = (self.node(a), self.node(b));
+        if na.op == OpCode::ArrStore
+            && nb.op == OpCode::ArrStore
+            && na.a == nb.a
+            && (na.b == nb.b
+                || crate::memory::Memory::split_bounded(
+                    self,
+                    self.handle(na.b),
+                    ARRAY_OFFSET_STEPS,
+                )? == crate::memory::Memory::split_bounded(
+                    self,
+                    self.handle(nb.b),
+                    ARRAY_OFFSET_STEPS,
+                )?)
+        {
+            // Every other cell comes from the same base array.
+            return self.c_cmp(CmpOp::Eq, na.c, nb.c);
+        }
         if na.op == OpCode::ArrConst && nb.op == OpCode::ArrConst {
             // Every BitVec index sort has >= 2 elements, so const(v1) == const(v2) <=> v1 == v2.
             return self.c_cmp(CmpOp::Eq, na.a, nb.a);

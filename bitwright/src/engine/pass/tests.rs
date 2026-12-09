@@ -4831,8 +4831,10 @@ fn invert_fixtures() {
     check_to(&eng, "rotl(x, z) == rotl(y, z)", "x == y", 8);
     check_to(&eng, "z - x == z - y", "x == y", 8);
     check_to(&eng, "zext<16>(x) == zext<16>(y)", "x == y", 8);
-    // ... never through a map that is not injective.
-    check_to(&eng, "x * 6 == y * 6", "x * 6 == y * 6", 8);
+    // Multiplication by 6 discards the top bit. Its odd factor 3 preserves equality
+    // of the remaining seven bits.
+    check_to(&eng, "x * 6 == y * 6", "trunc<7>(x) == trunc<7>(y)", 8);
+    // With a symbolic mask or an unrestricted multiplier, the surviving bits can vary.
     check_to(&eng, "(x & z) == (y & z)", "(x & z) == (y & z)", 8);
     check_to(
         &eng,
@@ -10749,6 +10751,112 @@ fn boolean_product_mux_and_const_select_cones() {
         assert_eq!(out.expr, w_sym, "got {}", cx.display(out.expr));
         assert!(equivalent(&mut cx, e, out.expr, &mut rng));
     }
+}
+
+#[test]
+fn common_product_and_packed_comparisons() {
+    let eng = engine(vec![Phase::Compares]);
+    let mut rng = Rng(0xc041);
+    for w in [8u16, 65, 512] {
+        let mut cx = Context::new();
+        let opt = ParseOptions::width(Width::new(w).unwrap());
+        for (src, want) in [
+            (
+                "12*x == 12*y",
+                format!("trunc<{}>(x) == trunc<{}>(y)", w - 2, w - 2),
+            ),
+            (
+                "(x << 3) != (y << 3)",
+                format!("trunc<{}>(x) != trunc<{}>(y)", w - 3, w - 3),
+            ),
+            (
+                "let k = (z|1)<<3; x*k == k*y",
+                format!("trunc<{}>(x) == trunc<{}>(y)", w - 3, w - 3),
+            ),
+            ("pext(x,m) <u pext(y,m)", "(x&m) <u (y&m)".into()),
+            ("pext(y,m) <=u pext(x,m)", "(y&m) <=u (x&m)".into()),
+            ("pext(x,m) != pext(y,m)", "(x&m) != (y&m)".into()),
+            ("pext(x,m) == 0", "(x&m) == 0".into()),
+        ] {
+            let original = cx.parse(src, &opt).unwrap();
+            let want = cx.parse(&want, &opt).unwrap();
+            let result = eng.simplify(&mut cx, original).unwrap().expr;
+            assert_eq!(
+                result,
+                eng.simplify(&mut cx, want).unwrap().expr,
+                "{src} at {w}: {}",
+                cx.display(result)
+            );
+            assert!(equivalent(&mut cx, original, result, &mut rng));
+        }
+    }
+    let mut cx = Context::new();
+    let opt = ParseOptions::width(Width::new(4).unwrap());
+    for src in [
+        "let k = z & 12; x*k == k*y",
+        "pext(x,m) <s pext(y,m)",
+        "pext(x,m) == pext(y,n)",
+    ] {
+        let original = cx.parse(src, &opt).unwrap();
+        let result = eng.simplify(&mut cx, original).unwrap().expr;
+        assert!(equivalent(&mut cx, original, result, &mut rng), "{src}");
+    }
+    // Both packed words are also outputs. Two newly allocated masked words cannot pay.
+    let mut cx = Context::new();
+    let left = cx.parse("pext(x,m)", &opt).unwrap();
+    let right = cx.parse("pext(y,m)", &opt).unwrap();
+    let cmp = cx.ult(left, right).unwrap();
+    let out = eng
+        .run(&mut cx, &[left, right, cmp], Run::default())
+        .unwrap();
+    assert_eq!(out.roots[2].expr, cmp);
+}
+
+#[test]
+fn high_product_sign_corrections() {
+    let eng = engine(vec![Phase::Linear]);
+    let mut rng = Rng(0xc042);
+    for w in [4u16, 32, 65, 512] {
+        let mut cx = Context::new();
+        let opt = ParseOptions::width(Width::new(w).unwrap());
+        let top = w - 1;
+        for (src, want) in [
+            (
+                format!("(x & (y >>s {top})) + smulhi(x,y) + (y & (x >>s {top}))"),
+                "umulhi(x,y)",
+            ),
+            (
+                format!("umulhi(y,x) - ((x & (y >>s {top})) + (y & (x >>s {top})))"),
+                "smulhi(x,y)",
+            ),
+            (
+                format!("smulhi(x,x) + ((x & (x >>s {top})) << 1)"),
+                "umulhi(x,x)",
+            ),
+            (
+                format!("(x & (y >>s {top}))*3 + z - 2 + ((y & (x >>s {top})) + smulhi(y,x))*3"),
+                "umulhi(x,y)*3 + z - 2",
+            ),
+        ] {
+            let original = cx.parse(&src, &opt).unwrap();
+            let want = cx.parse(want, &opt).unwrap();
+            let result = eng.simplify(&mut cx, original).unwrap().expr;
+            assert_eq!(
+                result,
+                eng.simplify(&mut cx, want).unwrap().expr,
+                "{src} at {w}: {}",
+                cx.display(result)
+            );
+            assert!(equivalent(&mut cx, original, result, &mut rng));
+        }
+    }
+    let mut cx = Context::new();
+    let opt = ParseOptions::width(Width::new(4).unwrap());
+    let original = cx
+        .parse("smulhi(x,y) + (x & (x >>s 3)) + (y & (y >>s 3))", &opt)
+        .unwrap();
+    let result = eng.simplify(&mut cx, original).unwrap().expr;
+    assert!(equivalent(&mut cx, original, result, &mut rng));
 }
 
 #[test]

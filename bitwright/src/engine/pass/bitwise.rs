@@ -1303,6 +1303,8 @@ const HOIST_NODES: usize = 64;
 struct Low {
     konst: u64,
     terms: Vec<(u32, u64)>,
+    visited: usize,
+    arithmetic: bool,
 }
 
 /// The most nodes [`low_form`] reads for one sum.
@@ -1314,10 +1316,10 @@ const LOW_NODES: usize = 64;
 fn low_form(cx: &Context, i: u32, k: u64, bits: u16, out: &mut Low) -> bool {
     let m = (1u64 << bits) - 1;
     let mut todo = vec![(i, k & m)];
-    let mut seen = 0usize;
+    let limit = out.visited + LOW_NODES;
     while let Some((i, k)) = todo.pop() {
-        seen += 1;
-        if seen > LOW_NODES {
+        out.visited += 1;
+        if out.visited > limit {
             return false;
         }
         if k == 0 {
@@ -1329,11 +1331,21 @@ fn low_form(cx: &Context, i: u32, k: u64, bits: u16, out: &mut Low) -> bool {
                 .map(|v| v.limbs().first().copied().unwrap_or(0) & m)
         };
         let keeps = |x: u32| cx.wid(x) >= bits;
+        out.arithmetic |= matches!(
+            n.op,
+            OpCode::Add | OpCode::Sub | OpCode::Neg | OpCode::Mul | OpCode::Shl
+        );
         match n.op {
             OpCode::Const => {
                 out.konst = out.konst.wrapping_add(k.wrapping_mul(low(i).unwrap_or(0))) & m
             }
             OpCode::Add => todo.extend([(n.a, k), (n.b, k)]),
+            // Only modulo two are XOR and addition interchangeable.
+            OpCode::Xor if bits == 1 => todo.extend([(n.a, k), (n.b, k)]),
+            OpCode::Not if bits == 1 => {
+                out.konst ^= k;
+                todo.push((n.a, k));
+            }
             OpCode::Sub => todo.extend([(n.a, k), (n.b, k.wrapping_neg() & m)]),
             OpCode::Neg => todo.push((n.a, k.wrapping_neg() & m)),
             OpCode::Mul if low(n.b).is_some() => {
@@ -1362,6 +1374,83 @@ fn low_form(cx: &Context, i: u32, k: u64, bits: u16, out: &mut Low) -> bool {
         }
     }
     true
+}
+
+/// Normalize the affine terms of a word where a mask or extract observes only bit zero.
+fn observed_low_bit(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+    word: u32,
+) -> Result<Step, Stop> {
+    let node = cx.node(n);
+    if !matches!(
+        cx.node(word).op,
+        OpCode::Xor
+            | OpCode::Add
+            | OpCode::Sub
+            | OpCode::Neg
+            | OpCode::Not
+            | OpCode::Mul
+            | OpCode::Shl
+    ) {
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+    let mut form = Low::default();
+    let complete = low_form(cx, word, 1, 1, &mut form);
+    r.meter.charge(Counter::PassWork, form.visited as u64)?;
+    if !complete || !form.arithmetic {
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+    let mut atoms: Vec<_> = form
+        .terms
+        .into_iter()
+        .filter_map(|(id, k)| (k == 1).then_some(id))
+        .collect();
+    atoms.sort_by(|&a, &b| cx.order(a, b));
+    let before = cx.len() as u32;
+    let result = if let Some((&first, rest)) = atoms.split_first() {
+        // Keep equal-width terms wide so (x ^ y) & 1 needs only one mask.
+        // Atoms reached through casts may have different widths. Combine those at one bit.
+        let w = cx.wid(first);
+        let same_width = rest.iter().all(|&id| cx.wid(id) == w);
+        let mut acc = if same_width {
+            first
+        } else {
+            r.build(cx, |cx| cx.c_extract(first, 0, 1))?
+        };
+        for &id in rest {
+            let term = if same_width {
+                id
+            } else {
+                r.build(cx, |cx| cx.c_extract(id, 0, 1))?
+            };
+            acc = r.build(cx, |cx| cx.c_bin(BinOp::Xor, acc, term))?;
+        }
+        if form.konst != 0 {
+            acc = r.build(cx, |cx| cx.c_un(UnOp::Not, acc))?;
+        }
+        if node.op == OpCode::And && cx.wid(acc) == node.width {
+            let mask = if node.a == word { node.b } else { node.a };
+            r.build(cx, |cx| cx.c_bin(BinOp::And, acc, mask))?
+        } else {
+            let bit = r.build(cx, |cx| cx.c_extract(acc, 0, 1))?;
+            r.build(cx, |cx| cx.c_zext(bit, node.width))?
+        }
+    } else {
+        let c = BitVec::wrapping_from_u64(cx.width_of(n), form.konst);
+        r.build(cx, |cx| cx.mk_const(&c))?
+    };
+    finish(
+        r,
+        cx,
+        PassKind::Bitwise,
+        n,
+        result,
+        before,
+        &atoms,
+        Fin::FINAL,
+    )
 }
 
 /// `x << a | x >>u b` (or joined by `^`: the halves share no bit) with counts below the width
@@ -2220,6 +2309,9 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             );
         }
     }
+    if op == OpCode::Extract && cx.wid(n) == 1 && cx.node(n).b == 0 {
+        return observed_low_bit(r, cx, n, cx.node(n).a);
+    }
     if !bitwise_op(op) {
         return Ok(Step::Normal(Fin::FINAL));
     }
@@ -2578,6 +2670,20 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
     }
     if op == OpCode::And {
         let node = cx.node(n);
+        let one = |id| cx.const_val(id).and_then(|v| v.to_u64()) == Some(1);
+        let word = if one(node.b) {
+            Some(node.a)
+        } else if one(node.a) {
+            Some(node.b)
+        } else {
+            None
+        };
+        if let Some(word) = word {
+            match observed_low_bit(r, cx, n, word)? {
+                Step::Normal(f) => pre_fin = pre_fin.and(f),
+                done => return Ok(done),
+            }
+        }
         // Single-run constant-mask `pext(x, m) & c_and` / `pdep(x, m) & c_and` lowering to a
         // single shift + mask when all surviving bits share one uniform bit shift delta.
         if node.width <= 64 {

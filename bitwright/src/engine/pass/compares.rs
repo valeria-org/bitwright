@@ -2247,9 +2247,55 @@ fn translated_complements(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> R
     Ok(false)
 }
 
+/// A positive unsigned subtraction either borrows (x < y) or lowers the
+/// dividend (x - y < x). When y is zero neither predicate holds.
+fn subtraction_partition(cx: &Context, left: u32, right: u32, negated: bool) -> Option<u32> {
+    let (a, b) = (cx.node(left), cx.node(right));
+    let comparison = if negated { OpCode::Ule } else { OpCode::Ult };
+    if a.op != comparison || b.op != comparison {
+        return None;
+    }
+    for (order, decrease) in [(a, b), (b, a)] {
+        let (x, y, delta, old) = if negated {
+            (order.b, order.a, decrease.b, decrease.a)
+        } else {
+            (order.a, order.b, decrease.a, decrease.b)
+        };
+        let sub = cx.node(delta);
+        if x == old && sub.op == OpCode::Sub && sub.a == x && sub.b == y {
+            return Some(y);
+        }
+    }
+    None
+}
+
 /// The compares pass at `n`.
 pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
     let node = cx.node(n);
+    if node.width == 1
+        && matches!(node.op, OpCode::And | OpCode::Or)
+        && let Some(y) = subtraction_partition(cx, node.a, node.b, node.op == OpCode::And)
+    {
+        let before = cx.len() as u32;
+        let zero = r.build(cx, |cx| cx.mk_const(&BitVec::zero(cx.width_of(y))))?;
+        let op = if node.op == OpCode::And {
+            CmpOp::Eq
+        } else {
+            CmpOp::Ne
+        };
+        let result = r.build(cx, |cx| cx.c_cmp(op, y, zero))?;
+        return finish(
+            r,
+            cx,
+            PassKind::Compares,
+            n,
+            result,
+            before,
+            &[y],
+            Fin::FINAL,
+        );
+    }
+
     #[cfg(feature = "prove")]
     if matches!(node.op, OpCode::Eq | OpCode::Ne)
         && let Some(vfin) = super::views::known(r, node.a, node.b)
@@ -2850,64 +2896,53 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             // `(A * select(c, 0, k)) ==/!= (B * select(c, 0, k))` (or `select(c, k, 0)`):
             // hoist the zero-annihilating `select` factor out of `Eq`/`Ne` into `select(c, ...)`
             // so `arms_read` can specialize `c` inside `A` and `B`.
-            if matches!(node.op, OpCode::Eq | OpCode::Ne) && cx.wid(node.a) > 1 {
-                let (la, lb) = (cx.node(node.a), cx.node(node.b));
-                if la.op == OpCode::Mul && lb.op == OpCode::Mul {
-                    let shared_sel = [
-                        (la.a, la.b, lb.a, lb.b),
-                        (la.a, la.b, lb.b, lb.a),
-                        (la.b, la.a, lb.a, lb.b),
-                        (la.b, la.a, lb.b, lb.a),
-                    ]
-                    .into_iter()
-                    .find_map(|(sa, xa, sb, xb)| {
-                        (sa == sb && cx.node(sa).op == OpCode::Select).then_some((sa, xa, xb))
-                    });
-                    if let Some((sel_id, xa, xb)) = shared_sel {
-                        let sn = cx.node(sel_id);
-                        let zero_arm = if cx.const_val(sn.b).is_some_and(|v| v.is_zero()) {
-                            Some((true, sn.c))
-                        } else if cx.const_val(sn.c).is_some_and(|v| v.is_zero()) {
-                            Some((false, sn.b))
+            if matches!(node.op, OpCode::Eq | OpCode::Ne)
+                && cx.wid(node.a) > 1
+                && let Some((sel_id, xa, xb)) = common_product_factor(cx, node.a, node.b)
+                && cx.node(sel_id).op == OpCode::Select
+            {
+                let sn = cx.node(sel_id);
+                let zero_arm = if cx.const_val(sn.b).is_some_and(|v| v.is_zero()) {
+                    Some((true, sn.c))
+                } else if cx.const_val(sn.c).is_some_and(|v| v.is_zero()) {
+                    Some((false, sn.b))
+                } else {
+                    None
+                };
+                if let Some((true_is_zero, k_other)) = zero_arm {
+                    let is_eq = node.op == OpCode::Eq;
+                    let cmp_op = if is_eq { CmpOp::Eq } else { CmpOp::Ne };
+                    let before = cx.len() as u32;
+                    let zero_val = bool_const(r, cx, is_eq)?;
+                    let e_sel = r.build(cx, |cx| {
+                        let ma = cx.c_bin(BinOp::Mul, xa, k_other)?;
+                        let mb = cx.c_bin(BinOp::Mul, xb, k_other)?;
+                        let cmp = cx.c_cmp(cmp_op, ma, mb)?;
+                        if true_is_zero {
+                            cx.c_select(sn.a, zero_val, cmp)
                         } else {
-                            None
-                        };
-                        if let Some((true_is_zero, k_other)) = zero_arm {
-                            let is_eq = node.op == OpCode::Eq;
-                            let cmp_op = if is_eq { CmpOp::Eq } else { CmpOp::Ne };
-                            let before = cx.len() as u32;
-                            let zero_val = bool_const(r, cx, is_eq)?;
-                            let e_sel = r.build(cx, |cx| {
-                                let ma = cx.c_bin(BinOp::Mul, xa, k_other)?;
-                                let mb = cx.c_bin(BinOp::Mul, xb, k_other)?;
-                                let cmp = cx.c_cmp(cmp_op, ma, mb)?;
-                                if true_is_zero {
-                                    cx.c_select(sn.a, zero_val, cmp)
-                                } else {
-                                    cx.c_select(sn.a, cmp, zero_val)
-                                }
-                            })?;
-                            let mut stops = Vec::with_capacity(4);
-                            for id in [sn.a, xa, xb, k_other] {
-                                if id < before && !cx.is_const(id) && !stops.contains(&id) {
-                                    stops.push(id);
-                                }
-                            }
-                            match super::finish_with(
-                                r,
-                                cx,
-                                PassKind::Compares,
-                                n,
-                                e_sel,
-                                before,
-                                &stops,
-                                Fin::FINAL,
-                                true,
-                            )? {
-                                Step::Normal(_) => {}
-                                step => return Ok(step),
-                            }
+                            cx.c_select(sn.a, cmp, zero_val)
                         }
+                    })?;
+                    let mut stops = Vec::with_capacity(4);
+                    for id in [sn.a, xa, xb, k_other] {
+                        if id < before && !cx.is_const(id) && !stops.contains(&id) {
+                            stops.push(id);
+                        }
+                    }
+                    match super::finish_with(
+                        r,
+                        cx,
+                        PassKind::Compares,
+                        n,
+                        e_sel,
+                        before,
+                        &stops,
+                        Fin::FINAL,
+                        true,
+                    )? {
+                        Step::Normal(_) => {}
+                        step => return Ok(step),
                     }
                 }
             }
@@ -4561,8 +4596,126 @@ fn try_narrow_masked_expr(
     Ok(Some((e, stops)))
 }
 
-/// Upgrade 3: Mod-`2^j` comparison narrowing.
+/// A common multiplier and the two remaining operands, in comparison order.
+fn common_product_factor(cx: &Context, a: u32, b: u32) -> Option<(u32, u32, u32)> {
+    let (a, b) = (cx.node(a), cx.node(b));
+    if a.op != OpCode::Mul || b.op != OpCode::Mul {
+        return None;
+    }
+    for (k, x) in [(a.a, a.b), (a.b, a.a)] {
+        if k == b.a {
+            return Some((k, x, b.b));
+        }
+        if k == b.b {
+            return Some((k, x, b.a));
+        }
+    }
+    None
+}
+
+/// Multiplying by an odd number times (2^t) preserves equality of exactly the low W-t bits.
+fn compare_products(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+    cmp: CmpOp,
+) -> Result<Step, Stop> {
+    let node = cx.node(n);
+    let w = cx.wid(node.a);
+    let (a, b) = (cx.node(node.a), cx.node(node.b));
+    let (x, y, t, fin) = if let Some((k, x, y)) = common_product_factor(cx, node.a, node.b) {
+        let (known, fin) = super::known(r, cx, k)?;
+        let Some(known) = known else {
+            return Ok(Step::Normal(fin.unchanged()));
+        };
+        let t = crate::facts::known::trailing_zeros(&known.maybe_one()) as u16;
+        if t < w && known.bit(t) != Some(true) {
+            return Ok(Step::Normal(fin.unchanged()));
+        }
+        (x, y, t, fin)
+    } else if a.op == OpCode::Shl
+        && b.op == OpCode::Shl
+        && a.b == b.b
+        && let Some(s) = cx.const_val(a.b).and_then(|v| v.to_u64())
+    {
+        (a.a, b.a, s.min(u64::from(w)) as u16, Fin::FINAL)
+    } else {
+        return Ok(Step::Normal(Fin::FINAL));
+    };
+    let before = cx.len() as u32;
+    let e = if t == w {
+        bool_const(r, cx, cmp == CmpOp::Eq)?
+    } else {
+        r.build(cx, |cx| {
+            let a = cx.c_extract(x, 0, w - t)?;
+            let b = cx.c_extract(y, 0, w - t)?;
+            cx.c_cmp(cmp, a, b)
+        })?
+    };
+    super::finish_with(r, cx, PassKind::Compares, n, e, before, &[x, y], fin, true)
+}
+
+/// Packing a common set of bits preserves their unsigned order and their equality.
+fn compare_packed(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+    cmp: CmpOp,
+) -> Result<Step, Stop> {
+    let node = cx.node(n);
+    let (a, b) = (cx.node(node.a), cx.node(node.b));
+    let mask = if a.op == OpCode::Pext
+        && (b.op == OpCode::Pext && b.b == a.b || cx.const_val(node.b).is_some_and(|v| v.is_zero()))
+    {
+        a.b
+    } else if b.op == OpCode::Pext && cx.const_val(node.a).is_some_and(|v| v.is_zero()) {
+        b.b
+    } else {
+        return Ok(Step::Normal(Fin::FINAL));
+    };
+    let x = if a.op == OpCode::Pext { a.a } else { node.a };
+    let y = if b.op == OpCode::Pext { b.a } else { node.b };
+    // The usual cost check counts live parent edges. A packed word can also be a
+    // separate output with no other parent, in which case it must stay alive.
+    if !super::alone(r)
+        && [node.a, node.b]
+            .into_iter()
+            .any(|id| cx.node(id).op == OpCode::Pext && r.life.live_roots.contains(&id))
+    {
+        return Ok(Step::Normal(Fin::PROVISIONAL));
+    }
+    let before = cx.len() as u32;
+    let e = r.build(cx, |cx| {
+        let left = cx.c_bin(BinOp::And, x, mask)?;
+        let right = cx.c_bin(BinOp::And, y, mask)?;
+        cx.c_cmp(cmp, left, right)
+    })?;
+    super::finish_with(
+        r,
+        cx,
+        PassKind::Compares,
+        n,
+        e,
+        before,
+        &[x, y, mask],
+        Fin::FINAL,
+        true,
+    )
+}
+
+/// Mod-`2^j` comparison narrowing, including comparisons through common products and masks.
 fn narrow_masked_compare(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
+    let node = cx.node(n);
+    if let Some(cmp @ (CmpOp::Eq | CmpOp::Ne | CmpOp::Ult | CmpOp::Ule)) = node.op.as_cmp() {
+        let (a, b) = (cx.node(node.a).op, cx.node(node.b).op);
+        if a == OpCode::Pext || b == OpCode::Pext {
+            return compare_packed(r, cx, n, cmp);
+        }
+        if matches!(cmp, CmpOp::Eq | CmpOp::Ne) && a == b && matches!(a, OpCode::Mul | OpCode::Shl)
+        {
+            return compare_products(r, cx, n, cmp);
+        }
+    }
     let before = cx.len() as u32;
     let Some((e, stops)) = try_narrow_masked_expr(r, cx, n, before)? else {
         return Ok(Step::Normal(Fin::FINAL));

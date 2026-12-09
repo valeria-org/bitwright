@@ -20,7 +20,7 @@ mod tests;
 use core::cmp::Ordering;
 use core::fmt;
 use core::num::NonZeroU32;
-use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 
 use hashbrown::HashTable;
 
@@ -343,6 +343,10 @@ impl Marks {
 /// Supplies handle tags to new and cleared contexts, and distinct cache identities to forks.
 /// A tag can repeat after the 32-bit counter wraps.
 static TAGS: AtomicU32 = AtomicU32::new(0);
+
+// Forks initially share their declarations. Every subsequent change identifies a distinct
+// declaration state even when sibling contexts make the same number of changes.
+static NEXT_DECLARATION_REVISION: AtomicU64 = AtomicU64::new(1);
 
 fn fresh_tag() -> NonZeroU32 {
     loop {
@@ -1663,7 +1667,7 @@ impl Context {
             return Ok(());
         }
         entry.known = known;
-        self.declaration_revision = self.declaration_revision.wrapping_add(1);
+        self.declaration_revision = NEXT_DECLARATION_REVISION.fetch_add(1, AtomicOrdering::Relaxed);
         // Every cached fact and result may rest on the old declaration.
         self.facts.clear();
         self.memo.clear();

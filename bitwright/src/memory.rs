@@ -241,9 +241,18 @@ impl Memory {
     }
 
     /// An address as a base (none for a constant) plus a constant offset.
-    fn split(cx: &Context, mut e: Expr) -> Result<(Option<Expr>, BitVec), Error> {
+    fn split(cx: &Context, e: Expr) -> Result<(Option<Expr>, BitVec), Error> {
+        Self::split_bounded(cx, e, usize::MAX)
+    }
+
+    /// The remaining expression is a valid opaque base even if the offset walk stops early.
+    pub(crate) fn split_bounded(
+        cx: &Context,
+        mut e: Expr,
+        limit: usize,
+    ) -> Result<(Option<Expr>, BitVec), Error> {
         let mut off = BitVec::zero(cx.width(e)?);
-        loop {
+        for _ in 0..limit {
             match cx.view(e)? {
                 View::Const(c) => return Ok((None, BitVec::apply_bin(BinOp::Add, &off, &c)?)),
                 View::Bin(BinOp::Add, a, b) => match (cx.view(a)?, cx.view(b)?) {
@@ -267,6 +276,7 @@ impl Memory {
                 _ => return Ok((Some(e), off)),
             }
         }
+        Ok((Some(e), off))
     }
 
     /// `addr + k`, written as its base plus one offset (so an address has one form however it
