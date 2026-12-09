@@ -1,6 +1,37 @@
 use super::*;
 use crate::KnownBits;
 
+#[test]
+fn rejected_disjoint_enumeration_witness_leaves_the_sampling_budget_available() {
+    let mut cx = Context::new();
+    let x = cx.symbol("x", Width::W8).unwrap();
+    let y = cx.symbol("y", Width::W8).unwrap();
+    let last = cx.constant_u64(Width::W8, 255).unwrap();
+    let one = cx.one(Width::W8).unwrap();
+    let goal = cx.ne(x, last).unwrap();
+    let premise = cx.eq(y, one).unwrap();
+    let mut assumptions = Assumptions::new();
+    assumptions.assume_true(&mut cx, premise).unwrap();
+
+    for samples in [0, 128] {
+        let cfg = Config::default().with_samples(samples);
+        let mut q = Question::valid_under(&mut cx, goal, Some(&assumptions), &cfg).unwrap();
+        let Outcome::Refuted(model) = q.solve_remaining(&mut cx, &cfg).unwrap() else {
+            panic!("expected a counterexample satisfying the premise");
+        };
+        let values = cx.eval(&[premise, goal], &model[..]).unwrap();
+        assert!(values[0].is_ones() && values[1].is_zero());
+        // Enumeration tests all 256 x values before its candidate (x=255, y=0) is rejected.
+        // With sampling enabled a comparison-directed lane supplies the valid witness.
+        let extra = q.stats().samples.checked_sub(256).unwrap();
+        if samples == 0 {
+            assert_eq!(extra, 0);
+        } else {
+            assert!((1..=u64::from(samples)).contains(&extra));
+        }
+    }
+}
+
 fn small(samples: u32) -> Config {
     Config::default()
         .with_simplify(false)

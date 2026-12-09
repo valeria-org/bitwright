@@ -4,7 +4,7 @@
 use core::fmt::{self, Write};
 use std::collections::BTreeMap;
 
-use super::import::{Arr, Env, EnvMark, Sort, State, Sx, Tok, Val, check};
+use super::import::{AppFunction, Arr, Env, EnvMark, Sort, State, Sx, Tok, Val, check};
 use crate::engine::{Clock, Deadline};
 use crate::error::Error;
 use crate::expr::{Context, Expr};
@@ -1139,7 +1139,7 @@ impl<'a> Session<'a> {
             .env
             .apps
             .iter()
-            .filter(|a| a.function == name)
+            .filter(|a| matches!(&a.function, AppFunction::Declared(n) if n == name))
             .map(|a| (a.args.clone(), a.result))
             .collect();
         let mut rows: Vec<(Vec<u128>, String, String)> = Vec::new();

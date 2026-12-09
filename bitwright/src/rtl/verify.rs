@@ -288,8 +288,10 @@ impl Unroller {
         }
 
         let mut input_steps = Vec::with_capacity(depth + 1);
-        for (t, (ins, sts, _)) in self.frames.iter().enumerate().take(depth + 1) {
+        let mut array_steps = Vec::with_capacity(depth + 1);
+        for (t, (ins, sts, arrays)) in self.frames.iter().enumerate().take(depth + 1) {
             let mut row = Vec::with_capacity(ts.inputs.len());
+            let mut array_row = Vec::new();
             for ((name, _), &sym) in ts.inputs.iter().zip(ins) {
                 row.push((name.clone(), lookup_bv(cx, sym)?));
             }
@@ -300,11 +302,23 @@ impl Unroller {
                         row.push((st.name.clone(), lookup_bv(cx, sym)?));
                     }
                 }
+                for (st, &sym) in ts.array_states.iter().zip(arrays) {
+                    if st.next.is_none() {
+                        array_row.push((st.name.clone(), lookup_arr(cx, sym)?));
+                    }
+                }
             }
             input_steps.push(row);
+            array_steps.push(array_row);
         }
 
-        let trace = ts.simulate(cx, &init_states, &init_arrays, &input_steps)?;
+        let trace = ts.simulate_with_array_steps(
+            cx,
+            &init_states,
+            &init_arrays,
+            &input_steps,
+            &array_steps,
+        )?;
         if trace.bad_index.is_none() {
             return Err(Error::Contract(
                 "BMC counterexample trace did not trigger any bad signal on simulation".into(),

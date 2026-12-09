@@ -8841,11 +8841,10 @@ fn limb_digit_fixtures() {
              + (a * 333 >>u 11) + zext<32>(z:32 & 0x3fffff <u q))"
                 .to_string(),
             10,
-            // (With the words pass: the word of the two low digits' product is read first.)
-            "let %0 = extract<11, 21>(x);\n\
-             extract<11, 10>(%0 * 1021) + extract<22, 10>(x * 0x184a6bfd \
-             + zext<32>(%0) * 0xffe01800 + 0x3fffff - (z & 0x3fffff)) \
-             + extract<22, 10>(x) * 3 + trunc<10>(y)",
+            // Both carries are absorbed into slices of the partial products and their difference.
+            "extract<22, 10>(x * 0xb2c00001) * 3 + extract<22, 10>(z) + trunc<10>(y) \
+             + extract<11, 10>(extract<11, 21>(x) * 0xa6bfd) \
+             - extract<22, 10>(z - (x & 2047) * 0xa6bfd)",
         ),
         (high, 6, "extract<26, 6>(x * 0x6786a2b7)"),
     ] {

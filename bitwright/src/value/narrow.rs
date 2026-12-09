@@ -11,6 +11,34 @@ pub(crate) const fn mask(w: u16) -> u128 {
     }
 }
 
+/// Solve `coefficient * q == rhs` modulo `2^width`, choosing the sign-extended quotient
+/// when an even coefficient leaves its high bits unconstrained.
+pub(crate) fn solve_mul_mod_u64(coefficient: u64, rhs: u64, width: u16) -> Option<u64> {
+    debug_assert!((1..=64).contains(&width));
+    let mask = u64::MAX >> (64 - width);
+    let coefficient = coefficient & mask;
+    let rhs = rhs & mask;
+    if rhs == 0 {
+        return Some(0);
+    }
+    let shift = coefficient.trailing_zeros();
+    if shift > rhs.trailing_zeros() {
+        return None;
+    }
+    let odd = coefficient >> shift;
+    let mut inverse = 1u64;
+    // Starting from one correct bit, six Newton steps cover all 64 bits.
+    for _ in 0..6 {
+        inverse = inverse.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(inverse)));
+    }
+    let quotient_mask = mask >> shift;
+    let mut quotient = (rhs >> shift).wrapping_mul(inverse) & quotient_mask;
+    if quotient > quotient_mask / 2 {
+        quotient |= mask & !quotient_mask;
+    }
+    (coefficient.wrapping_mul(quotient) & mask == rhs).then_some(quotient)
+}
+
 #[inline]
 fn msb(a: u128, w: u16) -> bool {
     (a >> (w - 1)) & 1 == 1

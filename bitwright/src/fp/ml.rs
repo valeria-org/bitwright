@@ -472,9 +472,8 @@ pub fn within_abs_error(
 
 /// Exact real-valued relative-error predicate `|actual - expected| <= rel_tol * |expected|`.
 ///
-/// Widens to an exact product format (`F64` for formats up to `F32`, `F128` for `F64`) so
-/// `rel_tol * |expected|` has zero rounding error, then checks `Rtp(|actual - expected|) <= rhs`
-/// (exact over $\mathbb{R}$).
+/// Computes each endpoint of the tolerance interval with a single fused multiply-add,
+/// rounding inward. This preserves exactly the representable values in the real interval.
 pub fn within_rel_error(
     cx: &mut Context,
     fmt: FpFormat,
@@ -503,44 +502,22 @@ pub fn within_rel_error(
             .into());
         }
     }
-    let wide = if fmt.eb() <= 8 && fmt.sb() <= 24 {
-        FpFormat::F64
-    } else if fmt.eb() <= 11 && fmt.sb() <= 53 {
-        FpFormat::F128
-    } else {
-        fmt
-    };
-    let (aw, ew, tol_w) = if wide != fmt {
-        let aw = cx.fp(
-            FpOp::Convert {
-                to: wide,
-                rm: RoundingMode::Rne,
-            },
-            fmt,
-            &[actual],
-        )?;
-        let ew = cx.fp(
-            FpOp::Convert {
-                to: wide,
-                rm: RoundingMode::Rne,
-            },
-            fmt,
-            &[expected],
-        )?;
-        let tol_bv = fmt.convert(wide, RoundingMode::Rne, rel_tol)?;
-        let tol_w = cx.constant(&tol_bv)?;
-        (aw, ew, tol_w)
-    } else {
-        (actual, expected, cx.constant(rel_tol)?)
-    };
-    let a_lt_e = cx.fp_cmp(wide, FpCmpOp::Lt, aw, ew)?;
-    let hi = cx.select(a_lt_e, ew, aw)?;
-    let lo = cx.select(a_lt_e, aw, ew)?;
-    let neg_lo = cx.fp_neg(wide, lo)?;
-    let diff_up = cx.fp(FpOp::Add(RoundingMode::Rtp), wide, &[hi, neg_lo])?;
-    let abs_e = cx.fp_abs(wide, ew)?;
-    let rhs = cx.fp(FpOp::Mul(RoundingMode::Rtn), wide, &[tol_w, abs_e])?;
-    let finite_ok = cx.fp_cmp(wide, FpCmpOp::Le, diff_up, rhs)?;
+    let magnitude = cx.fp_abs(fmt, expected)?;
+    let tol = cx.constant(rel_tol)?;
+    let neg_tol = cx.fp_neg(fmt, tol)?;
+    let low = cx.fp(
+        FpOp::Fma(RoundingMode::Rtp),
+        fmt,
+        &[neg_tol, magnitude, expected],
+    )?;
+    let high = cx.fp(
+        FpOp::Fma(RoundingMode::Rtn),
+        fmt,
+        &[tol, magnitude, expected],
+    )?;
+    let above = cx.fp_cmp(fmt, FpCmpOp::Ge, actual, low)?;
+    let below = cx.fp_cmp(fmt, FpCmpOp::Le, actual, high)?;
+    let finite_ok = cx.bin(BinOp::And, above, below)?;
     apply_special_policy(cx, fmt, actual, expected, finite_ok, policy)
 }
 
@@ -653,6 +630,17 @@ impl QuantScheme {
         })
     }
 
+    /// Map signed codes into unsigned increasing order so differences and saturating
+    /// offsets cover the full distance between any two codes, including at 512 bits.
+    fn ordered(&self, cx: &mut Context, q: Expr) -> Result<Expr, Error> {
+        if self.signed {
+            let sign = cx.constant(&BitVec::smin(self.int_width))?;
+            cx.bin(BinOp::Xor, q, sign)
+        } else {
+            Ok(q)
+        }
+    }
+
     /// Quantizes floating-point expression `x` into a saturating `int_width`-bit integer:
     /// `clamp(round(x / scale) + zero_point, qmin, qmax)`.
     pub fn quantize(&self, cx: &mut Context, x: Expr) -> Result<Expr, Error> {
@@ -667,24 +655,33 @@ impl QuantScheme {
         }
         let scale_e = cx.constant(&self.scale)?;
         let scaled = cx.fp(FpOp::Div(self.rm), f, &[x, scale_e])?;
-        let rounded = cx.fp(FpOp::RoundToIntegral(self.rm), f, &[scaled])?;
-        let shifted = if self.zero_point.is_zero() {
-            rounded
-        } else {
-            let zp_fp = if self.signed {
-                f.from_sint(RoundingMode::Rne, &self.zero_point)
+        let w = self.int_width;
+        if self.zero_point.is_zero() {
+            let op = if self.signed {
+                FpOp::ToSInt(self.rm, w)
             } else {
-                f.from_uint(RoundingMode::Rne, &self.zero_point)
+                FpOp::ToUInt(self.rm, w)
             };
-            let zp_e = cx.constant(&zp_fp)?;
-            cx.fp(FpOp::Add(self.rm), f, &[rounded, zp_e])?
+            return cx.fp(op, f, &[scaled]);
+        }
+        let negative = cx.bit(scaled, f.width().bits() - 1)?;
+        let neg_scaled = cx.fp_neg(f, scaled)?;
+        let reverse = match self.rm {
+            RoundingMode::Rtp => RoundingMode::Rtn,
+            RoundingMode::Rtn => RoundingMode::Rtp,
+            rm => rm,
         };
-        let to_op = if self.signed {
-            FpOp::ToSInt(self.rm, self.int_width)
-        } else {
-            FpOp::ToUInt(self.rm, self.int_width)
-        };
-        cx.fp(to_op, f, &[shifted])
+        let pos = cx.fp(FpOp::ToUInt(self.rm, w), f, &[scaled])?;
+        let neg = cx.fp(FpOp::ToUInt(reverse, w), f, &[neg_scaled])?;
+        let zp = cx.constant(&self.zero_point)?;
+        let origin = self.ordered(cx, zp)?;
+        let up = cx.add_sat_u(origin, pos)?;
+        let down = cx.sub_sat_u(origin, neg)?;
+        let ordinal = cx.select(negative, down, up)?;
+        let result = self.ordered(cx, ordinal)?;
+        let nan = cx.fp_test(f, FpTest::Nan, x)?;
+        let zero = cx.zero(w)?;
+        cx.select(nan, zero, result)
     }
 
     /// Dequantizes an `int_width`-bit integer `q` back to [`float_format`](Self::float_format):
@@ -699,23 +696,16 @@ impl QuantScheme {
             .into());
         }
         let f = self.float_format;
-        let from_op = if self.signed {
-            FpOp::FromSInt(RoundingMode::Rne)
-        } else {
-            FpOp::FromUInt(RoundingMode::Rne)
-        };
-        let qf = cx.fp(from_op, f, &[q])?;
-        let shifted = if self.zero_point.is_zero() {
-            qf
-        } else {
-            let zp_fp = if self.signed {
-                f.from_sint(RoundingMode::Rne, &self.zero_point)
-            } else {
-                f.from_uint(RoundingMode::Rne, &self.zero_point)
-            };
-            let neg_zp = cx.constant(&f.neg(&zp_fp)?)?;
-            cx.fp(FpOp::Add(RoundingMode::Rne), f, &[qf, neg_zp])?
-        };
+        let q = self.ordered(cx, q)?;
+        let zp = cx.constant(&self.zero_point)?;
+        let zp = self.ordered(cx, zp)?;
+        let negative = cx.cmp(CmpOpExt::Ult, q, zp)?;
+        let pos = cx.bin(BinOp::Sub, q, zp)?;
+        let neg = cx.bin(BinOp::Sub, zp, q)?;
+        let mag = cx.select(negative, neg, pos)?;
+        let value = cx.fp(FpOp::FromUInt(RoundingMode::Rne), f, &[mag])?;
+        let negated = cx.fp_neg(f, value)?;
+        let shifted = cx.select(negative, negated, value)?;
         let scale_e = cx.constant(&self.scale)?;
         cx.fp(FpOp::Mul(self.rm), f, &[shifted, scale_e])
     }

@@ -26,6 +26,7 @@ use crate::expr::{Context, Expr, OpCode};
 use crate::hash::{IdMap, IdSet};
 use crate::ops::{BinOp, UnOp};
 use crate::value::BitVec;
+use crate::value::narrow::solve_mul_mod_u64;
 
 /// Maximum supported variable slots for bit-parallel normalization (`2^8 = 256` truth-table entries).
 const HARD_MAX_VARS: u8 = 8;
@@ -112,8 +113,7 @@ impl Default for LinearConfig {
 /// Automatically clears cached proofs if passed to a different [`Context`] or after a rollback.
 #[derive(Debug, Default)]
 pub struct LinearWorkspace {
-    ctx_tag: Option<NonZeroU32>,
-    last_len: usize,
+    arena_revision: Option<(NonZeroU32, u64)>,
     /// Depth-independent constant proofs: `node -> (answer_u64, proof_tree_height)`.
     const_memo: IdMap<u32, (Option<u64>, u16)>,
     /// Cached bounded DAG sizes (up to `MAX_OWN_NODES + 1`).
@@ -130,22 +130,19 @@ impl LinearWorkspace {
 
     /// Clears cached constant proofs and bounded DAG sizes while retaining allocated capacity.
     pub fn clear(&mut self) {
-        self.ctx_tag = None;
-        self.last_len = 0;
+        self.arena_revision = None;
         self.const_memo.clear();
         self.size_memo.clear();
         self.eval_vals.clear();
     }
 
     fn sync_context(&mut self, cx: &Context) {
-        let tag = cx.context_tag();
-        let len = cx.len();
-        if self.ctx_tag != Some(tag) || len < self.last_len {
+        let revision = cx.arena_revision();
+        if self.arena_revision != Some(revision) {
             self.const_memo.clear();
             self.size_memo.clear();
-            self.ctx_tag = Some(tag);
+            self.arena_revision = Some(revision);
         }
-        self.last_len = len;
     }
 
     fn own_size(&mut self, cx: &Context, n: u32) -> usize {
@@ -703,40 +700,6 @@ fn mask_bit_runs(mut mask: u64) -> Option<([(u16, u16); 8], usize)> {
         mask &= !(low_u64(len) << lo);
     }
     Some((runs, n))
-}
-
-#[inline]
-fn odd_inv_u64(odd: u64) -> u64 {
-    let mut inv = 1u64;
-    for _ in 0..5 {
-        inv = inv.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(inv)));
-    }
-    inv
-}
-
-/// Solves `q * coeff ≡ rhs (mod 2^valid_bits)` when `tz(rhs) >= tz(coeff)`, returning the
-/// sign-canonical representative modulo `2^valid_bits` (so `-1` stays `low_u64(valid_bits)`).
-fn solve_mul_mod_u64(coeff: u64, rhs: u64, valid_bits: u16) -> Option<u64> {
-    let m = low_u64(valid_bits);
-    let c = coeff & m;
-    let r = rhs & m;
-    if r == 0 {
-        return Some(0);
-    }
-    if c == 0 {
-        return None;
-    }
-    let tz = c.trailing_zeros();
-    if r.trailing_zeros() < tz || tz >= u32::from(valid_bits) {
-        return None;
-    }
-    let eff_bits = valid_bits - tz as u16;
-    let eff_m = low_u64(eff_bits);
-    let mut q = ((r >> tz).wrapping_mul(odd_inv_u64(c >> tz))) & eff_m;
-    if eff_bits < valid_bits && (q >> (eff_bits - 1)) & 1 == 1 {
-        q |= m & !eff_m;
-    }
-    Some(q & m)
 }
 
 /// Checks if `a + k (mod 2^valid_bits)` is strictly bitwise (deterministic carry into every bit
@@ -3868,10 +3831,12 @@ impl BpCtx<'_> {
             OpCode::Sub => Some((node.a, node.b, 0)),
             _ => None,
         };
-        if let Some((a_id, base_id, mut s)) = neg_shift_case {
-            if s == 0 {
-                s = (structural_live_bits(cx, base_id, 6) & low_m).trailing_zeros() as u16;
-            }
+        if let Some((a_id, base_id, peeled_shift)) = neg_shift_case {
+            let s = if peeled_shift == 0 {
+                (structural_live_bits(cx, base_id, 6) & low_m).trailing_zeros() as u16
+            } else {
+                peeled_shift
+            };
             if s < valid_bits {
                 let hi_m = low_m & !low_u64(s);
                 let ka = structural_kb(cx, a_id, 6);
@@ -3885,27 +3850,14 @@ impl BpCtx<'_> {
                         };
                         t
                     };
-                    let ty = if cx
-                        .node(
-                            if node.op == OpCode::Sub || neg_shifted_of(cx, node.b, ew).is_some() {
-                                node.b
-                            } else {
-                                node.a
-                            },
-                        )
-                        .op
-                        == OpCode::Mul
-                    {
-                        let Some(t) = self.bp_table(cx, base_id, valid_bits - s, out_shift + s)?
-                        else {
-                            return Ok(None);
-                        };
-                        t
-                    } else {
-                        let Some(t) = self.bp_table(cx, base_id, valid_bits, out_shift)? else {
-                            return Ok(None);
-                        };
-                        t
+                    let Some(ty) = self.bp_table(
+                        cx,
+                        base_id,
+                        valid_bits - peeled_shift,
+                        out_shift + peeled_shift,
+                    )?
+                    else {
+                        return Ok(None);
                     };
                     self.has_special = true;
                     let lo_vm = lo_m << out_shift;
@@ -5351,6 +5303,84 @@ mod tests {
     use super::*;
     use crate::ParseOptions;
     use crate::value::Width;
+
+    #[test]
+    fn scaled_terms_and_borrow_free_products_preserve_values() {
+        for (width, source, expected) in [
+            (
+                Width::W64,
+                "let k = 0x300000003; let a = x*3; let b = x*k; \
+                 ((a | k) << 1) - b - k - (a ^ k)",
+                0xffff_fffd_0000_0000,
+            ),
+            (
+                Width::W8,
+                "let a = x | 0xfe; let b = y*6; ((a-b) & 2) + ((b << 1) & 2)",
+                0,
+            ),
+        ] {
+            let mut cx = Context::new();
+            let original = cx.parse(source, &ParseOptions::width(width)).unwrap();
+            let normalized = normalize_linear(
+                &mut cx,
+                original,
+                &LinearConfig::default(),
+                &mut LinearWorkspace::new(),
+            )
+            .unwrap()
+            .expr;
+            let env = crate::FnEnv(|_: &crate::SymbolKey, w| Some(BitVec::one(w)));
+            let values = cx.eval(&[original, normalized], &env).unwrap();
+            assert_eq!(
+                values,
+                [BitVec::wrapping_from_u64(width, expected); 2],
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_forgets_reused_node_indices_after_regrowth_or_fork() {
+        let cfg = LinearConfig::default();
+        let mut ws = LinearWorkspace::new();
+        let mut cx = Context::new();
+        let w = Width::W8;
+        let x = cx.symbol("x", w).unwrap();
+        let y = cx.symbol("y", w).unwrap();
+        let cp = cx.checkpoint();
+        let mut fork = cx.fork();
+        let zero = cx
+            .parse("(x & y) + (x | y) - x - y", &ParseOptions::width(w))
+            .unwrap();
+        let zero_idx = zero.index();
+        let replacement = |cx: &mut Context| {
+            let mut e = x;
+            while e.index() < zero_idx {
+                e = cx.add(e, y).unwrap();
+            }
+            assert_eq!(e.index(), zero_idx);
+            e
+        };
+        assert_eq!(
+            decide_linear_const(&mut cx, zero, &cfg, &mut ws).unwrap(),
+            Some(BitVec::zero(w))
+        );
+        let other = replacement(&mut fork);
+        assert_eq!(
+            decide_linear_const(&mut fork, other, &cfg, &mut ws).unwrap(),
+            None
+        );
+        assert_eq!(
+            decide_linear_const(&mut cx, zero, &cfg, &mut ws).unwrap(),
+            Some(BitVec::zero(w))
+        );
+        cx.rollback(cp).unwrap();
+        let other = replacement(&mut cx);
+        assert_eq!(
+            decide_linear_const(&mut cx, other, &cfg, &mut ws).unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn bitpos_proves_arbitrary_mask_constant_over_six_variables() {

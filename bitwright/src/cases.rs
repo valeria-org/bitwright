@@ -640,12 +640,10 @@ impl Splitter<'_> {
                 els: Box::new(Case::Leaf(cut.els)),
             });
         }
-        // Try multi-value small-domain cuts (e.g., `umulhi(mix, 10)` or `x & 0xf`) when no
-        // 1-bit guard already settled both sides to constants.
         if self.cfg.max_domain_values >= 2
             && self.cfg.max_domain_cuts > 0
             && !self.spent_out()
-            && let Some(case) = self.best_domain_cut(cx, node, active)?
+            && let Some(case) = self.best_domain_cut(cx, node, active, best_bool.as_ref())?
         {
             return Ok(case);
         }
@@ -858,6 +856,7 @@ impl Splitter<'_> {
         cx: &mut Context,
         node: Expr,
         active: Option<&Assumptions>,
+        bool_cut: Option<&Cut>,
     ) -> Result<Option<Case>, Error> {
         let max_vals = self.cfg.max_domain_values.min(HARD_MAX_DOMAIN_VALUES);
         if max_vals < 2 || self.spent_out() {
@@ -934,16 +933,25 @@ impl Splitter<'_> {
         // Enumerate small domains for candidate nodes; prefer deepest from root (smallest height,
         // closest to leaves), then smallest domain size, then lowest node id.
         let mut cuts: Vec<(u32, usize, u32, Expr, Vec<BitVec>)> = Vec::new();
+        // A guard that already exposes a constant arm is cheaper than enumerating the
+        // values of a deeper expression containing that same selection.
+        let max_height = bool_cut
+            .filter(|cut| cut.constants > 0)
+            .map(|cut| cx.height(cut.guard))
+            .transpose()?;
         for id in cand_ids {
             if self.spent_out() {
                 break;
             }
             let e = cx.handle(id);
+            let h = cx.height(e)?;
+            if max_height.is_some_and(|limit| h >= limit) {
+                continue;
+            }
             let Some(vals) = cx.enumerate_values_under(e, active, max_vals)? else {
                 continue;
             };
             if vals.len() >= 2 {
-                let h = cx.height(e)?;
                 cuts.push((h, vals.len(), id, e, vals));
             }
         }

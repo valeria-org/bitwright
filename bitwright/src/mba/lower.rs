@@ -834,29 +834,11 @@ fn deduplicate_peers(
                     let mask = u64::MAX >> (64 - wj);
                     let (mi, mj) = (mi & mask, mj & mask);
                     if uj == ui && mi != 0 && mj != 0 {
-                        let tzi = mi.trailing_zeros();
-                        let tzj = mj.trailing_zeros();
-                        if tzj >= tzi && tzi < u32::from(wj) {
-                            let eff_bits = wj - tzi as u16;
-                            let eff_m = u64::MAX >> (64 - eff_bits);
-                            let odd_i = mi >> tzi;
-                            let mut inv = 1u64;
-                            for _ in 0..5 {
-                                inv = inv.wrapping_mul(2u64.wrapping_sub(odd_i.wrapping_mul(inv)));
-                            }
-                            let mut q = ((mj >> tzi).wrapping_mul(inv)) & eff_m;
-                            if eff_bits < wj && (q >> (eff_bits - 1)) & 1 == 1 {
-                                q |= mask & !eff_m;
-                            }
-                            let q = q & mask;
-                            let mag = q.min(q.wrapping_neg() & mask);
-                            if mag > 0 && (mag <= 16 || mag.is_power_of_two()) {
-                                let w = cx.width_of(aj);
-                                return Some((
-                                    atoms[i],
-                                    PeerOp::Mul(BitVec::wrapping_from_u64(w, q)),
-                                ));
-                            }
+                        let q = crate::value::narrow::solve_mul_mod_u64(mi, mj, wj)?;
+                        let mag = q.min(q.wrapping_neg() & mask);
+                        if mag > 0 && (mag <= 16 || mag.is_power_of_two()) {
+                            let w = cx.width_of(aj);
+                            return Some((atoms[i], PeerOp::Mul(BitVec::wrapping_from_u64(w, q))));
                         }
                     }
                 }

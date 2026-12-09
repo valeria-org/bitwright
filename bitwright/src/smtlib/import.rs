@@ -630,8 +630,10 @@ pub(super) struct Env {
     pub(super) array_eqs: Vec<(Expr, Val, Val)>,
     indices: Vec<Expr>,
     index_set: HashSet<Expr>,
-    /// Applications ever made: a result's symbol is numbered by it, so never reused.
-    app_count: u64,
+    /// Counter for symbols private to the import.
+    next_private: u64,
+    /// Unspecified FP encodings shared by every invocation of an operator.
+    fp_choices: HashMap<(FpFormat, FpChoice), Expr>,
     /// Defined sorts (`define-sort` without parameters), and their names in order.
     sorts: HashMap<String, Sort>,
     sort_journal: Vec<String>,
@@ -664,7 +666,8 @@ impl Env {
             array_eqs: Vec::new(),
             indices: Vec::new(),
             index_set: HashSet::new(),
-            app_count: 0,
+            next_private: 0,
+            fp_choices: HashMap::new(),
             sorts: HashMap::new(),
             sort_journal: Vec::new(),
             reserved_read_prefixes: HashSet::new(),
@@ -768,9 +771,22 @@ pub(super) struct Uf {
     pub(super) result: Sort,
 }
 
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum FpChoice {
+    MixedZero { min: bool, negative_first: bool },
+    NanBits,
+}
+
+/// Identity used for congruence, including SMT-LIB's unspecified conversions.
+#[derive(PartialEq, Eq)]
+pub(super) enum AppFunction {
+    Declared(String),
+    FpToInt(FpFormat, FpOp),
+}
+
 /// An application of an uninterpreted function: the symbol that stands for its result.
 pub(super) struct App {
-    pub(super) function: String,
+    pub(super) function: AppFunction,
     pub(super) args: Vec<Val>,
     pub(super) result: Val,
 }
@@ -1030,22 +1046,13 @@ impl<'a, 's> State<'a, 's> {
                     let outer = self.scope.len();
                     let bound = self.bound(sx, bindings)?;
                     for (name, bsort) in bound {
-                        self.env.app_count += 1;
-                        let key = format!("{name}!{}", self.env.app_count);
                         let val = match bsort {
-                            BoundSort::Bool => {
-                                Val::Bool(self.cx.symbol(SymbolKey::from(key.as_str()), Width::W1)?)
-                            }
-                            BoundSort::Bv(w) => {
-                                Val::Bv(self.cx.symbol(SymbolKey::from(key.as_str()), w)?)
-                            }
-                            BoundSort::Fp(f) => Val::Fp(
-                                self.cx.symbol(SymbolKey::from(key.as_str()), f.width())?,
-                                f,
-                            ),
+                            BoundSort::Bool => Val::Bool(self.private_symbol(Width::W1)?),
+                            BoundSort::Bv(w) => Val::Bv(self.private_symbol(w)?),
+                            BoundSort::Fp(f) => Val::Fp(self.private_symbol(f.width())?, f),
                             BoundSort::Rm => {
                                 let w3 = Width::new(3).unwrap_or(Width::W1);
-                                let e = self.cx.symbol(SymbolKey::from(key.as_str()), w3)?;
+                                let e = self.private_symbol(w3)?;
                                 let five = self.cx.constant(&BitVec::wrapping_from_u64(w3, 5))?;
                                 let in_range = self.cx.cmp(CmpOpExt::Ult, e, five)?;
                                 self.env.out.assertions.push(in_range);
@@ -1213,7 +1220,7 @@ impl<'a, 's> State<'a, 's> {
         &mut self,
         sx: &Sx<'s>,
         id: u32,
-        op: &str,
+        function: AppFunction,
         uf: &Uf,
         args: &[(u32, Val)],
     ) -> Result<Val, Error> {
@@ -1224,7 +1231,8 @@ impl<'a, 's> State<'a, 's> {
             self.check_sort(sx, a, v, sort)?;
         }
         let vals: Vec<Val> = args.iter().map(|&(_, v)| v).collect();
-        if let Some(app) = (self.env.apps.iter()).find(|app| app.function == op && app.args == vals)
+        if let Some(app) =
+            (self.env.apps.iter()).find(|app| app.function == function && app.args == vals)
         {
             return Ok(app.result);
         }
@@ -1236,16 +1244,14 @@ impl<'a, 's> State<'a, 's> {
                 unreachable!("refused at the declaration")
             }
         };
-        self.env.app_count += 1;
-        let key = format!("{op}!{}", self.env.app_count);
-        let e = self.cx.symbol(SymbolKey::from(key.as_str()), w)?;
+        let e = self.private_symbol(w)?;
         let result = match uf.result {
             Sort::Bool => Val::Bool(e),
             Sort::Fp(f) => Val::Fp(e, f),
             _ => Val::Bv(e),
         };
         for k in 0..self.env.apps.len() {
-            if self.env.apps[k].function != op {
+            if self.env.apps[k].function != function {
                 continue;
             }
             let (other_args, other) = (self.env.apps[k].args.clone(), self.env.apps[k].result);
@@ -1290,7 +1296,7 @@ impl<'a, 's> State<'a, 's> {
             self.env.out.assertions.push(constraint);
         }
         self.env.apps.push(App {
-            function: op.to_string(),
+            function,
             args: vals,
             result,
         });
@@ -1317,21 +1323,38 @@ impl<'a, 's> State<'a, 's> {
         }
     }
 
-    /// The symbol a declared constant is. In a session a name may be declared again, at
-    /// another width, once the scope of its first declaration closed, while the context
-    /// keeps the first symbol: the later one is then a symbol of its own, `name!k`.
+    /// The lexer never includes a vertical bar in a script symbol. Also skip keys already
+    /// allocated by another import or by a caller sharing the context.
+    fn private_key(&mut self) -> SymbolKey {
+        loop {
+            let n = self.env.next_private;
+            self.env.next_private += 1;
+            let key = SymbolKey::from(format!("smt|{n}").as_str());
+            if self.cx.find_symbol(&key).is_none() && !self.cx.arr_symbols.index.contains_key(&key)
+            {
+                return key;
+            }
+        }
+    }
+
+    fn private_symbol(&mut self, w: Width) -> Result<Expr, Error> {
+        let key = self.private_key();
+        self.cx.symbol(key, w)
+    }
+
+    fn fp_choice(&mut self, f: FpFormat, choice: FpChoice, w: Width) -> Result<Expr, Error> {
+        if let Some(&symbol) = self.env.fp_choices.get(&(f, choice)) {
+            return Ok(symbol);
+        }
+        let symbol = self.private_symbol(w)?;
+        self.env.fp_choices.insert((f, choice), symbol);
+        Ok(symbol)
+    }
+
+    /// The context retains symbols after pop, so redeclarations at another sort need a new key.
     fn symbol_of(&mut self, name: &str, w: Width) -> Result<Expr, Error> {
         match self.cx.symbol(key_of(name), w) {
-            Err(Error::SymbolWidthConflict { .. }) if self.env.session => {
-                let mut k = 1u32;
-                loop {
-                    let other = format!("{name}!{k}");
-                    match self.cx.symbol(SymbolKey::from(other.as_str()), w) {
-                        Err(Error::SymbolWidthConflict { .. }) => k += 1,
-                        r => return r,
-                    }
-                }
-            }
+            Err(Error::SymbolWidthConflict { .. }) if self.env.session => self.private_symbol(w),
             r => r,
         }
     }
@@ -1344,17 +1367,8 @@ impl<'a, 's> State<'a, 's> {
     ) -> Result<crate::ArrayExpr, Error> {
         match self.cx.array_symbol(key_of(name), index, elem) {
             Err(Error::Unsupported(_)) if self.env.session => {
-                let mut k = 1u32;
-                loop {
-                    let other = format!("{name}!{k}");
-                    match self
-                        .cx
-                        .array_symbol(SymbolKey::from(other.as_str()), index, elem)
-                    {
-                        Err(Error::Unsupported(_)) => k += 1,
-                        r => return r,
-                    }
-                }
+                let key = self.private_key();
+                self.cx.array_symbol(key, index, elem)
             }
             r => r,
         }
@@ -1370,7 +1384,7 @@ impl<'a, 's> State<'a, 's> {
         args: &[(u32, Val)],
     ) -> Result<Val, Error> {
         if let Some(uf) = self.env.ufs.get(op).cloned() {
-            return self.apply_uf(sx, id, op, &uf, args);
+            return self.apply_uf(sx, id, AppFunction::Declared(op.to_owned()), &uf, args);
         }
         let Some(fun) = self.env.funs.get(op).cloned() else {
             return Err(Error::Unsupported(format!("the operator {op}")));
@@ -1440,7 +1454,7 @@ impl<'a, 's> State<'a, 's> {
             for k in 0..bits.div_ceil(wide::LIMB) {
                 let w = Width::new(wide::LIMB.min(bits - k * wide::LIMB) as u16)
                     .map_err(|e| sx.err(sort_id, &e.to_string()))?;
-                limbs.push(self.symbol_of(&format!("{name}!limb{k}"), w)?);
+                limbs.push(self.private_symbol(w)?);
             }
             self.env.wides.push(Wide { limbs, bits });
             let at = self.env.wides.len() as u32 - 1;
@@ -1597,14 +1611,8 @@ impl<'a, 's> State<'a, 's> {
         let Some((index, _)) = self.array_sort(a)? else {
             return Err(Error::Unsupported("expected an array".into()));
         };
-        self.env.app_count += 1;
-        let n = self.env.app_count;
-        let e = self
-            .cx
-            .symbol(SymbolKey::from(format!("=!{n}").as_str()), Width::W1)?;
-        let witness = self
-            .cx
-            .symbol(SymbolKey::from(format!("=!{n}!index").as_str()), index)?;
+        let e = self.private_symbol(Width::W1)?;
+        let witness = self.private_symbol(index)?;
         self.note_index(witness)?;
         let (x, y) = (self.read(a, witness)?, self.read(b, witness)?);
         let differ = self.cx.cmp(CmpOpExt::Ne, x, y)?;
@@ -2653,9 +2661,8 @@ impl<'s> State<'_, 's> {
                 let rounded = self.cx.fp(FpOp::RoundToIntegral(rm), f, &[e])?;
                 let n = u32::from(w.bits());
                 let mut ok = {
-                    // Checking `rounded` also catches finite inputs that round to `±∞`.
-                    let nan = self.cx.fp_test(f, FpTest::Nan, rounded)?;
-                    let inf = self.cx.fp_test(f, FpTest::Infinite, rounded)?;
+                    let nan = self.cx.fp_test(f, FpTest::Nan, e)?;
+                    let inf = self.cx.fp_test(f, FpTest::Infinite, e)?;
                     let either = self.cx.bin(BinOp::Or, nan, inf)?;
                     self.cx.un(UnOp::Not, either)?
                 };
@@ -2664,13 +2671,14 @@ impl<'s> State<'_, 's> {
                 } else {
                     Some(f.zero(false))
                 };
-                let bounds = [
-                    (low, FpCmpOp::Ge),
-                    (
-                        power_of_two(f, if signed { n - 1 } else { n }, false),
-                        FpCmpOp::Lt,
-                    ),
-                ];
+                let high_power = if signed { n - 1 } else { n };
+                // On tiny exponent ranges rounding a finite input to an integer can overflow
+                // the source format. Its mathematical magnitude is then exactly 2^(emax+1).
+                // This power is excluded by an equal upper bound, and included by an equal
+                // (negative) lower bound.
+                let high = power_of_two(f, high_power, false)
+                    .or_else(|| (high_power == 1u32 << (f.eb() - 1)).then(|| f.inf(false)));
+                let bounds = [(low, FpCmpOp::Ge), (high, FpCmpOp::Lt)];
                 for (bound, cmp) in bounds {
                     // A bound beyond the format's largest finite value holds of every one.
                     let Some(bound) = bound else { continue };
@@ -2678,20 +2686,17 @@ impl<'s> State<'_, 's> {
                     let within = self.cx.fp_cmp(f, cmp, rounded, bound)?;
                     ok = self.cx.bin(BinOp::And, ok, within)?;
                 }
-                let rm_tag = match rm {
-                    RoundingMode::Rne => "rne",
-                    RoundingMode::Rna => "rna",
-                    RoundingMode::Rtp => "rtp",
-                    RoundingMode::Rtn => "rtn",
-                    RoundingMode::Rtz => "rtz",
-                };
-                let tag = if signed { "fp.to_sbv" } else { "fp.to_ubv" };
-                let uf_name = format!("!{tag}!{rm_tag}!{}.{}!{}", f.eb(), f.sb(), w.bits());
                 let uf = Uf {
                     params: vec![Sort::Fp(f)],
                     result: Sort::Bv(w),
                 };
-                let Val::Bv(any) = self.apply_uf(sx, id, &uf_name, &uf, &[(id, Val::Fp(e, f))])?
+                let Val::Bv(any) = self.apply_uf(
+                    sx,
+                    id,
+                    AppFunction::FpToInt(f, op),
+                    &uf,
+                    &[(id, Val::Fp(e, f))],
+                )?
                 else {
                     unreachable!("to_sbv/to_ubv unspecified UF always returns Bv")
                 };
@@ -2784,11 +2789,14 @@ impl<'s> State<'_, 's> {
                 );
                 let differ = self.cx.bin(BinOp::Xor, na, nb)?;
                 let mixed = self.cx.bin(BinOp::And, zeros, differ)?;
-                let mut choice = |order: &str| {
-                    let name = format!("{op}!unspecified!{}.{}!{order}", f.eb(), f.sb());
-                    self.cx.symbol(SymbolKey::from(name.as_str()), Width::W1)
+                let mut choice = |negative_first| {
+                    let choice = FpChoice::MixedZero {
+                        min: op == "fp.min",
+                        negative_first,
+                    };
+                    self.fp_choice(f, choice, Width::W1)
                 };
-                let (neg_first, pos_first) = (choice("-+")?, choice("+-")?);
+                let (neg_first, pos_first) = (choice(true)?, choice(false)?);
                 let negative = self.cx.select(na, neg_first, pos_first)?;
                 let (minus, plus) = (
                     self.cx.constant(&f.zero(true))?,
@@ -2838,8 +2846,7 @@ impl<'s> State<'_, 's> {
                 if self.env.session {
                     // In a solver session, `fp.to_ieee_bv` on NaN may choose any NaN bit-pattern,
                     // functionally congruent across all NaNs (all NaNs are equal in FloatingPoint).
-                    let key = format!("!fp.to_ieee_bv!nan!{}.{}", f.eb(), f.sb());
-                    let nan_bv = self.cx.symbol(SymbolKey::from(key.as_str()), f.width())?;
+                    let nan_bv = self.fp_choice(f, FpChoice::NanBits, f.width())?;
                     let valid_nan = self.cx.fp_test(f, FpTest::Nan, nan_bv)?;
                     let chosen_nan = self.cx.select(valid_nan, nan_bv, canonical)?;
                     Ok(Val::Bv(self.cx.select(nan, chosen_nan, xs[0])?))

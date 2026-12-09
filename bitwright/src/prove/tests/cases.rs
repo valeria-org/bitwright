@@ -235,12 +235,15 @@ fn a_knapsack_guard_over_a_small_field_is_enumerated() {
         .map(|k| format!("select(extract<{k}, 1>(t:16), {:#x}:64, 0)", weights[k]))
         .collect();
     let src = format!("select({} == {target:#x}, 0x20:64, 0x10)", sum.join(" + "));
-    let without = walk().with_escalation(false);
+    // Exercise enumeration on its own. The affine preimage pass can also solve
+    // this guard directly, even with escalation disabled.
+    let cfg = walk().with_affine_bits_max_bits(0);
+    let without = cfg.with_escalation(false);
     let mut cx = Context::new();
     let (out, _) = ask(&mut cx, &src, 0x10, &without);
     assert!(matches!(out, Outcome::Unknown(_)), "{out:?}");
     let mut cx = Context::new();
-    let (out, e) = ask(&mut cx, &src, 0x10, &walk().with_case_splits(0));
+    let (out, e) = ask(&mut cx, &src, 0x10, &cfg.with_case_splits(0));
     refutes(&mut cx, e, 0x10, &out);
 }
 

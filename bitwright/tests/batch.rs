@@ -601,13 +601,20 @@ fn a_node_constant_under_the_assumptions_is_a_proof_of_its_own() {
             }
         }
     }
-    // Without such hubs the second is left to one search, which the limits stop.
+    // With assumed hubs disabled, an independent proof can still find the constant.
+    // If the search exhausts its budget, it reports its own cost.
     let plain = placement_config();
     let plain = plain.with_split(plain.split.with_assumed(false));
     let session = Session::new(plain);
     let reply = session.run(&mut cx, &asks[1..2]).unwrap().remove(0);
-    let Answer::Unknown(why) = &reply.answer else {
-        panic!("{:?}", reply.answer);
+    let why = match &reply.answer {
+        Answer::Constant(value) => {
+            assert_eq!(Some(0xffff_cffe_0000_0b48), value.to_u64());
+            assert_eq!(session.stats().hubs_assumed, 0);
+            return;
+        }
+        Answer::Unknown(why) => why,
+        other => panic!("{other:?}"),
     };
     let &prove::Unknown::Budget { propagations, .. } = why.reason() else {
         panic!("{why:?}");

@@ -805,7 +805,8 @@ pub(super) fn apply(
     if deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
         return Ok(goal);
     }
-    let (cmp_facts, cond_facts, direct_facts) = collect_facts(cx, assumptions, extra_facts);
+    let current = assumptions.map(|a| a.refreshed(cx)).transpose()?;
+    let (cmp_facts, cond_facts, direct_facts) = collect_facts(cx, current.as_deref(), extra_facts);
 
     // Single bounded walk of `goal` to collect comparisons and candidate 1-bit guards.
     let mut seen: IdMap<u32, ()> = IdMap::default();

@@ -60,13 +60,14 @@ assert.equal(bw.toLean("bswap(x)", "", 16), "((x.extractLsb' 0 8) ++ (x.extractL
 assert.ok(bw.toLean("clz(x)", "", 8).includes("extractLsb'"));
 assert.throws(() => bw.toLean("pdep(x, y)", "", 32), /pdep/);
 // Rules of your own: checked, then linked; an unsound one is refused unless trusted.
-const mine = 'bitwright 1;\ngroup mine {\n  #[allow(BW0407)]\n  rule ctz_bitrev<W>(x: W) { ctz(bitrev(x)) => clz(x) }\n}\n';
+const mine = 'bitwright 1;\ngroup mine {\n  #[allow(BW0407)]\n  rule ctz_shifted_or<W>(x: W) { ctz(x | (x << 1)) => ctz(x) }\n}\n';
 const checked = bw.checkRules(mine);
 assert.equal(checked.rules.length, 1);
 assert.equal(checked.rules[0].verdict, "sound");
-const withMine = bw.trace("ctz(bitrev(y))", 16, { rules: mine, phases: ["local"] }).trim().split("\n").map((l) => JSON.parse(l));
-assert.ok(withMine.some((l) => l.name === "mine::ctz_bitrev" && l.source.startsWith("rule ctz_bitrev")));
-assert.ok(withMine.some((l) => l.ev === "applied"));
+const withMine = bw.trace("ctz(y | (y << 1))", 16, { rules: mine, phases: ["local"] }).trim().split("\n").map((l) => JSON.parse(l));
+const userRule = withMine.find((l) => l.name === "mine::ctz_shifted_or");
+assert.ok(userRule?.source.startsWith("rule ctz_shifted_or"));
+assert.ok(withMine.some((l) => l.ev === "applied" && l.rule === userRule.rule));
 const unsound = 'bitwright 1;\ngroup bad {\n  #[allow(BW0407)]\n  rule add_is_or<W>(x: W, y: W) { x + y => x | y }\n}\n';
 assert.equal(bw.checkRules(unsound).rules[0].verdict, "unsound");
 assert.throws(() => bw.trace("a + b", 8, { rules: unsound }), /unsound/);
@@ -251,7 +252,9 @@ const omtSession = bw.runSmtlib(
   "(set-logic QF_BV)(declare-const x (_ BitVec 8))(assert (bvult x #x05))(maximize x)(check-sat)(get-objectives)",
 );
 assert.match(omtSession, /^sat\n\(objectives\n \(x #x04\)\n\)/);
-assert.equal(bw.functionalDef(["y * 3 == x + 6"], "y", ["x"], 32), "x * 0xaaaaaaab + 2");
+const definition = bw.functionalDef(["y * 3 == x + 6"], "y", ["x"], 32);
+assert.ok(definition !== null);
+assert.equal(bw.equivalent(`(${definition}) * 3`, "x + 6", 32), "equivalent");
 
 // Track 7C WASM parity: saturate, synthesizeWith, decompose, isDeterminedBy, tightenFacts,
 // minimize/maximize, decompile preset, classes/contextPush, and site.fp*.

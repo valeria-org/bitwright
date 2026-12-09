@@ -340,9 +340,8 @@ impl Marks {
     }
 }
 
-/// The only process-wide state in bitwright: a counter that gives every context generation
-/// (each new context, and each `clear()`) a distinct handle tag. Tags repeat only after 2^32
-/// generations have been created in the process. It never influences any result or output.
+/// Supplies handle tags to new and cleared contexts, and distinct cache identities to forks.
+/// A tag can repeat after the 32-bit counter wraps.
 static TAGS: AtomicU32 = AtomicU32::new(0);
 
 fn fresh_tag() -> NonZeroU32 {
@@ -388,6 +387,8 @@ pub struct Context {
     pub(crate) arr_symbols: ArrSymbolTable,
     config: ContextConfig,
     generation: u32,
+    // Forks share expression handles but have independent node storage.
+    arena_revision: (NonZeroU32, u64),
     pub(crate) declaration_revision: u64,
     tag: NonZeroU32,
     retired: [u32; RETIRED],
@@ -447,6 +448,7 @@ impl Context {
             arr_symbols: self.arr_symbols.clone(),
             config: self.config.clone(),
             generation: self.generation,
+            arena_revision: (fresh_tag(), 0),
             declaration_revision: self.declaration_revision,
             tag: self.tag,
             retired: self.retired,
@@ -473,6 +475,7 @@ impl Context {
 
     /// An empty context.
     pub fn with_config(config: ContextConfig) -> Self {
+        let tag = fresh_tag();
         Context {
             nodes: Vec::new(),
             meta: Vec::new(),
@@ -483,7 +486,8 @@ impl Context {
             config,
             generation: 0,
             declaration_revision: 0,
-            tag: fresh_tag(),
+            tag,
+            arena_revision: (tag, 0),
             retired: [0; RETIRED],
             counters: ArenaCounters::default(),
             engine_mode: false,
@@ -590,12 +594,13 @@ impl Context {
         self.retired.rotate_right(1);
         self.retired[0] = self.tag.get();
         self.tag = fresh_tag();
+        self.arena_revision = (self.tag, 0);
     }
 
-    /// The context's generation tag (changes on `Context::new` and `Context::clear`).
+    /// Identifies a sequence of append-only node indices for external workspace caches.
     #[inline]
-    pub(crate) fn context_tag(&self) -> NonZeroU32 {
-        self.tag
+    pub(crate) fn arena_revision(&self) -> (NonZeroU32, u64) {
+        self.arena_revision
     }
 
     /// The state to come back to with [`rollback`](Self::rollback): what the context holds
@@ -655,6 +660,7 @@ impl Context {
                 entry.remove();
             }
         }
+        self.arena_revision.1 = self.arena_revision.1.wrapping_add(1);
         self.nodes.truncate(nodes);
         self.meta.truncate(nodes);
         self.wide_consts.truncate(at.wide);

@@ -1702,35 +1702,6 @@ fn transfer_shifted_linear_atoms(cx: &Context, atoms: &[u32], d: &mut [BitVec]) 
     moved
 }
 
-fn inv_odd_u64(odd: u64) -> u64 {
-    let mut inv = 1u64;
-    for _ in 0..5 {
-        inv = inv.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(inv)));
-    }
-    inv
-}
-
-fn solve_mod_2w(coeff: u64, rhs: u64, wb: u16, mask: u64) -> Option<u64> {
-    if rhs & mask == 0 {
-        return Some(0);
-    }
-    let c = coeff & mask;
-    if c == 0 {
-        return None;
-    }
-    let tz = c.trailing_zeros();
-    if (rhs & mask).trailing_zeros() < tz || tz >= u32::from(wb) {
-        return None;
-    }
-    let low_bits = u32::from(wb) - tz;
-    let low_mask = mask >> tz;
-    let mut q = ((rhs & mask) >> tz).wrapping_mul(inv_odd_u64(c >> tz)) & low_mask;
-    if low_bits > 0 && (q >> (low_bits - 1)) & 1 == 1 {
-        q |= mask & !low_mask;
-    }
-    Some(q)
-}
-
 fn score_mobius_words(dw: &[u64], t: usize, mask: u64) -> (u8, usize, usize, u8, usize) {
     let mut active_idx = [0usize; MAX_ATOMS];
     let mut k = 0usize;
@@ -1839,7 +1810,7 @@ fn reduce_affine_atom_relations(
             else {
                 continue;
             };
-            let Some(q) = solve_mod_2w(c_piv, t_piv, wb, mask) else {
+            let Some(q) = crate::value::narrow::solve_mul_mod_u64(c_piv, t_piv, wb) else {
                 continue;
             };
             if pj
@@ -1913,7 +1884,7 @@ fn reduce_affine_atom_relations(
                 else {
                     continue;
                 };
-                let Some(q) = solve_mod_2w(c_piv, t_piv, wb, mask) else {
+                let Some(q) = crate::value::narrow::solve_mul_mod_u64(c_piv, t_piv, wb) else {
                     continue;
                 };
                 if pj
@@ -2001,10 +1972,12 @@ fn reduce_affine_atom_relations(
                     }
                 }
             }
-            if let Some(l0) = solve_mod_2w(b, konst.wrapping_neg() & mask, wb, mask) {
+            if let Some(l0) = crate::value::narrow::solve_mul_mod_u64(b, konst.wrapping_neg(), wb) {
                 push_lam(l0);
             }
-            if let Some(l1) = solve_mod_2w(b, mask.wrapping_sub(konst), wb, mask) {
+            if let Some(l1) =
+                crate::value::narrow::solve_mul_mod_u64(b, mask.wrapping_sub(konst), wb)
+            {
                 push_lam(l1);
             }
             let mut best_score = score_mobius_words(&dw, t, mask);

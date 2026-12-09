@@ -900,7 +900,7 @@ pub struct Stats {
     /// ([`Config::shared_sums`]), and not of the question as asked (where that changed
     /// nothing, or made a circuit past [`Config::max_nodes`]).
     pub rewritten: bool,
-    /// Assignments evaluated before search, on words or the circuit ([`Config::samples`]).
+    /// Assignments evaluated before search, including exhaustive enumeration and sampled batches.
     pub samples: u64,
     /// Variables of the clauses.
     pub vars: u32,
@@ -1958,16 +1958,6 @@ impl Question {
         {
             return decided(q, Outcome::Unknown(Unknown::Deadline));
         }
-        if cfg.simplify
-            && !cfg.certificate
-            && external_constraints == 0
-            && cons.is_empty()
-            && !env.escalated
-            && try_prove_linear_goal(cx, goal_node)?
-        {
-            q.stats.rewritten = true;
-            return decided(q, Outcome::Proved(None));
-        }
         // Early demanded-bits exhaustive evaluation on large DAGs (`<= 65,536` nodes) whose
         // demanded input support is small (`<= early_enumeration_bits`), before expensive
         // simplification or bit-blasting.
@@ -2005,10 +1995,27 @@ impl Question {
                 Outcome::Unknown(_) => {}
             }
         }
+        // Deep comparisons already have an operand-first simplification path.
+        // Try the linear proof on their residual instead of walking them twice.
+        if cfg.simplify
+            && !cfg.certificate
+            && cons.is_empty()
+            && !env.escalated
+            && !(cfg.escalation
+                && split::prefer_terms(cx, goal_node)
+                && split::word_trial_cap(cx, goal_node, cfg)?.is_some())
+            && try_prove_linear_goal(cx, goal_node, cfg, &mut q.stats.simplification)?
+        {
+            q.stats.rewritten = true;
+            return decided(q, Outcome::Proved(None));
+        }
         // Reserve at least one ordinary circuit batch. Sample the *original implication*
         // so even constraints hidden inside the predicate participate in witness validation.
         // With external premises, reserve the second batch for the scoped
         // sampler below: it numbers only the coordinates left free by those premises.
+        // Exhaustive evaluation is charged to enumeration_work, independently of sampled batches.
+        let mut remaining_samples = u64::from(cfg.samples);
+        let mut guard_sampled = false;
         let guard_budget = if external_constraints == 0 {
             cfg.samples
         } else {
@@ -2022,7 +2029,9 @@ impl Question {
             && !env.escalated
             && let Some((tested, model)) = sample_words::guard_samples(cx, root, guard_budget)
         {
-            q.stats.samples = tested;
+            q.stats.samples += tested;
+            remaining_samples = remaining_samples.saturating_sub(tested);
+            guard_sampled = true;
             if let Some(model) = model {
                 let outcome = q.refuted(cx, model)?;
                 return decided(q, outcome);
@@ -2098,15 +2107,11 @@ impl Question {
             q.sides_step(cx, None, env.deadline)?;
             return Ok(q);
         }
-        let mut remaining_batches = cfg.samples.div_ceil(64) - (q.stats.samples / 64) as u32;
-        let mut guard_sampled = q.stats.samples != 0;
-        let mut post_cfg = (q.stats.samples >= 128)
-            .then(|| cfg.with_samples(cfg.samples.saturating_sub(q.stats.samples as u32)));
         // Comparison-directed lanes can miss an interval on a computed word, or a
         // payload under a few bit tests or tag constraints. Move one ordinary batch
         // before simplification; the final circuit still has a batch on a miss.
         if guard_sampled
-            && remaining_batches >= 2
+            && remaining_samples > 64
             && external_constraints != 0
             && (sample_words::excludes_interval(cx, pi)
                 || cons.len() <= 4
@@ -2122,8 +2127,7 @@ impl Question {
                 sample_words::try_sample(cx, pi, &cons, assumptions, &cfg.with_samples(64))
         {
             q.stats.samples += trial.samples;
-            remaining_batches -= 1;
-            post_cfg = Some(cfg.with_samples(cfg.samples - q.stats.samples as u32));
+            remaining_samples = remaining_samples.saturating_sub(trial.samples);
             if let Some(mut model) = trial.model {
                 complete_model(cx, q.root, &mut model)?;
                 let outcome = q.refuted(cx, model)?;
@@ -2135,6 +2139,7 @@ impl Question {
         let mut selected_form = None;
         if cfg.simplify && !cfg.certificate {
             let mut allowance = crate::engine::Allowance::new(cfg.simplify_budget);
+            allowance.spend(&q.stats.simplification.spent);
             let engine = (env.simplifiers).engine_of(cfg.strict, cfg.proved_words, env.escalated);
             if cfg.respell && !env.escalated {
                 let next = respelled::apply(
@@ -2166,7 +2171,7 @@ impl Question {
             if env.escalated
                 && cfg.sample_mode == SampleMode::Random
                 && !cfg.word_sampling
-                && cfg.samples >= 64
+                && remaining_samples >= 64
                 && let Some(trial) = sample_words::try_sample(
                     cx,
                     pi,
@@ -2179,6 +2184,7 @@ impl Question {
                 )
             {
                 q.stats.samples += trial.samples;
+                remaining_samples = remaining_samples.saturating_sub(trial.samples);
                 if let Some(mut model) = trial.model {
                     complete_model(cx, q.root, &mut model)?;
                     let outcome = q.refuted(cx, model)?;
@@ -3224,7 +3230,7 @@ impl Question {
             && external_constraints == 0
             && cons.is_empty()
             && !env.escalated
-            && try_prove_linear_goal(cx, goal_node)?
+            && try_prove_linear_goal(cx, goal_node, cfg, &mut q.stats.simplification)?
         {
             q.stats.rewritten = true;
             return decided(q, Outcome::Proved(None));
@@ -3240,7 +3246,7 @@ impl Question {
             && !cfg.certificate
             && !explicit_word_sample
             && cfg.sample_mode == SampleMode::Random
-            && remaining_batches >= 2
+            && remaining_samples > 64
             && n.op == OpCode::Ne
             && matches!(
                 (cx.node(n.a).op, cx.node(n.b).op),
@@ -3249,7 +3255,7 @@ impl Question {
             && let Some((tested, model)) = sample_words::guard_samples(cx, goal_node, 64)
         {
             q.stats.samples += tested;
-            remaining_batches -= 1;
+            remaining_samples = remaining_samples.saturating_sub(tested);
             guard_sampled = true;
             if let Some(mut model) = model {
                 complete_model(cx, q.root, &mut model)?;
@@ -3262,16 +3268,17 @@ impl Question {
                 && !cfg.certificate
                 && cfg.samples >= 128
                 && (!guard_sampled || owned_assumptions.is_some()));
-        if run_post_simp_word_sample && cfg.samples != 0 {
+        if run_post_simp_word_sample && remaining_samples != 0 {
+            let post_cfg = cfg.with_samples(remaining_samples as u32);
             let trial_opt = if explicit_word_sample {
-                sample_words::try_sample(cx, goal_node, &cons, eff_assumptions, cfg)
+                sample_words::try_sample(cx, goal_node, &cons, eff_assumptions, &post_cfg)
             } else {
                 sample_words::try_sample_post_simplify(
                     cx,
                     goal_node,
                     &cons,
                     eff_assumptions,
-                    post_cfg.as_ref().unwrap_or(cfg),
+                    &post_cfg,
                 )
             };
             if let Some(trial) = trial_opt {
@@ -3667,7 +3674,7 @@ impl Question {
         let batches = if word_sampled || has_arrays {
             0
         } else {
-            remaining_batches
+            (remaining_samples as u32).div_ceil(64)
         };
         let pinned_inputs: Vec<Option<bool>> = if batches > 0
             && let Some(eff) = eff_assumptions
@@ -4980,6 +4987,8 @@ pub fn analyze_small_domain(
     cfg: &SmallDomainConfig,
 ) -> Result<Option<SmallDomain>, Error> {
     let id = cx.id(expr)?;
+    let current = assumptions.map(|a| a.refreshed(cx)).transpose()?;
+    let assumptions = current.as_deref();
     let cons: Vec<u32> = match assumptions {
         Some(a) => {
             if a.is_infeasible() {
@@ -5088,7 +5097,12 @@ pub fn complete_values(
 }
 
 /// Fast unconditional bit-position linear MBA check for `a == b` or `a != b` (`2..=64`-bit).
-fn try_prove_linear_goal(cx: &mut Context, goal_node: u32) -> Result<bool, Error> {
+fn try_prove_linear_goal(
+    cx: &mut Context,
+    goal_node: u32,
+    cfg: &Config,
+    stats: &mut Simplification,
+) -> Result<bool, Error> {
     let gn = cx.node(goal_node);
     if !matches!(gn.op, OpCode::Eq | OpCode::Ne) {
         return Ok(false);
@@ -5097,10 +5111,24 @@ fn try_prove_linear_goal(cx: &mut Context, goal_node: u32) -> Result<bool, Error
     if gw <= 1 || gw > 64 {
         return Ok(false);
     }
-    let lcfg = crate::engine::pass::bitpos_mba::LinearConfig::default().with_max_work(1 << 14);
+    let remaining = cfg
+        .simplify_budget
+        .pass_work
+        .saturating_sub(stats.spent.pass_work);
+    let node_limit = cfg
+        .simplify_budget
+        .node_visits
+        .saturating_sub(stats.spent.node_visits);
+    if remaining == 0 || node_limit == 0 {
+        return Ok(false);
+    }
+    let base = crate::engine::pass::bitpos_mba::LinearConfig::default();
+    let lcfg = base
+        .with_max_nodes(node_limit.min(u64::from(base.max_nodes)) as u32)
+        .with_max_work(remaining.min(1 << 14));
     let mut ws = crate::engine::pass::bitpos_mba::LinearWorkspace::new();
     let mut work = 0u64;
-    if gn.op == OpCode::Eq {
+    let proved = if gn.op == OpCode::Eq {
         crate::engine::pass::bitpos_mba::decide_linear_equal_id(
             cx, gn.a, gn.b, None, &lcfg, &mut ws, &mut work,
         )
@@ -5115,5 +5143,12 @@ fn try_prove_linear_goal(cx: &mut Context, goal_node: u32) -> Result<bool, Error
         })();
         cx.rollback(cp)?;
         proved_ne
+    }?;
+    stats.ran = true;
+    stats.spent.pass_work += work;
+    if proved {
+        stats.decided = true;
+        stats.stopped = None;
     }
+    Ok(proved)
 }

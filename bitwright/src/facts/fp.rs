@@ -1464,7 +1464,18 @@ pub(crate) fn backward_floats(
                 return Some(([fa, None, None], fp_out));
             }
             if !res_may_nan {
-                let (rlo, rhi) = dr.range?;
+                let (mut rlo, mut rhi) = dr.range?;
+                // If the spacing below infinity is fractional, rounding a finite operand
+                // to an integer can produce infinity. Start the inverse interval at the
+                // adjacent finite endpoint before allowing for the rounding error.
+                if (1u32 << (f.eb() - 1)) < f.sb() {
+                    if rlo == f.inf(false) {
+                        rlo = prev_down(f, &rlo);
+                    }
+                    if rhi == f.inf(true) {
+                        rhi = next_up(f, &rhi);
+                    }
+                }
                 let one_f = f.from_uint(RoundingMode::Rne, &BitVec::one(Width::W8));
                 let a_lo = if rlo == f.inf(true) {
                     f.inf(true)

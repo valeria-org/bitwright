@@ -49,6 +49,7 @@ fn negated_bit_read_spends_the_same_allowance_as_the_read() {
     let cfg = Config::default()
         .with_simplify_fuel(1 << 14)
         .with_samples(0)
+        .with_early_enumeration_bits(0)
         .with_escalation(false);
     let bit = "extract<6, 1>((x + y) & 63)";
     let (set, read) = ask(bit, Width::W16, &cfg);

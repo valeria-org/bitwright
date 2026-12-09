@@ -398,6 +398,8 @@ pub fn collect_until(
 ) -> Result<SampleSet, Error> {
     let expired = || deadline.is_some_and(|d| d.clock.now_ticks() >= d.at);
     let root_ids = cx.ids(roots)?;
+    let current = assumptions.map(|a| a.refreshed(cx)).transpose()?;
+    let assumptions = current.as_deref();
     if let Some(a) = assumptions
         && a.is_infeasible()
     {

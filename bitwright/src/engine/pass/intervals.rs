@@ -919,26 +919,30 @@ fn project(
 ) -> Vec<Option<bool>> {
     let mut out = t.to_vec();
     for &v in deps.iter().filter(|v| !keep.contains(v)) {
-        let s = sp.strides[v];
-        let n = sp.vars[v].size();
-        for base in (0..sp.len).step_by(s * n) {
-            for offset in 0..s {
-                let mut value = None;
-                for digit in 0..n {
-                    if let Some(x) = out[base + offset + digit * s] {
-                        value = Some(x);
-                        if x == any {
-                            break;
-                        }
+        project_var(sp, &mut out, v, any);
+    }
+    out
+}
+
+fn project_var(sp: &Space, out: &mut [Option<bool>], v: usize, any: bool) {
+    let s = sp.strides[v];
+    let n = sp.vars[v].size();
+    for base in (0..sp.len).step_by(s * n) {
+        for offset in 0..s {
+            let mut value = None;
+            for digit in 0..n {
+                if let Some(x) = out[base + offset + digit * s] {
+                    value = Some(x);
+                    if x == any {
+                        break;
                     }
                 }
-                for digit in 0..n {
-                    out[base + offset + digit * s] = value;
-                }
+            }
+            for digit in 0..n {
+                out[base + offset + digit * s] = value;
             }
         }
     }
-    out
 }
 
 fn split_bidecomp(
@@ -1067,9 +1071,17 @@ fn synth_sop(cx: &Context, sp: &Space, t: &[Option<bool>], deps: &[usize]) -> IN
 }
 
 fn synth_build(cx: &Context, sp: &Space, t: &[Option<bool>]) -> INode {
-    let deps: Vec<usize> = (0..sp.vars.len()).filter(|&v| depends(sp, t, v)).collect();
-    let all: Vec<usize> = (0..sp.vars.len()).collect();
-    let t = project(sp, t, &deps, &all, true);
+    let mut t = t.to_vec();
+    let mut deps = Vec::new();
+    for v in 0..sp.vars.len() {
+        if depends(sp, &t, v) {
+            deps.push(v);
+        } else {
+            // Fill the don't-care rows before checking the next variable. Two
+            // correlated variables can each be removable, but not together.
+            project_var(sp, &mut t, v, true);
+        }
+    }
     match deps.as_slice() {
         [] => return INode::Const(t.iter().flatten().next().copied().unwrap_or(false)),
         [v] => return synth_literal(sp, &t, *v),
@@ -1593,14 +1605,22 @@ pub(crate) fn minimize_predicate(
         .into());
     }
     let mut rem_work = budget.pass_work;
-    let best = match minimize_core(cx, id, assumptions, MAX_VARS, MAX_POINTS, &mut |pts| {
-        if pts > rem_work {
-            Err(Stop::Exhausted(Exhausted::PassWork))
-        } else {
-            rem_work -= pts;
-            Ok(())
-        }
-    }) {
+    let current = assumptions.map(|a| a.refreshed(cx)).transpose()?;
+    let best = match minimize_core(
+        cx,
+        id,
+        current.as_deref(),
+        MAX_VARS,
+        MAX_POINTS,
+        &mut |pts| {
+            if pts > rem_work {
+                Err(Stop::Exhausted(Exhausted::PassWork))
+            } else {
+                rem_work -= pts;
+                Ok(())
+            }
+        },
+    ) {
         Ok(Some(res)) => res,
         Ok(None) | Err(Stop::Exhausted(_)) => return Ok(None),
         Err(Stop::Error(e)) => return Err(e),
@@ -1617,6 +1637,31 @@ pub(crate) fn minimize_predicate(
 mod tests {
     use super::*;
     use crate::{FnEnv, ParseOptions, SymbolKey};
+
+    #[test]
+    fn correlated_inputs_retain_their_value_on_cared_rows() {
+        use crate::engine::{Engine, Run};
+
+        let mut cx = Context::new();
+        let o = ParseOptions::width(Width::W1);
+        let care = cx.parse("(x & y) | (~x & ~y)", &o).unwrap();
+        let pred = cx.parse("x & y", &o).unwrap();
+        let mut a = Assumptions::new();
+        a.assume_true(&mut cx, care).unwrap();
+        let (minimized, _) = minimize_predicate(&mut cx, pred, Some(&a), Budget::default())
+            .unwrap()
+            .expect("one input suffices");
+        let simplified = Engine::standard()
+            .run(&mut cx, &[pred], Run::default().with_assumptions(&a))
+            .unwrap()
+            .roots[0]
+            .expr;
+        for value in [false, true] {
+            let bit = BitVec::from_bool(value);
+            let env = FnEnv(|_: &SymbolKey, _: Width| Some(bit));
+            assert_eq!(cx.eval(&[minimized, simplified], &env).unwrap(), [bit; 2]);
+        }
+    }
 
     #[test]
     fn minimizes_multi_variable_interval_predicate_and_care_assumptions() {

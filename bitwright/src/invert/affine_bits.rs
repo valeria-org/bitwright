@@ -1384,7 +1384,7 @@ fn rearranged(cx: &Context, e: u32, k: u64) -> Option<(u32, u64)> {
     }
     let (mut read, mut written, mut value) = (0u64, 0u64, 0u64);
     for (at, to, fw) in fields {
-        if at + fw > bits || to + fw > 64 {
+        if at + fw > bits || to.checked_add(fw)? > cx.wid(e) {
             return None;
         }
         let from_mask = mask_u64(fw) << at;
@@ -2051,6 +2051,40 @@ pub(crate) fn enumerate_via_guard(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shifted_field_losing_its_top_bit_preserves_both_preimages() {
+        use crate::solve::{Solver, Values};
+
+        let mut cx = Context::new();
+        let x = cx.symbol("x", Width::W8).unwrap();
+        let zero = cx.zero(Width::W8).unwrap();
+        let mut sum = zero;
+        for i in 0..8 {
+            let bit = cx.extract(x, i, Width::W1).unwrap();
+            let weight = cx.constant_u64(Width::W8, 1 << i).unwrap();
+            let term = cx.select(bit, weight, zero).unwrap();
+            sum = cx.add(sum, term).unwrap();
+        }
+        let nibble = Width::new(4).unwrap();
+        let lo = cx.extract(sum, 0, nibble).unwrap();
+        let hi = cx.extract(sum, 4, nibble).unwrap();
+        let lo = cx.zext(lo, Width::W8).unwrap();
+        let hi = cx.zext(hi, Width::W8).unwrap();
+        let five = cx.constant_u64(Width::W8, 5).unwrap();
+        let shifted = cx.bin(BinOp::Shl, hi, five).unwrap();
+        let packed = cx.or(lo, shifted).unwrap();
+        let guard = cx.eq(packed, zero).unwrap();
+        let mut solver = Solver::default();
+        solver.assert(&cx, guard).unwrap();
+        assert_eq!(
+            solver.enumerate_values(&mut cx, x, 4).unwrap(),
+            Values::Exact(vec![
+                BitVec::zero(Width::W8),
+                BitVec::wrapping_from_u64(Width::W8, 128)
+            ])
+        );
+    }
 
     fn table_sum(cx: &mut Context, v: Expr, weights: &[u64]) -> Expr {
         let mut sum = cx

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.32.43
+
+- Fixed incorrect MBA rewrites for scaled products and borrow-free subtraction, and invalidated cached proofs when a context rolls back or forks.
+- Preserved correlated inputs during Boolean minimization and input bits discarded by packed affine guards. Fixed stale array models across solver checks, refreshed assumptions in public analysis calls, and handled the largest unsigned high-product targets without overflow.
+- Fixed a sampling-budget underflow after exhaustive enumeration produced a witness that failed an independent assumption. Enumeration and random sampling now keep separate counts.
+- Restored carry elimination for canonical unsigned thresholds in limb expressions and compact guards for nested selects. The prover accounts for its fast linear check and avoids repeating it on deep comparisons scheduled for operand simplification.
+- Preserved independent inputs during AIGER round trips and cycle-zero constraints during BTOR2 export. BMC and k-induction can now replay counterexamples with unconstrained array transitions.
+- Fixed SMT-LIB name collisions and integer conversions near the largest finite value of small floating-point formats. Corrected backward rounding facts, asymmetric quantization offsets and relative-error comparisons at exact tolerance boundaries.
+
 ## 0.32.42
 
 - **Soundness fix (`bitpos_mba`):** Fixed `structural_live_bits` returning `0` instead of conservative `m` on `OpCode::Extract` from `> 64`-bit operands (e.g., 128-bit `smul_wide`/`umul_wide`/`udiv` extracts), which caused `BpCtx::bp_var` to fold wide extracts to `0`; also made `kb_transfer` return `Kb::unknown` and `bp_table`/`frontier_expandable` treat `> 64`-bit extracts as opaque leaves.

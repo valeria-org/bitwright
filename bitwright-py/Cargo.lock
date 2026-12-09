@@ -4,14 +4,14 @@ version = 4
 
 [[package]]
 name = "bitwright"
-version = "0.32.42"
+version = "0.32.43"
 dependencies = [
  "hashbrown",
 ]
 
 [[package]]
 name = "bitwright-py"
-version = "0.32.42"
+version = "0.32.43"
 dependencies = [
  "bitwright",
  "pyo3",

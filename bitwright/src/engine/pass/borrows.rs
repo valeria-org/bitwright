@@ -101,22 +101,49 @@ fn readings(cx: &Context, x: u32) -> Vec<(u32, u16)> {
     out
 }
 
-/// The comparison's sides when `a` is a carry term: `zext(x <u y)`, or `sext` of it (minus
-/// one), which the flag tells. `y != 0` is `0 <u y` (the borrow of a negation: `hi(−Y)` is
-/// `−hi(Y) − [lo(Y) != 0]`), told by no first side.
-fn borrow(cx: &Context, a: u32) -> Option<(Option<u32>, u32, bool)> {
-    let n = cx.node(a);
-    if !matches!(n.op, OpCode::Zext | OpCode::Sext) || n.width < 2 {
-        return None;
+/// A low-digit comparison. A zero left side spells the borrow of negation.
+enum Borrow {
+    Less(Option<u32>, u32),
+    // A nonzero unsigned threshold `k <=u x` is the carry of `x + (-k)`.
+    Threshold { value: u32, threshold: u32 },
+}
+
+impl Borrow {
+    fn sides(self, r: &mut Runner<'_, '_>, cx: &mut Context) -> Result<(u32, u32), Stop> {
+        match self {
+            Self::Less(Some(x), y) => Ok((x, y)),
+            Self::Less(None, y) => {
+                let w = cx.width_of(y);
+                Ok((r.build(cx, |cx| cx.mk_const(&BitVec::zero(w)))?, y))
+            }
+            Self::Threshold { value, threshold } => {
+                let k = cx.const_val(threshold).unwrap();
+                let addend = BitVec::un_unchecked(UnOp::Neg, &k);
+                let rhs = r.build(cx, |cx| cx.mk_const(&addend))?;
+                let sum = r.build(cx, |cx| cx.c_bin(BinOp::Add, value, rhs))?;
+                Ok((sum, rhs))
+            }
+        }
     }
-    let c = cx.node(n.a);
-    let minus = n.op == OpCode::Sext;
+}
+
+fn borrow_condition(cx: &Context, condition: u32) -> Option<Borrow> {
+    let c = cx.node(condition);
     match c.op {
-        OpCode::Ult => Some((Some(c.a), c.b, minus)),
-        OpCode::Ne if cx.const_val(c.b).is_some_and(|k| k.is_zero()) => Some((None, c.a, minus)),
-        OpCode::Ne if cx.const_val(c.a).is_some_and(|k| k.is_zero()) => Some((None, c.b, minus)),
-        // `x != M` for an `x` that is the low `k` bits of a value and `M = 2^k − 1` is `x <u
-        // M` (the borrow of subtracting `M`: of adding 1).
+        OpCode::Ult => Some(Borrow::Less(Some(c.a), c.b)),
+        OpCode::Ule if cx.wid(c.b) <= 64 && cx.const_val(c.a).is_some_and(|k| !k.is_zero()) => {
+            Some(Borrow::Threshold {
+                value: c.b,
+                threshold: c.a,
+            })
+        }
+        OpCode::Ne if cx.const_val(c.b).is_some_and(|k| k.is_zero()) => {
+            Some(Borrow::Less(None, c.a))
+        }
+        OpCode::Ne if cx.const_val(c.a).is_some_and(|k| k.is_zero()) => {
+            Some(Borrow::Less(None, c.b))
+        }
+        // `x != M` for the low `k` bits and `M = 2^k − 1` is `x <u M`.
         OpCode::Ne => {
             let (x, k) = match (cx.const_val(c.a), cx.const_val(c.b)) {
                 (None, Some(_)) => (c.a, c.b),
@@ -128,10 +155,19 @@ fn borrow(cx: &Context, a: u32) -> Option<(Option<u32>, u32, bool)> {
             }
             let bits = readings(cx, x).last()?.1;
             let ones = u64::MAX >> (64 - bits);
-            (cx.const_val(k)?.limbs()[0] == ones).then_some((Some(x), k, minus))
+            (cx.const_val(k)?.limbs()[0] == ones).then_some(Borrow::Less(Some(x), k))
         }
         _ => None,
     }
+}
+
+/// A carry or borrow flag extended as an unsigned bit or a negative mask.
+fn borrow(cx: &Context, a: u32) -> Option<(Borrow, bool)> {
+    let n = cx.node(a);
+    if !matches!(n.op, OpCode::Zext | OpCode::Sext) || n.width < 2 {
+        return None;
+    }
+    Some((borrow_condition(cx, n.a)?, n.op == OpCode::Sext))
 }
 
 /// The most nodes of a narrowed digit read back at its full width.
@@ -591,10 +627,14 @@ fn unextended(
             if nd.op == OpCode::Extract && nd.b > 0 && cx.wid(nd.a) <= 64 {
                 let a = cx.node(nd.a);
                 let keep = (u64::MAX >> (64 - n)) << nd.b;
-                let under = match (a.op, cx.const_val(a.a), cx.const_val(a.b)) {
-                    (OpCode::And, None, Some(c)) if c.limbs()[0] & keep == keep => a.a,
-                    (OpCode::And, Some(c), None) if c.limbs()[0] & keep == keep => a.b,
-                    _ => nd.a,
+                let under = if a.op == OpCode::And {
+                    match (cx.const_val(a.a), cx.const_val(a.b)) {
+                        (None, Some(c)) if c.limbs()[0] & keep == keep => a.a,
+                        (Some(c), None) if c.limbs()[0] & keep == keep => a.b,
+                        _ => nd.a,
+                    }
+                } else {
+                    nd.a
                 };
                 r.build(cx, |cx| cx.c_extract(under, nd.b as u16, n))?
             } else {
@@ -1652,17 +1692,13 @@ fn carried(
     need: u16,
     depth: u32,
 ) -> Result<Option<Sides>, Stop> {
-    let n = cx.node(c);
-    let zero = |cx: &Context, i: u32| cx.const_val(i).is_some_and(|k| k.is_zero());
-    let y = match n.op {
-        OpCode::Ult => return digits(r, cx, n.a, n.b, anchors, need),
-        OpCode::Or if depth > 0 => return detector(r, cx, c, anchors, need, depth - 1),
-        OpCode::Ne if zero(cx, n.b) => n.a,
-        OpCode::Ne if zero(cx, n.a) => n.b,
-        _ => return Ok(None),
+    if cx.node(c).op == OpCode::Or && depth > 0 {
+        return detector(r, cx, c, anchors, need, depth - 1);
+    }
+    let Some(comparison) = borrow_condition(cx, c) else {
+        return Ok(None);
     };
-    let wy = cx.width_of(y);
-    let x = r.build(cx, |cx| cx.mk_const(&BitVec::zero(wy)))?;
+    let (x, y) = comparison.sides(r, cx)?;
     digits(r, cx, x, y, anchors, need)
 }
 
@@ -1774,7 +1810,7 @@ fn detector(
     // comparison of a digit plus a constant against the constant).
     let konst_of = |cx: &Context, i: u32| cx.const_val(i).map(|k| k.limbs()[0]);
     let t = cx.node(test);
-    if cx.wid(t.a) > 64 {
+    if !matches!(t.op, OpCode::Ne | OpCode::Ult | OpCode::Ule) || cx.wid(t.a) > 64 {
         return Ok(None);
     }
     let (x, y, kd) = match (t.op, konst_of(cx, t.a), konst_of(cx, t.b)) {
@@ -2830,11 +2866,9 @@ fn read_sum(
     for &(a, k) in &terms {
         let mut c = None;
         let sides = match borrow(cx, a) {
-            Some((Some(x), y, minus)) => Some((x, y, minus)),
-            // `y != 0` is `0 <u y`.
-            Some((None, y, minus)) => {
-                let wy = cx.width_of(y);
-                Some((r.build(cx, |cx| cx.mk_const(&BitVec::zero(wy)))?, y, minus))
+            Some((comparison, minus)) => {
+                let (x, y) = comparison.sides(r, cx)?;
+                Some((x, y, minus))
             }
             None => None,
         };

@@ -354,6 +354,20 @@ impl TransitionSystem {
         init_arrays: &[(String, ConcreteArray)],
         input_steps: &[Vec<(String, BitVec)>],
     ) -> Result<Trace, Error> {
+        self.simulate_with_array_steps(cx, init_states, init_arrays, input_steps, &[])
+    }
+
+    /// Simulates as in [`Self::simulate`], also supplying named values for array
+    /// states without a next function. At cycle `t > 0` such a state takes its
+    /// value from `array_steps[t]` if supplied, otherwise it retains its contents.
+    pub fn simulate_with_array_steps(
+        &self,
+        cx: &mut Context,
+        init_states: &[(String, BitVec)],
+        init_arrays: &[(String, ConcreteArray)],
+        input_steps: &[Vec<(String, BitVec)>],
+        array_steps: &[Vec<(String, ConcreteArray)>],
+    ) -> Result<Trace, Error> {
         self.validate(cx)?;
         let mut cur_states: Vec<BitVec> = Vec::with_capacity(self.states.len());
         let mut cur_arrays: Vec<ConcreteArray> = Vec::with_capacity(self.array_states.len());
@@ -456,7 +470,15 @@ impl TransitionSystem {
             let mut arr_env: Vec<(SymbolKey, ConcreteArray)> =
                 Vec::with_capacity(self.array_states.len());
             let mut step_arrays = Vec::with_capacity(self.array_states.len());
-            for (ast, cur_a) in self.array_states.iter().zip(&cur_arrays) {
+            for (ast, cur_a) in self.array_states.iter().zip(&mut cur_arrays) {
+                if step_idx > 0
+                    && ast.next.is_none()
+                    && let Some((_, value)) = array_steps
+                        .get(step_idx)
+                        .and_then(|row| row.iter().find(|(name, _)| name == &ast.name))
+                {
+                    cur_a.clone_from(value);
+                }
                 let aid = cx.array_id(ast.symbol)?;
                 let key = cx
                     .array_symbol_key(crate::ArraySymbolId(cx.node(aid).a))

@@ -719,9 +719,22 @@ impl Solver {
                     for (key, v) in m {
                         model_map.insert(key, v);
                     }
-                    if let Some(am) = arr_ans {
-                        for (key, v) in am {
-                            array_model_map.insert(key, v);
+                    if how != DecidedBy::LastModel && es.iter().any(|e| cx.has_arrays(e.index())) {
+                        // Only replace arrays read by this slice. An omitted assignment in
+                        // its checked model means the all-zero array.
+                        let roots: Vec<_> = es.iter().map(|e| e.index()).collect();
+                        let mut arrays: HashMap<_, _> =
+                            arr_ans.unwrap_or_default().into_iter().collect();
+                        for id in cx.post_order_ids(&roots) {
+                            let node = cx.node(id);
+                            if node.op == crate::expr::OpCode::ArrSym {
+                                let key = &cx.arr_symbols.entries[node.a as usize].key;
+                                if let Some((key, value)) = arrays.remove_entry(key) {
+                                    array_model_map.insert(key, value);
+                                } else {
+                                    array_model_map.remove(key);
+                                }
+                            }
                         }
                     }
                 }
@@ -850,7 +863,7 @@ impl Solver {
             let m = complete(cx, es, old_m)?;
             return Ok((
                 Ok(Some(m)),
-                old_arrays.map(|a| a.to_vec()),
+                None, // The merged model already contains this slice's old arrays.
                 DecidedBy::LastModel,
                 Some(Tier::Model),
                 None,
@@ -6645,6 +6658,36 @@ fn build_select_lut(
 mod tests {
     use super::*;
     use crate::ParseOptions;
+
+    #[test]
+    fn reused_slices_preserve_the_updated_array_assignment() {
+        let mut cx = Context::new();
+        let zero = cx.zero(Width::W8).unwrap();
+        let one = cx.one(Width::W8).unwrap();
+        let two = cx.constant_u64(Width::W8, 2).unwrap();
+        let a = cx.array_symbol("A", Width::W8, Width::W8).unwrap();
+        let b = cx.array_symbol("B", Width::W8, Width::W8).unwrap();
+        let ar = cx.array_select(a, zero).unwrap();
+        let br = cx.array_select(b, zero).unwrap();
+        let first = cx.eq(ar, one).unwrap();
+        let second = cx.eq(ar, two).unwrap();
+        let independent = cx.eq(br, one).unwrap();
+        let y = cx.symbol("y", Width::W1).unwrap();
+        let mut solver = Solver::default();
+        for selected in [first, second] {
+            let query = [selected, independent, y];
+            assert_eq!(
+                solver.check_within(&mut cx, &query, None).unwrap(),
+                Status::Sat
+            );
+            for predicate in query {
+                assert_eq!(
+                    solver.value(&mut cx, predicate).unwrap(),
+                    Some(BitVec::one(Width::W1))
+                );
+            }
+        }
+    }
 
     fn p(cx: &mut Context, s: &str) -> Expr {
         cx.parse(s, &ParseOptions::width(Width::W16)).unwrap()

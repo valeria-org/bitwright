@@ -23,6 +23,44 @@ mod sums;
 mod sweeping;
 
 #[test]
+fn small_domain_uses_current_declarations_for_feasibility() {
+    let mut cx = Context::new();
+    let x = cx.symbol("x", Width::W1).unwrap();
+    cx.declare_known(x, crate::KnownBits::constant(&BitVec::zero(Width::W1)))
+        .unwrap();
+    let mut a = Assumptions::new();
+    a.assume_true(&mut cx, x).unwrap();
+    assert!(a.is_infeasible());
+    cx.declare_known(x, crate::KnownBits::unknown(Width::W1))
+        .unwrap();
+    assert_eq!(
+        analyze_small_domain(&mut cx, x, Some(&a), &SmallDomainConfig::default()).unwrap(),
+        Some(SmallDomain::Constant(BitVec::one(Width::W1)))
+    );
+    let samples = crate::sample::collect(&mut cx, &[x], Some(&a), &Default::default()).unwrap();
+    assert_eq!(
+        samples.values(&mut cx, x, 1).unwrap(),
+        [BitVec::one(Width::W1)]
+    );
+}
+
+#[test]
+fn respell_rejects_foreign_assumptions() {
+    let mut source = Context::new();
+    let p = source
+        .parse("x:8 == 3", &ParseOptions::width(Width::W8))
+        .unwrap();
+    let mut a = Assumptions::new();
+    a.assume_true(&mut source, p).unwrap();
+    let mut target = Context::new();
+    let y = target.symbol("y", Width::W8).unwrap();
+    assert!(matches!(
+        respell(&mut target, y, &a, &Config::default()),
+        Err(Error::ForeignExpr)
+    ));
+}
+
+#[test]
 fn preparation_stats_include_propagation_and_zero_work_preserves_them() {
     let mut cx = Context::new();
     let x = cx.symbol("x", Width::W8).unwrap();

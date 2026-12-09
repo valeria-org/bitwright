@@ -2,6 +2,7 @@
 //! [`TransitionSystem`] and [`prove::aig::Aig`](crate::prove::aig::Aig).
 
 use core::fmt::Write as _;
+use std::collections::HashSet;
 
 use crate::Width;
 use crate::error::Error;
@@ -655,7 +656,7 @@ impl Aiger {
         let mut sym_names: IdMap<(u8, usize), String> = IdMap::default();
         for (tag, name) in &self.symbols {
             if let Some(first) = tag.as_bytes().first()
-                && let Ok(idx) = tag[1..].parse::<usize>()
+                && let Some(idx) = tag.get(1..).and_then(|s| s.parse::<usize>().ok())
             {
                 sym_names.insert((*first, idx), name.clone());
             }
@@ -667,21 +668,35 @@ impl Aiger {
         let t_const = cx.bool(true)?;
         var_expr.insert(0, f_const);
 
+        // AIGER labels are optional and need not be unique. Keep the display names
+        // unambiguous too: simulation uses them to look up inputs and free states.
+        let reserved: HashSet<_> = sym_names
+            .iter()
+            .filter_map(|(&(kind, _), name)| matches!(kind, b'i' | b'l').then_some(name.as_str()))
+            .collect();
+        let mut used = HashSet::new();
+        let mut signal_name = |kind: u8, idx: usize| {
+            let tag = format!("{}{idx}", char::from(kind));
+            let label = sym_names.get(&(kind, idx));
+            let mut name = label.unwrap_or(&tag).clone();
+            if (label.is_none() && reserved.contains(name.as_str())) || used.contains(&name) {
+                name = format!("{name}.{tag}");
+                while reserved.contains(name.as_str()) || used.contains(&name) {
+                    name.push('_');
+                }
+            }
+            used.insert(name.clone());
+            name
+        };
         for (idx, &lit) in self.inputs.iter().enumerate() {
-            let name = sym_names
-                .get(&(b'i', idx))
-                .cloned()
-                .unwrap_or_else(|| format!("i{idx}"));
+            let name = signal_name(b'i', idx);
             let sym = cx.symbol(name.as_str(), Width::W1)?;
             var_expr.insert(lit >> 1, sym);
             ts.add_input(name, sym);
         }
         let mut latch_syms = Vec::with_capacity(self.latches.len());
         for (idx, l) in self.latches.iter().enumerate() {
-            let name = sym_names
-                .get(&(b'l', idx))
-                .cloned()
-                .unwrap_or_else(|| format!("l{idx}"));
+            let name = signal_name(b'l', idx);
             let sym = cx.symbol(name.as_str(), Width::W1)?;
             var_expr.insert(l.lit >> 1, sym);
             latch_syms.push((name, sym, l));
@@ -971,12 +986,14 @@ impl Aiger {
                 let nid = b.cx.id(ne)?;
                 next_lits.extend(b.blast(nid)?);
             } else {
-                for _ in 0..w {
+                for bit_idx in 0..w {
                     let free = b.g.input();
-                    symbols.push((
-                        format!("i{}", input_bits.len()),
-                        format!("{}.free", st.name),
-                    ));
+                    let name = if w == 1 {
+                        format!("{}.free", st.name)
+                    } else {
+                        format!("{}.free[{bit_idx}]", st.name)
+                    };
+                    symbols.push((format!("i{}", input_bits.len()), name));
                     input_bits.push(free);
                     next_lits.push(free);
                 }

@@ -889,6 +889,35 @@ pub fn emit_btor2(cx: &mut Context, ts: &TransitionSystem) -> Result<String, Err
             let _ = writeln!(em.out, "{bid} next {sid} {st_bid} {nid}");
         }
     }
+    // BTOR2 constraints hold in every frame. Guard initial predicates with a
+    // latch that starts at one and becomes zero after the first transition.
+    if !ts.init_constraints.is_empty() {
+        let sid = em.bv_sort(1);
+        let mut name = String::from("__bitwright_initial");
+        while ts.inputs.iter().any(|(n, _)| n == &name)
+            || ts.states.iter().any(|s| s.name == name)
+            || ts.array_states.iter().any(|s| s.name == name)
+        {
+            name.push('_');
+        }
+        let one = em.alloc();
+        let zero = em.alloc();
+        let first = em.alloc();
+        let init = em.alloc();
+        let next = em.alloc();
+        let _ = writeln!(em.out, "{one} one {sid}");
+        let _ = writeln!(em.out, "{zero} zero {sid}");
+        let _ = writeln!(em.out, "{first} state {sid} {name}");
+        let _ = writeln!(em.out, "{init} init {sid} {first} {one}");
+        let _ = writeln!(em.out, "{next} next {sid} {first} {zero}");
+        for &c in &ts.init_constraints {
+            let predicate = node_to_btor[&cx.id(c)?];
+            let guard = em.alloc();
+            let constraint = em.alloc();
+            let _ = writeln!(em.out, "{guard} implies {sid} {first} {predicate}");
+            let _ = writeln!(em.out, "{constraint} constraint {guard}");
+        }
+    }
     for &c in &ts.constraints {
         let cid = node_to_btor[&cx.id(c)?];
         let bid = em.alloc();

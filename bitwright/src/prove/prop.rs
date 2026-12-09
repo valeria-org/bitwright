@@ -1520,8 +1520,9 @@ fn inv_umulhi(t: &BitVec, other: &BitVec, rng: &mut Rng) -> Option<BitVec> {
     }
     let pow2 = 1u128 << w.bits();
     let max_v = pow2 - 1;
-    let lo = (tv * pow2).div_ceil(s);
-    let hi = (((tv + 1) * pow2) - 1) / s;
+    let min_product = tv * pow2;
+    let lo = min_product.div_ceil(s);
+    let hi = (min_product + max_v) / s;
     let hi = hi.min(max_v);
     if lo > hi {
         return None;
@@ -1766,5 +1767,19 @@ fn cons_fp(cx: &Context, id: u32, pos: usize, rng: &mut Rng) -> Option<BitVec> {
         Some(sp[rng.usize_below(sp.len())])
     } else {
         Some(rng.random_bv(f.width()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inverse_high_product_handles_the_largest_64_bit_targets() {
+        let all = BitVec::ones(Width::W64);
+        let largest_high = BitVec::wrapping_from_u64(Width::W64, u64::MAX - 1);
+        let mut rng = Rng::new(1);
+        assert_eq!(inv_umulhi(&all, &all, &mut rng), None);
+        assert_eq!(inv_umulhi(&largest_high, &all, &mut rng), Some(all));
     }
 }
