@@ -145,3 +145,129 @@ fn finite_pair_cutoff_charges_only_examined_pairs() -> Result<(), Error> {
     assert!((57..1024).contains(&used), "{used} units");
     Ok(())
 }
+
+#[test]
+fn independent_guards_reuse_the_same_arithmetic_decoder() -> Result<(), Error> {
+    for (count, fuel) in [(54, 133), (2050, 4096)] {
+        let mut cx = Context::with_config(crate::ContextConfig::default().with_fact_work(fuel));
+        let w = Width::W32;
+        let h = cx.symbol("h", Width::W1)?;
+        let a = cx.constant_u64(w, 0x6973aa23)?;
+        let b = cx.constant_u64(w, 0x122ba211)?;
+        let mut decoder = cx.select(h, a, b)?;
+        for i in 0..16 {
+            let k = cx.constant_u64(w, 0xaac53 + 25 * i)?;
+            decoder = if i % 2 == 0 {
+                cx.add(decoder, k)?
+            } else {
+                cx.xor(decoder, k)?
+            };
+        }
+        let mut root = cx.constant_u64(w, 0x83a19573)?;
+        for i in 0..count {
+            let g = cx.symbol(format!("g{i}"), Width::W1)?;
+            root = cx.select(g, decoder, root)?;
+        }
+        assert_eq!(
+            numbers(cx.enumerate_values(root, 3)?),
+            Some(vec![0x1299a271, 0x69a12e43, 0x83a19573])
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn unrelated_guards_preserve_small_scalar_covers_in_either_creation_order() -> Result<(), Error> {
+    let w = Width::W32;
+    for (count, fuel) in [(1usize, 16u32), (80, 4096)] {
+        for early in [true, false] {
+            let mut cx = Context::with_config(crate::ContextConfig::default().with_fact_work(fuel));
+            let make_inputs = |cx: &mut Context| -> Result<Vec<_>, Error> {
+                // x560 and y collide in the membership mask at 32 bits.
+                (0..count)
+                    .map(|i| cx.symbol(format!("x{}", i + 560), w))
+                    .collect()
+            };
+            let inputs = if early {
+                Some(make_inputs(&mut cx)?)
+            } else {
+                None
+            };
+            let y = cx.symbol("y", w)?;
+            let mask = cx.constant_u64(w, 3)?;
+            let mut arms = Vec::new();
+            for i in 0..count {
+                let mut v = y;
+                for j in 0..48 {
+                    let k = cx.constant_u64(w, 0x5523 + 1536 * i as u64 + 24 * j)?;
+                    v = if j % 2 == 0 {
+                        cx.mul(v, k)?
+                    } else {
+                        cx.add(v, k)?
+                    };
+                }
+                arms.push(cx.and(v, mask)?);
+            }
+            let xs = match inputs {
+                Some(xs) => xs,
+                None => make_inputs(&mut cx)?,
+            };
+            let mut root = cx.constant_u64(w, 0x71a1b)?;
+            for (x, arm) in xs.into_iter().zip(arms) {
+                let g = cx.cmp(CmpOpExt::Ult, x, mask)?;
+                root = cx.select(g, arm, root)?;
+            }
+            // Warm the transfer cache so the comparison isolates finite-search work.
+            for _ in 0..=cx.len() {
+                if cx.try_facts(root)?.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(
+                numbers(cx.enumerate_values(root, 5)?),
+                Some(vec![0, 1, 2, 3, 0x71a1b])
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cached_arm_keeps_indirect_guard_dependencies() -> Result<(), Error> {
+    let mut cx = Context::new();
+    let w = Width::W8;
+    let x = cx.symbol("x", w)?;
+    let y = cx.symbol("y", w)?;
+    let eq = cx.eq(x, y)?;
+    let three = cx.constant_u64(w, 3)?;
+    let bound = cx.cmp(CmpOpExt::Ult, x, three)?;
+    let other = cx.constant_u64(w, 221)?;
+    let arm = cx.select(bound, y, other)?;
+    let root = cx.select(eq, arm, other)?;
+    assert_eq!(
+        numbers(cx.enumerate_values(root, 4)?),
+        Some(vec![0, 1, 2, 221])
+    );
+    Ok(())
+}
+
+#[test]
+fn scalar_arms_use_the_requested_cover_limit() -> Result<(), Error> {
+    let mut cx = Context::new();
+    let w = Width::W32;
+    let g = cx.symbol("g", Width::W1)?;
+    let y = cx.symbol("y", w)?;
+    let miss = cx.constant_u64(w, 0x71a1b)?;
+    for mask in [31u64, 63] {
+        let k = cx.constant_u64(w, mask)?;
+        let arm = cx.and(y, k)?;
+        let root = cx.select(g, arm, miss)?;
+        let expected = (0..=mask).chain([0x71a1b]).collect::<Vec<_>>();
+        assert_eq!(
+            numbers(cx.enumerate_values(root, expected.len() as u32)?),
+            Some(expected)
+        );
+        assert_eq!(cx.enumerate_values(root, mask as u32 + 1)?, None);
+    }
+    Ok(())
+}

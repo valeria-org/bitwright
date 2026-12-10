@@ -55,6 +55,86 @@ fn scoped_one_unit_queries_bound_discovery_and_resume() -> Result<(), Error> {
 }
 
 #[test]
+fn five_scoped_roots_complete_a_shared_dispatcher_with_one_unit_each() -> Result<(), Error> {
+    for depth in [256, 4096] {
+        shared_dispatcher(depth)?;
+    }
+    Ok(())
+}
+
+fn shared_dispatcher(depth: u64) -> Result<(), Error> {
+    let mut cx = Context::with_config(ContextConfig::default().with_fact_work(1));
+    let w = Width::W32;
+    let g = cx.symbol("g", Width::W1)?;
+    let one = cx.one(w)?;
+    let fallback = cx.constant_u64(w, 617)?;
+    let mut shared = cx.select(g, one, fallback)?;
+    for _ in 0..depth {
+        shared = cx.add(shared, one)?;
+    }
+    let mut targets = Vec::new();
+    for bias in 300..305 {
+        let k = cx.constant_u64(w, bias)?;
+        targets.push((cx.add(shared, k)?, 1 + depth + bias));
+    }
+    let mut scope = Assumptions::new();
+    let guard = scope.assume_true(&mut cx, g)?;
+    // Five one-unit calls per round should finish at least four nodes on
+    // average. Repeatedly descending the deep shared operand misses this bound.
+    for _ in 0..depth.div_ceil(4) + 16 {
+        let mut complete = true;
+        for &(target, expected) in &targets {
+            let (f, rel) = query(&mut cx, target, &scope)?;
+            if let Some(v) = f.as_constant() {
+                assert_eq!(v.to_u64(), Some(expected));
+                assert!(rel.may_use(guard));
+            } else {
+                complete = false;
+            }
+        }
+        if complete {
+            assert!(cx.facts.overlay.pending.is_empty());
+            return Ok(());
+        }
+    }
+    panic!("rotating among five related targets must advance their common walk")
+}
+
+#[test]
+fn disjoint_base_walks_survive_round_robin_eviction() -> Result<(), Error> {
+    let mut cx = Context::with_config(ContextConfig::default().with_fact_work(1));
+    let w = Width::W32;
+    let one = cx.one(w)?;
+    let mut targets = Vec::new();
+    for i in 0..9 {
+        let sym = cx.symbol(format!("x{i}"), w)?;
+        cx.declare_known(sym, KnownBits::constant(&BitVec::wrapping_from_u64(w, i)))?;
+        let mut target = sym;
+        for _ in 0..300 {
+            target = cx.add(target, one)?;
+        }
+        targets.push((target, i + 300));
+    }
+    for _ in 0..1024 {
+        let mut complete = true;
+        for &(target, expected) in &targets {
+            let before = (cx.facts.walk_steps, cx.facts.work);
+            match cx.try_facts(target)? {
+                Some(f) => assert_eq!(f.as_constant().and_then(|v| v.to_u64()), Some(expected)),
+                None => complete = false,
+            }
+            assert!(cx.facts.walk_steps - before.0 <= WALK_STEPS_PER_TRANSFER);
+            assert!(cx.facts.work - before.1 <= 1);
+        }
+        if complete {
+            assert!(cx.facts.pending.is_empty());
+            return Ok(());
+        }
+    }
+    panic!("disjoint one-unit queries must also finish")
+}
+
+#[test]
 fn scoped_and_base_discovery_share_the_same_step_limit() -> Result<(), Error> {
     let mut cx = Context::with_config(ContextConfig::default().with_fact_work(1));
     let w = Width::W32;
@@ -97,7 +177,7 @@ fn scoped_walks_follow_scope_declaration_and_rollback() -> Result<(), Error> {
     let mut no = Assumptions::new();
     no.assume_false(&mut cx, g)?;
     query(&mut cx, target, &yes)?;
-    assert_eq!(cx.facts.overlay.pending.len(), 1);
+    assert_eq!(cx.facts.overlay.pending.full.len(), 1);
     assert_eq!(finish(&mut cx, target, &no)?.0.to_u64(), Some(513));
 
     query(&mut cx, target, &yes)?;
@@ -110,7 +190,7 @@ fn scoped_walks_follow_scope_declaration_and_rollback() -> Result<(), Error> {
 
     no.refresh(&mut cx)?;
     query(&mut cx, target, &no)?;
-    assert_eq!(cx.facts.overlay.pending.len(), 1);
+    assert_eq!(cx.facts.overlay.pending.full.len(), 1);
     cx.rollback(checkpoint)?;
     assert!(cx.facts.overlay.pending.is_empty());
     let mut new_target = arm;

@@ -1814,6 +1814,29 @@ fn infeasible_assumptions_answer_true_after_validation() {
 }
 
 #[test]
+fn contradictory_orderings_prove_true_with_the_conflict() -> Result<(), Error> {
+    let mut cx = Context::new();
+    let x = cx.symbol("x", Width::W8)?;
+    let y = cx.symbol("y", Width::W8)?;
+    for (guard_op, reverse_query) in [(CmpOpExt::Ult, CmpOpExt::Ult), (CmpOpExt::Eq, CmpOpExt::Ne)]
+    {
+        let guard = cx.cmp(guard_op, x, y)?;
+        let mut scope = Assumptions::new();
+        let first = scope.assume_true(&mut cx, guard)?;
+        let before = cx.prove_under(Query::Cmp(reverse_query, y, x), &scope)?;
+        assert_eq!(before.truth, Truth::False);
+        assert!(before.relies_on.may_use(first));
+
+        let second = scope.assume_false(&mut cx, guard)?;
+        let after = cx.prove_under(Query::Cmp(reverse_query, y, x), &scope)?;
+        assert_eq!(after.truth, Truth::True);
+        assert_eq!(Some(after.relies_on), scope.conflict());
+        assert!(after.relies_on.may_use(first) && after.relies_on.may_use(second));
+    }
+    Ok(())
+}
+
+#[test]
 fn cold_fact_discovery_is_bounded_and_alternating_roots_resume() {
     let mut cx = Context::with_config(crate::ContextConfig::default().with_fact_work(1));
     let x = cx.symbol("x", Width::W32).unwrap();
@@ -1854,14 +1877,15 @@ fn suspended_fact_walks_are_bounded_and_invalidated() {
     let one = cx.one(Width::W32).unwrap();
     let start = cx.checkpoint();
     let mut acc = x;
-    for _ in 0..300 {
-        acc = cx.add(acc, one).unwrap();
-    }
-    for _ in 0..MAX_PENDING_ROOTS + 2 {
-        acc = cx.add(acc, one).unwrap();
+    for i in 0..MAX_PENDING_ROOTS + 2 {
+        acc = cx.symbol(format!("branch{i}"), Width::W32).unwrap();
+        for _ in 0..300 {
+            acc = cx.add(acc, one).unwrap();
+        }
         assert!(cx.try_facts(acc).unwrap().is_none());
     }
-    assert_eq!(cx.facts.pending.len(), MAX_PENDING_ROOTS);
+    assert_eq!(cx.facts.pending.full.len(), MAX_PENDING_ROOTS);
+    assert_eq!(cx.facts.pending.displaced.len(), 2);
     cx.declare_known(x, KnownBits::constant(&BitVec::one(Width::W32)))
         .unwrap();
     assert!(cx.facts.pending.is_empty());

@@ -25,6 +25,9 @@ impl Path {
     }
 
     fn with(mut self, guard: u32, truth: bool) -> Self {
+        if self.decisions().contains(&(guard, truth)) {
+            return self;
+        }
         if self.len == MAX_GUARDS {
             self.guards.rotate_left(1);
         } else {
@@ -41,7 +44,7 @@ struct Search<'a> {
     left: usize,
     limit: usize,
     memo: IdMap<(u32, Path), Values>,
-    bounds: IdMap<Path, IdMap<u32, Facts>>,
+    bounds: IdMap<Path, super::guarded::Bounds>,
 }
 
 fn facts_at(cx: &Context, scoped: bool, id: u32) -> Option<Facts> {
@@ -57,7 +60,7 @@ impl Search<'_> {
         Some(())
     }
 
-    fn path_bounds(&mut self, path: Path) -> &IdMap<u32, Facts> {
+    fn path_bounds(&mut self, path: Path) -> &super::guarded::Bounds {
         self.bounds.entry(path).or_insert_with(|| {
             super::guarded::bounds(
                 self.cx,
@@ -69,7 +72,7 @@ impl Search<'_> {
         })
     }
 
-    fn condition(&mut self, id: u32, path: Path) -> Option<bool> {
+    fn recorded_condition(&self, id: u32, path: Path) -> Option<bool> {
         for &(guard, truth) in path.decisions().iter().rev() {
             if id == guard {
                 return Some(truth);
@@ -78,6 +81,13 @@ impl Search<'_> {
                 return Some(!truth);
             }
         }
+        None
+    }
+
+    fn condition(&mut self, id: u32, path: Path) -> Option<bool> {
+        if let Some(truth) = self.recorded_condition(id, path) {
+            return Some(truth);
+        }
         if let Some(k) = self
             .cx
             .const_val(id)
@@ -85,35 +95,99 @@ impl Search<'_> {
         {
             return Some(!k.is_zero());
         }
-        let n = self.cx.node(id);
-        let op = n.op.as_cmp()?;
-        // Only ask for path-local bounds when an earlier comparison tested an
-        // operand of this one. Independent selector guards need no fact work.
-        if !path.decisions().iter().any(|&(guard, _)| {
-            let g = self.cx.node(guard);
-            g.op.as_cmp().is_some()
-                && [n.a, n.b]
-                    .iter()
-                    .any(|&v| (v == g.a || v == g.b) && !self.cx.is_const(v))
-        }) {
+        if !path
+            .decisions()
+            .iter()
+            .any(|&(g, _)| self.may_share_inputs(id, g))
+        {
             return None;
         }
         self.spend(1)?;
         let (cx, scoped) = (self.cx, self.scoped);
         let bounds = self.path_bounds(path);
-        let f = |i| bounds.get(&i).copied().or_else(|| facts_at(cx, scoped, i));
+        if let Some(k) = bounds.facts.get(&id).and_then(Facts::as_constant) {
+            return Some(!k.is_zero());
+        }
+        let n = cx.node(id);
+        let op = n.op.as_cmp()?;
+        if let Some(truth) = bounds.decide(op, n.a, n.b) {
+            return Some(truth);
+        }
+        let f = |i| {
+            bounds
+                .facts
+                .get(&i)
+                .copied()
+                .or_else(|| facts_at(cx, scoped, i))
+        };
         super::decide_cmp(op, &f(n.a)?, &f(n.b)?)
+    }
+
+    // Keep guards connected to this value, including indirect connections:
+    // a bound on x can refine y through x == y. Compute and cache under the
+    // same widened path, so another visit can safely reuse it.
+    fn relevant_path(&self, id: u32, path: Path) -> Path {
+        if path.len == 0 {
+            return path;
+        }
+        let mut inputs = self.inputs(id);
+        let mut kept = 0u8;
+        loop {
+            let before = kept;
+            for (i, &(guard, _)) in path.decisions().iter().enumerate() {
+                if kept & (1 << i) == 0 {
+                    let other = self.inputs(guard);
+                    if inputs.may_overlap(other) {
+                        kept |= 1 << i;
+                        inputs = inputs.union(other);
+                    }
+                }
+            }
+            if kept.count_ones() as usize == path.len {
+                return path;
+            }
+            if kept == before {
+                break;
+            }
+        }
+        let mut result = Path::default();
+        for (i, &(guard, truth)) in path.decisions().iter().enumerate() {
+            if kept & (1 << i) != 0 {
+                result = result.with(guard, truth);
+            }
+        }
+        result
+    }
+
+    fn inputs(&self, id: u32) -> super::Inputs {
+        self.cx.facts.base.inputs(id, self.cx.wid(id))
+    }
+
+    fn may_share_inputs(&self, a: u32, b: u32) -> bool {
+        self.inputs(a).may_overlap(self.inputs(b))
     }
 
     fn values(&mut self, id: u32, depth: u8, path: Path) -> Option<Values> {
         self.spend(1)?;
+        let path = self.relevant_path(id, path);
         if let Some(v) = self.memo.get(&(id, path)) {
             return Some(Rc::clone(v));
         }
         let depth = depth.checked_sub(1)?;
         let n = self.cx.node(id);
         let facts = facts_at(self.cx, self.scoped, id);
-        let vals: Values = if let Some(k) = self.cx.const_val(id).or_else(|| facts?.as_constant()) {
+        let constant = self
+            .cx
+            .const_val(id)
+            .or_else(|| facts?.as_constant())
+            .or_else(|| {
+                if n.width == 1 {
+                    self.recorded_condition(id, path).map(BitVec::from_bool)
+                } else {
+                    None
+                }
+            });
+        let vals: Values = if let Some(k) = constant {
             Rc::from([k])
         } else if n.op == OpCode::Select {
             self.alternatives(id, facts, depth, path)?
@@ -127,16 +201,18 @@ impl Search<'_> {
     }
 
     // Skip a selector-free decoder when none of the narrowed nodes can occur in
-    // it. Both node order and the cached subtree opcode mask are cheap to test.
+    // it. Height and the cached opcode mask are independent of creation order.
     fn scalar(&mut self, id: u32, facts: Option<Facts>, depth: u8, path: Path) -> Option<Values> {
         if path.len != 0 {
             let cx = self.cx;
             let bounds = self.path_bounds(path);
-            let own = bounds.get(&id).copied();
-            let ops = cx.meta[id as usize].ops;
-            let below = bounds
-                .keys()
-                .any(|&bound| bound < id && ops & (1u128 << cx.node(bound).op as u8) != 0);
+            let own = bounds.facts.get(&id).copied();
+            let meta = cx.meta[id as usize];
+            let below = bounds.subjects().any(|bound| {
+                cx.meta[bound as usize].height < meta.height
+                    && !cx.is_const(bound)
+                    && meta.ops & (1u128 << cx.node(bound).op as u8) != 0
+            });
             if let Some(f) = own
                 && let Some(values) = f.enumerate_with_work(self.limit as u32, &mut self.left)
             {
@@ -146,7 +222,11 @@ impl Search<'_> {
                 return Some(values);
             }
         }
-        Some(facts?.enumerate_with_work(16, &mut self.left)?.into())
+        Some(
+            facts?
+                .enumerate_with_work(self.limit as u32, &mut self.left)?
+                .into(),
+        )
     }
 
     fn decode(&mut self, id: u32, facts: Option<Facts>, depth: u8, path: Path) -> Option<Values> {
@@ -159,40 +239,84 @@ impl Search<'_> {
                 out.insert(self.cx.eval_node(id, |_| *v, |_, _| None).ok()?);
             }
         } else if n.op.as_bin().is_some() || n.op.as_cmp().is_some() || n.op == OpCode::Concat {
-            if let Some(g) = self.shared_guard(n.a, n.b)
-                && self.condition(g, path).is_none()
-            {
-                for truth in [true, false] {
-                    self.pairs(id, depth, path.with(g, truth), facts, &mut out)?;
-                }
-            } else {
-                self.pairs(id, depth, path, facts, &mut out)?;
-            }
+            self.pairs(id, depth, path, facts.as_ref(), &mut out, MAX_GUARDS)?;
         } else {
             return None;
         }
         self.collect(out)
     }
 
-    fn shared_guard(&mut self, a: u32, b: u32) -> Option<u32> {
-        if a == b || !has_select(self.cx, a) || !has_select(self.cx, b) {
+    fn shared_guard(&mut self, a: u32, b: u32, path: Path) -> Option<u32> {
+        if a == b
+            || self.cx.is_const(a)
+            || self.cx.is_const(b)
+            || !(has_select(self.cx, a) || has_select(self.cx, b))
+            || !self.may_share_inputs(a, b)
+        {
             return None;
         }
-        let x = self.driving_guard(a)?;
-        let y = self.driving_guard(b)?;
-        (x == y || complementary_conds(self.cx, x, y)).then_some(x)
+        let x = self.driving_guard(a, path);
+        if x.is_some_and(|g| self.is_guard_value(b, g)) {
+            return x;
+        }
+        let y = self.driving_guard(b, path)?;
+        if self.is_guard_value(a, y) {
+            return Some(y);
+        }
+        let x = x?;
+        if x == y || complementary_conds(self.cx, x, y) {
+            return Some(x);
+        }
+        // A decision on x < k can also settle x < j on one side of the split.
+        // Sharing an operand justifies trying x. The path facts then decide y.
+        let (p, q) = (self.cx.node(x), self.cx.node(y));
+        p.op.as_cmp()?;
+        q.op.as_cmp()?;
+        [p.a, p.b]
+            .iter()
+            .any(|&v| (v == q.a || v == q.b) && !self.cx.is_const(v))
+            .then_some(x)
     }
 
-    // Follow a short decoder with one selector-bearing input per operation. Two
-    // different such decoders may still choose their inputs with the same guard.
-    fn driving_guard(&mut self, mut id: u32) -> Option<u32> {
+    // A selector inside the guard can drive the Boolean's own computation.
+    // Check the Boolean used as data before looking through it for that selector.
+    fn is_guard_value(&self, id: u32, guard: u32) -> bool {
+        let n = self.cx.node(id);
+        let bit = if matches!(n.op, OpCode::Zext | OpCode::Sext) {
+            n.a
+        } else {
+            id
+        };
+        self.cx.wid(bit) == 1 && (bit == guard || complementary_conds(self.cx, bit, guard))
+    }
+
+    // Follow decisions already made on this path and look through short decoders.
+    // A one-bit arithmetic input can be the very condition used by the other side.
+    fn driving_guard(&mut self, mut id: u32, path: Path) -> Option<u32> {
         for _ in 0..12 {
             self.spend(1)?;
             let n = self.cx.node(id);
             if n.op == OpCode::Select {
-                return Some(n.a);
+                match self.condition(n.a, path) {
+                    Some(truth) => id = if truth { n.b } else { n.c },
+                    None => return Some(n.a),
+                }
+                continue;
             }
-            let mut children = n.children().filter(|&c| has_select(self.cx, c));
+            if self.cx.is_const(id) || n.op.is_array_sort() {
+                return None;
+            }
+            let selects = has_select(self.cx, id);
+            if !selects && n.width == 1 {
+                return self.condition(id, path).is_none().then_some(id);
+            }
+            let mut children = n.children().filter(|&c| {
+                if selects {
+                    has_select(self.cx, c)
+                } else {
+                    !self.cx.is_const(c)
+                }
+            });
             id = children.next()?;
             if children.any(|c| c != id) {
                 return None;
@@ -217,7 +341,6 @@ impl Search<'_> {
         let mut contexts = IdMap::default();
         let mut out = BTreeSet::new();
         while let Some((id, mut path, mut filter)) = pending.pop() {
-            self.spend(1)?;
             let n = self.cx.node(id);
             // A shared selector can be reached along exponentially many paths.
             // After two distinct incoming contexts, evaluate it once under just
@@ -226,9 +349,13 @@ impl Search<'_> {
                 path = entry_path;
                 filter = 0;
             }
+            path = self.relevant_path(id, path);
             if seen.insert((id, path, filter), ()).is_some() {
                 continue;
             }
+            // Each paid selector visit enqueues at most two edges, including
+            // edges to an already visited arm.
+            self.spend(1)?;
             if n.op == OpCode::Select {
                 let count = contexts.entry(id).or_insert(0_u8);
                 *count = (*count + 1).min(2);
@@ -255,7 +382,10 @@ impl Search<'_> {
                         }
                     }
                     match self.condition(n.a, path) {
-                        Some(truth) => pending.push((if truth { n.b } else { n.c }, path, filter)),
+                        Some(truth) => {
+                            let arm = if truth { n.b } else { n.c };
+                            pending.push((arm, path.with(n.a, truth), filter));
+                        }
                         None => {
                             pending.push((n.b, path.with(n.a, true), filter));
                             pending.push((n.c, path.with(n.a, false), filter));
@@ -284,11 +414,44 @@ impl Search<'_> {
         id: u32,
         depth: u8,
         path: Path,
-        facts: Option<Facts>,
+        facts: Option<&Facts>,
         out: &mut BTreeSet<BitVec>,
+        splits_left: usize,
     ) -> Option<()> {
         let n = self.cx.node(id);
-        let diagonal = n.a == n.b || self.selected(n.a, path) == self.selected(n.b, path);
+        let (a, b) = (self.selected(n.a, path), self.selected(n.b, path));
+        if splits_left > 0
+            && let Some(g) = self.shared_guard(a, b, path)
+        {
+            for truth in [true, false] {
+                self.pairs(id, depth, path.with(g, truth), facts, out, splits_left - 1)?;
+            }
+            return Some(());
+        }
+        let diagonal = a == b
+            || (path.len != 0
+                && !self.cx.is_const(a)
+                && !self.cx.is_const(b)
+                && self.path_bounds(path).decide(crate::ops::CmpOp::Eq, a, b) == Some(true));
+        if diagonal {
+            // These operators have a constant diagonal even when the operand
+            // domain is too large to enumerate. Remainder is zero at (0,0) too.
+            let constant = match n.op {
+                OpCode::Sub | OpCode::Xor | OpCode::URem | OpCode::SRem => {
+                    Some(BitVec::zero(self.cx.width_of(id)))
+                }
+                OpCode::Eq | OpCode::Ule | OpCode::Sle => Some(BitVec::from_bool(true)),
+                OpCode::Ne | OpCode::Ult | OpCode::Slt => Some(BitVec::from_bool(false)),
+                _ => None,
+            };
+            if let Some(v) = constant {
+                self.spend(1)?;
+                if facts.is_none_or(|f| f.contains(&v)) {
+                    out.insert(v);
+                }
+                return (out.len() <= self.limit).then_some(());
+            }
+        }
         let lhs = self.values(n.a, depth, path)?;
         let rhs = if diagonal {
             Rc::clone(&lhs)

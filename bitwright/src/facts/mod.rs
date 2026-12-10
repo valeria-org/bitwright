@@ -591,6 +591,20 @@ struct Pending {
     stack: Vec<(u32, u8)>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct PendingWalks {
+    full: Vec<Pending>,
+    displaced: IdMap<u32, Bookmark>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Bookmark {
+    // Another root may still have the full walk through this dependency.
+    branch: u32,
+    // Otherwise continue at the deepest dependency this root already reached.
+    frame: (u32, u8),
+}
+
 /// End points for both kinds of fact work during a single query, shared by scoped
 /// transfers and any base-fact queries on which they depend.
 #[derive(Clone, Copy)]
@@ -599,22 +613,78 @@ struct FactLimit {
     steps: u64,
 }
 
-impl Pending {
-    fn resume(walks: &mut Vec<Self>, root: u32) -> Self {
-        match walks.iter().position(|walk| walk.root == root) {
-            Some(pos) => walks.remove(pos),
-            None => Self {
-                root,
-                stack: vec![(root, 0)],
-            },
+impl PendingWalks {
+    fn resume(&mut self, root: u32) -> Pending {
+        if let Some(pos) = self.full.iter().position(|walk| walk.root == root) {
+            return self.full.remove(pos);
+        }
+        let frame = if let Some(mark) = self.displaced.remove(&root) {
+            if mark.branch != root
+                && let Some(shared) = self.take_shared(root, mark.branch)
+            {
+                return shared;
+            }
+            mark.frame
+        } else {
+            (root, 0)
+        };
+        let stack = if frame.0 == root {
+            vec![frame]
+        } else {
+            // Finish that dependency first, then rediscover the intervening
+            // frames from the root using the completed facts.
+            vec![(root, 0), frame]
+        };
+        Pending { root, stack }
+    }
+
+    fn suspend(&mut self, walk: Pending) {
+        if self.full.len() == MAX_PENDING_ROOTS {
+            let old = self.full.remove(0);
+            self.save_frame(&old);
+        }
+        self.full.push(walk);
+    }
+
+    fn save_frame(&mut self, walk: &Pending) {
+        if let Some(&frame) = walk.stack.last() {
+            let branch = walk.stack.get(1).map_or(walk.root, |&(id, _)| id);
+            self.displaced.insert(walk.root, Bookmark { branch, frame });
         }
     }
 
-    fn suspend(self, walks: &mut Vec<Self>) {
-        if walks.len() == MAX_PENDING_ROOTS {
-            walks.remove(0);
+    fn take_shared(&mut self, root: u32, child: u32) -> Option<Pending> {
+        // A walk suspended inside this same dependency already has its
+        // postorder stack. Move it across instead of rediscovering the cone.
+        let pos = self
+            .full
+            .iter()
+            .position(|other| other.stack.get(1).is_some_and(|&(id, _)| id == child))?;
+        let mut other = self.full.remove(pos);
+        self.save_frame(&other);
+        other.root = root;
+        // The intermediate parents between this root and child will be
+        // revisited against the completed facts when the shared stack unwinds.
+        other.stack[0] = (root, 0);
+        Some(other)
+    }
+
+    fn descend(&mut self, walk: &mut Pending, child: u32) {
+        if let Some(shared) = self.take_shared(walk.root, child) {
+            *walk = shared;
+        } else {
+            walk.stack.push((child, 0));
         }
-        walks.push(self);
+    }
+
+    fn clear(&mut self) {
+        self.full.clear();
+        self.displaced.clear();
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.full.is_empty() && self.displaced.is_empty()
     }
 }
 
@@ -677,7 +747,7 @@ impl Packed {
 /// assumptions, plus a sparse non-lossy floating-point sidecar.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FactMap {
-    pending: Vec<Pending>,
+    pending: PendingWalks,
     bv: IdMap<u32, (Packed, Reliance)>,
     fp: IdMap<u32, (crate::fp::FpFormat, fp::Floats, Reliance)>,
 }
@@ -718,12 +788,61 @@ impl FactMap {
 
     /// Drops the entries of nodes `n` and above.
     pub(crate) fn retain_below(&mut self, n: u32) {
-        self.pending.retain(|walk| walk.root < n);
+        self.pending.full.retain(|walk| walk.root < n);
+        self.pending.displaced.retain(|&root, _| root < n);
         self.bv.retain(|&k, _| k < n);
         if !self.fp.is_empty() {
             self.fp.retain(|&k, _| k < n);
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Inputs {
+    // A symbol node id, or u32::MAX if the cone has more than one input.
+    // Valid node indices are strictly below the u32 node limit.
+    sole: u32,
+    mask: u32,
+}
+
+impl Inputs {
+    const EMPTY: Self = Self {
+        sole: u32::MAX,
+        mask: 0,
+    };
+    const UNKNOWN: Self = Self {
+        sole: u32::MAX,
+        mask: u32::MAX,
+    };
+
+    fn union(self, other: Self) -> Self {
+        if self.mask == 0 {
+            return other;
+        }
+        if other.mask == 0 {
+            return self;
+        }
+        Self {
+            sole: if self.sole == other.sole {
+                self.sole
+            } else {
+                u32::MAX
+            },
+            mask: self.mask | other.mask,
+        }
+    }
+
+    fn may_overlap(self, other: Self) -> bool {
+        self.mask & other.mask != 0
+            && (self.sole == other.sole || self.sole == u32::MAX || other.sole == u32::MAX)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CachedFacts<T> {
+    value: T,
+    /// Symbolic inputs to the expression, recorded during its base transfer.
+    inputs: Inputs,
 }
 
 /// Base facts per node, stored compactly: facts of width up to 64 bits as seven words (the known
@@ -736,8 +855,8 @@ struct BaseFacts {
     /// Per node index: 0 if not cached, else `1 + k` for entry `k` of `narrow` (nodes of width up
     /// to 64) or of `wide`.
     slot: Vec<u32>,
-    narrow: Vec<[u64; 7]>,
-    wide: Vec<Facts>,
+    narrow: Vec<CachedFacts<[u64; 7]>>,
+    wide: Vec<CachedFacts<Facts>>,
     /// Sparse non-lossy floating-point sidecar for FP nodes (empty when there are no FP nodes).
     fp: IdMap<u32, (crate::fp::FpFormat, fp::Floats)>,
     /// The nodes with an entry.
@@ -753,9 +872,9 @@ impl BaseFacts {
     fn get(&self, i: u32, w: Width) -> Option<Facts> {
         let k = (*self.slot.get(i as usize)?).checked_sub(1)? as usize;
         if w.bits() > 64 {
-            return Some(self.wide[k]);
+            return Some(self.wide[k].value);
         }
-        Some(from_words(w, &self.narrow[k]))
+        Some(from_words(w, &self.narrow[k].value))
     }
 
     fn get_fp(&self, i: u32) -> Option<(crate::fp::FpFormat, fp::Floats)> {
@@ -769,7 +888,7 @@ impl BaseFacts {
     /// The known-zero and known-one words of node `i`, of width at most 64.
     fn known_words(&self, i: u32) -> Option<[u64; 2]> {
         let k = (*self.slot.get(i as usize)?).checked_sub(1)? as usize;
-        let x = self.narrow.get(k)?;
+        let x = &self.narrow.get(k)?.value;
         Some([x[0], x[1]])
     }
 
@@ -777,16 +896,27 @@ impl BaseFacts {
     fn known(&self, i: u32, w: Width) -> Option<KnownBits> {
         let k = (*self.slot.get(i as usize)?).checked_sub(1)? as usize;
         if w.bits() > 64 {
-            return Some(self.wide[k].known);
+            return Some(self.wide[k].value.known);
         }
-        let x = &self.narrow[k];
+        let x = &self.narrow[k].value;
         Some(KnownBits::from_masks(
             BitVec::from_canonical_u64(w, x[0]),
             BitVec::from_canonical_u64(w, x[1]),
         ))
     }
 
-    fn insert(&mut self, i: u32, f: Facts) {
+    fn inputs(&self, i: u32, width: u16) -> Inputs {
+        let Some(k) = self.slot.get(i as usize).and_then(|s| s.checked_sub(1)) else {
+            return Inputs::UNKNOWN;
+        };
+        if width <= 64 {
+            self.narrow[k as usize].inputs
+        } else {
+            self.wide[k as usize].inputs
+        }
+    }
+
+    fn insert(&mut self, i: u32, f: Facts, inputs: Inputs) {
         let i = i as usize;
         if i >= self.slot.len() {
             self.slot.resize(i + 1, 0);
@@ -794,6 +924,7 @@ impl BaseFacts {
         let narrow = f.width().bits() <= 64;
         let at = self.slot[i].checked_sub(1).map(|k| k as usize);
         if !narrow {
+            let f = CachedFacts { value: f, inputs };
             match at {
                 Some(k) => self.wide[k] = f,
                 None => {
@@ -804,7 +935,10 @@ impl BaseFacts {
             }
             return;
         }
-        let x = to_words(&f);
+        let x = CachedFacts {
+            value: to_words(&f),
+            inputs,
+        };
         match at {
             Some(k) => self.narrow[k] = x,
             None => {
@@ -861,7 +995,7 @@ pub(crate) struct FactCache {
     base: BaseFacts,
     overlay: FactMap,
     overlay_key: Option<Assumptions>,
-    pending: Vec<Pending>,
+    pending: PendingWalks,
     /// Fact work units spent so far (transfers or batches of traversal steps).
     pub(crate) work: u64,
     /// Edges and cache probes for base and scoped queries, accumulated across suspensions.
@@ -1746,7 +1880,7 @@ impl Context {
             self.facts.capped += 1;
             return false;
         }
-        let mut pending = Pending::resume(&mut self.facts.pending, root);
+        let mut pending = self.facts.pending.resume(root);
         let (mut steps, mut transfers) = (0, 0);
         while steps < steps_left && transfers < cap {
             let Some(frame) = pending.stack.last_mut() else {
@@ -1764,7 +1898,7 @@ impl Context {
                 frame.1 += 1;
                 let c = [n.a, n.b, n.c][usize::from(k)];
                 if !self.facts.base.contains(c) {
-                    pending.stack.push((c, 0));
+                    self.facts.pending.descend(&mut pending, c);
                 }
                 continue;
             }
@@ -1776,7 +1910,18 @@ impl Context {
                 },
                 |c| self.cached_fp(c),
             );
-            self.facts.base.insert(i, f);
+            let inputs = if matches!(n.op, OpCode::Sym | OpCode::ArrSym) {
+                Inputs {
+                    sole: i,
+                    mask: 1 << (self.meta[i as usize].shash & 31),
+                }
+            } else {
+                n.children().fold(Inputs::EMPTY, |inputs, c| {
+                    inputs.union(self.facts.base.inputs(c, self.wid(c)))
+                })
+            };
+            self.facts.base.insert(i, f, inputs);
+            self.facts.pending.displaced.remove(&i);
             if let Some((fmt, fl)) = fp_side {
                 self.facts.base.insert_fp(i, fmt, fl);
             }
@@ -1788,11 +1933,12 @@ impl Context {
         // This walk may have finished the roots of other suspended walks as well.
         self.facts
             .pending
+            .full
             .retain(|p| !self.facts.base.contains(p.root));
         if pending.stack.is_empty() {
             return true;
         }
-        pending.suspend(&mut self.facts.pending);
+        self.facts.pending.suspend(pending);
         self.facts.capped += 1;
         false
     }
@@ -2067,7 +2213,7 @@ impl Context {
         let steps0 = self.facts.walk_steps;
         let limit = self.fact_limit(cap);
         let capped0 = self.facts.capped;
-        let mut pending = Pending::resume(&mut overlay.pending, root);
+        let mut pending = overlay.pending.resume(root);
         let mut outcome = Ok(());
         while self.facts.walk_steps < limit.steps && self.facts.work < limit.work {
             let Some(frame) = pending.stack.last_mut() else {
@@ -2089,12 +2235,13 @@ impl Context {
                     {
                         self.facts.walked += 1;
                     }
-                    pending.stack.push((c, 0));
+                    overlay.pending.descend(&mut pending, c);
                 }
                 continue;
             }
             match self.finish_overlay_node(env, overlay, i, limit) {
                 Ok(true) => {
+                    overlay.pending.displaced.remove(&i);
                     pending.stack.pop();
                 }
                 Ok(false) => break,
@@ -2111,11 +2258,12 @@ impl Context {
         outcome?;
         overlay
             .pending
+            .full
             .retain(|p| !overlay.bv.contains_key(&p.root));
         if let Some(result) = overlay.get(root, self.width_of(root)) {
             return Ok(result);
         }
-        pending.suspend(&mut overlay.pending);
+        overlay.pending.suspend(pending);
         // A capped base dependency already counted the query.
         if self.facts.capped == capped0 {
             self.facts.capped += 1;
@@ -2387,6 +2535,12 @@ impl Context {
             .map(|assumptions| assumptions.refreshed(self))
             .transpose()?;
         let a = current.as_deref();
+        if let Some(conflict) = a.and_then(Assumptions::conflict) {
+            return Ok(Proof {
+                truth: Truth::True,
+                relies_on: conflict,
+            });
+        }
         if let Query::Injective { e, of } | Query::Bijective { e, of } = q {
             let onto = matches!(q, Query::Bijective { .. });
             return crate::invert::prove(self, e, of, onto, a);

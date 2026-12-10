@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.32.48
+
+- Fixed proofs on contradictory paths. Scoped comparisons now return `True` with the conflicting assumptions, including when a previously recorded operand ordering can answer the comparison.
+- Value-set analysis preserves shared guard decisions through nested selectors and arithmetic. Dispatcher targets can use the guard as data, exploit equal operands, and recover the original index from a biased range check. Scalar selector arms can enumerate more than 16 values when the requested limit allows it.
+- Shared arithmetic decoders reuse results across independent guards. The audited 54-guard dispatcher recovers all three addresses at 133 fuel units, and both construction orders of an 8,003-node dispatcher recover all five addresses.
+- Bounded fact walks retain progress across alternating queries. Five related roots queried with one fact-work unit per call now resolve all five addresses in 55 rounds.
+
 ## 0.32.47
 
 - Fixed value enumeration reporting unreachable targets in `Exact` and `AtLeast` results at zero fact fuel. The sampler now checks declared symbol bits before accepting a witness, including on infeasible paths.
