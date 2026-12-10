@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.32.49
+
+- Value-set analysis now propagates bounds through correlated guards in either nesting order. It follows scoped equalities and transitive orderings, and prunes a branch only when its guards prove it unreachable.
+- Dispatcher arithmetic uses strict unsigned order to simplify division and remainder, preserves the zero case when dividing equal operands, and carries selector decisions into masks on the tested word. Odd multiplication by a constant can recover sparse inputs from a bounded set of products.
+- Native table reads use guarded indices to enumerate stored values and defaults, preserving both outcomes of a possibly aliasing write.
+- Fixed two finite-search fuel regressions. Both audited 96-arm dispatchers recover all five targets with default settings. With warm facts, the comparison dispatcher uses 2,690 fuel units and the arithmetic decoder uses 1,156 with either symbol name.
+- Disjoint fact queries resume from their saved parent when a traversal is displaced. At one fuel unit per query, five scoped roots of depth 4,096 finish in 4,132 rounds, down from 36,435.
+
 ## 0.32.48
 
 - Fixed proofs on contradictory paths. Scoped comparisons now return `True` with the conflicting assumptions, including when a previously recorded operand ordering can answer the comparison.

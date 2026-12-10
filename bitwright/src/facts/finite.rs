@@ -3,9 +3,11 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use super::{Context, Facts, IdMap, OpCode};
+use super::{Context, Facts, IdMap, Inputs, OpCode};
 use crate::BitVec;
 use crate::expr::complementary_conds;
+
+mod table;
 
 type Values = Rc<[BitVec]>;
 pub(crate) const MAX_VALUES: usize = 256;
@@ -41,10 +43,13 @@ impl Path {
 struct Search<'a> {
     cx: &'a Context,
     scoped: bool,
+    equal_inputs: Inputs,
+    preimage_inputs: Inputs,
     left: usize,
+    speculative: Option<usize>,
     limit: usize,
     memo: IdMap<(u32, Path), Values>,
-    bounds: IdMap<Path, super::guarded::Bounds>,
+    bounds: IdMap<Path, super::guarded::Bounds<'a>>,
 }
 
 fn facts_at(cx: &Context, scoped: bool, id: u32) -> Option<Facts> {
@@ -54,21 +59,26 @@ fn facts_at(cx: &Context, scoped: bool, id: u32) -> Option<Facts> {
     cx.cached_facts(id)
 }
 
-impl Search<'_> {
+impl<'a> Search<'a> {
     fn spend(&mut self, work: usize) -> Option<()> {
         self.left = self.left.checked_sub(work)?;
         Some(())
     }
 
-    fn path_bounds(&mut self, path: Path) -> &super::guarded::Bounds {
+    fn path_bounds(&mut self, path: Path) -> &super::guarded::Bounds<'a> {
         self.bounds.entry(path).or_insert_with(|| {
             super::guarded::bounds(
                 self.cx,
                 path.decisions(),
+                self.cx
+                    .facts
+                    .overlay_key
+                    .as_ref()
+                    .filter(|_| self.scoped)
+                    .map(|a| &a.store.env),
                 |c| facts_at(self.cx, self.scoped, c),
                 &mut self.left,
             )
-            .unwrap_or_default()
         })
     }
 
@@ -82,6 +92,40 @@ impl Search<'_> {
             }
         }
         None
+    }
+
+    // A true conjunction or false disjunction can itself force incompatible
+    // comparisons, even when the arm is a constant with no shared inputs.
+    fn feasible_arm(&mut self, guard: u32, truth: bool, path: Path) -> bool {
+        if let Some(bounds) = self.bounds.get(&path) {
+            return !bounds.infeasible;
+        }
+        let mut n = self.cx.node(guard);
+        let mut truth = truth;
+        if n.op == OpCode::Not {
+            n = self.cx.node(n.a);
+            truth = !truth;
+        }
+        !matches!((n.op, truth), (OpCode::And, true) | (OpCode::Or, false))
+            || !self.path_bounds(path).infeasible
+    }
+
+    fn visit_arms(
+        &mut self,
+        node: crate::expr::Node,
+        path: Path,
+        mut visit: impl FnMut(u32, Path),
+    ) {
+        let known = self.condition(node.a, path);
+        for (arm, truth) in [(node.b, true), (node.c, false)] {
+            if known.is_some_and(|v| v != truth) {
+                continue;
+            }
+            let next = path.with(node.a, truth);
+            if self.feasible_arm(node.a, truth, next) {
+                visit(arm, next);
+            }
+        }
     }
 
     fn condition(&mut self, id: u32, path: Path) -> Option<bool> {
@@ -105,7 +149,7 @@ impl Search<'_> {
         self.spend(1)?;
         let (cx, scoped) = (self.cx, self.scoped);
         let bounds = self.path_bounds(path);
-        if let Some(k) = bounds.facts.get(&id).and_then(Facts::as_constant) {
+        if let Some(k) = bounds.fact(id).and_then(|f| f.as_constant()) {
             return Some(!k.is_zero());
         }
         let n = cx.node(id);
@@ -113,13 +157,7 @@ impl Search<'_> {
         if let Some(truth) = bounds.decide(op, n.a, n.b) {
             return Some(truth);
         }
-        let f = |i| {
-            bounds
-                .facts
-                .get(&i)
-                .copied()
-                .or_else(|| facts_at(cx, scoped, i))
-        };
+        let f = |i| bounds.fact(i).or_else(|| facts_at(cx, scoped, i));
         super::decide_cmp(op, &f(n.a)?, &f(n.b)?)
     }
 
@@ -160,7 +198,12 @@ impl Search<'_> {
     }
 
     fn inputs(&self, id: u32) -> super::Inputs {
-        self.cx.facts.base.inputs(id, self.cx.wid(id))
+        let inputs = self.cx.facts.base.inputs(id, self.cx.wid(id));
+        if inputs.may_overlap(self.equal_inputs) {
+            inputs.union(self.equal_inputs)
+        } else {
+            inputs
+        }
     }
 
     fn may_share_inputs(&self, a: u32, b: u32) -> bool {
@@ -200,25 +243,62 @@ impl Search<'_> {
         Some(vals)
     }
 
-    // Skip a selector-free decoder when none of the narrowed nodes can occur in
-    // it. Height and the cached opcode mask are independent of creation order.
     fn scalar(&mut self, id: u32, facts: Option<Facts>, depth: u8, path: Path) -> Option<Values> {
-        if path.len != 0 {
+        let scoped_product = self.preimage_inputs.may_overlap(self.inputs(id));
+        let below = if path.len != 0 || scoped_product {
+            if let Some(values) = self.preimage(id, path, facts) {
+                return Some(values);
+            }
             let cx = self.cx;
             let bounds = self.path_bounds(path);
-            let own = bounds.facts.get(&id).copied();
-            let meta = cx.meta[id as usize];
-            let below = bounds.subjects().any(|bound| {
-                cx.meta[bound as usize].height < meta.height
-                    && !cx.is_const(bound)
-                    && meta.ops & (1u128 << cx.node(bound).op as u8) != 0
-            });
+            let below = bounds.may_occur_below(cx, id);
+            let own = bounds.fact(id);
             if let Some(f) = own
                 && let Some(values) = f.enumerate_with_work(self.limit as u32, &mut self.left)
             {
                 return Some(values.into());
             }
-            if below && let Some(values) = self.decode(id, facts, depth, path) {
+            below
+        } else {
+            false
+        };
+        let structural = has_table_read(self.cx, id)
+            || (below && has_division(self.cx, id))
+            || has_scoped_division(self.cx, self.scoped, id);
+        if below || scoped_product || structural {
+            // A membership collision can send every arm through an unrelated
+            // decoder. Share a budget for unsuccessful refinements across arms:
+            // one genuinely related decoder can still use it for a deep proof.
+            if !structural
+                && !self.inputs(id).exact_pair()
+                && let Some(spare) = self.speculative
+                && let Some(f) = facts
+            {
+                let scan = self.left.min(self.limit);
+                let mut left = scan;
+                let fallback = f.enumerate_with_work(self.limit as u32, &mut left);
+                self.left -= scan - left;
+                if let Some(fallback) = fallback {
+                    let reserve = self.left.saturating_sub(spare);
+                    self.left -= reserve;
+                    let granted = self.left;
+                    self.speculative = None;
+                    let refined = (granted != 0)
+                        .then(|| self.decode(id, facts, depth, path))
+                        .flatten();
+                    let spent = granted - self.left;
+                    self.left += reserve;
+                    self.speculative = Some(spare);
+                    if let Some(values) = refined
+                        && values.len() < fallback.len()
+                    {
+                        return Some(values);
+                    }
+                    self.speculative = Some(spare - spent);
+                    return Some(fallback.into());
+                }
+            }
+            if let Some(values) = self.decode(id, facts, depth, path) {
                 return Some(values);
             }
         }
@@ -231,12 +311,18 @@ impl Search<'_> {
 
     fn decode(&mut self, id: u32, facts: Option<Facts>, depth: u8, path: Path) -> Option<Values> {
         let n = self.cx.node(id);
+        if n.op == OpCode::ArrSelect {
+            return self.table_read(n.a, n.b, depth, path);
+        }
         let mut out = BTreeSet::new();
         if n.op.as_un().is_some() || matches!(n.op, OpCode::Zext | OpCode::Sext | OpCode::Extract) {
             let a = self.values(n.a, depth, path)?;
             self.spend(a.len())?;
             for v in a.iter() {
-                out.insert(self.cx.eval_node(id, |_| *v, |_, _| None).ok()?);
+                let result = self.cx.eval_node(id, |_| *v, |_, _| None).ok()?;
+                if facts.is_none_or(|f| f.contains(&result)) {
+                    out.insert(result);
+                }
             }
         } else if n.op.as_bin().is_some() || n.op.as_cmp().is_some() || n.op == OpCode::Concat {
             self.pairs(id, depth, path, facts.as_ref(), &mut out, MAX_GUARDS)?;
@@ -244,6 +330,26 @@ impl Search<'_> {
             return None;
         }
         self.collect(out)
+    }
+
+    // Multiplication by an odd word permutes the residues modulo 2^width.
+    // Its inverse preserves a small disjunction even if the candidates have
+    // no common low bits to propagate through the ordinary facts domain.
+    fn preimage(&mut self, id: u32, path: Path, facts: Option<Facts>) -> Option<Values> {
+        let bounds = self.path_bounds(path);
+        let product = bounds.preimage(id)?;
+        let image = bounds.image_facts(product)?;
+        let own = bounds.fact(id);
+        let (_, factor) = super::backward::odd_product(self.cx, product)?;
+        let mut values = image.enumerate_with_work(self.limit as u32, &mut self.left)?;
+        self.spend(values.len())?;
+        let inv = super::backward::odd_inverse(&factor);
+        for value in &mut values {
+            *value = BitVec::bin_unchecked(crate::BinOp::Mul, value, &inv);
+        }
+        values.retain(|v| own.is_none_or(|f| f.contains(v)) && facts.is_none_or(|f| f.contains(v)));
+        values.sort_unstable();
+        Some(values.into())
     }
 
     fn shared_guard(&mut self, a: u32, b: u32, path: Path) -> Option<u32> {
@@ -256,26 +362,72 @@ impl Search<'_> {
             return None;
         }
         let x = self.driving_guard(a, path);
-        if x.is_some_and(|g| self.is_guard_value(b, g)) {
+        if x.is_some_and(|g| self.is_guard_value(b, g) || self.guard_controls_scalar(g, b)) {
             return x;
         }
-        let y = self.driving_guard(b, path)?;
-        if self.is_guard_value(a, y) {
-            return Some(y);
+        let y = self.driving_guard(b, path);
+        if y.is_some_and(|g| self.is_guard_value(a, g) || self.guard_controls_scalar(g, a)) {
+            return y;
         }
-        let x = x?;
+        let (x, y) = (x?, y?);
         if x == y || complementary_conds(self.cx, x, y) {
             return Some(x);
         }
-        // A decision on x < k can also settle x < j on one side of the split.
-        // Sharing an operand justifies trying x. The path facts then decide y.
+        // A decision on x < k can settle x < j, and an ordering of (x,y)
+        // can settle another ordering of that pair. If only x is shared,
+        // unconstrained y and z still allow all four truth combinations.
         let (p, q) = (self.cx.node(x), self.cx.node(y));
         p.op.as_cmp()?;
         q.op.as_cmp()?;
-        [p.a, p.b]
-            .iter()
-            .any(|&v| (v == q.a || v == q.b) && !self.cx.is_const(v))
-            .then_some(x)
+        for (u, v) in [(p.a, p.b), (p.b, p.a)] {
+            if self.cx.is_const(u) {
+                continue;
+            }
+            let other = if u == q.a {
+                q.b
+            } else if u == q.b {
+                q.a
+            } else {
+                continue;
+            };
+            if v == other || (self.cx.is_const(v) && self.cx.is_const(other)) {
+                return Some(x);
+            }
+            // Masks, extensions and declarations can order the thresholds
+            // even when neither is a literal constant.
+            if let (Some(a), Some(b)) = (
+                facts_at(self.cx, self.scoped, v),
+                facts_at(self.cx, self.scoped, other),
+            ) {
+                let unsigned = a.urange.hi() <= b.urange.lo() || b.urange.hi() <= a.urange.lo();
+                let signed = super::range::sle(&a.srange.hi(), &b.srange.lo())
+                    || super::range::sle(&b.srange.hi(), &a.srange.lo());
+                if unsigned || signed {
+                    return Some(x);
+                }
+            }
+        }
+        None
+    }
+
+    fn guard_controls_scalar(&self, guard: u32, scalar: u32) -> bool {
+        let g = self.cx.node(guard);
+        if g.op.as_cmp().is_none() || has_select(self.cx, scalar) {
+            return false;
+        }
+        let tested = if self.cx.is_const(g.a) {
+            g.b
+        } else if self.cx.is_const(g.b) {
+            g.a
+        } else {
+            return false;
+        };
+        let inputs = self.inputs(scalar);
+        // Only a known shared input justifies a split on the scalar side.
+        tested == scalar
+            || (inputs.exact_pair()
+                && inputs.first == inputs.second
+                && inputs == self.inputs(tested))
     }
 
     // A selector inside the guard can drive the Boolean's own computation.
@@ -293,8 +445,12 @@ impl Search<'_> {
     // Follow decisions already made on this path and look through short decoders.
     // A one-bit arithmetic input can be the very condition used by the other side.
     fn driving_guard(&mut self, mut id: u32, path: Path) -> Option<u32> {
-        for _ in 0..12 {
-            self.spend(1)?;
+        for step in 0..12 {
+            // The caller already visits this operand. Charge each additional
+            // node followed to find a guard, and each actual split in pairs().
+            if step != 0 {
+                self.spend(1)?;
+            }
             let n = self.cx.node(id);
             if n.op == OpCode::Select {
                 match self.condition(n.a, path) {
@@ -381,16 +537,7 @@ impl Search<'_> {
                             filters.push(combined);
                         }
                     }
-                    match self.condition(n.a, path) {
-                        Some(truth) => {
-                            let arm = if truth { n.b } else { n.c };
-                            pending.push((arm, path.with(n.a, truth), filter));
-                        }
-                        None => {
-                            pending.push((n.b, path.with(n.a, true), filter));
-                            pending.push((n.c, path.with(n.a, false), filter));
-                        }
-                    }
+                    self.visit_arms(n, path, |arm, next| pending.push((arm, next, filter)));
                 }
             } else {
                 let values = self.values(id, depth, path)?;
@@ -423,33 +570,81 @@ impl Search<'_> {
         if splits_left > 0
             && let Some(g) = self.shared_guard(a, b, path)
         {
+            self.spend(1)?;
             for truth in [true, false] {
-                self.pairs(id, depth, path.with(g, truth), facts, out, splits_left - 1)?;
+                let branch = path.with(g, truth);
+                if self.feasible_arm(g, truth, branch) {
+                    self.pairs(id, depth, branch, facts, out, splits_left - 1)?;
+                }
+            }
+            return Some(());
+        }
+        let limit = self.limit;
+        let mut keep = |v| {
+            if facts.is_none_or(|f| f.contains(&v)) {
+                out.insert(v);
+            }
+            (out.len() <= limit).then_some(())
+        };
+        let w = self.cx.width_of(id);
+        let zero = BitVec::zero(w);
+        let has_relations = path.len != 0 || self.scoped;
+        if matches!(n.op, OpCode::UDiv | OpCode::URem)
+            && has_relations
+            && self.path_bounds(path).decide(crate::ops::CmpOp::Ult, a, b) == Some(true)
+        {
+            // Strict unsigned order implies a nonzero divisor and quotient zero.
+            if n.op == OpCode::UDiv {
+                self.spend(1)?;
+                return keep(zero);
+            }
+            for &v in self.values(n.a, depth, path)?.iter() {
+                self.spend(1)?;
+                keep(v)?;
             }
             return Some(());
         }
         let diagonal = a == b
-            || (path.len != 0
+            || (has_relations
                 && !self.cx.is_const(a)
                 && !self.cx.is_const(b)
                 && self.path_bounds(path).decide(crate::ops::CmpOp::Eq, a, b) == Some(true));
         if diagonal {
+            if matches!(n.op, OpCode::SDiv | OpCode::UDiv) {
+                let operands = [a, b].map(|i| {
+                    let local = (path.len != 0)
+                        .then(|| self.path_bounds(path).fact(i))
+                        .flatten();
+                    local
+                        .or_else(|| facts_at(self.cx, self.scoped, i))
+                        .or_else(|| self.cx.const_val(i).map(|k| Facts::constant(&k)))
+                });
+                // Both total division operators yield all ones for 0/0.
+                if operands.iter().flatten().all(|f| f.contains(&zero)) {
+                    self.spend(1)?;
+                    keep(BitVec::ones(w))?;
+                }
+                if operands
+                    .iter()
+                    .flatten()
+                    .all(|f| f.as_constant() != Some(zero))
+                {
+                    self.spend(1)?;
+                    keep(BitVec::one(w))?;
+                }
+                return Some(());
+            }
             // These operators have a constant diagonal even when the operand
             // domain is too large to enumerate. Remainder is zero at (0,0) too.
             let constant = match n.op {
-                OpCode::Sub | OpCode::Xor | OpCode::URem | OpCode::SRem => {
-                    Some(BitVec::zero(self.cx.width_of(id)))
-                }
+                OpCode::Sub | OpCode::Xor | OpCode::URem | OpCode::SRem => Some(zero),
                 OpCode::Eq | OpCode::Ule | OpCode::Sle => Some(BitVec::from_bool(true)),
                 OpCode::Ne | OpCode::Ult | OpCode::Slt => Some(BitVec::from_bool(false)),
                 _ => None,
             };
             if let Some(v) = constant {
                 self.spend(1)?;
-                if facts.is_none_or(|f| f.contains(&v)) {
-                    out.insert(v);
-                }
-                return (out.len() <= self.limit).then_some(());
+                return keep(v);
             }
         }
         let lhs = self.values(n.a, depth, path)?;
@@ -470,12 +665,7 @@ impl Search<'_> {
                     .cx
                     .eval_node(id, |c| if c == n.a { *x } else { *y }, |_, _| None)
                     .ok()?;
-                if facts.is_none_or(|f| f.contains(&v)) {
-                    out.insert(v);
-                    if out.len() > self.limit {
-                        return None;
-                    }
-                }
+                keep(v)?;
             }
         }
         Some(())
@@ -506,6 +696,27 @@ fn has_select(cx: &Context, id: u32) -> bool {
     cx.meta[id as usize].ops & (1u128 << OpCode::Select as u8) != 0
 }
 
+fn has_table_read(cx: &Context, id: u32) -> bool {
+    cx.meta[id as usize].ops & (1u128 << OpCode::ArrSelect as u8) != 0
+}
+
+fn has_division(cx: &Context, id: u32) -> bool {
+    const MASK: u128 = (1u128 << OpCode::UDiv as u8)
+        | (1u128 << OpCode::URem as u8)
+        | (1u128 << OpCode::SDiv as u8)
+        | (1u128 << OpCode::SRem as u8);
+    cx.meta[id as usize].ops & MASK != 0
+}
+
+fn has_scoped_division(cx: &Context, scoped: bool, id: u32) -> bool {
+    scoped
+        && has_division(cx, id)
+        && cx.facts.overlay_key.as_ref().is_some_and(|scope| {
+            let env = &scope.store.env;
+            !env.root.is_empty() || !env.relations.is_empty()
+        })
+}
+
 /// Every feasible value is included. A cutoff discards the whole partial answer.
 pub(crate) fn candidates(
     cx: &Context,
@@ -527,14 +738,46 @@ pub(super) fn candidates_with_work(
     limit: u32,
     remaining: &mut u32,
 ) -> Option<Vec<BitVec>> {
-    if limit == 0 || !has_select(cx, id) {
+    let scope = cx.facts.overlay_key.as_ref().filter(|_| scoped);
+    let mut preimage_inputs = scope.map_or(Inputs::EMPTY, |a| a.store.env.preimage_inputs);
+    let structural =
+        has_select(cx, id) || has_table_read(cx, id) || has_scoped_division(cx, scoped, id);
+    if limit == 0 || (!structural && scope.is_none_or(|a| a.store.env.preimages.is_empty())) {
         return None;
     }
     let budget = (*remaining).min(cx.config().fact_work).min(4096);
+    let mut left = budget as usize;
+    // An equality can connect syntactically disjoint inputs across branches.
+    // Mark all participating inputs as potentially related; a large scope
+    // falls back to retaining decisions without walking the entire scope.
+    let mut equal_inputs = Inputs::EMPTY;
+    if let Some(scope) = scope {
+        let classes = &scope.store.env.root;
+        if classes.len() <= left.min(32) {
+            left -= classes.len();
+            for (&member, &(rep, _)) in classes {
+                for id in [member, rep] {
+                    equal_inputs = equal_inputs.union(cx.facts.base.inputs(id, cx.wid(id)));
+                }
+            }
+        } else {
+            equal_inputs = Inputs::UNKNOWN;
+        }
+    }
+    if preimage_inputs.may_overlap(equal_inputs) {
+        preimage_inputs = preimage_inputs.union(equal_inputs);
+    }
+    if !structural && !preimage_inputs.may_overlap(cx.facts.base.inputs(id, cx.wid(id))) {
+        *remaining -= budget - left as u32;
+        return None;
+    }
     let mut search = Search {
         cx,
         scoped,
-        left: budget as usize,
+        left,
+        speculative: Some(left.div_ceil(4)),
+        equal_inputs,
+        preimage_inputs,
         limit: (limit as usize).clamp(16, MAX_VALUES),
         memo: IdMap::default(),
         bounds: IdMap::default(),

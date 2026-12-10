@@ -123,14 +123,58 @@ fn negated(f: &Facts) -> Facts {
     Facts::reduce(known, u, s).unwrap_or_else(|| Facts::top(w))
 }
 
+/// The variable operand and coefficient of multiplication by an odd literal.
+pub(super) fn odd_product(cx: &super::Context, id: u32) -> Option<(u32, BitVec)> {
+    let node = cx.node(id);
+    if node.op != super::OpCode::Mul {
+        return None;
+    }
+    let (operand, factor) = if let Some(k) = cx.const_val(node.a) {
+        (node.b, k)
+    } else {
+        (node.a, cx.const_val(node.b)?)
+    };
+    (factor.bit(0) == Some(true)).then_some((operand, factor))
+}
+
+/// One invertible product per operand class. Rank it when transferring its
+/// facts so a later lookup or class merge only compares two cached costs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Preimage {
+    scan_cost: u32,
+    pub(super) product: u32,
+}
+
+impl Preimage {
+    pub(super) fn new(product: u32, image: &Facts) -> Self {
+        // The finite enumerator scans the smallest range or known-bit domain.
+        let unknown = super::known::count_ones(&image.known.unknown_mask());
+        let masks = 1u32.checked_shl(unknown).unwrap_or(u32::MAX);
+        let cost = u128::from(masks)
+            .min(image.urange.cardinality().unwrap_or(u128::MAX))
+            .min(image.srange.cardinality().unwrap_or(u128::MAX));
+        Self {
+            scan_cost: cost as u32,
+            product,
+        }
+    }
+
+    pub(super) fn retain(self, index: &mut super::IdMap<u32, Self>, operand: u32) {
+        let best = index.entry(operand).or_insert(self);
+        *best = (*best).min(self);
+    }
+}
+
 /// The inverse of an odd `c` modulo `2^W`.
-fn odd_inverse(c: &BitVec) -> BitVec {
+pub(super) fn odd_inverse(c: &BitVec) -> BitVec {
     let w = c.width();
     let two = BitVec::wrapping_from_u64(w, 2);
     // Newton's iteration doubles the correct low bits; `c` itself is correct to 3.
     let mut x = *c;
-    for _ in 0..9 {
+    let mut correct_bits = 3;
+    while correct_bits < w.bits() {
         x = mul(&x, &sub(&two, &mul(c, &x)));
+        correct_bits *= 2;
     }
     x
 }
@@ -139,8 +183,11 @@ fn odd_inverse(c: &BitVec) -> BitVec {
 /// determine `v`'s low bits.
 fn div_odd(r: &Facts, c: &BitVec) -> Facts {
     let w = r.width();
-    let inv = odd_inverse(c);
     let k = known_low_run(&r.known).min(u32::from(w.bits()));
+    if k == 0 {
+        return Facts::top(w);
+    }
+    let inv = odd_inverse(c);
     let low = low_mask(w, k);
     let v = bv_and(&mul(&r.known.known_one(), &inv), &low);
     Facts::from_known(KnownBits::from_masks(bv_and(&bv_not(&v), &low), v))

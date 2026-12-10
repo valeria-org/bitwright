@@ -100,38 +100,64 @@ fn shared_dispatcher(depth: u64) -> Result<(), Error> {
     panic!("rotating among five related targets must advance their common walk")
 }
 
-#[test]
-fn disjoint_base_walks_survive_round_robin_eviction() -> Result<(), Error> {
+fn disjoint_rounds(depth: u64, roots: u64, scoped: bool) -> Result<u64, Error> {
     let mut cx = Context::with_config(ContextConfig::default().with_fact_work(1));
     let w = Width::W32;
     let one = cx.one(w)?;
+    let g = cx.symbol("g", Width::W1)?;
+    let mut scope = Assumptions::new();
+    scope.assume_true(&mut cx, g)?;
     let mut targets = Vec::new();
-    for i in 0..9 {
+    for i in 0..roots {
         let sym = cx.symbol(format!("x{i}"), w)?;
         cx.declare_known(sym, KnownBits::constant(&BitVec::wrapping_from_u64(w, i)))?;
-        let mut target = sym;
-        for _ in 0..300 {
+        let mut target = if scoped { cx.select(g, sym, one)? } else { sym };
+        for _ in 0..depth {
             target = cx.add(target, one)?;
         }
-        targets.push((target, i + 300));
+        targets.push((target, i + depth));
     }
-    for _ in 0..1024 {
+    scope.refresh(&mut cx)?;
+    for round in 1..=depth + depth.div_ceil(32) + 32 {
         let mut complete = true;
         for &(target, expected) in &targets {
             let before = (cx.facts.walk_steps, cx.facts.work);
-            match cx.try_facts(target)? {
-                Some(f) => assert_eq!(f.as_constant().and_then(|v| v.to_u64()), Some(expected)),
-                None => complete = false,
+            let facts = if scoped {
+                Some(cx.facts_under(target, &scope)?.expect("feasible scope").0)
+            } else {
+                cx.try_facts(target)?
+            };
+            if let Some(value) = facts.and_then(|f| f.as_constant()) {
+                assert_eq!(value.to_u64(), Some(expected));
+            } else {
+                complete = false;
             }
             assert!(cx.facts.walk_steps - before.0 <= WALK_STEPS_PER_TRANSFER);
             assert!(cx.facts.work - before.1 <= 1);
         }
         if complete {
             assert!(cx.facts.pending.is_empty());
-            return Ok(());
+            assert!(cx.facts.overlay.pending.is_empty());
+            return Ok(round);
         }
     }
-    panic!("disjoint one-unit queries must also finish")
+    panic!("{roots} disjoint roots of depth {depth}, scoped={scoped}: repeatedly retraced a prefix")
+}
+
+#[test]
+fn disjoint_walks_keep_linear_progress_after_displacement() -> Result<(), Error> {
+    for scoped in [false, true] {
+        for depth in [1024, 4096] {
+            let four = disjoint_rounds(depth, 4, scoped)?;
+            // Each round gives every root its own unit of fuel. Extra roots
+            // should not add another descent through the whole chain per frame.
+            for roots in [5, 9] {
+                let crowded = disjoint_rounds(depth, roots, scoped)?;
+                assert!(crowded <= four + 16, "{roots} roots: {crowded} vs {four}");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

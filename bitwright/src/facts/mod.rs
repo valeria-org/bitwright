@@ -595,6 +595,16 @@ struct Pending {
 struct PendingWalks {
     full: Vec<Pending>,
     displaced: IdMap<u32, Bookmark>,
+    // Under contention keep one return edge per unfinished dependency. Disjoint
+    // walks can then unwind their displaced frames without retracing the DAG.
+    // Overlapping walks may replace an edge, so check the owner before use.
+    parents: IdMap<u32, SavedParent>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SavedParent {
+    root: u32,
+    frame: (u32, u8),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -631,8 +641,8 @@ impl PendingWalks {
         let stack = if frame.0 == root {
             vec![frame]
         } else {
-            // Finish that dependency first, then rediscover the intervening
-            // frames from the root using the completed facts.
+            // The zero cursor marks a restart at the root if no saved parent
+            // is available when this dependency finishes.
             vec![(root, 0), frame]
         };
         Pending { root, stack }
@@ -673,18 +683,46 @@ impl PendingWalks {
         if let Some(shared) = self.take_shared(walk.root, child) {
             *walk = shared;
         } else {
+            if self.full.len() == MAX_PENDING_ROOTS || !self.displaced.is_empty() {
+                let frame = *walk.stack.last().expect("descending from a parent");
+                self.parents.insert(
+                    child,
+                    SavedParent {
+                        root: walk.root,
+                        frame,
+                    },
+                );
+            }
             walk.stack.push((child, 0));
+        }
+    }
+
+    fn finish_frame(&mut self, walk: &mut Pending) {
+        let (id, _) = walk.stack.pop().expect("completed a pending frame");
+        self.displaced.remove(&id);
+        if let Some(parent) = self.parents.remove(&id)
+            && parent.root == walk.root
+            && walk.stack.as_slice() == [(walk.root, 0)]
+        {
+            // The child has completed. Its parent had already processed every
+            // earlier operand when it descended, so its saved cursor is valid.
+            if parent.frame.0 == walk.root {
+                walk.stack[0] = parent.frame;
+            } else {
+                walk.stack.push(parent.frame);
+            }
         }
     }
 
     fn clear(&mut self) {
         self.full.clear();
         self.displaced.clear();
+        self.parents.clear();
     }
 
     #[cfg(test)]
     fn is_empty(&self) -> bool {
-        self.full.is_empty() && self.displaced.is_empty()
+        self.full.is_empty() && self.displaced.is_empty() && self.parents.is_empty()
     }
 }
 
@@ -790,6 +828,7 @@ impl FactMap {
     pub(crate) fn retain_below(&mut self, n: u32) {
         self.pending.full.retain(|walk| walk.root < n);
         self.pending.displaced.retain(|&root, _| root < n);
+        self.pending.parents.retain(|_, parent| parent.root < n);
         self.bv.retain(|&k, _| k < n);
         if !self.fp.is_empty() {
             self.fp.retain(|&k, _| k < n);
@@ -797,44 +836,78 @@ impl FactMap {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Inputs {
-    // A symbol node id, or u32::MAX if the cone has more than one input.
-    // Valid node indices are strictly below the u32 node limit.
-    sole: u32,
-    mask: u32,
+    // Two exact, sorted symbol IDs (equal for a singleton). For larger sets
+    // the first word is the unused node ID and the second is a membership mask.
+    first: u32,
+    second: u32,
 }
 
 impl Inputs {
     const EMPTY: Self = Self {
-        sole: u32::MAX,
-        mask: 0,
+        first: u32::MAX,
+        second: 0,
     };
     const UNKNOWN: Self = Self {
-        sole: u32::MAX,
-        mask: u32::MAX,
+        first: u32::MAX,
+        second: u32::MAX,
     };
 
+    fn symbol(id: u32) -> Self {
+        Self {
+            first: id,
+            second: id,
+        }
+    }
+
+    fn exact_pair(self) -> bool {
+        self.first != u32::MAX
+    }
+
+    fn mask(self) -> u32 {
+        if self.exact_pair() {
+            let bit = |id: u32| 1u32 << (id.wrapping_mul(0x9e37_79b9) >> 27);
+            bit(self.first) | bit(self.second)
+        } else {
+            self.second
+        }
+    }
+
     fn union(self, other: Self) -> Self {
-        if self.mask == 0 {
+        if self == Self::EMPTY {
             return other;
         }
-        if other.mask == 0 {
+        if self == other || other == Self::EMPTY {
             return self;
         }
+        if self.exact_pair() && other.exact_pair() {
+            let first = self.first.min(other.first);
+            let second = self.second.max(other.second);
+            if [self.first, self.second, other.first, other.second]
+                .into_iter()
+                .all(|i| i == first || i == second)
+            {
+                return Self { first, second };
+            }
+        }
         Self {
-            sole: if self.sole == other.sole {
-                self.sole
-            } else {
-                u32::MAX
-            },
-            mask: self.mask | other.mask,
+            first: u32::MAX,
+            second: self.mask() | other.mask(),
         }
     }
 
     fn may_overlap(self, other: Self) -> bool {
-        self.mask & other.mask != 0
-            && (self.sole == other.sole || self.sole == u32::MAX || other.sole == u32::MAX)
+        if self == Self::EMPTY || other == Self::EMPTY {
+            false
+        } else if self.exact_pair() && other.exact_pair() {
+            self.first == other.first
+                || self.first == other.second
+                || self.second == other.first
+                || self.second == other.second
+        } else {
+            self.mask() & other.mask() != 0
+        }
     }
 }
 
@@ -1890,7 +1963,7 @@ impl Context {
             steps += 1;
             // A query for an overlapping root may have finished this frame since suspension.
             if self.facts.base.contains(i) {
-                pending.stack.pop();
+                self.facts.pending.finish_frame(&mut pending);
                 continue;
             }
             let n = self.node(i);
@@ -1911,21 +1984,17 @@ impl Context {
                 |c| self.cached_fp(c),
             );
             let inputs = if matches!(n.op, OpCode::Sym | OpCode::ArrSym) {
-                Inputs {
-                    sole: i,
-                    mask: 1 << (self.meta[i as usize].shash & 31),
-                }
+                Inputs::symbol(i)
             } else {
                 n.children().fold(Inputs::EMPTY, |inputs, c| {
                     inputs.union(self.facts.base.inputs(c, self.wid(c)))
                 })
             };
             self.facts.base.insert(i, f, inputs);
-            self.facts.pending.displaced.remove(&i);
             if let Some((fmt, fl)) = fp_side {
                 self.facts.base.insert_fp(i, fmt, fl);
             }
-            pending.stack.pop();
+            self.facts.pending.finish_frame(&mut pending);
             transfers += 1;
         }
         self.facts.work += transfers.max(steps.div_ceil(WALK_STEPS_PER_TRANSFER));
@@ -2003,8 +2072,8 @@ impl Context {
     }
 
     /// Facts about `e`, or `None` if the per-query work cap was reached first. The context
-    /// resumes the four most recently suspended roots. Completed subexpression facts can
-    /// be reused by any root until their context state changes.
+    /// resumes suspended walks and shares completed subexpression facts across roots
+    /// until their context state changes.
     pub fn try_facts(&mut self, e: Expr) -> Result<Option<Facts>, Error> {
         let i = self.id(e)?;
         Ok(self.compute_facts(i))
@@ -2223,7 +2292,7 @@ impl Context {
             self.facts.walk_steps += 1;
             if overlay.contains_key(i) {
                 // An overlapping query may have completed this frame since suspension.
-                pending.stack.pop();
+                overlay.pending.finish_frame(&mut pending);
                 continue;
             }
             let n = self.node(i);
@@ -2241,8 +2310,7 @@ impl Context {
             }
             match self.finish_overlay_node(env, overlay, i, limit) {
                 Ok(true) => {
-                    overlay.pending.displaced.remove(&i);
-                    pending.stack.pop();
+                    overlay.pending.finish_frame(&mut pending);
                 }
                 Ok(false) => break,
                 Err(rel) => {

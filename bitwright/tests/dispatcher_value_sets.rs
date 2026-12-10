@@ -1,6 +1,257 @@
 use bitwright::{Assumptions, BinOp, BitVec, Context, ContextConfig, Error, Width};
 
 #[test]
+fn finite_odd_product_preimages_survive_address_decoding() -> Result<(), Error> {
+    for w in [Width::W8, Width::W64, Width::new(129)?, Width::new(512)?] {
+        let mut cx = Context::new();
+        let x = cx.symbol("x", w)?;
+        let bound = cx.constant_u64(w, 3)?;
+        let bias = cx.constant_u64(w, 17)?;
+        let miss = cx.constant_u64(w, 221)?;
+        for factor in [3, 5, 11] {
+            let k = cx.constant_u64(w, factor)?;
+            let product = cx.mul(x, k)?;
+            let guard = cx.cmp(bitwright::CmpOpExt::Ult, product, bound)?;
+            let mut scope = Assumptions::new();
+            scope.assume_true(&mut cx, guard)?;
+            let arm = cx.add(x, bias)?;
+            for (value, offset) in [(x, 0), (arm, 17)] {
+                let target = cx.select(guard, value, miss)?;
+                let set = cx.enumerate_values(target, 4)?.expect("four targets");
+                let word = |v| BitVec::wrapping_from_u64(w, v);
+                assert!(set.contains(&word(221)));
+                let expected = set.iter().copied().filter(|v| *v != word(221)).collect();
+                assert_eq!(
+                    cx.enumerate_values_under(value, Some(&scope), 3)?,
+                    Some(expected)
+                );
+                let mut products = Vec::new();
+                for v in set.iter().filter(|v| **v != word(221)) {
+                    let input = BitVec::apply_bin(BinOp::Sub, v, &word(offset))?;
+                    products.push(BitVec::apply_bin(BinOp::Mul, &input, &word(factor))?);
+                }
+                products.sort_unstable();
+                assert_eq!(products, [word(0), word(1), word(2)]);
+            }
+        }
+    }
+
+    // At an even factor each accepted product can have multiple preimages.
+    let mut cx = Context::new();
+    let w = Width::W8;
+    let x = cx.symbol("x", w)?;
+    let [k, hi, miss] = [6, 3, 221].map(|n| cx.constant_u64(w, n).unwrap());
+    let product = cx.mul(x, k)?;
+    let guard = cx.cmp(bitwright::CmpOpExt::Ult, product, hi)?;
+    let target = cx.select(guard, x, miss)?;
+    let cover = cx.enumerate_values(target, 256)?.unwrap();
+    for v in 0u8..=255 {
+        let expected = if v.wrapping_mul(6) < 3 { v } else { 221 };
+        assert!(cover.contains(&BitVec::wrapping_from_u64(w, u64::from(expected))));
+    }
+    Ok(())
+}
+
+#[test]
+fn finite_preimages_keep_the_cheaper_product_in_either_guard_order() -> Result<(), Error> {
+    let mut cx = Context::new();
+    let w = Width::W8;
+    let x = cx.symbol("x", w)?;
+    let y = cx.symbol("y", w)?;
+    let [three, five, wide, miss] = [3, 5, 250, 221].map(|v| cx.constant_u64(w, v).unwrap());
+    let word = |v: u8| BitVec::wrapping_from_u64(w, u64::from(v));
+    let accepted: Vec<_> = (0..=u8::MAX)
+        .filter(|v| v.wrapping_mul(3) < 3 && v.wrapping_mul(5) < 250)
+        .map(word)
+        .collect();
+    let mut targets = accepted.clone();
+    targets.push(word(221));
+    let narrow_product = cx.mul(x, three)?;
+    let broad_product = cx.mul(x, five)?;
+    let narrow = cx.cmp(bitwright::CmpOpExt::Ult, narrow_product, three)?;
+    let broad = cx.cmp(bitwright::CmpOpExt::Ult, broad_product, wide)?;
+    for (first, second) in [(narrow, broad), (broad, narrow)] {
+        let inner = cx.select(second, x, miss)?;
+        let outer = cx.select(first, inner, miss)?;
+        assert_eq!(cx.enumerate_values(outer, 4)?, Some(targets.clone()));
+
+        let mut scope = Assumptions::new();
+        scope.assume_true(&mut cx, first)?;
+        let mixed = cx.enumerate_values_under(inner, Some(&scope), 4)?.unwrap();
+        assert!(mixed == targets || (first == narrow && mixed == accepted));
+        scope.assume_true(&mut cx, second)?;
+        assert_eq!(
+            cx.enumerate_values_under(x, Some(&scope), 3)?,
+            Some(accepted.clone())
+        );
+    }
+
+    // Both classes have an indexed product when they merge. Each possible
+    // representative must inherit the cheaper product, regardless of its owner.
+    let eq = cx.eq(x, y)?;
+    for (n, b) in [(x, y), (y, x)] {
+        let np = cx.mul(n, three)?;
+        let bp = cx.mul(b, five)?;
+        let ng = cx.cmp(bitwright::CmpOpExt::Ult, np, three)?;
+        let bg = cx.cmp(bitwright::CmpOpExt::Ult, bp, wide)?;
+        let mut scope = Assumptions::new();
+        for g in [ng, bg, eq] {
+            scope.assume_true(&mut cx, g)?;
+        }
+        for value in [x, y] {
+            assert_eq!(
+                cx.enumerate_values_under(value, Some(&scope), 3)?,
+                Some(accepted.clone())
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn scoped_odd_product_preimages_follow_merged_equality_classes() -> Result<(), Error> {
+    let mut cx = Context::new();
+    let w = Width::W8;
+    let y = cx.symbol("y", w)?;
+    let x = cx.symbol("x", w)?;
+    let three = cx.constant_u64(w, 3)?;
+    let product = cx.mul(three, x)?;
+    let guard = cx.cmp(bitwright::CmpOpExt::Ult, product, three)?;
+    let eq = cx.eq(x, y)?;
+    for (first, second) in [(eq, guard), (guard, eq)] {
+        let mut scope = Assumptions::new();
+        scope.assume_true(&mut cx, first)?;
+        scope.assume_true(&mut cx, second)?;
+        let expected = [0, 86, 171].map(|v| BitVec::wrapping_from_u64(w, v));
+        assert_eq!(
+            cx.enumerate_values_under(y, Some(&scope), 3)?,
+            Some(expected.to_vec())
+        );
+        assert_eq!(cx.enumerate_values(y, 3)?, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn guarded_native_table_reads_follow_stores_and_the_default() -> Result<(), Error> {
+    for w in [Width::W8, Width::W64, Width::new(129)?] {
+        let mut cx = Context::new();
+        let i = cx.symbol("i", w)?;
+        let [zero, one, two, six, a, b, d, miss] =
+            [0, 1, 2, 6, 17, 110, 93, 207].map(|v| cx.constant_u64(w, v).unwrap());
+        let table = cx.array_const(w, d)?;
+        let table = cx.array_store(table, zero, a)?;
+        let table = cx.array_store(table, one, b)?;
+        let read = cx.array_select(table, i)?;
+        let addr = cx.add(read, six)?;
+        let guard = cx.cmp(bitwright::CmpOpExt::Ult, i, two)?;
+        let target = cx.select(guard, addr, miss)?;
+        let words = |ns: &[u64]| {
+            ns.iter()
+                .map(|&v| BitVec::wrapping_from_u64(w, v))
+                .collect()
+        };
+        assert_eq!(
+            cx.enumerate_values(target, 3)?,
+            Some(words(&[23, 116, 207]))
+        );
+        let mut scope = Assumptions::new();
+        scope.assume_true(&mut cx, guard)?;
+        assert_eq!(
+            cx.enumerate_values_under(addr, Some(&scope), 2)?,
+            Some(words(&[23, 116]))
+        );
+        assert_eq!(cx.enumerate_values(addr, 3)?, Some(words(&[23, 99, 116])));
+        assert_eq!(cx.enumerate_values(addr, 2)?, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_guard_covers_every_reachable_table_slot_through_a_symbolic_write() -> Result<(), Error> {
+    let mut cx = Context::new();
+    let w = Width::W8;
+    let i = cx.symbol("i", w)?;
+    let j = cx.symbol("j", w)?;
+    let three = cx.constant_u64(w, 3)?;
+    let product = cx.mul(i, three)?;
+    let guard = cx.cmp(bitwright::CmpOpExt::Ult, product, three)?;
+    let mut table = cx.array_symbol("slots", w, w)?;
+    for (key, address) in [(0, 16), (86, 48), (171, 112)] {
+        let key = cx.constant_u64(w, key)?;
+        let address = cx.constant_u64(w, address)?;
+        table = cx.array_store(table, key, address)?;
+    }
+    let updated = cx.constant_u64(w, 170)?;
+    let table = cx.array_store(table, j, updated)?;
+    let read = cx.array_select(table, i)?;
+    let six = cx.constant_u64(w, 6)?;
+    let address = cx.add(read, six)?;
+    let fallback = cx.constant_u64(w, 221)?;
+    let target = cx.select(guard, address, fallback)?;
+    let expected = [22, 54, 118, 176, 221].map(|v| BitVec::wrapping_from_u64(w, v));
+    assert_eq!(cx.enumerate_values(target, 5)?, Some(expected.to_vec()));
+    let mut scope = Assumptions::new();
+    scope.assume_true(&mut cx, guard)?;
+    assert_eq!(
+        cx.enumerate_values_under(address, Some(&scope), 4)?,
+        Some(expected[..4].to_vec())
+    );
+    assert_eq!(cx.enumerate_values(address, 5)?, None);
+    Ok(())
+}
+
+#[test]
+fn possibly_aliasing_writes_and_unknown_table_defaults_keep_reachable_values() -> Result<(), Error>
+{
+    let mut cx = Context::new();
+    let w = Width::W8;
+    let i = cx.symbol("i", w)?;
+    let j = cx.symbol("j", w)?;
+    let g = cx.symbol("g", Width::W1)?;
+    let [zero, one, two, a, b, d, newer] =
+        [0, 1, 2, 17, 110, 93, 207].map(|v| cx.constant_u64(w, v).unwrap());
+    let base = cx.array_symbol("table", w, w)?;
+    let known = cx.array_store(base, zero, a)?;
+    let known = cx.array_store(known, one, b)?;
+    let changed = cx.array_store(known, j, newer)?;
+    let other = cx.array_const(w, d)?;
+    let table = cx.array_ite(g, changed, other)?;
+    let read = cx.array_select(table, i)?;
+    let in_table = cx.cmp(bitwright::CmpOpExt::Ult, i, two)?;
+    let mut scope = Assumptions::new();
+    scope.assume_true(&mut cx, in_table)?;
+    let words = |ns: &[u64]| {
+        ns.iter()
+            .map(|&v| BitVec::wrapping_from_u64(w, v))
+            .collect()
+    };
+    assert_eq!(
+        cx.enumerate_values_under(read, Some(&scope), 4)?,
+        Some(words(&[17, 93, 110, 207]))
+    );
+    assert_eq!(cx.enumerate_values(read, 4)?, None);
+    // Even an unknown base is completely shadowed when the scoped indices alias.
+    let alias = cx.eq(i, j)?;
+    let mut same_slot = Assumptions::new();
+    same_slot.assume_true(&mut cx, alias)?;
+    let recent = cx.array_select(changed, i)?;
+    assert_eq!(
+        cx.enumerate_values_under(recent, Some(&same_slot), 1)?,
+        Some(words(&[207]))
+    );
+    let five = cx.constant_u64(w, 5)?;
+    let nine = cx.constant_u64(w, 9)?;
+    let low = cx.cmp(bitwright::CmpOpExt::Ult, i, five)?;
+    let high = cx.cmp(bitwright::CmpOpExt::Ult, nine, i)?;
+    let impossible = cx.and(low, high)?;
+    let selected = cx.array_ite(impossible, base, other)?;
+    let read = cx.array_select(selected, i)?;
+    assert_eq!(cx.enumerate_values(read, 1)?, Some(words(&[93])));
+    Ok(())
+}
+
+#[test]
 fn guarded_table_indices_bound_the_decoded_addresses() -> Result<(), Error> {
     use bitwright::CmpOpExt;
 

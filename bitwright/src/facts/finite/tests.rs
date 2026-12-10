@@ -183,7 +183,7 @@ fn unrelated_guards_preserve_small_scalar_covers_in_either_creation_order() -> R
         for early in [true, false] {
             let mut cx = Context::with_config(crate::ContextConfig::default().with_fact_work(fuel));
             let make_inputs = |cx: &mut Context| -> Result<Vec<_>, Error> {
-                // x560 and y collide in the membership mask at 32 bits.
+                // x560 and y collided in the original symbol-name mask at width 32.
                 (0..count)
                     .map(|i| cx.symbol(format!("x{}", i + 560), w))
                     .collect()
@@ -269,5 +269,111 @@ fn scalar_arms_use_the_requested_cover_limit() -> Result<(), Error> {
         );
         assert_eq!(cx.enumerate_values(root, mask as u32 + 1)?, None);
     }
+    Ok(())
+}
+
+#[test]
+fn shared_unconstrained_comparison_operand_fits_default_work() -> Result<(), Error> {
+    let mut cx = Context::new();
+    let w = Width::W32;
+    let x = cx.symbol("x", w)?;
+    let [a, b, c, d, mut target] =
+        [0x1171, 0x523, 0x1762, 0xa31, 0xcac137].map(|k| cx.constant_u64(w, k).unwrap());
+    for i in 0..96 {
+        let y = cx.symbol(format!("y{i}"), w)?;
+        let z = cx.symbol(format!("z{i}"), w)?;
+        let g = cx.cmp(CmpOpExt::Ult, x, y)?;
+        let h = cx.cmp(CmpOpExt::Ult, x, z)?;
+        let l = cx.select(g, a, b)?;
+        let r = cx.select(h, c, d)?;
+        let arm = cx.add(l, r)?;
+        let enabled = cx.symbol(format!("f{i}"), Width::W1)?;
+        target = cx.select(enabled, arm, target)?;
+    }
+    let expected = vec![3924, 7074, 7301, 10451, 13287735];
+    assert_eq!(numbers(cx.enumerate_values(target, 5)?), Some(expected));
+    Ok(())
+}
+
+#[test]
+fn input_summary_collision_preserves_cheap_scalar_cover() -> Result<(), Error> {
+    let w = Width::W32;
+    for (early, key, wide) in [
+        (false, "x", false),
+        (false, "x1", false),
+        (true, "x", false),
+        (true, "x1", false),
+        (true, "x", true),
+    ] {
+        let mut cx = Context::new();
+        let early_x = early.then(|| cx.symbol(key, w)).transpose()?;
+        let y = cx.symbol("y", w)?;
+        let t = cx.symbol("t", w)?;
+        let mut base = cx.add(y, t)?;
+        if wide {
+            // Force the guard to hit a membership bit of a three-input
+            // decoder, where the compact summary is no longer exact.
+            let bit = Inputs::symbol(early_x.unwrap().index()).mask();
+            let third = (0..256)
+                .map(|i| cx.symbol(format!("u{i}"), w).unwrap())
+                .find(|e| Inputs::symbol(e.index()).mask() == bit)
+                .unwrap();
+            base = cx.add(base, third)?;
+        }
+        let mask = cx.constant_u64(w, 3)?;
+        let miss = cx.constant_u64(w, 465435)?;
+        let mut arms = Vec::new();
+        for i in 0..96 {
+            let mut v = base;
+            for j in 0..32 {
+                let k = cx.constant_u64(w, 0x5523 + 1536 * i + 24 * j)?;
+                v = if j % 2 == 0 {
+                    cx.mul(v, k)?
+                } else {
+                    cx.add(v, k)?
+                };
+            }
+            arms.push(cx.and(v, mask)?);
+        }
+        let x = match early_x {
+            Some(x) => x,
+            None => cx.symbol(key, w)?,
+        };
+        let small = cx.cmp(CmpOpExt::Ult, x, mask)?;
+        let mut target = miss;
+        for (i, arm) in arms.into_iter().enumerate() {
+            let value = cx.select(small, arm, miss)?;
+            let enabled = cx.symbol(format!("f{i}"), Width::W1)?;
+            target = cx.select(enabled, value, target)?;
+        }
+        assert_eq!(
+            numbers(cx.enumerate_values(target, 5)?),
+            Some(vec![0, 1, 2, 3, 465435]),
+            "symbol {key}, early {early}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn genuine_three_input_guard_refines_a_deep_decoder() -> Result<(), Error> {
+    let mut cx = Context::new();
+    let w = Width::new(3)?;
+    let [x, y, z] = ["x", "y", "z"].map(|s| cx.symbol(s, w).unwrap());
+    let zero = cx.zero(w)?;
+    let three = cx.constant_u64(w, 3)?;
+    let equal = cx.eq(x, y)?;
+    let z_zero = cx.eq(z, zero)?;
+    let guard = cx.and(equal, z_zero)?;
+    let difference = cx.sub(x, y)?;
+    let mut arm = cx.xor(difference, z)?;
+    for _ in 0..16 {
+        arm = cx.add(arm, three)?;
+        arm = cx.xor(arm, three)?;
+    }
+    let wide = cx.zext(arm, Width::W8)?;
+    let miss = cx.constant_u64(Width::W8, 221)?;
+    let target = cx.select(guard, wide, miss)?;
+    assert_eq!(numbers(cx.enumerate_values(target, 2)?), Some(vec![0, 221]));
     Ok(())
 }

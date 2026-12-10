@@ -638,6 +638,9 @@ pub(crate) fn facts_predicate(cx: &mut Context, value: u32, facts: Facts) -> Res
 #[derive(Clone, Debug)]
 pub(crate) struct Env {
     pub(crate) assumed: IdMap<u32, (Facts, Reliance)>,
+    /// Constrained odd products, indexed by the operand whose values they bound.
+    pub(super) preimages: IdMap<u32, super::backward::Preimage>,
+    pub(super) preimage_inputs: super::Inputs,
     /// Orderings, keyed by `(lower index, higher index)`.
     pub(crate) relations: IdMap<(u32, u32), (u8, Reliance)>,
     /// The lowest node index any assumption mentions (nothing below it can depend on one).
@@ -669,6 +672,8 @@ impl Default for Env {
     fn default() -> Self {
         Env {
             assumed: IdMap::default(),
+            preimages: IdMap::default(),
+            preimage_inputs: super::Inputs::EMPTY,
             relations: IdMap::default(),
             entry_slot: IdMap::default(),
             root: IdMap::default(),
@@ -722,6 +727,10 @@ impl Env {
     /// The representative of `a`'s equality class, and what the equality rests on.
     pub(crate) fn find(&self, a: u32) -> (u32, Reliance) {
         self.root.get(&a).copied().unwrap_or((a, Reliance::NONE))
+    }
+
+    pub(super) fn has_equal_members(&self, representative: u32) -> bool {
+        self.members.contains_key(&representative)
     }
 
     /// Canonical `(base, offset, rel)` with `a == base + offset (mod 2^W)`, resolving both
@@ -1013,6 +1022,14 @@ impl Propagation<'_> {
             }
         }
         self.store.env.assumed.insert(n, (f, rel));
+        if let Some((operand, _)) = super::backward::odd_product(cx, n) {
+            let env = &mut self.store.env;
+            let rep = env.find(operand).0;
+            super::backward::Preimage::new(n, &f).retain(&mut env.preimages, rep);
+            env.preimage_inputs = env
+                .preimage_inputs
+                .union(cx.facts.base.inputs(operand, cx.wid(operand)));
+        }
         self.store.env.min = self.store.env.min.min(n);
         self.invalidate_from(n);
         self.changed.push(n);
@@ -1705,6 +1722,9 @@ impl Propagation<'_> {
     /// are equal by `rel`. `false` if that is infeasible.
     fn merge(&mut self, lo: u32, hi: u32, rel: Reliance) -> bool {
         let env = &mut self.store.env;
+        if let Some(product) = env.preimages.remove(&hi) {
+            product.retain(&mut env.preimages, lo);
+        }
         if let Some(&(f_hi, r_hi)) = env.assumed.get(&hi) {
             self.work.push((lo, f_hi, rel | r_hi));
         }
