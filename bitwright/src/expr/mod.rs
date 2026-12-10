@@ -35,6 +35,24 @@ pub(crate) use node::{AUX_POOLED, Node, OpCode};
 pub(crate) use symbols::{ArrSymEntry, ArrSymbolTable, SymEntry, SymbolTable};
 pub use symbols::{ArraySymbolId, SymbolId, SymbolKey};
 
+/// Whether 1-bit conditions `x` and `y` are exact logical complements (`~`, `==`/`!=`, `<`/`>=`).
+pub(crate) fn complementary_conds(cx: &Context, x: u32, y: u32) -> bool {
+    let (nx, ny) = (cx.node(x), cx.node(y));
+    if (nx.op == OpCode::Not && nx.a == y) || (ny.op == OpCode::Not && ny.a == x) {
+        return true;
+    }
+    match (nx.op, ny.op) {
+        (OpCode::Eq, OpCode::Ne) | (OpCode::Ne, OpCode::Eq) => {
+            (nx.a == ny.a && nx.b == ny.b) || (nx.a == ny.b && nx.b == ny.a)
+        }
+        (OpCode::Ult, OpCode::Ule)
+        | (OpCode::Ule, OpCode::Ult)
+        | (OpCode::Slt, OpCode::Sle)
+        | (OpCode::Sle, OpCode::Slt) => nx.a == ny.b && nx.b == ny.a,
+        _ => false,
+    }
+}
+
 /// A state of a context to come back to ([`Context::checkpoint`], [`Context::rollback`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Checkpoint {
@@ -143,7 +161,7 @@ pub struct ContextConfig {
     pub max_nodes: u32,
     /// Seed for the interning table's layout. It never changes any result.
     pub hash_seed: u64,
-    /// Per-query fact work. Each unit allows one transfer and up to 128 base DAG
+    /// Per-query fact work. Each unit allows one transfer and up to 128 DAG
     /// traversal steps. Public base queries treat zero as a one-unit limit so retries advance.
     pub fact_work: u32,
 }

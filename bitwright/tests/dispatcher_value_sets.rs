@@ -1,6 +1,46 @@
 use bitwright::{Assumptions, BinOp, BitVec, Context, ContextConfig, Error, Width};
 
 #[test]
+fn guarded_table_indices_bound_the_decoded_addresses() -> Result<(), Error> {
+    use bitwright::CmpOpExt;
+
+    for w in [Width::W8, Width::W64, Width::new(129)?] {
+        let mut cx = Context::new();
+        let x = cx.symbol("x", w)?;
+        let [offset, three, base, scale, miss] =
+            [0x71, 3, 0x40, 8, 0xdd].map(|v| cx.constant_u64(w, v).unwrap());
+        let index = cx.sub(x, offset)?;
+        let in_table = cx.cmp(CmpOpExt::Ult, index, three)?;
+        let scaled = cx.mul(index, scale)?;
+        let address = cx.add(base, scaled)?;
+        let dispatch = cx.select(in_table, address, miss)?;
+        let words = |ns: &[u64]| {
+            ns.iter()
+                .map(|&v| BitVec::wrapping_from_u64(w, v))
+                .collect()
+        };
+        assert_eq!(
+            cx.enumerate_values(dispatch, 4)?,
+            Some(words(&[64, 72, 80, 221]))
+        );
+
+        // The same decoder also handles three negative indices in a different arm.
+        // Both path-specific results must contribute, even though the node ID is shared.
+        let zero = cx.zero(w)?;
+        let minus_three = cx.sub(zero, three)?;
+        let in_tail = cx.cmp(CmpOpExt::Ule, minus_three, index)?;
+        let tail = cx.select(in_tail, address, miss)?;
+        let both = cx.select(in_table, address, tail)?;
+        assert_eq!(
+            cx.enumerate_values(both, 7)?,
+            Some(words(&[40, 48, 56, 64, 72, 80, 221]))
+        );
+        assert_eq!(cx.enumerate_values(address, 7)?, None);
+    }
+    Ok(())
+}
+
+#[test]
 fn sparse_dispatch_values_survive_decode_and_scoped_queries() -> Result<(), Error> {
     for w in [Width::W8, Width::W64, Width::new(129)?, Width::new(512)?] {
         let mut cx = Context::new();
@@ -225,7 +265,17 @@ fn an_unreachable_dispatch_arm_is_never_certified_by_enumeration() -> Result<(),
     let x = cx.symbol("x", w)?;
     let [zero, two, a, b, dead] = [0, 2, 99, 7, 42].map(|v| cx.constant_u64(w, v).unwrap());
     let outer = cx.cmp(CmpOpExt::Ult, x, two)?;
-    let inner = cx.eq(x, zero)?;
+    let is_zero = cx.eq(x, zero)?;
+    let tail = cx.select(is_zero, dead, b)?;
+    let target = cx.select(outer, a, tail)?;
+    let expected = [7, 99].map(|v| BitVec::wrapping_from_u64(w, v)).to_vec();
+    assert_eq!(cx.enumerate_values(target, 2)?, Some(expected.clone()));
+
+    // Multiplication by an odd number permutes the words, so the zero product
+    // still requires x == 0. This time the two guards test different operands.
+    let three = cx.constant_u64(w, 3)?;
+    let product = cx.mul(x, three)?;
+    let inner = cx.eq(product, zero)?;
     let tail = cx.select(inner, dead, b)?;
     let target = cx.select(outer, a, tail)?;
     let cover = cx.enumerate_values(target, 3)?.unwrap();
@@ -233,7 +283,6 @@ fn an_unreachable_dispatch_arm_is_never_certified_by_enumeration() -> Result<(),
     let mut config = Config::default();
     config.prove.enumeration_work = 0;
     let mut solver = Solver::new(config);
-    let expected = [7, 99].map(|v| BitVec::wrapping_from_u64(w, v)).to_vec();
     assert_eq!(
         solver.enumerate_values(&mut cx, target, 3)?,
         Values::Exact(expected)

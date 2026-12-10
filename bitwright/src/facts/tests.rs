@@ -1,5 +1,7 @@
 //! Fact soundness: every transfer, the reduced product, context-level facts and proofs.
 
+mod scoped_walk;
+
 use std::collections::HashMap;
 
 use super::transfer::{TOp, transfer};
@@ -1824,14 +1826,14 @@ fn cold_fact_discovery_is_bounded_and_alternating_roots_resume() {
     let mut results = [None, None];
     for round in 0..10_200 {
         for (root, result) in [spine, other].into_iter().zip(&mut results) {
-            let before = (cx.facts.base_walked, cx.facts.work);
+            let before = (cx.facts.walk_steps, cx.facts.work);
             *result = cx.try_facts(root).unwrap();
-            assert!(cx.facts.base_walked - before.0 <= WALK_STEPS_PER_TRANSFER);
+            assert!(cx.facts.walk_steps - before.0 <= WALK_STEPS_PER_TRANSFER);
             assert!(cx.facts.work - before.1 <= 1);
         }
         if round == 0 {
             assert_eq!(results, [None, None]);
-            assert_eq!(cx.facts.base_walked, 2 * WALK_STEPS_PER_TRANSFER);
+            assert_eq!(cx.facts.walk_steps, 2 * WALK_STEPS_PER_TRANSFER);
             assert_eq!(cx.facts.work, 2);
             assert_eq!(cx.facts.base.live, 0);
         }
@@ -1842,7 +1844,7 @@ fn cold_fact_discovery_is_bounded_and_alternating_roots_resume() {
     assert_eq!(results, [Some(Facts::top(Width::W32)); 2]);
     assert!(cx.facts.pending.is_empty());
     // Both traversals can descend the shared spine once; already-transferred nodes stay cached.
-    assert!(cx.facts.base_walked < 7 * 10_000);
+    assert!(cx.facts.walk_steps < 7 * 10_000);
 }
 
 #[test]
@@ -1925,6 +1927,25 @@ fn assumptions_on_small_parts_of_large_cached_dags_stay_precise() {
     a.assume(&mut cx, z, Facts::constant(&BitVec::zero(w)))
         .unwrap();
     assert_eq!(cx.prove_with(Query::IsZero(t), &a).unwrap(), Truth::True);
+}
+
+#[test]
+fn finite_fact_scans_charge_each_candidate_they_inspect() {
+    let w = Width::W8;
+    let sparse = KnownBits::new(BitVec::wrapping_from_u64(w, 0xee), BitVec::zero(w)).unwrap();
+    for domain in [Facts::top(Width::W4), Facts::from_known(sparse)] {
+        let mut fuel = 64;
+        // The third survivor disproves a limit of two, for either a range or a mask scan.
+        assert_eq!(domain.enumerate_with_work(2, &mut fuel), None);
+        assert_eq!(fuel, 61);
+    }
+    let mut fuel = 4;
+    let values = Facts::from_known(sparse).enumerate_with_work(4, &mut fuel);
+    assert_eq!(
+        values.unwrap(),
+        [0, 1, 16, 17].map(|n| BitVec::wrapping_from_u64(w, n))
+    );
+    assert_eq!(fuel, 0);
 }
 
 #[test]

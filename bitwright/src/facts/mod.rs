@@ -10,6 +10,7 @@ mod backward;
 pub(crate) mod constraint;
 pub(crate) mod finite;
 pub(crate) mod fp;
+mod guarded;
 pub(crate) mod known;
 mod narrow;
 mod range;
@@ -136,12 +137,23 @@ impl Facts {
     /// order. Returns `None` if more than `limit` values survive or scanning would exceed
     /// the work bound.
     pub fn enumerate_values(&self, limit: u32) -> Option<Vec<BitVec>> {
-        self.enumerate_bounded(limit, None)
+        self.enumerate_bounded(limit, None, || {})
+    }
+
+    /// Enumerate within the finite search budget, charging each candidate actually inspected.
+    fn enumerate_with_work(&self, limit: u32, left: &mut usize) -> Option<Vec<BitVec>> {
+        let cap = (*left as u128).min((4 * u128::from(limit)).max(64));
+        self.enumerate_bounded(limit, Some(cap), || *left -= 1)
     }
 
     /// An explicit cap bounds every scan and allows sparse-mask scans up to the cap
     /// regardless of the result limit. Other scans stay proportional to that limit.
-    fn enumerate_bounded(&self, limit: u32, scan_cap: Option<u128>) -> Option<Vec<BitVec>> {
+    fn enumerate_bounded(
+        &self,
+        limit: u32,
+        scan_cap: Option<u128>,
+        mut visit: impl FnMut(),
+    ) -> Option<Vec<BitVec>> {
         if limit == 0 {
             return None;
         }
@@ -159,6 +171,7 @@ impl Facts {
             let masks = 1u128 << unknown;
             if masks <= mask_budget && (masks < span || span > range_budget) {
                 return self.known.enumerate_where(unknown, limit as usize, |v| {
+                    visit();
                     self.urange.contains(v) && self.srange.contains(v)
                 });
             }
@@ -178,6 +191,7 @@ impl Facts {
         let step = BitVec::wrapping_from_u64(self.width(), stride);
         let mut out = Vec::new();
         for _ in 0..span {
+            visit();
             let in_other_range = if scan_signed {
                 self.urange.contains(&value)
             } else {
@@ -577,6 +591,33 @@ struct Pending {
     stack: Vec<(u32, u8)>,
 }
 
+/// End points for both kinds of fact work during a single query, shared by scoped
+/// transfers and any base-fact queries on which they depend.
+#[derive(Clone, Copy)]
+struct FactLimit {
+    work: u64,
+    steps: u64,
+}
+
+impl Pending {
+    fn resume(walks: &mut Vec<Self>, root: u32) -> Self {
+        match walks.iter().position(|walk| walk.root == root) {
+            Some(pos) => walks.remove(pos),
+            None => Self {
+                root,
+                stack: vec![(root, 0)],
+            },
+        }
+    }
+
+    fn suspend(self, walks: &mut Vec<Self>) {
+        if walks.len() == MAX_PENDING_ROOTS {
+            walks.remove(0);
+        }
+        walks.push(self);
+    }
+}
+
 // Edge and cache probes are much cheaper than transfers. Bound both costs while letting
 // a 1,000-transfer call descend an ordinary 100,000-node arithmetic chain.
 const WALK_STEPS_PER_TRANSFER: u64 = 128;
@@ -636,6 +677,7 @@ impl Packed {
 /// assumptions, plus a sparse non-lossy floating-point sidecar.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FactMap {
+    pending: Vec<Pending>,
     bv: IdMap<u32, (Packed, Reliance)>,
     fp: IdMap<u32, (crate::fp::FpFormat, fp::Floats, Reliance)>,
 }
@@ -669,12 +711,14 @@ impl FactMap {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.pending.clear();
         self.bv.clear();
         self.fp.clear();
     }
 
     /// Drops the entries of nodes `n` and above.
     pub(crate) fn retain_below(&mut self, n: u32) {
+        self.pending.retain(|walk| walk.root < n);
         self.bv.retain(|&k, _| k < n);
         if !self.fp.is_empty() {
             self.fp.retain(|&k, _| k < n);
@@ -820,11 +864,12 @@ pub(crate) struct FactCache {
     pending: Vec<Pending>,
     /// Fact work units spent so far (transfers or batches of traversal steps).
     pub(crate) work: u64,
-    #[cfg(test)]
-    base_walked: u64,
+    /// Edges and cache probes for base and scoped queries, accumulated across suspensions.
+    walk_steps: u64,
     /// Queries answered imprecisely because a work cap was reached (never reset).
     pub(crate) capped: u64,
     /// Nodes the overlay walks visited (never reset; for tests of its cost).
+    #[cfg(test)]
     pub(crate) walked: u64,
 }
 
@@ -1678,26 +1723,32 @@ impl Context {
         }
     }
 
+    fn fact_limit(&self, cap: u32) -> FactLimit {
+        let cap = u64::from(cap.min(self.config().fact_work.max(1)));
+        FactLimit {
+            work: self.facts.work + cap,
+            steps: self.facts.walk_steps + cap * WALK_STEPS_PER_TRANSFER,
+        }
+    }
+
     /// Caches the base facts of `root` (as [`Self::compute_facts_cap`]): whether they are.
     fn ensure_facts_cap(&mut self, root: u32, cap: u32) -> bool {
+        self.ensure_base_within(root, self.fact_limit(cap))
+    }
+
+    fn ensure_base_within(&mut self, root: u32, limit: FactLimit) -> bool {
         if self.facts.base.contains(root) {
             return true;
         }
-        let cap = cap.min(self.config().fact_work.max(1));
-        if cap == 0 {
+        let cap = limit.work - self.facts.work;
+        let steps_left = (limit.steps - self.facts.walk_steps).min(cap * WALK_STEPS_PER_TRANSFER);
+        if steps_left == 0 {
             self.facts.capped += 1;
             return false;
         }
-        let cap = u64::from(cap);
-        let mut pending = match self.facts.pending.iter().position(|p| p.root == root) {
-            Some(pos) => self.facts.pending.remove(pos),
-            None => Pending {
-                root,
-                stack: vec![(root, 0)],
-            },
-        };
+        let mut pending = Pending::resume(&mut self.facts.pending, root);
         let (mut steps, mut transfers) = (0, 0);
-        while steps < cap * WALK_STEPS_PER_TRANSFER && transfers < cap {
+        while steps < steps_left && transfers < cap {
             let Some(frame) = pending.stack.last_mut() else {
                 break;
             };
@@ -1733,10 +1784,7 @@ impl Context {
             transfers += 1;
         }
         self.facts.work += transfers.max(steps.div_ceil(WALK_STEPS_PER_TRANSFER));
-        #[cfg(test)]
-        {
-            self.facts.base_walked += steps;
-        }
+        self.facts.walk_steps += steps;
         // This walk may have finished the roots of other suspended walks as well.
         self.facts
             .pending
@@ -1744,10 +1792,7 @@ impl Context {
         if pending.stack.is_empty() {
             return true;
         }
-        if self.facts.pending.len() == MAX_PENDING_ROOTS {
-            self.facts.pending.remove(0);
-        }
-        self.facts.pending.push(pending);
+        pending.suspend(&mut self.facts.pending);
         self.facts.capped += 1;
         false
     }
@@ -1831,12 +1876,12 @@ impl Context {
     /// can tighten the range and known-bit approximation. Some candidates may be impossible.
     pub fn enumerate_values(&mut self, e: Expr, limit: u32) -> Result<Option<Vec<BitVec>>, Error> {
         let f = self.facts(e)?;
-        if let Some(set) = finite::candidates(self, self.id(e)?, f, false, limit) {
+        if let Some(set) = finite::candidates(self, self.id(e)?, f, None, limit) {
             return Ok(Some(set));
         }
         // This entry point historically scans sparse known-bit domains up to 2^20
         // candidates even when the requested result limit is small.
-        Ok(f.enumerate_bounded(limit.min(1 << 20), Some(1 << 20)))
+        Ok(f.enumerate_bounded(limit.min(1 << 20), Some(1 << 20), || {}))
     }
 
     /// Facts about `e` under `assumptions`, or `None` if the assumptions are infeasible for
@@ -1990,7 +2035,7 @@ impl Context {
         constraint::worlds::decide(m, op).map(|v| (v, r))
     }
 
-    /// Facts of node `root` under `env`, cached in `overlay`, with at most `cap` transfers (a
+    /// Facts of node `root` under `env`, cached in `overlay`, with at most `cap` work units (a
     /// capped query answers `top`, counted in `capped`). `Err` with the constraints involved if
     /// the assumptions are infeasible.
     pub(crate) fn overlay_facts(
@@ -2003,226 +2048,264 @@ impl Context {
         if let Some(rel) = env.infeasible {
             return Err(rel);
         }
-        let cap = cap.min(self.config().fact_work.max(1));
         if let Some(f) = overlay.get(root, self.width_of(root)) {
             return Ok(f);
         }
-        // The overlay's transfers and the base facts they need share the one cap. A base query
-        // the cap stops has counted itself in `capped`; the query then answers `top` and
-        // caches nothing, so no later query reads a fact weakened by this one's cap.
-        let work0 = self.facts.work;
-        let left = move |cx: &Context| {
-            cap.saturating_sub(u32::try_from(cx.facts.work - work0).unwrap_or(u32::MAX))
-        };
-        let base = move |cx: &mut Context, i: u32| {
-            let l = left(cx);
-            cx.compute_facts_cap(i, l).map(|f| (f, Reliance::NONE))
-        };
-        let top = move |cx: &Context| (Facts::top(cx.width_of(root)), Reliance::NONE);
-        // Only nodes at or above the lowest assumed index can depend on an assumption
-        // (children always have lower indices), so the walk stops below it.
+        let width = self.width_of(root);
+        let top = || (Facts::top(width), Reliance::NONE);
+        // Children precede their parents. Nothing below the first assumed index is tainted.
         if env.is_empty() || root < env.min {
-            return Ok(base(self, root).unwrap_or_else(|| top(self)));
+            return Ok(self
+                .compute_facts_cap(root, cap)
+                .map_or_else(top, |f| (f, Reliance::NONE)));
         }
-        let min = env.min;
-        // Post-order of the part not in the overlay yet. Every node the walk finishes goes into
-        // the overlay (those that depend on no assumption with their base facts and no
-        // reliance), so a later query stops at it instead of walking below it again.
-        self.marks.begin(self.len());
-        let mut order = Vec::new();
-        let mut stack: Vec<(u32, u8)> = vec![(root, 0)];
-        self.marks.test_and_set(root);
-        while let Some(top) = stack.last_mut() {
-            let (i, k) = *top;
-            let n = self.node(i);
-            if (k as usize) < n.op.arity() {
-                top.1 += 1;
-                let c = [n.a, n.b, n.c][k as usize];
-                if c >= min && !overlay.contains_key(c) && !self.marks.test_and_set(c) {
-                    self.facts.walked += 1;
-                    stack.push((c, 0));
-                }
-            } else {
-                stack.pop();
-                order.push(i);
-            }
+        if cap == 0 {
+            self.facts.capped += 1;
+            return Ok(top());
         }
-        for &i in &order {
-            let n = self.node(i);
-            let ordering = n.op.as_cmp().and_then(|_| env.relation(n.a, n.b));
-            let fp_ordering = self.fp_desc(i).and_then(|d| {
-                matches!(
-                    d.op,
-                    crate::fp::FpOp::Eq | crate::fp::FpOp::Lt | crate::fp::FpOp::Le
-                )
-                .then(|| env.fp_relation(n.a, n.b, d.format).map(|r| (d.op, r)))
-                .flatten()
-            });
-            let offset_cmp = match n.op.as_cmp() {
-                Some(op @ (CmpOp::Eq | CmpOp::Ne)) if !env.offset_rels.is_empty() => {
-                    let w = self.width_of(n.a);
-                    let (ba, oa, ra) = env.offset_of(n.a, w);
-                    let (bb, ob, rb) = env.offset_of(n.b, w);
-                    let r = ra | rb;
-                    (ba == bb && !r.is_none())
-                        .then_some((if op == CmpOp::Eq { oa == ob } else { oa != ob }, r))
-                }
-                _ => None,
+        let work0 = self.facts.work;
+        let steps0 = self.facts.walk_steps;
+        let limit = self.fact_limit(cap);
+        let capped0 = self.facts.capped;
+        let mut pending = Pending::resume(&mut overlay.pending, root);
+        let mut outcome = Ok(());
+        while self.facts.walk_steps < limit.steps && self.facts.work < limit.work {
+            let Some(frame) = pending.stack.last_mut() else {
+                break;
             };
-            let zone_cmp =
-                n.op.as_cmp()
-                    .and_then(|op| env.zones.decide_cmp(self, env, op, n.a, n.b));
-            let mut kids = [(Facts::top(Width::W1), Reliance::NONE); 3];
-            let mut kids_fp: [Option<(crate::fp::FpFormat, fp::Floats, Reliance)>; 3] = [None; 3];
-            for (k, c) in n.children().enumerate() {
-                // Operands below `min` depend on no assumption: base facts.
-                kids[k] = match overlay.get(c, self.width_of(c)) {
-                    Some(f) => f,
-                    None => match base(self, c) {
-                        Some(f) => f,
-                        None => return Ok(top(self)),
-                    },
-                };
-                kids_fp[k] = overlay
-                    .get_fp(c)
-                    .or_else(|| env.fp_assumed.get(&c).copied())
-                    .or_else(|| {
-                        self.facts
-                            .base
-                            .get_fp(c)
-                            .map(|(fmt, fl)| (fmt, fl, Reliance::NONE))
-                    });
+            let (i, k) = *frame;
+            self.facts.walk_steps += 1;
+            if overlay.contains_key(i) {
+                // An overlapping query may have completed this frame since suspension.
+                pending.stack.pop();
+                continue;
             }
-            let (rep, rep_rel) = env.find(i);
-            let const_eq = env.const_diff(self, i);
-            let tainted = env.assumed.contains_key(&i)
-                || (rep != i && env.assumed.contains_key(&rep))
-                || env.fp_assumed.contains_key(&i)
-                || ordering.is_some()
-                || fp_ordering.is_some()
-                || offset_cmp.is_some()
-                || zone_cmp.is_some()
-                || const_eq.is_some()
-                || kids[..n.op.arity()].iter().any(|(_, r)| !r.is_none())
-                || kids_fp[..n.op.arity()]
-                    .iter()
-                    .any(|o| o.is_some_and(|(_, _, r)| !r.is_none()));
-            if !tainted {
-                let Some(f) = base(self, i) else {
-                    return Ok(top(self));
-                };
-                overlay.insert(i, f);
-                if let Some((fmt, fl)) = self.facts.base.get_fp(i) {
-                    overlay.insert_fp(i, fmt, fl, Reliance::NONE);
+            let n = self.node(i);
+            if usize::from(k) < n.op.arity() {
+                frame.1 += 1;
+                let c = [n.a, n.b, n.c][usize::from(k)];
+                if c >= env.min && !overlay.contains_key(c) {
+                    #[cfg(test)]
+                    {
+                        self.facts.walked += 1;
+                    }
+                    pending.stack.push((c, 0));
                 }
                 continue;
             }
-            if left(self) == 0 {
-                self.facts.capped += 1;
-                return Ok(top(self));
-            }
-            self.facts.work += 1;
-            let mut rel = Reliance::NONE;
-            for (_, r) in &kids[..n.op.arity()] {
-                rel |= *r;
-            }
-            for o in &kids_fp[..n.op.arity()] {
-                if let Some((_, _, r)) = *o {
-                    rel |= r;
+            match self.finish_overlay_node(env, overlay, i, limit) {
+                Ok(true) => {
+                    pending.stack.pop();
+                }
+                Ok(false) => break,
+                Err(rel) => {
+                    outcome = Err(rel);
+                    break;
                 }
             }
-            let refs: [&Facts; 3] = [&kids[0].0, &kids[1].0, &kids[2].0];
-            let child_ids = [n.a, n.b, n.c];
-            let arity = n.op.arity();
-            let (mut f, mut fp_side) =
-                self.transfer_at_with_fp(i, &self.top_of(i), &refs[..arity], &|c| {
-                    for idx in 0..arity {
-                        if child_ids[idx] == c {
-                            return kids_fp[idx].map(|(fmt, fl, _)| (fmt, fl));
-                        }
-                    }
-                    None
+        }
+        self.facts.work = self
+            .facts
+            .work
+            .max(work0 + (self.facts.walk_steps - steps0).div_ceil(WALK_STEPS_PER_TRANSFER));
+        outcome?;
+        overlay
+            .pending
+            .retain(|p| !overlay.bv.contains_key(&p.root));
+        if let Some(result) = overlay.get(root, self.width_of(root)) {
+            return Ok(result);
+        }
+        pending.suspend(&mut overlay.pending);
+        // A capped base dependency already counted the query.
+        if self.facts.capped == capped0 {
+            self.facts.capped += 1;
+        }
+        Ok(top())
+    }
+
+    /// Cache one scoped transfer after its scoped children. A capped base dependency or
+    /// transfer leaves the frame pending and never installs a partial fact.
+    fn finish_overlay_node(
+        &mut self,
+        env: &Env,
+        overlay: &mut FactMap,
+        i: u32,
+        limit: FactLimit,
+    ) -> Result<bool, Reliance> {
+        let base = |cx: &mut Context, id| {
+            if !cx.ensure_base_within(id, limit) {
+                return None;
+            }
+            cx.cached_facts(id).map(|f| (f, Reliance::NONE))
+        };
+        let n = self.node(i);
+        let ordering = n.op.as_cmp().and_then(|_| env.relation(n.a, n.b));
+        let fp_ordering = self.fp_desc(i).and_then(|d| {
+            matches!(
+                d.op,
+                crate::fp::FpOp::Eq | crate::fp::FpOp::Lt | crate::fp::FpOp::Le
+            )
+            .then(|| env.fp_relation(n.a, n.b, d.format).map(|r| (d.op, r)))
+            .flatten()
+        });
+        let offset_cmp = match n.op.as_cmp() {
+            Some(op @ (CmpOp::Eq | CmpOp::Ne)) if !env.offset_rels.is_empty() => {
+                let w = self.width_of(n.a);
+                let (ba, oa, ra) = env.offset_of(n.a, w);
+                let (bb, ob, rb) = env.offset_of(n.b, w);
+                let r = ra | rb;
+                (ba == bb && !r.is_none())
+                    .then_some((if op == CmpOp::Eq { oa == ob } else { oa != ob }, r))
+            }
+            _ => None,
+        };
+        let zone_cmp =
+            n.op.as_cmp()
+                .and_then(|op| env.zones.decide_cmp(self, env, op, n.a, n.b));
+        let mut kids = [(Facts::top(Width::W1), Reliance::NONE); 3];
+        let mut kids_fp: [Option<(crate::fp::FpFormat, fp::Floats, Reliance)>; 3] = [None; 3];
+        for (k, c) in n.children().enumerate() {
+            // Operands below `min` depend on no assumption: base facts.
+            kids[k] = match overlay.get(c, self.width_of(c)) {
+                Some(f) => f,
+                None => match base(self, c) {
+                    Some(f) => f,
+                    None => return Ok(false),
+                },
+            };
+            kids_fp[k] = overlay
+                .get_fp(c)
+                .or_else(|| env.fp_assumed.get(&c).copied())
+                .or_else(|| {
+                    self.facts
+                        .base
+                        .get_fp(c)
+                        .map(|(fmt, fl)| (fmt, fl, Reliance::NONE))
                 });
-            let mut decided_by_rel = false;
-            if let (Some(op), Some((m, r))) = (n.op.as_cmp(), ordering)
-                && let Some(v) = constraint::worlds::decide(m, op)
-            {
-                let v = BitVec::from_bool(v);
-                if !f.contains(&v) {
-                    return Err(rel | r);
+        }
+        let (rep, rep_rel) = env.find(i);
+        let const_eq = env.const_diff(self, i);
+        let tainted = env.assumed.contains_key(&i)
+            || (rep != i && env.assumed.contains_key(&rep))
+            || env.fp_assumed.contains_key(&i)
+            || ordering.is_some()
+            || fp_ordering.is_some()
+            || offset_cmp.is_some()
+            || zone_cmp.is_some()
+            || const_eq.is_some()
+            || kids[..n.op.arity()].iter().any(|(_, r)| !r.is_none())
+            || kids_fp[..n.op.arity()]
+                .iter()
+                .any(|o| o.is_some_and(|(_, _, r)| !r.is_none()));
+        if !tainted {
+            let Some(f) = base(self, i) else {
+                return Ok(false);
+            };
+            overlay.insert(i, f);
+            if let Some((fmt, fl)) = self.facts.base.get_fp(i) {
+                overlay.insert_fp(i, fmt, fl, Reliance::NONE);
+            }
+            return Ok(true);
+        }
+        if self.facts.work == limit.work {
+            return Ok(false);
+        }
+        self.facts.work += 1;
+        let mut rel = Reliance::NONE;
+        for (_, r) in &kids[..n.op.arity()] {
+            rel |= *r;
+        }
+        for o in &kids_fp[..n.op.arity()] {
+            if let Some((_, _, r)) = *o {
+                rel |= r;
+            }
+        }
+        let refs: [&Facts; 3] = [&kids[0].0, &kids[1].0, &kids[2].0];
+        let child_ids = [n.a, n.b, n.c];
+        let arity = n.op.arity();
+        let (mut f, mut fp_side) =
+            self.transfer_at_with_fp(i, &self.top_of(i), &refs[..arity], &|c| {
+                for idx in 0..arity {
+                    if child_ids[idx] == c {
+                        return kids_fp[idx].map(|(fmt, fl, _)| (fmt, fl));
+                    }
                 }
-                // The ordering alone decides it: what the operands' facts rely on is not needed.
+                None
+            });
+        let mut decided_by_rel = false;
+        if let (Some(op), Some((m, r))) = (n.op.as_cmp(), ordering)
+            && let Some(v) = constraint::worlds::decide(m, op)
+        {
+            let v = BitVec::from_bool(v);
+            if !f.contains(&v) {
+                return Err(rel | r);
+            }
+            // The ordering alone decides it: what the operands' facts rely on is not needed.
+            f = Facts::constant(&v);
+            rel = r;
+            decided_by_rel = true;
+        }
+        if let Some((fop, (m, r))) = fp_ordering
+            && let Some(v) = constraint::fp_worlds::decide(m, fop)
+        {
+            let v = BitVec::from_bool(v);
+            if !f.contains(&v) {
+                return Err(rel | r);
+            }
+            if !decided_by_rel {
                 f = Facts::constant(&v);
                 rel = r;
                 decided_by_rel = true;
             }
-            if let Some((fop, (m, r))) = fp_ordering
-                && let Some(v) = constraint::fp_worlds::decide(m, fop)
-            {
-                let v = BitVec::from_bool(v);
-                if !f.contains(&v) {
-                    return Err(rel | r);
-                }
-                if !decided_by_rel {
-                    f = Facts::constant(&v);
-                    rel = r;
-                    decided_by_rel = true;
-                }
+        }
+        if let Some((v, r)) = offset_cmp {
+            let v = BitVec::from_bool(v);
+            if !f.contains(&v) {
+                return Err(rel | r);
             }
-            if let Some((v, r)) = offset_cmp {
-                let v = BitVec::from_bool(v);
-                if !f.contains(&v) {
-                    return Err(rel | r);
-                }
-                if !decided_by_rel {
-                    f = Facts::constant(&v);
-                    rel = r;
-                    decided_by_rel = true;
-                }
-            }
-            if let Some((v, r)) = zone_cmp {
-                let v = BitVec::from_bool(v);
-                if !f.contains(&v) {
-                    return Err(rel | r);
-                }
-                if !decided_by_rel {
-                    f = Facts::constant(&v);
-                    rel = r;
-                }
-            }
-            if let Some((kv, krel)) = const_eq {
-                rel |= krel;
-                f = f.meet(&Facts::constant(&kv)).ok_or(rel)?;
-            }
-            if let Some((a, r)) = env.assumed.get(&i) {
-                rel |= *r;
-                f = f.meet(a).ok_or(rel)?;
-            }
-            if rep != i
-                && let Some((a, r)) = env.assumed.get(&rep)
-            {
-                rel |= rep_rel | *r;
-                f = f.meet(a).ok_or(rel)?;
-            }
-            if let Some(&(fmt, fl_a, r_a)) = env.fp_assumed.get(&i) {
-                rel |= r_a;
-                let merged = match fp_side {
-                    Some((fmt2, fl2)) if fmt2 == fmt => {
-                        fp::Floats::meet(fmt, fl2, fl_a).ok_or(rel)?
-                    }
-                    _ => fl_a,
-                };
-                fp_side = Some((fmt, merged));
-            }
-            overlay.insert(i, (f, rel));
-            if let Some((fmt, fl)) = fp_side {
-                overlay.insert_fp(i, fmt, fl, rel);
+            if !decided_by_rel {
+                f = Facts::constant(&v);
+                rel = r;
+                decided_by_rel = true;
             }
         }
-        Ok(match overlay.get(root, self.width_of(root)) {
-            Some(f) => f,
-            None => base(self, root).unwrap_or_else(|| top(self)),
-        })
+        if let Some((v, r)) = zone_cmp {
+            let v = BitVec::from_bool(v);
+            if !f.contains(&v) {
+                return Err(rel | r);
+            }
+            if !decided_by_rel {
+                f = Facts::constant(&v);
+                rel = r;
+            }
+        }
+        if let Some((kv, krel)) = const_eq {
+            rel |= krel;
+            f = f.meet(&Facts::constant(&kv)).ok_or(rel)?;
+        }
+        if let Some((a, r)) = env.assumed.get(&i) {
+            rel |= *r;
+            f = f.meet(a).ok_or(rel)?;
+        }
+        if rep != i
+            && let Some((a, r)) = env.assumed.get(&rep)
+        {
+            rel |= rep_rel | *r;
+            f = f.meet(a).ok_or(rel)?;
+        }
+        if let Some(&(fmt, fl_a, r_a)) = env.fp_assumed.get(&i) {
+            rel |= r_a;
+            let merged = match fp_side {
+                Some((fmt2, fl2)) if fmt2 == fmt => fp::Floats::meet(fmt, fl2, fl_a).ok_or(rel)?,
+                _ => fl_a,
+            };
+            fp_side = Some((fmt, merged));
+        }
+        overlay.insert(i, (f, rel));
+        if let Some((fmt, fl)) = fp_side {
+            overlay.insert_fp(i, fmt, fl, rel);
+        }
+        Ok(true)
     }
 
     /// Answers a question from facts. Every `True`/`False` is proved; `Unknown` otherwise.

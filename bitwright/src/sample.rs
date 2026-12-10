@@ -483,6 +483,7 @@ pub fn collect_until(
     }
     let mut syms: Vec<SymInfo> = Vec::with_capacity(all_syms.len());
     let mut node_to_idx: IdMap<u32, usize> = IdMap::default();
+    let mut declarations = Vec::new();
     for sid in all_syms {
         let Some(key) = cx.symbol_key(sid).cloned() else {
             continue;
@@ -492,7 +493,7 @@ pub fn collect_until(
         };
         let node_id = sym_expr.index();
         let width = cx.width_of(node_id);
-        let facts = match assumptions {
+        let mut facts = match assumptions {
             Some(a) => match cx.facts_under(sym_expr, a)? {
                 Some((f, _)) => f,
                 None => {
@@ -506,6 +507,13 @@ pub fn collect_until(
             None => cx.facts(sym_expr)?,
         };
         let idx = syms.len();
+        if let Some(bits) = cx.declared_at(node_id) {
+            declarations.push((idx, bits));
+            // Even a zero-budget query can seed candidates from the declaration.
+            if facts == Facts::top(width) {
+                facts = Facts::from_known(bits);
+            }
+        }
         node_to_idx.insert(node_id, idx);
         syms.push(SymInfo {
             key,
@@ -559,6 +567,14 @@ pub fn collect_until(
         .collect::<Result<_, _>>()?;
 
     let verify = |cx: &mut Context, vals: &[BitVec]| -> Result<Option<Model>, Error> {
+        // A capped facts query can give top even for a declared symbol. Check
+        // every proposed witness, including assignments changed by boundary moves.
+        if declarations
+            .iter()
+            .any(|&(i, bits)| !bits.contains(&vals[i]))
+        {
+            return Ok(None);
+        }
         let model = to_model(vals);
         if constraint_ids.is_empty() {
             return Ok(Some(model));

@@ -1710,18 +1710,16 @@ impl Solver {
                 Status::Unknown(why) => Values::Unknown(why),
             });
         }
-        let target_facts = match self.facts_from_assertions(cx, expr, assumptions)? {
-            None => return Ok(Values::Exact(Vec::new())),
-            Some(f) if f.as_constant().is_some() => {
-                let c = f.as_constant().unwrap();
-                return Ok(match self.check_within(cx, assumptions, deadline)? {
-                    Status::Unsat => Values::Exact(Vec::new()),
-                    Status::Sat => Values::Exact(vec![c]),
-                    Status::Unknown(why) => Values::Unknown(why),
-                });
-            }
-            Some(f) => f,
+        let Some((target_facts, scope)) = self.facts_from_assertions(cx, expr, assumptions)? else {
+            return Ok(Values::Exact(Vec::new()));
         };
+        if let Some(c) = target_facts.as_constant() {
+            return Ok(match self.check_within(cx, assumptions, deadline)? {
+                Status::Unsat => Values::Exact(Vec::new()),
+                Status::Sat => Values::Exact(vec![c]),
+                Status::Unknown(why) => Values::Unknown(why),
+            });
+        }
         let all_preds: Vec<_> = self.assertions.iter().chain(assumptions).copied().collect();
         let pred_ids = cx.ids(&all_preds)?;
         let expr_id = cx.id(expr)?;
@@ -1754,38 +1752,54 @@ impl Solver {
                 return Ok(Values::Exact(exact));
             }
         }
-        if !has_arrays
-            && self.cfg.prove.enumeration_work != 0
-            && deadline.is_none_or(|d| d.clock.now_ticks() < d.at)
-        {
-            let scfg = crate::prove::SmallDomainConfig::default()
-                .with_max_bits(self.cfg.prove.early_enumeration_bits.min(12))
-                .with_max_evals(self.cfg.prove.enumeration_work.min(1 << 22))
-                .with_max_values(limit);
-            if let Some((dom, false)) = crate::prove::sample_words::analyze_small_domain_ids(
-                cx, expr_id, &pred_ids, None, &scfg, deadline,
-            ) {
-                match dom {
-                    crate::prove::SmallDomain::Infeasible => return Ok(Values::Exact(Vec::new())),
-                    crate::prove::SmallDomain::Constant(c) => return Ok(Values::Exact(vec![c])),
-                    crate::prove::SmallDomain::Values(vs) => return Ok(Values::Exact(vs)),
-                    crate::prove::SmallDomain::Symbol(_) | crate::prove::SmallDomain::Varies => {}
-                }
-            }
-        }
-        // A covering set eliminates the final blocking query once every candidate has
-        // an actual witness. A candidate alone never establishes reachability.
+        // The algebraic checks above only read the context. Reuse its matching
+        // assertion overlay before sampling or exhaustive evaluation can replace it.
         let cover = if deadline.is_none_or(|d| d.clock.now_ticks() < d.at) {
             crate::facts::finite::candidates(
                 cx,
                 expr_id,
                 target_facts,
-                false,
+                scope.as_ref(),
                 limit.min(crate::facts::finite::MAX_VALUES) as u32,
             )
         } else {
             None
         };
+        let small_domain = |cx: &mut Context, cfg: &prove::Config| -> Option<Values> {
+            if has_arrays
+                || cfg.enumeration_work == 0
+                || deadline.is_some_and(|d| d.clock.now_ticks() >= d.at)
+            {
+                return None;
+            }
+            let scfg = crate::prove::SmallDomainConfig::default()
+                .with_max_bits(cfg.early_enumeration_bits.min(12))
+                .with_max_evals(cfg.enumeration_work.min(1 << 22))
+                .with_max_values(limit);
+            let (dom, false) = crate::prove::sample_words::analyze_small_domain_ids(
+                cx, expr_id, &pred_ids, None, &scfg, deadline,
+            )?
+            else {
+                return None;
+            };
+            match dom {
+                crate::prove::SmallDomain::Infeasible => Some(Values::Exact(Vec::new())),
+                crate::prove::SmallDomain::Constant(c) => Some(Values::Exact(vec![c])),
+                crate::prove::SmallDomain::Values(vs) => Some(Values::Exact(vs)),
+                crate::prove::SmallDomain::Symbol(_) | crate::prove::SmallDomain::Varies => None,
+            }
+        };
+        // One sample can witness at most one candidate. Prefer sampling only when the
+        // base points can cover the whole set and the assertion scope is already available.
+        let sample_cfg = crate::sample::Config::default().with_scope(crate::sample::Scope::Global);
+        let sample_first = !has_arrays
+            && (scope.is_some() || all_preds.is_empty())
+            && cover
+                .as_ref()
+                .is_some_and(|vs| vs.len() <= sample_cfg.base_points);
+        if !sample_first && let Some(exact) = small_domain(cx, &self.cfg.prove) {
+            return Ok(exact);
+        }
         let witnessed_cover = |found: &[BitVec]| {
             cover
                 .as_ref()
@@ -1801,30 +1815,33 @@ impl Solver {
             // Pre-seed reachable values via assumption-guided sampling (Global scope) so SAT only
             // needs to find missing values or prove completeness in one UNSAT check.
             if !has_arrays && deadline.is_none_or(|d| d.clock.now_ticks() < d.at) {
-                let mut assum = crate::Assumptions::new();
-                for &p in &self.assertions {
-                    assum.assume_true(cx, p)?;
+                let mut assum = scope.unwrap_or_default();
+                if assum.is_empty() {
+                    for &p in &all_preds {
+                        assum.assume_true(cx, p)?;
+                    }
                 }
                 if assum.is_infeasible() {
                     return Ok(Values::Exact(Vec::new()));
                 }
-                let scfg = crate::sample::Config::default()
-                    .with_scope(crate::sample::Scope::Global)
-                    .with_moves(crate::sample::Moves::OnSparse);
-                let ss = crate::sample::collect_until(cx, &[expr], Some(&assum), &scfg, deadline)?;
-                let seeded = ss.values(cx, expr, limit)?;
-                if let Some(exact) = witnessed_cover(&seeded) {
+                let ss =
+                    crate::sample::collect_until(cx, &[expr], Some(&assum), &sample_cfg, deadline)?;
+                found = ss.values(cx, expr, limit)?;
+                if let Some(exact) = witnessed_cover(&found) {
                     return Ok(exact);
                 }
-                if seeded.len() > limit {
-                    return Ok(Values::AtLeast(seeded.into_iter().take(limit).collect()));
+                if found.len() > limit {
+                    found.truncate(limit);
+                    return Ok(Values::AtLeast(found));
                 }
-                for v in seeded {
-                    found.push(v);
-                    let k = cx.constant(&v)?;
-                    let ne = cx.cmp(crate::CmpOpExt::Ne, expr, k)?;
-                    self.assert(cx, ne)?;
-                }
+            }
+            if sample_first && let Some(exact) = small_domain(cx, &self.cfg.prove) {
+                return Ok(exact);
+            }
+            for v in &found {
+                let k = cx.constant(v)?;
+                let ne = cx.cmp(crate::CmpOpExt::Ne, expr, k)?;
+                self.assert(cx, ne)?;
             }
             loop {
                 match self.check_within(cx, &[], deadline)? {
@@ -1947,17 +1964,17 @@ impl Solver {
     }
 
     /// Builds an `Assumptions` overlay from the current assertions and `assumptions` (bounded
-    /// to avoid excessive work on huge assertion sets) and returns `expr`'s tightened facts, or
-    /// `None` if the assertions are already provably infeasible.
+    /// to avoid excessive work on huge assertion sets) and returns `expr`'s facts together with
+    /// the scope they were computed in, or `None` if the assertions are provably infeasible.
     fn facts_from_assertions(
         &self,
         cx: &mut Context,
         expr: Expr,
         assumptions: &[Expr],
-    ) -> Result<Option<Facts>, Error> {
+    ) -> Result<Option<(Facts, Option<crate::Assumptions>)>, Error> {
         let total = self.assertions.len() + assumptions.len();
         if total == 0 || total > 256 {
-            return Ok(Some(cx.facts(expr)?));
+            return Ok(Some((cx.facts(expr)?, None)));
         }
         let mut a = crate::Assumptions::new();
         for &p in self.assertions.iter().chain(assumptions.iter()) {
@@ -1966,13 +1983,7 @@ impl Solver {
                 return Ok(None);
             }
         }
-        if a.is_infeasible() {
-            return Ok(None);
-        }
-        match cx.facts_with(expr, &a)? {
-            Some(f) => Ok(Some(f)),
-            None => Ok(None),
-        }
+        Ok(cx.facts_with(expr, &a)?.map(|f| (f, Some(a))))
     }
 
     fn optimize_unsigned(
@@ -2002,7 +2013,7 @@ impl Solver {
                 Status::Unknown(why) => Optimum::Unknown(why),
             });
         }
-        let Some(facts) = self.facts_from_assertions(cx, expr, assumptions)? else {
+        let Some((facts, _)) = self.facts_from_assertions(cx, expr, assumptions)? else {
             return Ok(Optimum::Unsat);
         };
         match self.check_within(cx, assumptions, deadline)? {
@@ -2185,7 +2196,7 @@ impl Solver {
                 return Err(Error::Unsupported("an assumption must be 1 bit".into()));
             }
         }
-        let Some(base) = self.facts_from_assertions(cx, expr, assumptions)? else {
+        let Some((base, _)) = self.facts_from_assertions(cx, expr, assumptions)? else {
             return Ok(None);
         };
         if base.as_constant().is_some() || cx.as_const(expr)?.is_some() {

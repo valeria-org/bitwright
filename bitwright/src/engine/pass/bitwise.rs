@@ -1837,23 +1837,7 @@ fn masked_overlap(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<St
     Ok(Step::Normal(Fin::FINAL))
 }
 
-/// Whether 1-bit conditions `x` and `y` are exact logical complements (`~`, `==`/`!=`, `<`/`>=`).
-pub(super) fn complementary_conds(cx: &Context, x: u32, y: u32) -> bool {
-    let (nx, ny) = (cx.node(x), cx.node(y));
-    if (nx.op == OpCode::Not && nx.a == y) || (ny.op == OpCode::Not && ny.a == x) {
-        return true;
-    }
-    match (nx.op, ny.op) {
-        (OpCode::Eq, OpCode::Ne) | (OpCode::Ne, OpCode::Eq) => {
-            (nx.a == ny.a && nx.b == ny.b) || (nx.a == ny.b && nx.b == ny.a)
-        }
-        (OpCode::Ult, OpCode::Ule)
-        | (OpCode::Ule, OpCode::Ult)
-        | (OpCode::Slt, OpCode::Sle)
-        | (OpCode::Sle, OpCode::Slt) => nx.a == ny.b && nx.b == ny.a,
-        _ => false,
-    }
-}
+pub(super) use crate::expr::complementary_conds;
 
 /// Extract `(cond, true_is_val, val)` from a branchless gated arm (`select(c, v, 0)`,
 /// `select(c, 0, v)`, `v * zext(c)`, or `v & sext(c)`).

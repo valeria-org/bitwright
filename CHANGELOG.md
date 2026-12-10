@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.32.47
+
+- Fixed value enumeration reporting unreachable targets in `Exact` and `AtLeast` results at zero fact fuel. The sampler now checks declared symbol bits before accepting a witness, including on infeasible paths.
+- Value-set analysis retains correlated guard decisions through arithmetic and nested selectors. It recognizes complementary comparisons and uses each arm's bounds to recover sparse jump-table addresses.
+- Scoped fact walks resume after a cutoff and share a traversal budget with base facts. Long selector chains stay iterative, and arithmetic charges for the operand pairs and range candidates actually examined.
+- The solver can finish a small target set under the active assertions as soon as every candidate has a witness. Exhaustive enumeration remains available for rare targets that sampling misses.
+
 ## 0.32.46
 
 - Value-set analysis retains sparse alternatives through selectors, masks, arithmetic and width changes. Comparisons can rule out missing dispatcher targets, and enumeration can certify completeness once every candidate has a witness. Case splitting charges for the finite-set work it uses.
