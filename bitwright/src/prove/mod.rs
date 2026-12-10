@@ -785,7 +785,7 @@ pub enum Unknown {
         /// Propagations done on the question.
         propagations: u64,
     },
-    /// The circuit passed [`Config::max_nodes`]: `nodes` had been built when blasting stopped.
+    /// The circuit needed more than [`Config::max_nodes`]: `nodes` had been built when blasting stopped.
     /// The same under any search budget with that cap.
     TooLarge {
         /// AIG nodes built.
@@ -1311,6 +1311,10 @@ impl<'c> Blaster<'c> {
             } else {
                 self.node(i)?
             };
+            if self.g.refused_gate() {
+                self.too_large = true;
+                return Err(Error::Unsupported("the circuit is too large".into()));
+            }
             self.bits.insert(i, b);
         }
         Ok(self.bits[&root].clone())
@@ -1425,18 +1429,35 @@ impl<'c> Blaster<'c> {
                     }
                     OpCode::SMulHi => mulhi(g, a, b, true),
                     OpCode::UDiv | OpCode::URem => {
-                        let qr = self
-                            .udivrem_cache
-                            .entry((n.a, n.b))
-                            .or_insert_with(|| udivrem(g, a, b));
+                        use std::collections::hash_map::Entry;
+                        let qr = match self.udivrem_cache.entry((n.a, n.b)) {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => {
+                                let Some(qr) =
+                                    g.bounded_gates(self.max_nodes, |g| udivrem(g, a, b))
+                                else {
+                                    self.too_large = true;
+                                    return Err(Error::Unsupported(
+                                        "the circuit is too large".into(),
+                                    ));
+                                };
+                                entry.insert(qr)
+                            }
+                        };
                         if op == OpCode::UDiv {
                             qr.0.clone()
                         } else {
                             qr.1.clone()
                         }
                     }
-                    OpCode::SDiv => sdiv(g, a, b),
-                    OpCode::SRem => srem(g, a, b),
+                    OpCode::SDiv | OpCode::SRem => {
+                        let build = if op == OpCode::SDiv { sdiv } else { srem };
+                        let Some(bits) = g.bounded_gates(self.max_nodes, |g| build(g, a, b)) else {
+                            self.too_large = true;
+                            return Err(Error::Unsupported("the circuit is too large".into()));
+                        };
+                        bits
+                    }
                     OpCode::And => and(g, a, b),
                     OpCode::Or => or(g, a, b),
                     OpCode::Xor if self.input_cancellation => xor_cancel_input(g, a, b),
@@ -1966,7 +1987,7 @@ impl Question {
             && cfg.enumeration_work != 0
             && (cfg.simplify || cfg.exhaustive_inputs != 0)
             && (cfg.early_enumeration_bits != 0 || cfg.exhaustive_inputs != 0)
-            && let Some((outcome, evaluated, has_disjoint)) = sample_words::try_early_enumerate(
+            && let Some((outcome, evaluated, _, has_disjoint)) = sample_words::try_early_enumerate(
                 cx,
                 goal_node,
                 &cons,
@@ -2142,7 +2163,7 @@ impl Question {
             allowance.spend(&q.stats.simplification.spent);
             let engine = (env.simplifiers).engine_of(cfg.strict, cfg.proved_words, env.escalated);
             if cfg.respell && !env.escalated {
-                let next = respelled::apply(
+                let next = respelled::before_simplification(
                     cx,
                     goal_node,
                     assumptions,
@@ -2304,7 +2325,7 @@ impl Question {
                                 extras.push((u, true));
                             }
                         }
-                        let next = respelled::apply(
+                        let next = respelled::before_simplification(
                             cx,
                             deduped[idx],
                             assumptions,

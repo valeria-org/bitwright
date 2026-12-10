@@ -63,6 +63,7 @@ pub enum Answer {
 /// ([`Incremental::on`]).
 #[derive(Debug)]
 pub struct Incremental<B = Solver> {
+    arena: Option<core::num::NonZeroU32>,
     g: Aig,
     bits: IdMap<u32, Bits>,
     symbols: Vec<(u32, Bits)>,
@@ -89,6 +90,7 @@ impl<B: Backend> Incremental<B> {
     /// An empty one searched by `backend` (which must be empty too).
     pub fn on(backend: B, max_nodes: usize) -> Self {
         Incremental {
+            arena: None,
             g: Aig::new(),
             bits: IdMap::default(),
             symbols: Vec::new(),
@@ -126,6 +128,9 @@ impl<B: Backend> Incremental<B> {
     pub fn nodes_of(&self, cx: &Context, predicates: &[Expr]) -> Result<usize, Error> {
         let mut n = 0usize;
         let mut ids = cx.ids(predicates)?;
+        if self.arena != Some(cx.arena_revision().0) {
+            return Ok(0);
+        }
         ids.sort_unstable();
         ids.dedup();
         for i in ids {
@@ -150,6 +155,18 @@ impl<B: Backend> Incremental<B> {
     ) -> Result<Answer, Error> {
         self.last_array_model = None;
         let ids = cx.ids(predicates)?;
+        let arena = cx.arena_revision().0;
+        if self.arena.replace(arena).is_some_and(|old| old != arena) {
+            // CNF assigns fresh backend variables to the new graph. The old clauses
+            // remain on disjoint variables, as for a forgotten checkpoint.
+            self.g = Aig::new();
+            self.cnf = Cnf::empty(false);
+            self.bits.clear();
+            self.symbols.clear();
+            self.ext_calls.clear();
+            self.arrays = ArrayState::default();
+            self.added.clear();
+        }
         let mut roots = Vec::with_capacity(ids.len());
         let unseen = ids.iter().filter(|i| !self.bits.contains_key(i)).count();
         let growth = self.question_nodes.saturating_mul(unseen.max(1));
@@ -158,6 +175,7 @@ impl<B: Backend> Incremental<B> {
         let prev_ext_len = self.ext_calls.len();
         let prev_arr_mark = self.arrays.mark();
         let new_axioms: Vec<L>;
+        let mut failure = None;
         {
             let mut b = Blaster::resume(
                 cx,
@@ -168,7 +186,6 @@ impl<B: Backend> Incremental<B> {
                 core::mem::take(&mut self.arrays),
                 allowed,
             );
-            let mut failure = None;
             for &i in &ids {
                 if b.cx.width_of(i) != crate::Width::W1 {
                     failure = Some(Err(Error::Unsupported("a predicate must be 1 bit".into())));
@@ -197,12 +214,16 @@ impl<B: Backend> Incremental<B> {
                 new_axioms,
                 self.arrays,
             ) = b.into_parts();
-            if let Some(f) = failure {
-                return f;
-            }
         }
         let pred_count = roots.len();
-        let mut encode_roots = roots.clone();
+        // Even a refused question may have cached complete theory terms from an
+        // earlier predicate. Encode their axioms and observation bits before
+        // advancing the cursors, so a smaller retry can refine their values.
+        let mut encode_roots = if failure.is_some() {
+            Vec::new()
+        } else {
+            roots.clone()
+        };
         encode_roots.extend_from_slice(&new_axioms);
         for call in &self.ext_calls[prev_ext_len..] {
             for ab in &call.arg_bits {
@@ -220,11 +241,16 @@ impl<B: Backend> Incremental<B> {
         }
         self.arrays
             .encode_roots_since(prev_arr_mark, &mut encode_roots);
-        self.cnf
-            .extend(&self.g, &encode_roots, &mut self.solver, false);
+        if !encode_roots.is_empty() {
+            self.cnf
+                .extend(&self.g, &encode_roots, &mut self.solver, false);
+        }
         for &ax in &new_axioms {
             let lit = self.cnf.lit(ax);
             self.solver.add_clause(&[lit]);
+        }
+        if let Some(failure) = failure {
+            return failure;
         }
         let mut lits: Vec<Lit> = roots.iter().map(|&r| self.cnf.lit(r)).collect();
         for (node, bits) in &self.symbols {

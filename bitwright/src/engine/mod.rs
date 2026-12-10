@@ -1674,6 +1674,12 @@ enum Stop {
     Error(Error),
 }
 
+impl From<Error> for Stop {
+    fn from(error: Error) -> Self {
+        Self::Error(error)
+    }
+}
+
 impl From<Exhausted> for Stop {
     fn from(e: Exhausted) -> Self {
         Stop::Exhausted(e)
@@ -2034,10 +2040,18 @@ impl Runner<'_, '_> {
         cx: &mut Context,
         f: impl FnOnce(&mut Context) -> Result<T, Error>,
     ) -> Result<T, Stop> {
+        self.build_metered(cx, |cx, _| Ok(f(cx)?))
+    }
+
+    fn build_metered<T>(
+        &mut self,
+        cx: &mut Context,
+        f: impl FnOnce(&mut Context, &mut Meter<'_>) -> Result<T, Stop>,
+    ) -> Result<T, Stop> {
         // Nodes are refused before they would exceed the budget, so it is never overspent.
         let left = self.meter.left_in(|b| b.new_nodes);
         let before = cx.counters().engine_nodes;
-        let (r, refused) = cx.as_engine_limited(left, f);
+        let (r, refused) = cx.as_engine_limited(left, |cx| f(cx, &mut self.meter));
         let made = cx.counters().engine_nodes - before;
         self.meter.spent.new_nodes += made;
         if refused {
@@ -2048,8 +2062,10 @@ impl Runner<'_, '_> {
                 self.meter.check()?;
                 Ok(v)
             }
-            Err(Error::ArenaFull { .. }) => Err(Stop::Exhausted(Exhausted::ArenaCapacity)),
-            Err(e) => Err(Stop::Error(e)),
+            Err(Stop::Error(Error::ArenaFull { .. })) => {
+                Err(Stop::Exhausted(Exhausted::ArenaCapacity))
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -2279,7 +2295,7 @@ impl Runner<'_, '_> {
             self.asks.clear();
             self.first.clear();
             self.demanded.same.clear();
-            self.words.begin();
+            self.words.begin(cx.len());
         } else {
             // A rule's "no" from sharing (`one_use`) may be a "yes" once a phase since has
             // dropped the other use: those results are decided again. What a cap declined
@@ -3501,17 +3517,20 @@ impl Runner<'_, '_> {
             .any(|p| matches!(p, PhaseImpl::Mba(c) if c.opaque_sweep));
         #[cfg(not(feature = "mba"))]
         let opaque_sweep = false;
-        if noise_forms {
-            let own = match cx.dag_size(&[cx.handle(cur)], 1 << 22) {
+        if noise_forms && pass::context::may_push(cx, cur) {
+            let own = match cx.dag_size_ids(&[cur], 1 << 22, &mut || {
+                self.meter.charge(Counter::PassWork, 1)
+            }) {
                 Ok(crate::expr::Bounded::Exact(n)) => n,
-                _ => 0,
+                Ok(_) => 0,
+                Err(why) => return Err((cur, fin, why.into())),
             };
             match pass::push_context(self, cx, cur, own) {
                 Ok(Some(p)) => {
                     self.emit_stage(cx, Stage::Context, cur, p);
                     cur = p;
                 }
-                Ok(None) | Err(Stop::Exhausted(_)) => {}
+                Ok(None) | Err(Stop::Exhausted(Exhausted::NewNodes)) => {}
                 Err(stop) => return Err((cur, fin, stop)),
             }
         } else if opaque_sweep {
@@ -3742,15 +3761,22 @@ impl Runner<'_, '_> {
     /// Specializes guarded branches (`select`, 1-bit `and`, `zext(c) * t`) via
     /// [`pass::push_context`], committing only when the DAG strictly shrinks.
     fn push_shrinking_context(&mut self, cx: &mut Context, cur: u32) -> Result<u32, Stop> {
-        let own = match cx.dag_size(&[cx.handle(cur)], 1 << 16) {
-            Ok(crate::expr::Bounded::Exact(n)) if n > 1 => n,
+        if !pass::context::may_push(cx, cur) {
+            return Ok(cur);
+        }
+        let own = match cx.dag_size_ids(&[cur], 1 << 16, &mut || {
+            self.meter.charge(Counter::PassWork, 1)
+        })? {
+            crate::expr::Bounded::Exact(n) if n > 1 => n,
             _ => return Ok(cur),
         };
         let before = cx.len() as u32;
         match pass::push_context(self, cx, cur, own) {
             Ok(Some(p)) if p != cur => {
                 let shrunk = matches!(
-                    cx.dag_size(&[cx.handle(p)], own - 1).map_err(Stop::Error)?,
+                    cx.dag_size_ids(&[p], own - 1, &mut || self
+                        .meter
+                        .charge(Counter::PassWork, 1))?,
                     crate::expr::Bounded::Exact(_)
                 );
                 if shrunk {
@@ -3761,11 +3787,14 @@ impl Runner<'_, '_> {
                     Ok(cur)
                 }
             }
-            Ok(_) | Err(Stop::Exhausted(_)) => {
+            Ok(_) | Err(Stop::Exhausted(Exhausted::NewNodes)) => {
                 pass::discard(self, cx, before);
                 Ok(cur)
             }
-            Err(stop) => Err(stop),
+            Err(stop) => {
+                pass::discard(self, cx, before);
+                Err(stop)
+            }
         }
     }
 

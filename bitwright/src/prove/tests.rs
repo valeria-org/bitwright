@@ -23,6 +23,54 @@ mod sums;
 mod sweeping;
 
 #[test]
+fn division_gate_budget_stops_all_four_word_operations() {
+    let mut cx = Context::new();
+    let w = Width::W128;
+    let x = cx.symbol("x", w).unwrap();
+    let y = cx.symbol("y", w).unwrap();
+    let z = cx.symbol("z", w).unwrap();
+    for op in [BinOp::UDiv, BinOp::URem, BinOp::SDiv, BinOp::SRem] {
+        let quotient_or_remainder = cx.bin(op, x, y).unwrap();
+        let predicate = cx.eq(quotient_or_remainder, z).unwrap();
+        let mut inc = Incremental::new(16_384);
+        assert!(
+            matches!(
+                inc.solve(&mut cx, &[predicate], Limits::conflicts(0))
+                    .unwrap(),
+                IncrementalAnswer::Unknown(Unknown::TooLarge { nodes: 16_384 })
+            ),
+            "{op:?} built {} nodes",
+            inc.nodes()
+        );
+        assert_eq!(inc.nodes(), 16_384);
+    }
+
+    // At the exact size boundary a divider may reuse all gates that fit. A
+    // refused construction must never cache a partial quotient or remainder.
+    let mut g = aig::Aig::new();
+    let a: Vec<_> = (0..4).map(|_| g.input()).collect();
+    let b: Vec<_> = (0..4).map(|_| g.input()).collect();
+    assert!(g.bounded_gates(32, |g| blast::udivrem(g, &a, &b)).is_none());
+    let full = blast::udivrem(&mut g, &a, &b);
+    assert_eq!(
+        g.bounded_gates(g.len(), |g| blast::udivrem(g, &a, &b)),
+        Some(full.clone())
+    );
+    for x in 0..16 {
+        for y in 0..16 {
+            let values = g.eval_all(|i| (if i < 4 { x } else { y }) >> (i % 4) & 1 != 0);
+            let read = |bits: &[aig::L]| {
+                bits.iter().enumerate().fold(0, |v, (i, &l)| {
+                    v | (u32::from(aig::Aig::value(&values, l)) << i)
+                })
+            };
+            let (q, r) = if y == 0 { (15, x) } else { (x / y, x % y) };
+            assert_eq!((read(&full.0), read(&full.1)), (q, r));
+        }
+    }
+}
+
+#[test]
 fn forked_declarations_repropagate_shared_assumptions() {
     let mut parent = Context::new();
     let x = parent.symbol("x", Width::W1).unwrap();

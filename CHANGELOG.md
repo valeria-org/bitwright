@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.32.45
+
+- Fixed false UNSAT answers after clearing a context and reusing a solver or incremental circuit.
+- Functional-dependency proofs now vary free arrays independently. Synthesized definitions can use supplied array reads, and constant synthesis samples the complete model.
+- Fact tightening and definition synthesis now restore scalar and array witnesses together after probing.
+- Bounded word-algebra interval recursion and floor-term searches, and fixed large stamp allocations for sparse word-pass coverage.
+- Enforced the circuit gate limit during division and shared the caller’s deterministic work budget across respelling proofs.
+- Preserved extension and array bookkeeping when an incremental query reaches its limit, so smaller follow-up queries can use already discovered terms.
+- Charged guarded substitutions, bit-position MBA classification and XOR form processing for structural work, including unsuccessful searches.
+
 ## 0.32.44
 
 - Fixed false proofs from assumptions shared between forks with different symbol declarations and from host-defined extensions named `mixer.round` or `mixer.unround`.

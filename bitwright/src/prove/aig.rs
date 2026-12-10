@@ -28,6 +28,8 @@ enum Node {
 pub struct Aig {
     nodes: Vec<Node>,
     gates: Gates,
+    gate_limit: usize,
+    refused_gate: bool,
 }
 
 /// The structural hash of the gates: an open-addressed table of `(hash, node)` slots (node 0,
@@ -118,12 +120,42 @@ impl Aig {
         Aig {
             nodes: vec![Node::Const],
             gates: Gates::new(),
+            gate_limit: usize::MAX,
+            refused_gate: false,
         }
     }
 
     /// The number of nodes (gates, inputs and the constant).
     pub fn len(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// Bounds a pure gate construction. Existing gates remain available at the limit.
+    /// After a refused insertion its temporary literals are unusable: discard the entire
+    /// result. Only the valid gates actually inserted survive, for reuse on a later attempt.
+    pub(super) fn bounded_gates<T>(
+        &mut self,
+        limit: usize,
+        build: impl FnOnce(&mut Aig) -> T,
+    ) -> Option<T> {
+        let previous = self.gate_limit;
+        self.gate_limit = previous.min(limit);
+        let value = build(self);
+        self.gate_limit = previous;
+        let refused = self.refused_gate;
+        if previous == usize::MAX {
+            self.refused_gate = false;
+        }
+        (!refused).then_some(value)
+    }
+
+    /// Bounds a disposable circuit. A caller that sees a refusal must discard it.
+    pub(super) fn limit_nodes(&mut self, limit: usize) {
+        self.gate_limit = limit;
+    }
+
+    pub(super) fn refused_gate(&self) -> bool {
+        self.refused_gate
     }
 
     /// Whether the graph has only its constant.
@@ -146,6 +178,10 @@ impl Aig {
 
     /// A new input.
     pub fn input(&mut self) -> L {
+        if self.len() >= self.gate_limit {
+            self.refused_gate = true;
+            return FALSE;
+        }
         self.nodes.push(Node::Input);
         ((self.nodes.len() - 1) as u32) << 1
     }
@@ -162,6 +198,10 @@ impl Aig {
         match self.gates.find(&self.nodes, a, b) {
             Ok(g) => g,
             Err((at, h)) => {
+                if self.nodes.len() >= self.gate_limit {
+                    self.refused_gate = true;
+                    return FALSE;
+                }
                 self.nodes.push(Node::And(a, b));
                 let n = (self.nodes.len() - 1) as u32;
                 self.gates.insert(at, h, n);

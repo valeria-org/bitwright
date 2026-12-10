@@ -1716,6 +1716,17 @@ impl Context {
         roots: &[u32],
         skip: impl Fn(Expr) -> bool,
     ) -> Vec<u32> {
+        self.try_post_order_ids(roots, skip, &mut || Ok::<_, core::convert::Infallible>(()))
+            .unwrap()
+    }
+
+    /// Like the pruned traversal, visiting each discovered node before descending into it.
+    pub(crate) fn try_post_order_ids<E>(
+        &mut self,
+        roots: &[u32],
+        skip: impl Fn(Expr) -> bool,
+        visit: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Vec<u32>, E> {
         let mut out = Vec::new();
         let mut stack: Vec<(u32, u8)> = Vec::new();
         let mut begun = false;
@@ -1730,6 +1741,7 @@ impl Context {
             if self.marks.test_and_set(r) {
                 continue;
             }
+            visit()?;
             stack.push((r, 0));
             while let Some(top) = stack.last_mut() {
                 let (i, k) = *top;
@@ -1738,6 +1750,7 @@ impl Context {
                     top.1 += 1;
                     let c = [n.a, n.b, n.c][k as usize];
                     if !self.marks.test_and_set(c) && !skip(self.handle(c)) {
+                        visit()?;
                         stack.push((c, 0));
                     }
                 } else {
@@ -1746,7 +1759,7 @@ impl Context {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// The symbols reachable from `roots`, sorted by key.
@@ -1772,6 +1785,15 @@ impl Context {
     /// Exact single-root results are cached.
     pub fn dag_size(&mut self, roots: &[Expr], cap: u32) -> Result<Bounded, Error> {
         let ids = self.ids(roots)?;
+        self.dag_size_ids(&ids, cap, &mut || Ok(()))
+    }
+
+    pub(crate) fn dag_size_ids<E>(
+        &mut self,
+        ids: &[u32],
+        cap: u32,
+        visit: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Bounded, E> {
         if let [r] = ids[..]
             && let Some(&n) = self.dag_cache.get(&r)
         {
@@ -1784,12 +1806,13 @@ impl Context {
         self.marks.begin(self.nodes.len());
         let mut count: u32 = 0;
         let mut stack: Vec<u32> = Vec::new();
-        for &r in &ids {
+        for &r in ids {
             if !self.marks.test_and_set(r) {
                 stack.push(r);
             }
         }
         while let Some(i) = stack.pop() {
+            visit()?;
             count += 1;
             if count > cap {
                 return Ok(Bounded::AtLeast(cap.saturating_add(1)));

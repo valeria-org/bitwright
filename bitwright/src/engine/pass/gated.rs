@@ -169,10 +169,11 @@ fn bits_of(
 /// [`Whole`](super::forms::Whole)), where that is kept.
 fn full(r: &mut Runner<'_, '_>, cx: &mut Context, i: u32) -> Result<Form, Stop> {
     let form = xor::form_of(r, cx, i)?;
-    let mut read = 0;
-    let whole = r.xor.whole.apart(&form, &mut read);
-    r.meter
-        .charge(Counter::PassWork, read / xor::MAX_TERMS as u64)?;
+    let whole = r.xor.whole.apart(&form, &mut |count| {
+        r.xor
+            .term_work
+            .charge(&mut r.meter, count, xor::TERMS_PER_WORK)
+    })?;
     Ok(whole.unwrap_or(form))
 }
 

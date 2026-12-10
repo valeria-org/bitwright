@@ -140,8 +140,8 @@ pub(crate) struct State {
 
 impl State {
     /// A phase run starts.
-    pub(crate) fn begin(&mut self) {
-        self.covered.clear();
+    pub(crate) fn begin(&mut self, len: usize) {
+        self.covered.begin(len);
         self.asked.clear();
         self.large = 0;
         self.sums_at = None;
@@ -286,27 +286,43 @@ pub(in crate::engine::pass) fn prove_equal(
             .any(|&i| cx.wid(i) > 64 || matches!(cx.node(i).op, OpCode::UMulHi | OpCode::SMulHi)),
     );
 
-    let run_lift = |r: &mut Runner<'_, '_>,
-                    cx: &mut Context,
-                    mut lift: lift::Lift|
+    let mut limited = false;
+    let mut run_lift = |r: &mut Runner<'_, '_>,
+                        cx: &mut Context,
+                        mut lift: lift::Lift|
      -> Result<(Option<Fin>, bool, bool), Stop> {
+        let local = write::MAX_WORK.min(MAX_WORK.saturating_sub(r.words.work));
+        if local == 0 {
+            limited = true;
+            return Ok((None, false, false));
+        }
         for &i in &nodes {
             lift.learn(r, cx, i)?;
         }
+        // This lens charges one pass unit per algebra unit, including its final comparison.
+        let caller = r.meter.left_in(|m| m.pass_work);
+        lift.alg.allow_work(local.min(caller.saturating_add(1)));
         for &i in &nodes {
             lift.read(cx, i);
-        }
-        r.meter.charge(Counter::PassWork, lift.alg.work)?;
-        let (Ok(fa), Ok(fb)) = (lift.value(cx, a), lift.value(cx, b)) else {
-            return Ok((None, lift.alg.forked(), lift.alg.wordy()));
-        };
-        if let Ok(d) = lift.alg.add(&fa, &fb, int::Int::from(-1)) {
-            let rem = lift.alg.reduce(&d, u32::from(bits));
-            if rem.is_const() && rem.c == 0 {
-                return Ok((Some(lift.fin.unwrap_or(Fin::FINAL)), false, false));
+            if lift.alg.limited {
+                break;
             }
         }
-        Ok((None, lift.alg.forked(), lift.alg.wordy()))
+        let proof = if !lift.alg.limited
+            && let (Ok(fa), Ok(fb)) = (lift.value(cx, a), lift.value(cx, b))
+            && let Ok(d) = lift.alg.add(&fa, &fb, int::Int::from(-1))
+            && let Ok(rem) = lift.alg.reduce(&d, u32::from(bits))
+            && rem.is_const()
+            && rem.c == 0
+        {
+            Some(lift.fin.unwrap_or(Fin::FINAL))
+        } else {
+            None
+        };
+        r.words.work += lift.alg.work;
+        r.meter.charge(Counter::PassWork, lift.alg.work)?;
+        limited |= lift.alg.limited;
+        Ok((proof, lift.alg.forked(), lift.alg.wordy()))
     };
 
     let (ans, forked, wordy) = run_lift(r, cx, lift::Lift::default())?;
@@ -328,7 +344,9 @@ pub(in crate::engine::pass) fn prove_equal(
             return Ok(ans_p);
         }
     }
-    r.words.proved.insert(key, None);
+    if !limited {
+        r.words.proved.insert(key, None);
+    }
     Ok(None)
 }
 
@@ -435,15 +453,10 @@ const QUIET_NODES: usize = 1 << 21;
 
 /// The key of a question over `nodes` with `lift`'s forms and facts (see [`Quiet`]), or
 /// `None` where a node is not read whole by it.
-fn quiet_key(
-    cx: &Context,
-    lift: &lift::Lift,
-    nodes: &[u32],
-    limit: Option<u64>,
-) -> Option<Box<[u64]>> {
+fn quiet_key(cx: &Context, lift: &lift::Lift, nodes: &[u32], limit: u64) -> Option<Box<[u64]>> {
     let mut out: Vec<u64> = Vec::with_capacity(nodes.len() * 6 + 4);
     out.push(u64::from(lift.alg.plain) | u64::from(lift.alg.values) << 1);
-    out.push(limit.unwrap_or(u64::MAX));
+    out.push(limit);
     out.push(nodes.len() as u64);
     let place: IdMap<u32, u32> = nodes
         .iter()
@@ -501,7 +514,14 @@ fn leg(
     for &n in &nodes {
         lift.learn(r, cx, n)?;
     }
-    let key = quiet_key(cx, &lift, &nodes, limit);
+    let requested = limit.unwrap_or(write::MAX_WORK).min(write::MAX_WORK);
+    let limit = requested.min(MAX_WORK.saturating_sub(r.words.work));
+    // A shortened question near the end of one call is not a reusable answer.
+    let key = if limit == requested {
+        quiet_key(cx, &lift, &nodes, limit)
+    } else {
+        None
+    };
     let kept = key.as_ref().and_then(|k| {
         let g = r
             .inner
@@ -557,15 +577,16 @@ fn leg(
     // (The cone, for an answer kept: the search takes it.)
     let cone = key.as_ref().map(|_| nodes.clone());
     let mut search = write::Search::new(&mut lift, &mut build, nodes);
-    if let Some(limit) = limit {
-        search.limit(limit);
-    }
+    search.limit(limit);
     let found = search.run(r, cx);
     let work = search.work();
     let (paid, consts) = search.charged();
     r.words.work += work;
     let found = found?;
-    let fin = lift.fin.unwrap_or(Fin::FINAL);
+    let mut fin = lift.fin.unwrap_or(Fin::FINAL);
+    if limit < requested && work >= limit {
+        fin = fin.and(Fin::PROVISIONAL);
+    }
     // What a found answer is over: nothing where it names a node it cannot be built again
     // from (not kept).
     let kept_found = match (found, &cone) {

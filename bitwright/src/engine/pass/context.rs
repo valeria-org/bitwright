@@ -405,20 +405,35 @@ const MAX_SITES: usize = 512;
 
 /// What 1-bit node `c` being `want` fixes across widths `1..=512`, added to `out`.
 fn fixes(cx: &Context, c: u32, want: bool, out: &mut GuardFacts, depth: u32) {
+    fixes_with(cx, c, want, out, depth, &mut || {
+        Ok::<_, core::convert::Infallible>(())
+    })
+    .unwrap();
+}
+
+fn fixes_with<E>(
+    cx: &Context,
+    c: u32,
+    want: bool,
+    out: &mut GuardFacts,
+    depth: u32,
+    visit: &mut impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    visit()?;
     if depth > 16 || cx.wid(c) != 1 || cx.is_const(c) {
-        return;
+        return Ok(());
     }
     let n = cx.node(c);
     match n.op {
-        OpCode::Not => fixes(cx, n.a, !want, out, depth + 1),
+        OpCode::Not => fixes_with(cx, n.a, !want, out, depth + 1, visit)?,
         OpCode::And if want => {
             out.bits.push(Fact {
                 x: c,
                 mask: BitVec::one(Width::W1),
                 value: BitVec::from_bool(want),
             });
-            fixes(cx, n.a, true, out, depth + 1);
-            fixes(cx, n.b, true, out, depth + 1);
+            fixes_with(cx, n.a, true, out, depth + 1, visit)?;
+            fixes_with(cx, n.b, true, out, depth + 1, visit)?;
         }
         OpCode::Or if !want => {
             out.bits.push(Fact {
@@ -426,8 +441,8 @@ fn fixes(cx: &Context, c: u32, want: bool, out: &mut GuardFacts, depth: u32) {
                 mask: BitVec::one(Width::W1),
                 value: BitVec::from_bool(want),
             });
-            fixes(cx, n.a, false, out, depth + 1);
-            fixes(cx, n.b, false, out, depth + 1);
+            fixes_with(cx, n.a, false, out, depth + 1, visit)?;
+            fixes_with(cx, n.b, false, out, depth + 1, visit)?;
         }
         OpCode::Select => {
             out.bits.push(Fact {
@@ -439,14 +454,14 @@ fn fixes(cx: &Context, c: u32, want: bool, out: &mut GuardFacts, depth: u32) {
                 .const_val(n.c)
                 .is_some_and(|v| v.to_u64() == Some(u64::from(!want)))
             {
-                fixes(cx, n.a, true, out, depth + 1);
-                fixes(cx, n.b, want, out, depth + 1);
+                fixes_with(cx, n.a, true, out, depth + 1, visit)?;
+                fixes_with(cx, n.b, want, out, depth + 1, visit)?;
             } else if cx
                 .const_val(n.b)
                 .is_some_and(|v| v.to_u64() == Some(u64::from(!want)))
             {
-                fixes(cx, n.a, false, out, depth + 1);
-                fixes(cx, n.c, want, out, depth + 1);
+                fixes_with(cx, n.a, false, out, depth + 1, visit)?;
+                fixes_with(cx, n.c, want, out, depth + 1, visit)?;
             }
         }
         OpCode::Extract => {
@@ -469,7 +484,7 @@ fn fixes(cx: &Context, c: u32, want: bool, out: &mut GuardFacts, depth: u32) {
                 value: BitVec::from_bool(want),
             });
             if (n.op == OpCode::Eq) != want {
-                return;
+                return Ok(());
             }
             for (side, other) in [(n.a, n.b), (n.b, n.a)] {
                 let pair = cx.node(side);
@@ -542,6 +557,7 @@ fn fixes(cx: &Context, c: u32, want: bool, out: &mut GuardFacts, depth: u32) {
             value: BitVec::from_bool(want),
         }),
     }
+    Ok(())
 }
 
 fn extract_relational_eq(cx: &Context, lhs: u32, rhs: u32, out: &mut GuardFacts) {
@@ -999,9 +1015,17 @@ fn simplify_rebuilt(cx: &mut Context, id: u32) -> Result<u32, Error> {
 /// Merge bit-facts and detect contradictions (`true` when contradictory).
 fn merge_bit_facts(facts: &[Fact]) -> Result<Vec<Fact>, ()> {
     let mut merged: Vec<Fact> = Vec::new();
+    let index_large = facts.len() > 8;
+    let mut indices = IdMap::default();
     for f in facts {
-        match merged.iter_mut().find(|m| m.x == f.x) {
-            Some(m) => {
+        let index = if index_large {
+            indices.get(&f.x).copied()
+        } else {
+            merged.iter().position(|m| m.x == f.x)
+        };
+        match index {
+            Some(i) => {
+                let m = &mut merged[i];
                 let shared = bv_and(&m.mask, &f.mask);
                 if !bv_and(&bv_xor(&m.value, &f.value), &shared).is_zero() {
                     return Err(());
@@ -1009,7 +1033,12 @@ fn merge_bit_facts(facts: &[Fact]) -> Result<Vec<Fact>, ()> {
                 m.value = bv_or(&m.value, &f.value);
                 m.mask = bv_or(&m.mask, &f.mask);
             }
-            None => merged.push(f.clone()),
+            None => {
+                if index_large {
+                    indices.insert(f.x, merged.len());
+                }
+                merged.push(f.clone());
+            }
         }
     }
     Ok(merged)
@@ -1026,6 +1055,23 @@ fn put_with(
     gf: &GuardFacts,
     allow_unseen_lo: bool,
 ) -> Result<u32, Error> {
+    put_in(cx, e, gf, allow_unseen_lo, &mut None, &mut || Ok(()))
+}
+
+struct Cone {
+    order: Vec<u32>,
+    members: IdMap<u32, ()>,
+}
+
+// The caller may reuse the same arm's cone across different guard facts.
+fn put_in<E: From<Error>>(
+    cx: &mut Context,
+    e: u32,
+    gf: &GuardFacts,
+    allow_unseen_lo: bool,
+    cache: &mut Option<Cone>,
+    visit: &mut impl FnMut() -> Result<(), E>,
+) -> Result<u32, E> {
     if gf.conflict || gf.is_empty() {
         return Ok(e);
     }
@@ -1033,8 +1079,11 @@ fn put_with(
         // Contradictory guard: unreachable branch, leave `e` unchanged.
         return Ok(e);
     };
+    let fact_ids: Option<crate::hash::IdSet<u32>> =
+        (merged.len() > 8).then(|| merged.iter().map(|f| f.x).collect());
     let mut more = Vec::new();
     for f in &merged {
+        visit()?;
         let n = cx.node(f.x);
         if n.width == 1 && f.mask.is_ones() {
             let flipped = match n.op {
@@ -1048,7 +1097,12 @@ fn put_with(
             };
             if let Some((other, oa, ob)) = flipped {
                 let c = cx.c_cmp(other, oa, ob)?;
-                if c != f.x && !merged.iter().any(|m| m.x == c) && cx.wid(c) == 1 && !cx.is_const(c)
+                if c != f.x
+                    && !fact_ids
+                        .as_ref()
+                        .map_or_else(|| merged.iter().any(|m| m.x == c), |ids| ids.contains(&c))
+                    && cx.wid(c) == 1
+                    && !cx.is_const(c)
                 {
                     more.push(Fact {
                         x: c,
@@ -1061,11 +1115,33 @@ fn put_with(
     }
     merged.extend(more);
 
-    let cone = cx.post_order_ids(&[e]);
-    let in_cone: IdMap<u32, ()> = cone.iter().map(|&id| (id, ())).collect();
+    // Every child precedes its parent in the arena. A later fact cannot occur in this arm.
+    let may_apply = merged.iter().any(|f| f.x <= e)
+        || gf.rels.iter().any(|rel| match rel {
+            RelFact::Disjoint { a, b } => *a <= e && *b <= e,
+            RelFact::Contained { subset, superset } => *subset <= e && *superset <= e,
+            RelFact::Full { hi, .. } | RelFact::Slice { hi, .. } => *hi <= e,
+        });
+    if !may_apply {
+        return Ok(e);
+    }
+    let cone = match cache {
+        Some(cone) => cone,
+        None => {
+            let order = cx.try_post_order_ids(&[e], |_| false, visit)?;
+            let mut members = IdMap::default();
+            for &id in &order {
+                visit()?;
+                members.insert(id, ());
+            }
+            cache.insert(Cone { order, members })
+        }
+    };
+    let in_cone = &cone.members;
 
     let mut repl: IdMap<u32, u32> = IdMap::default();
     for f in merged {
+        visit()?;
         if !in_cone.contains_key(&f.x) {
             continue;
         }
@@ -1082,6 +1158,7 @@ fn put_with(
 
     let mut slice_rels: Vec<(u32, u32, BitVec, BitVec)> = Vec::new();
     for rel in &gf.rels {
+        visit()?;
         match rel {
             RelFact::Disjoint { a, b }
             | RelFact::Contained {
@@ -1096,10 +1173,9 @@ fn put_with(
                 } else {
                     (*a, *b)
                 };
-                let w = cx.wid(l);
                 for op in [OpCode::And, OpCode::Or, OpCode::Xor, OpCode::Add] {
                     let Some(site) = cx
-                        .find(&Node::new(op, w, l, r, 0))
+                        .find(&Node::new(op, cx.wid(l), l, r, 0))
                         .filter(|s| in_cone.contains_key(s) && !repl.contains_key(s))
                     else {
                         continue;
@@ -1108,7 +1184,7 @@ fn put_with(
                         (RelFact::Contained { subset, .. }, OpCode::And) => *subset,
                         (RelFact::Contained { superset, .. }, OpCode::Or) => *superset,
                         (RelFact::Disjoint { .. }, OpCode::And) => {
-                            cx.mk_const(&BitVec::zero(Width::new(w)?))?
+                            cx.mk_const(&BitVec::zero(cx.width_of(l)))?
                         }
                         (RelFact::Disjoint { .. }, OpCode::Add | OpCode::Xor) => {
                             cx.c_bin(BinOp::Or, l, r)?
@@ -1184,7 +1260,8 @@ fn put_with(
     // whose demanded mask on `hi` lies inside `mask`, leaving any unmasked reads of `hi`
     // completely untouched!).
     let mut map: IdMap<u32, u32> = repl;
-    for &u in &cone {
+    for &u in &cone.order {
+        visit()?;
         if map.contains_key(&u) {
             continue;
         }
@@ -1212,6 +1289,7 @@ fn put_with(
             && let Some((operand, dem_mask)) = super::demanded::observed(cx, u_rebuilt)
         {
             for &(hi, lo, ref mask, ref xor_diff) in &slice_rels {
+                visit()?;
                 if operand == hi && bv_and(&dem_mask, &bv_not(mask)).is_zero() {
                     let lo_cur = map.get(&lo).copied().unwrap_or(lo);
                     let sub_xor = bv_and(xor_diff, &dem_mask);
@@ -1357,13 +1435,26 @@ pub(super) fn specialize_bool_bin(cx: &mut Context, n: u32) -> Result<Option<u32
     Ok((out != n).then_some(out))
 }
 
+/// Fast rejection before measuring or walking the root. Guarded products require a zero extension.
+pub(in crate::engine) fn may_push(cx: &Context, root: u32) -> bool {
+    use crate::engine::dispatch::bit;
+    let ops = cx.meta[root as usize].ops;
+    ops & (bit(OpCode::Select) | bit(OpCode::And)) != 0
+        || (ops & bit(OpCode::Mul) != 0 && ops & bit(OpCode::Zext) != 0)
+}
+
 /// `root` with what each condition fixes put into the operands it guards (see the module),
 /// or `None` when no condition fixes anything, or the root would grow past `max_new` nodes.
 #[cfg_attr(not(feature = "mba"), allow(dead_code))]
-pub(super) fn push(cx: &mut Context, root: u32, max_new: u32) -> Result<Option<u32>, Error> {
+pub(super) fn push(
+    cx: &mut Context,
+    root: u32,
+    max_new: u32,
+    visit: &mut impl FnMut() -> Result<(), super::Stop>,
+) -> Result<Option<u32>, super::Stop> {
     const MAX_SPINE: usize = 128;
     let start = cx.len() as u32;
-    let order = cx.post_order_ids(&[root]);
+    let order = cx.try_post_order_ids(&[root], |_| false, visit)?;
     if !order.iter().any(|&id| {
         let nd = cx.node(id);
         nd.op == OpCode::Select || (nd.op == OpCode::And && nd.width == 1) || nd.op == OpCode::Mul
@@ -1376,6 +1467,7 @@ pub(super) fn push(cx: &mut Context, root: u32, max_new: u32) -> Result<Option<u
         *and_uses.entry(root).or_default() += 1;
     }
     for &id in &order {
+        visit()?;
         let nd = cx.node(id);
         let parent_is_and1 = nd.op == OpCode::And && nd.width == 1;
         for c in nd.children() {
@@ -1394,6 +1486,7 @@ pub(super) fn push(cx: &mut Context, root: u32, max_new: u32) -> Result<Option<u
     let mut pushed: IdMap<u32, u32> = IdMap::default();
     let mut sites = 0usize;
     for i in order {
+        visit()?;
         if cx.len() as u32 - start > max_new {
             return Ok(None);
         }
@@ -1401,9 +1494,6 @@ pub(super) fn push(cx: &mut Context, root: u32, max_new: u32) -> Result<Option<u
             continue;
         }
         let n = cx.node(i);
-        let now = |cx: &mut Context, pushed: &IdMap<u32, u32>, e: u32| -> Result<u32, Error> {
-            Ok(cx.substitute_ids(&[e], pushed)?[0])
-        };
         let new = match n.op {
             OpCode::And if n.width == 1 => {
                 // Flatten single-use 1-bit `And` spines so all sibling guards are merged once
@@ -1423,7 +1513,7 @@ pub(super) fn push(cx: &mut Context, root: u32, max_new: u32) -> Result<Option<u
                 let mut leaves = Vec::with_capacity(raw_leaves.len());
                 let mut folded_zero = false;
                 for raw in raw_leaves {
-                    let cur = now(cx, &pushed, raw)?;
+                    let cur = cx.try_substitute_ids(&[raw], &pushed, visit)?[0];
                     if let Some(cv) = cx.const_val(cur) {
                         if cv.is_zero() {
                             folded_zero = true;
@@ -1447,7 +1537,7 @@ pub(super) fn push(cx: &mut Context, root: u32, max_new: u32) -> Result<Option<u
                     let mut conflict = false;
                     for &l in &leaves {
                         let mut lf = GuardFacts::default();
-                        fixes(cx, l, true, &mut lf, 0);
+                        fixes_with(cx, l, true, &mut lf, 0, visit)?;
                         conflict |= lf.conflict;
                         any_facts |= !lf.is_empty();
                         leaf_facts.push(lf);
@@ -1509,7 +1599,14 @@ pub(super) fn push(cx: &mut Context, root: u32, max_new: u32) -> Result<Option<u
                                     return Ok(None);
                                 }
                                 if !prefix_facts.is_empty() {
-                                    let l2 = put(cx, leaves[idx], &prefix_facts)?;
+                                    let l2 = put_in(
+                                        cx,
+                                        leaves[idx],
+                                        &prefix_facts,
+                                        false,
+                                        &mut None,
+                                        visit,
+                                    )?;
                                     if l2 != leaves[idx] {
                                         rewritten[idx] = l2;
                                         any_changed = true;
@@ -1523,7 +1620,14 @@ pub(super) fn push(cx: &mut Context, root: u32, max_new: u32) -> Result<Option<u
                                     suffix_facts.extend_from(&leaf_facts[idx]);
                                 }
                                 let first = perm[0];
-                                let l2 = put(cx, leaves[first], &suffix_facts)?;
+                                let l2 = put_in(
+                                    cx,
+                                    leaves[first],
+                                    &suffix_facts,
+                                    false,
+                                    &mut None,
+                                    visit,
+                                )?;
                                 if l2 != leaves[first] {
                                     rewritten[first] = l2;
                                     any_changed = true;
@@ -1551,24 +1655,31 @@ pub(super) fn push(cx: &mut Context, root: u32, max_new: u32) -> Result<Option<u
             }
             OpCode::Select => {
                 let (mut ft, mut ff) = (GuardFacts::default(), GuardFacts::default());
-                fixes(cx, n.a, true, &mut ft, 0);
-                fixes(cx, n.a, false, &mut ff, 0);
+                fixes_with(cx, n.a, true, &mut ft, 0, visit)?;
+                fixes_with(cx, n.a, false, &mut ff, 0, visit)?;
                 if ft.is_empty() && ff.is_empty() {
                     continue;
                 }
-                let c = now(cx, &pushed, n.a)?;
-                let (t, f) = (now(cx, &pushed, n.b)?, now(cx, &pushed, n.c)?);
-                let (t2, f2) = (put(cx, t, &ft)?, put(cx, f, &ff)?);
+                let c = cx.try_substitute_ids(&[n.a], &pushed, visit)?[0];
+                let (t, f) = (
+                    cx.try_substitute_ids(&[n.b], &pushed, visit)?[0],
+                    cx.try_substitute_ids(&[n.c], &pushed, visit)?[0],
+                );
+                let (mut t_cone, mut f_cone) = (None, None);
+                let t2 = put_in(cx, t, &ft, false, &mut t_cone, visit)?;
+                let f2 = put_in(cx, f, &ff, false, &mut f_cone, visit)?;
                 if !ft.conflict
                     && !ft.is_empty()
                     && merge_bit_facts(&ft.bits).is_ok()
-                    && put_with(cx, t, &ft, true)? == put_with(cx, f, &ft, true)?
+                    && put_in(cx, t, &ft, true, &mut t_cone, visit)?
+                        == put_in(cx, f, &ft, true, &mut f_cone, visit)?
                 {
                     f
                 } else if !ff.conflict
                     && !ff.is_empty()
                     && merge_bit_facts(&ff.bits).is_ok()
-                    && put_with(cx, t, &ff, true)? == put_with(cx, f, &ff, true)?
+                    && put_in(cx, t, &ff, true, &mut t_cone, visit)?
+                        == put_in(cx, f, &ff, true, &mut f_cone, visit)?
                 {
                     t
                 } else if (t2, f2) == (t, f) {
@@ -1588,17 +1699,17 @@ pub(super) fn push(cx: &mut Context, root: u32, max_new: u32) -> Result<Option<u
                     _ => continue,
                 };
                 let mut fc = GuardFacts::default();
-                fixes(cx, c, true, &mut fc, 0);
+                fixes_with(cx, c, true, &mut fc, 0, visit)?;
                 if fc.is_empty() {
                     continue;
                 }
-                let t1 = now(cx, &pushed, t)?;
-                let t2 = put(cx, t1, &fc)?;
+                let t1 = cx.try_substitute_ids(&[t], &pushed, visit)?[0];
+                let t2 = put_in(cx, t1, &fc, false, &mut None, visit)?;
                 if t2 == t1 {
                     continue;
                 }
                 let z = if t == n.b { n.a } else { n.b };
-                let z = now(cx, &pushed, z)?;
+                let z = cx.try_substitute_ids(&[z], &pushed, visit)?[0];
                 cx.c_bin(BinOp::Mul, z, t2)?
             }
             _ => continue,
@@ -1612,7 +1723,7 @@ pub(super) fn push(cx: &mut Context, root: u32, max_new: u32) -> Result<Option<u
     if pushed.is_empty() {
         return Ok(None);
     }
-    let r = cx.substitute_ids(&[root], &pushed)?[0];
+    let r = cx.try_substitute_ids(&[root], &pushed, visit)?[0];
     Ok((r != root).then_some(r))
 }
 
@@ -2059,4 +2170,51 @@ pub(super) fn join(cx: &mut Context, c: u32, t: u32, f: u32) -> Result<u32, Erro
     }
     let mut memo = std::collections::HashMap::new();
     go(cx, c, (t, f), &mut memo, 0)
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use crate::engine::{Budget, End, Engine, Exhausted, Run, Strategy};
+
+    #[test]
+    fn context_push_charges_nested_selects_even_when_every_guard_misses() {
+        let engine = Engine::builder()
+            .strategy(Strategy::new("context", vec![]).with_context_push(true))
+            .build()
+            .unwrap();
+        let mut cx = Context::new();
+        let zero = cx.zero(Width::W8).unwrap();
+        let mut guards = Vec::new();
+        for i in 0..64 {
+            let g = cx.symbol(format!("g{i}"), Width::W8).unwrap();
+            guards.push(cx.eq(g, zero).unwrap());
+            cx.ne(g, zero).unwrap();
+        }
+        let mut root = cx.symbol("x", Width::W8).unwrap();
+        for (i, guard) in guards.into_iter().enumerate() {
+            let arm = cx.symbol(format!("a{i}"), Width::W8).unwrap();
+            root = cx.select(guard, root, arm).unwrap();
+        }
+        cx.dag_size(&[root], u32::MAX).unwrap();
+        for cap in [0, 7, 3500] {
+            let budget = Budget::UNLIMITED.with_new_nodes(0).with_pass_work(cap);
+            let out = engine
+                .run(&mut cx, &[root], Run::default().with_per_call(budget))
+                .unwrap();
+            assert_eq!(out.roots[0].end, End::BudgetTerminated(Exhausted::PassWork));
+            assert_eq!(out.roots[0].expr, root);
+            assert_eq!(out.stats.pass_work, cap);
+        }
+        let out = engine
+            .run(
+                &mut cx,
+                &[root],
+                Run::default().with_per_call(Budget::UNLIMITED),
+            )
+            .unwrap();
+        assert_eq!(out.roots[0].end, End::Completed);
+        assert_eq!(out.roots[0].expr, root);
+        assert!(out.stats.pass_work > 3500);
+    }
 }

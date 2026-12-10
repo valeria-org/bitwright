@@ -21,7 +21,7 @@ const MAX_WIDTH: u32 = 128;
 /// How deep a form's parts nest when written.
 const MAX_NEST: u32 = 64;
 /// The most work (scratch nodes and terms) of one question.
-const MAX_WORK: u64 = 1 << 23;
+pub(super) const MAX_WORK: u64 = 1 << 23;
 /// How many scratch nodes or terms are a unit of pass work: each is about 15 ns, half of what
 /// the passes charge a unit for.
 const PER_UNIT: u64 = 2;
@@ -693,7 +693,21 @@ impl<'a> Search<'a> {
         self.total += due;
         r.meter.charge(Counter::PassWork, due.div_ceil(PER_UNIT))?;
         self.paid += due.div_ceil(PER_UNIT);
+        self.allow_algebra(r);
         Ok(self.total < self.allow)
+    }
+
+    fn allow_algebra(&mut self, r: &Runner<'_, '_>) {
+        // One extra unit makes a refusal by the caller's budget visible to pay(), so an
+        // interrupted question cannot be kept as a completed one.
+        let caller = r
+            .meter
+            .left_in(|m| m.pass_work)
+            .saturating_mul(PER_UNIT)
+            .saturating_add(1);
+        self.lift
+            .alg
+            .allow_work(self.allow.saturating_sub(self.total).min(caller));
     }
 
     /// The work of the question so far.
@@ -712,25 +726,28 @@ impl<'a> Search<'a> {
     }
 
     /// Reads the facts and the form of every node, and what each is.
-    fn prepare(&mut self, r: &mut Runner<'_, '_>, cx: &mut Context) -> Result<(), Stop> {
+    fn prepare(&mut self, r: &mut Runner<'_, '_>, cx: &mut Context) -> Result<bool, Stop> {
         for i in 0..self.cone.len() {
             let n = self.cone[i];
             self.lift.learn(r, cx, n)?;
         }
         self.lift.alg.work = 0;
+        self.allow_algebra(r);
         let mut listed: IdMap<(AtomId, u32), ()> = IdMap::default();
         for i in 0..self.cone.len() {
             let n = self.cone[i];
             // (Past the allowance a node is the atom it is.)
-            if self.lift.alg.work < self.allow {
+            if self.lift.alg.work < self.allow && !self.lift.alg.limited {
                 self.lift.read(cx, n);
             }
             let w = cx.node(n).width;
             let f = self.lift.value(cx, n).unwrap_or_default();
             // (What of an atom is below `2^w`, where the node is that.)
             let mut low = None;
-            if u32::from(w) <= WORD && self.lift.has(n) {
-                let reduced = self.lift.alg.reduce(&f, u32::from(w));
+            if u32::from(w) <= WORD
+                && self.lift.has(n)
+                && let Ok(reduced) = self.lift.alg.reduce(&f, u32::from(w))
+            {
                 if let Ok(id) = self.lift.alg.intern(&reduced) {
                     self.node_of.entry((id, w)).or_insert(i as u32);
                 }
@@ -763,8 +780,7 @@ impl<'a> Search<'a> {
                 .then(y.3.cmp(&x.3))
         });
         self.xors = xors;
-        self.pay(r)?;
-        Ok(())
+        self.pay(r)
     }
 
     /// Every node as it is now, from place `from` on: itself over its operands as they are
@@ -877,7 +893,7 @@ impl<'a> Search<'a> {
     }
 
     fn form_in(&mut self, r: &mut Runner<'_, '_>, cx: &mut Context, f: &Form, m: u32) -> H<u32> {
-        let mut f = self.lift.alg.reduce(f, m);
+        let mut f = self.lift.alg.reduce(f, m)?;
         let id = self.lift.alg.intern(&f)?;
         if let Some(&e) = self.written.get(&(id, m)) {
             return Ok(e);
@@ -897,7 +913,7 @@ impl<'a> Search<'a> {
                     let w = u32::from(cx.node(self.cone[i]).width);
                     if w > m && w <= WORD && !cx.is_const(self.cone[i]) {
                         let g = self.forms[i].clone();
-                        let g = self.lift.alg.reduce(&g, m);
+                        let g = self.lift.alg.reduce(&g, m)?;
                         if let Ok(k) = self.lift.alg.intern(&g) {
                             by.entry(k).or_insert(i as u32);
                         }
@@ -1025,7 +1041,7 @@ impl<'a> Search<'a> {
                     else {
                         continue;
                     };
-                    let rest = self.lift.alg.reduce(&rest.without(a), m);
+                    let rest = self.lift.alg.reduce(&rest.without(a), m)?;
                     let fewer = rest.t.len() + 1 < n0
                         || (rest.t.len() + 1 == n0 && (g.is_const() || h.is_const()));
                     if fewer && best.as_ref().is_none_or(|b| rest.t.len() < b.2.t.len()) {
@@ -1112,7 +1128,7 @@ impl<'a> Search<'a> {
                 self.b.op(OpCode::Select, m, [ce, xe, ye]),
                 lam.low_u128() & mask,
             ));
-            *f = self.lift.alg.reduce(&rest, m);
+            *f = self.lift.alg.reduce(&rest, m)?;
         }
     }
 
@@ -1205,7 +1221,7 @@ impl<'a> Search<'a> {
             if !ok {
                 continue;
             }
-            g = self.lift.alg.reduce(&g, m);
+            g = self.lift.alg.reduce(&g, m)?;
             let kmax = mem.iter().map(|x| x.2).max().unwrap_or(0);
             // What of the rest is a multiple of the atoms of E goes into the word: floor((E +
             // 2^k·Q) / 2^k) = floor(E / 2^k) + Q.
@@ -1272,7 +1288,7 @@ impl<'a> Search<'a> {
                         });
                         if let Ok((e2, g2)) = moved {
                             e = e2;
-                            g = self.lift.alg.reduce(&g2, m);
+                            g = self.lift.alg.reduce(&g2, m)?;
                             self.absorbed = true;
                         }
                     }
@@ -1286,7 +1302,7 @@ impl<'a> Search<'a> {
                     && g0 % e0c == 0
                     && let Ok(cand) = self.lift.alg.sum(&g, &e, -(g0 / e0c))
                 {
-                    let cand = self.lift.alg.reduce(&cand, m);
+                    let cand = self.lift.alg.reduce(&cand, m)?;
                     if cand.t.len() < g.t.len() {
                         lam = g0 / e0c;
                         g = cand;
@@ -1564,7 +1580,9 @@ impl<'a> Search<'a> {
         } else {
             // Any value with those low bits: the constant is the one nearest 0 (`−1 − x`, not
             // `2^d − 1 − x`).
-            let mut f = self.lift.alg.reduce(&f, d);
+            let Ok(mut f) = self.lift.alg.reduce(&f, d) else {
+                return Ok(None);
+            };
             if f.c >> (d - 1) != 0 {
                 f.c -= Int::ONE << d;
             }
@@ -1586,7 +1604,9 @@ impl<'a> Search<'a> {
         r: &mut Runner<'_, '_>,
         cx: &mut Context,
     ) -> Result<Option<(u32, u32)>, Stop> {
-        self.prepare(r, cx)?;
+        if !self.prepare(r, cx)? {
+            return Ok(None);
+        }
         self.rebuild(cx, 0, None);
         for (j, &s) in self.cur.iter().enumerate() {
             self.first_of.entry(s).or_insert(j as u32);

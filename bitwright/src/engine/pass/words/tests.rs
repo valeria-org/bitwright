@@ -1181,3 +1181,114 @@ fn words_lifts_umulhi_with_constant_multiplier() {
     assert_eq!(out.expr, zero, "got {}", cx.display(out.expr));
     assert!(equivalent(&mut cx, e, out.expr, &mut rng));
 }
+
+#[test]
+fn covered_high_ids_stay_sparse_across_phase_runs() {
+    let len = 2_000_000;
+    let mut state = super::State::default();
+    for _ in 0..2 {
+        state.begin(len);
+        for offset in 1..=1025 {
+            let id = (len - offset) as u32;
+            assert!(state.covered.insert(id));
+            assert!(state.covered.contains(id));
+        }
+        assert!(!state.covered.0.dense);
+        assert!(state.covered.0.stamp.is_empty());
+    }
+}
+
+#[test]
+fn word_question_and_equality_lens_respect_remaining_work() {
+    use crate::engine::{Budget, Runner, budget::Meter};
+    let eng = engine(vec![Phase::Words]);
+    let mut cx = Context::new();
+    let options = ParseOptions::width(Width::W16);
+    let a = cx.parse("umulhi(x:16, 0x8000)", &options).unwrap().index();
+    let b = cx.parse("x:16 >>u 1", &options).unwrap().index();
+    let mut r = Runner::new(
+        &eng.inner,
+        Meter::new(Budget::UNLIMITED, None),
+        None,
+        None,
+        None,
+        &[a, b],
+    );
+    let nodes = super::cone(&mut r, &cx, a).ok().unwrap().unwrap();
+    r.words.work = super::MAX_WORK - 3;
+    let leg = super::leg(
+        &mut r,
+        &mut cx,
+        super::lift::Lift::default(),
+        super::write::Build::default(),
+        nodes,
+        None,
+    )
+    .ok()
+    .unwrap();
+    assert!(leg.found.is_none());
+    assert!(!leg.fin.done);
+    assert_eq!(r.words.work, super::MAX_WORK);
+
+    r.words.work = super::MAX_WORK - 3;
+    assert_eq!(
+        super::prove_equal(&mut r, &mut cx, a, b, 16).ok().unwrap(),
+        None
+    );
+    assert_eq!(r.words.work, super::MAX_WORK);
+    assert!(r.words.proved.is_empty());
+    r.words.work = 0;
+    assert!(
+        super::prove_equal(&mut r, &mut cx, a, b, 16)
+            .ok()
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn caller_pass_work_limits_both_word_lifts() {
+    use crate::engine::{Budget, Exhausted, Runner, Stop, budget::Meter};
+    let eng = engine(vec![Phase::Words]);
+    let mut cx = Context::new();
+    let options = ParseOptions::width(Width::W16);
+    let mut terms: Vec<_> = (0..38).map(|i| format!("(v{i}:16 >>u 2)")).collect();
+    let a = cx.parse(&terms.join(" + "), &options).unwrap().index();
+    terms.reverse();
+    let b = cx.parse(&terms.join(" + "), &options).unwrap().index();
+    assert_ne!(a, b);
+    for lens in [false, true] {
+        let budget = Budget {
+            pass_work: 1100,
+            ..Budget::UNLIMITED
+        };
+        let mut r = Runner::new(
+            &eng.inner,
+            Meter::new(budget, None),
+            None,
+            None,
+            None,
+            &[a, b],
+        );
+        r.words.turn = true;
+        let result = if lens {
+            super::prove_equal(&mut r, &mut cx, a, b, 16).map(|_| ())
+        } else {
+            let nodes = super::cone(&mut r, &cx, a).ok().unwrap().unwrap();
+            super::leg(
+                &mut r,
+                &mut cx,
+                super::lift::Lift::default(),
+                super::write::Build::default(),
+                nodes,
+                None,
+            )
+            .map(|_| ())
+        };
+        assert!(
+            matches!(result, Err(Stop::Exhausted(Exhausted::PassWork))),
+            "lens={lens}"
+        );
+        assert!(r.words.proved.is_empty());
+    }
+}

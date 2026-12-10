@@ -21,6 +21,8 @@ use crate::ops::{BinOp, UnOp};
 
 /// The most terms a form keeps before its node is treated as an atom.
 pub(crate) const MAX_TERMS: usize = 64;
+/// One pass-work unit pays for eight XOR term reads.
+pub(super) const TERMS_PER_WORK: usize = 8;
 
 /// `konst ⊕ ⊕ (atom & mask)`, terms sorted by atom index, no zero masks.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,17 +75,13 @@ impl Form {
             && self.terms[0].1.is_ones()
     }
 
-    fn mask(&self, m: &BitVec) -> Form {
-        Form {
-            konst: bv_and(&self.konst, m),
-            terms: self
-                .terms
-                .iter()
-                .map(|(a, k)| (*a, bv_and(k, m)))
-                .filter(|(_, k)| !k.is_zero())
-                .collect(),
-            fin: self.fin,
-        }
+    fn mask(mut self, m: &BitVec) -> Form {
+        self.konst = bv_and(&self.konst, m);
+        self.terms.retain_mut(|(_, k)| {
+            *k = bv_and(k, m);
+            !k.is_zero()
+        });
+        self
     }
 
     pub(super) fn xor(&self, o: &Form) -> Form {
@@ -121,11 +119,9 @@ impl Form {
         }
     }
 
-    fn xor_const(&self, c: &BitVec) -> Form {
-        Form {
-            konst: bv_xor(&self.konst, c),
-            ..self.clone()
-        }
+    fn xor_const(mut self, c: &BitVec) -> Form {
+        self.konst = bv_xor(&self.konst, c);
+        self
     }
 }
 
@@ -148,7 +144,9 @@ pub(in crate::engine) fn form_of(
             continue;
         }
         let node = cx.node(i);
-        if !xor_node(cx, i) {
+        if !xor_node(cx, i)
+            || (node.op == OpCode::And && !cx.is_const(node.a) && !cx.is_const(node.b))
+        {
             r.xor.cache.insert(i, Form::atom(i, cx.width_of(i)));
             continue;
         }
@@ -162,6 +160,10 @@ pub(in crate::engine) fn form_of(
             continue;
         }
         r.meter.charge(Counter::PassWork, 1)?;
+        let reads = node.children().map(|id| r.xor.cache.term_count(id)).sum();
+        r.xor
+            .term_work
+            .charge(&mut r.meter, reads, TERMS_PER_WORK)?;
         let (f, met) = compute(r, cx, i)?;
         if f.terms.len() <= MAX_TERMS {
             r.xor.cache.insert(i, f);
@@ -173,11 +175,14 @@ pub(in crate::engine) fn form_of(
             fin: f.fin,
             ..Form::atom(i, cx.width_of(i))
         };
+        r.xor.whole.keep(i, f, met, &mut |count| {
+            r.xor.term_work.charge(&mut r.meter, count, TERMS_PER_WORK)
+        })?;
         r.xor.cache.insert(i, atom);
-        let mut read = 0;
-        r.xor.whole.keep(i, f, met, &mut read);
-        r.meter.charge(Counter::PassWork, read / MAX_TERMS as u64)?;
     }
+    r.xor
+        .term_work
+        .charge(&mut r.meter, r.xor.cache.term_count(root), TERMS_PER_WORK)?;
     Ok(r.xor
         .cache
         .get(root)
@@ -271,9 +276,9 @@ fn compute(r: &mut Runner<'_, '_>, cx: &mut Context, i: u32) -> Result<(Form, bo
 fn sum_of(r: &mut Runner<'_, '_>, a: &Form, b: &Form) -> Result<(Form, bool), Stop> {
     let f = a.xor(b);
     let met = f.terms.len() < a.terms.len() + b.terms.len();
-    let mut read = 0;
-    let whole = r.xor.whole.meeting(a, b, &f, &mut read);
-    r.meter.charge(Counter::PassWork, read / MAX_TERMS as u64)?;
+    let whole = r.xor.whole.meeting(a, b, &f, &mut |count| {
+        r.xor.term_work.charge(&mut r.meter, count, TERMS_PER_WORK)
+    })?;
     Ok(match whole {
         Some(whole) => (whole, true),
         None => (f, met),
@@ -292,30 +297,14 @@ fn merge_extract_pair(
     form: &Form,
 ) -> Result<Option<Step>, Stop> {
     let mut pair = None;
-    for i in 0..form.terms.len() {
-        if !form.terms[i].1.is_ones() {
-            continue;
-        }
-        let a = cx.node(form.terms[i].0);
-        if a.op != OpCode::Extract {
-            continue;
-        }
-        for (j, &(tj, ref cj)) in form.terms.iter().enumerate().skip(i + 1) {
-            if !cj.is_ones() {
-                continue;
-            }
-            let b = cx.node(tj);
-            if b.op == OpCode::Extract
-                && a.b == b.b
-                && a.width == b.width
-                && cx.wid(a.a) == cx.wid(b.a)
-            {
+    let mut next = std::collections::HashMap::new();
+    for (i, (term, mask)) in form.terms.iter().enumerate().rev() {
+        let a = cx.node(*term);
+        if a.op == OpCode::Extract && mask.is_ones() {
+            let key = (a.b, a.width, cx.wid(a.a));
+            if let Some((j, b)) = next.insert(key, (i, a)) {
                 pair = Some((i, j, a, b));
-                break;
             }
-        }
-        if pair.is_some() {
-            break;
         }
     }
     let Some((i, j, a, b)) = pair else {
@@ -510,7 +499,9 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
     }
     let last = if form.is_atom_of(n) {
         // An xor over the cap in which terms met is written out again, from its whole form.
-        match r.xor.whole.met(n) {
+        match r.xor.whole.met(n, |count| {
+            r.xor.term_work.charge(&mut r.meter, count, TERMS_PER_WORK)
+        })? {
             Some(whole) => plain(r, cx, n, whole)?,
             None => Step::Normal(form.fin),
         }
@@ -525,6 +516,26 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
 
 /// The xor pass at `n` over its form as computed.
 fn plain(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32, form: Form) -> Result<Step, Stop> {
+    // A pure XOR tree is flattened into disjoint occurrences of its atoms, with
+    // pairs cancelled. If these atoms and their joining XORs already account for
+    // the entire tree, at most terms.len() - 1 gates can die. Re-emission needs
+    // that many, so a walk to count the dying gates cannot find a saving.
+    const PURE_XOR: u128 = (1 << OpCode::Sym as u8) | (1 << OpCode::Xor as u8);
+    let meta = &cx.meta[n as usize];
+    if meta.ops & !PURE_XOR == 0 && meta.tree != u32::MAX && !form.terms.is_empty() {
+        r.xor
+            .term_work
+            .charge(&mut r.meter, form.terms.len(), TERMS_PER_WORK)?;
+        let joins = form.terms.len() as u64 - 1;
+        let atoms: u64 = form
+            .terms
+            .iter()
+            .map(|(i, _)| u64::from(cx.meta[*i as usize].tree))
+            .sum();
+        if atoms + joins == u64::from(meta.tree) {
+            return Ok(Step::Normal(form.fin));
+        }
+    }
     let mut atoms: Vec<u32> = form.terms.iter().map(|t| t.0).collect();
     atoms.sort_unstable();
     // Upper bound (it follows `emit`): a constant and an and per partial mask (masks covering
@@ -571,8 +582,32 @@ fn plain(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32, form: Form) -> Result
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::engine::Engine;
+    use crate::engine::budget::{Budget, Meter};
     use crate::{BinOp, BitVec, Context, Width};
+
+    #[test]
+    fn merging_long_xor_forms_spends_term_fuel() {
+        let engine = Engine::standard();
+        let mut cx = Context::new();
+        let mut root = cx.symbol("x0", Width::W64).unwrap();
+        for i in 1..64 {
+            let next = cx.symbol(format!("x{i}"), Width::W64).unwrap();
+            root = cx.bin(BinOp::Xor, root, next).unwrap();
+        }
+        let root = root.index();
+        // The chain has 63 XOR nodes, but processing their growing forms reads 2,079 terms.
+        let meter = Meter::new(Budget::UNLIMITED.with_pass_work(128), None);
+        let mut runner = Runner::new(&engine.inner, meter, None, None, None, &[root]);
+        assert!(matches!(
+            form_of(&mut runner, &mut cx, root),
+            Err(Stop::Exhausted(crate::engine::Exhausted::PassWork))
+        ));
+        let expr = cx.handle(root);
+        let form = engine.xor_form(&mut cx, expr);
+        assert_eq!(form.unwrap().terms.len(), 64);
+    }
 
     #[test]
     fn xor_const_over_extract_does_not_index_bit_offset_as_node_id() {

@@ -927,6 +927,10 @@ pub fn udivrem(g: &mut Aig, a: &[L], b: &[L]) -> (Bits, Bits) {
         let (diff, ge) = add_carry(g, &shifted, &nb, TRUE);
         r = mux(g, ge, &diff, &shifted);
         q[i] = ge;
+        if g.refused_gate() {
+            // The caller discards the whole operation, including these partial outputs.
+            break;
+        }
     }
     r.truncate(w);
     (q, r)

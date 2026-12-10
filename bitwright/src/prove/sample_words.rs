@@ -2277,7 +2277,8 @@ fn partition_connected_constraints(
 /// Early pre-simplification demanded-bits exhaustive evaluation for large DAGs (`<= 65,536` nodes)
 /// whose total demanded free input bits are small (`<= max_bits`).
 ///
-/// Returns `(outcome, evaluated, has_disjoint_constraints)`. When `has_disjoint_constraints` is
+/// Returns the outcome, assignment count, word evaluation count, and whether constraints were
+/// disjoint from the goal. When the last flag is
 /// `true`, `Outcome::Proved(None)` is unconditionally sound (strengthening the antecedent preserves
 /// validity), whereas `Outcome::Refuted(model)` MUST be verified against the full root.
 pub(super) fn try_early_enumerate(
@@ -2287,7 +2288,7 @@ pub(super) fn try_early_enumerate(
     assumptions: Option<&Assumptions>,
     cfg: &Config,
     deadline: Option<crate::engine::Deadline<'_>>,
-) -> Option<(super::Outcome, u64, bool)> {
+) -> Option<(super::Outcome, u64, u64, bool)> {
     let max_bits = cfg
         .early_enumeration_bits
         .min(16)
@@ -2323,7 +2324,8 @@ pub(super) fn try_early_enumerate(
                 .collect(),
         ),
     };
-    Some((outcome, evaluated, has_disjoint))
+    let word_evaluations = evaluated.saturating_mul(program.ops.len().max(1) as u64);
+    Some((outcome, evaluated, word_evaluations, has_disjoint))
 }
 
 /// Exact classification of a multi-bit expression over its demanded input bits

@@ -64,7 +64,7 @@ pub struct LinearConfig {
     pub max_proof_leaves: u8,
     /// Maximum DAG nodes visited in a single call (default `4096`).
     pub max_nodes: u32,
-    /// Deterministic work budget in evaluation / Möbius units (default `1 << 16`).
+    /// Deterministic work budget for classification visits, evaluations and Möbius operations (default `1 << 16`).
     pub max_work: u64,
     /// Descend through carry-free `add`/`sub`, constant shifts, and disjoint-bit slot packing
     /// (default `true`).
@@ -113,6 +113,8 @@ impl Default for LinearConfig {
 /// Automatically clears cached proofs if passed to a different [`Context`] or after a rollback.
 #[derive(Debug, Default)]
 pub struct LinearWorkspace {
+    /// Set when any nested constant proof hits a cap. Engine callers reset this per candidate.
+    pub(super) proof_cut: bool,
     arena_revision: Option<(NonZeroU32, u64)>,
     /// Depth-independent constant proofs: `node -> (answer_u64, proof_tree_height)`.
     const_memo: IdMap<u32, (Option<u64>, u16)>,
@@ -131,6 +133,7 @@ impl LinearWorkspace {
     /// Clears cached constant proofs and bounded DAG sizes while retaining allocated capacity.
     pub fn clear(&mut self) {
         self.arena_revision = None;
+        self.proof_cut = false;
         self.const_memo.clear();
         self.size_memo.clear();
         self.eval_vals.clear();
@@ -143,15 +146,6 @@ impl LinearWorkspace {
             self.size_memo.clear();
             self.arena_revision = Some(revision);
         }
-    }
-
-    fn own_size(&mut self, cx: &Context, n: u32) -> usize {
-        if let Some(&sz) = self.size_memo.get(&n) {
-            return usize::from(sz);
-        }
-        let sz = dag_size_u32(cx, n, MAX_OWN_NODES + 1);
-        self.size_memo.insert(n, sz as u16);
-        sz
     }
 }
 
@@ -318,14 +312,24 @@ fn node_kids(cx: &Context, id: u32) -> ([u32; 3], usize) {
 
 /// Counts distinct reachable nodes in `cx` starting from `root`, stopping at `cap`.
 fn dag_size_u32(cx: &Context, root: u32, cap: usize) -> usize {
+    dag_size_with(cx, root, cap, &mut || Some(())).unwrap()
+}
+
+fn dag_size_with(
+    cx: &Context,
+    root: u32,
+    cap: usize,
+    visit: &mut impl FnMut() -> Option<()>,
+) -> Option<usize> {
     let mut seen: IdSet<u32> = IdSet::default();
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
+        visit()?;
         if !seen.insert(n) {
             continue;
         }
         if seen.len() >= cap {
-            return cap;
+            return Some(cap);
         }
         let node = cx.node(n);
         for c in node.children() {
@@ -334,7 +338,7 @@ fn dag_size_u32(cx: &Context, root: u32, cap: usize) -> usize {
             }
         }
     }
-    seen.len()
+    Some(seen.len())
 }
 
 /// Lightweight pure-`u64` known-bits domain for unconditional soundness inside classification
@@ -889,6 +893,8 @@ fn eval_prog(prog: &[(ProgOp, u64)], vals: &mut [u64]) -> u64 {
 
 struct Ask<'a> {
     ws: &'a mut LinearWorkspace,
+    reserve: &'a mut dyn FnMut(u64) -> bool,
+    stopped: bool,
     cfg: &'a LinearConfig,
     work: &'a mut u64,
     depth: u16,
@@ -898,6 +904,34 @@ struct Ask<'a> {
 }
 
 impl Ask<'_> {
+    fn charge(&mut self, units: u64) -> Option<()> {
+        if units > self.cfg.max_work.saturating_sub(*self.work) {
+            self.cut = true;
+            return None;
+        }
+        if self.stopped || !(self.reserve)(units) {
+            self.stopped = true;
+            self.cut = true;
+            return None;
+        }
+        *self.work += units;
+        Some(())
+    }
+
+    fn own_size(&mut self, cx: &Context, n: u32) -> Option<usize> {
+        if let Some(&size) = self.ws.size_memo.get(&n) {
+            return Some(usize::from(size));
+        }
+        let limit = MAX_OWN_NODES.min(self.cfg.max_nodes as usize);
+        let size = dag_size_with(cx, n, limit + 1, &mut || self.charge(1))?;
+        if size > limit && limit < MAX_OWN_NODES {
+            self.cut = true;
+            return Some(MAX_OWN_NODES + 1);
+        }
+        self.ws.size_memo.insert(n, size as u16);
+        Some(size)
+    }
+
     fn constant(&mut self, cx: &Context, e: u32) -> Option<u64> {
         let w = cx.wid(e);
         if w == 0 || w > 64 {
@@ -949,6 +983,17 @@ pub(crate) fn prove_linear_constant_u64(
     ws: &mut LinearWorkspace,
     work: &mut u64,
 ) -> Option<u64> {
+    prove_linear_constant_with(cx, e, cfg, ws, work, &mut |_| true)
+}
+
+pub(crate) fn prove_linear_constant_with(
+    cx: &Context,
+    e: u32,
+    cfg: &LinearConfig,
+    ws: &mut LinearWorkspace,
+    work: &mut u64,
+    reserve: &mut dyn FnMut(u64) -> bool,
+) -> Option<u64> {
     let w = cx.wid(e);
     if w == 0 || w > 64 {
         return None;
@@ -959,6 +1004,8 @@ pub(crate) fn prove_linear_constant_u64(
     ws.sync_context(cx);
     let mut ask = Ask {
         ws,
+        reserve,
+        stopped: false,
         cfg,
         work,
         depth: 0,
@@ -966,7 +1013,9 @@ pub(crate) fn prove_linear_constant_u64(
         cut: false,
         cut_answers: IdMap::default(),
     };
-    ask.constant(cx, e)
+    let result = ask.constant(cx, e);
+    ask.ws.proof_cut |= ask.cut;
+    result
 }
 
 pub(crate) fn decide_linear_const_id(
@@ -1063,15 +1112,28 @@ fn linear_constant_new(cx: &Context, e: u32, ask: &mut Ask<'_>) -> Option<u64> {
 
 fn core_constant(cx: &Context, core: u32, need: u64, ask: &mut Ask<'_>) -> Option<u64> {
     for strict in [false, true] {
+        if ask.stopped || *ask.work >= ask.cfg.max_work {
+            ask.cut = true;
+            return None;
+        }
         if let Some((order, parts)) = classify(cx, core, ask, (None, None), strict)
             && let Some(v) = test_constant(cx, core, need, &order, &parts, (None, None), ask)
         {
             return Some(v);
         }
     }
-    if *ask.work < ask.cfg.max_work {
-        for r in find_reparams(cx, core, ask.cfg.max_nodes as usize).unwrap_or_default() {
+    // Both changes of variables discover their candidates at AND, OR or XOR sites.
+    use crate::engine::dispatch::bit;
+    if cx.meta[core as usize].ops & (bit(OpCode::And) | bit(OpCode::Or) | bit(OpCode::Xor)) == 0 {
+        return None;
+    }
+    if !ask.stopped && *ask.work < ask.cfg.max_work {
+        for r in find_reparams(cx, core, ask).unwrap_or_default() {
             for strict in [false, true] {
+                if ask.stopped || *ask.work >= ask.cfg.max_work {
+                    ask.cut = true;
+                    return None;
+                }
                 if let Some((order, parts)) = classify(cx, core, ask, (Some(&r), None), strict)
                     && let Some(v) =
                         test_constant(cx, core, need, &order, &parts, (Some(&r), None), ask)
@@ -1081,15 +1143,15 @@ fn core_constant(cx: &Context, core: u32, need: u64, ask: &mut Ask<'_>) -> Optio
             }
         }
     }
-    if *ask.work < ask.cfg.max_work
-        && let Some(sums) = find_masked_sums(
-            cx,
-            core,
-            ask.cfg.max_nodes as usize,
-            usize::from(ask.cfg.max_proof_leaves.clamp(1, HARD_MAX_VARS)),
-        )
+    if !ask.stopped
+        && *ask.work < ask.cfg.max_work
+        && let Some(sums) = find_masked_sums(cx, core, ask)
     {
         for strict in [false, true] {
+            if ask.stopped || *ask.work >= ask.cfg.max_work {
+                ask.cut = true;
+                return None;
+            }
             if let Some((order, parts)) = classify(cx, core, ask, (None, Some(&sums)), strict)
                 && let Some(v) =
                     test_constant(cx, core, need, &order, &parts, (None, Some(&sums)), ask)
@@ -1112,6 +1174,11 @@ fn peel(cx: &Context, e: u32, prove_masks: bool, ask: &mut Ask<'_>) -> Option<Pe
     let mut need = low_u64(w0);
     let mut chain = Vec::new();
     loop {
+        if chain.len() >= ask.cfg.max_nodes as usize {
+            ask.cut = true;
+            return None;
+        }
+        ask.charge(1)?;
         let node = cx.node(n);
         let w = node.width;
         if w == 0 || w > 64 {
@@ -1127,8 +1194,8 @@ fn peel(cx: &Context, e: u32, prove_masks: bool, ask: &mut Ask<'_>) -> Option<Pe
                     _ => None,
                 };
                 if either.is_none() && ka.is_none() && kb.is_none() && prove_masks {
-                    let sa = ask.ws.own_size(cx, node.a);
-                    let sb = ask.ws.own_size(cx, node.b);
+                    let sa = ask.own_size(cx, node.a)?;
+                    let sb = ask.own_size(cx, node.b)?;
                     let (first, second) = if sa <= sb {
                         ((node.a, sa), (node.b, sb))
                     } else {
@@ -1296,7 +1363,7 @@ fn is_sum_node(cx: &Context, mut n: u32) -> bool {
 fn affine_forms(
     cx: &Context,
     core: u32,
-    max_nodes: usize,
+    ask: &mut Ask<'_>,
 ) -> Option<(Vec<u32>, IdMap<u32, (Option<u32>, u64, u64)>)> {
     let w = cx.wid(core);
     if w == 0 || w > 64 {
@@ -1306,12 +1373,18 @@ fn affine_forms(
     let mut aff: IdMap<u32, (Option<u32>, u64, u64)> = IdMap::default();
     let mut order = Vec::new();
     let mut stack = vec![(core, false)];
+    let mut discovered = 0;
     while let Some((n, expanded)) = stack.pop() {
+        ask.charge(1)?;
         if aff.contains_key(&n) {
             continue;
         }
-        if order.len() >= max_nodes {
-            return None;
+        if !expanded {
+            discovered += 1;
+            if discovered > ask.cfg.max_nodes {
+                ask.cut = true;
+                return None;
+            }
         }
         if let Some(k) = const_u64(cx, n) {
             aff.insert(n, (None, 0, k & mask));
@@ -1380,16 +1453,17 @@ fn affine_forms(
     Some((order, aff))
 }
 
-fn find_reparams(cx: &Context, core: u32, max_nodes: usize) -> Option<Vec<Reparam>> {
+fn find_reparams(cx: &Context, core: u32, ask: &mut Ask<'_>) -> Option<Vec<Reparam>> {
     let w = cx.wid(core);
     if w == 0 || w > 64 {
         return None;
     }
     let mask = low_u64(w);
-    let (order, aff) = affine_forms(cx, core, max_nodes)?;
+    let (order, aff) = affine_forms(cx, core, ask)?;
     let mut seen: Vec<(u32, u64)> = Vec::new();
     let minus = mask;
     for &n in &order {
+        ask.charge(1)?;
         let node = cx.node(n);
         if !matches!(node.op, OpCode::And | OpCode::Or | OpCode::Xor) {
             continue;
@@ -1408,12 +1482,12 @@ fn find_reparams(cx: &Context, core: u32, max_nodes: usize) -> Option<Vec<Repara
             } else {
                 continue;
             };
-            if !seen.contains(&(t, this)) {
+            if seen.len() < MAX_REPARAMS && !seen.contains(&(t, this)) {
                 seen.push((t, this));
             }
         }
     }
-    seen.truncate(MAX_REPARAMS);
+    ask.charge((aff.len() as u64).saturating_mul(seen.len() as u64))?;
     let out: Vec<Reparam> = seen
         .into_iter()
         .map(|(base, b0)| Reparam {
@@ -1465,16 +1539,27 @@ fn cleared_term(cx: &Context, form: SumForm, w: u16) -> SumForm {
 }
 
 fn sum_form(cx: &Context, n: u32, w: u16, depth: u32) -> SumForm {
+    sum_form_with(cx, n, w, depth, &mut || Some(())).unwrap()
+}
+
+fn sum_form_with(
+    cx: &Context,
+    n: u32,
+    w: u16,
+    depth: u32,
+    visit: &mut impl FnMut() -> Option<()>,
+) -> Option<SumForm> {
+    visit()?;
     let mask = low_u64(w);
     if let Some(k) = const_u64(cx, n) {
-        return (None, 0, k & mask);
+        return Some((None, 0, k & mask));
     }
     let own = (Some((n, 0)), 1, 0);
     let node = cx.node(n);
     let (kids_arr, kids_len) = node_kids(cx, n);
     let kids = &kids_arr[..kids_len];
     if depth == 0 || kids.is_empty() || !kids.iter().all(|&c| cx.wid(c) == w) {
-        return own;
+        return Some(own);
     }
     if node.op == OpCode::And
         && let Some((v, m)) = match (const_u64(cx, node.a), const_u64(cx, node.b)) {
@@ -1486,7 +1571,7 @@ fn sum_form(cx: &Context, n: u32, w: u16, depth: u32) -> SumForm {
         && (1..w).contains(&k)
         && m == mask & !low_u64(k)
     {
-        return (Some((v, k as u8)), 1, 0);
+        return Some((Some((v, k as u8)), 1, 0));
     }
     let scaled = |(t, a, b): SumForm, c: u64| -> SumForm {
         (t, a.wrapping_mul(c) & mask, b.wrapping_mul(c) & mask)
@@ -1503,50 +1588,51 @@ fn sum_form(cx: &Context, n: u32, w: u16, depth: u32) -> SumForm {
     };
     let form = match node.op {
         OpCode::Add => join(
-            sum_form(cx, node.a, w, depth - 1),
-            sum_form(cx, node.b, w, depth - 1),
+            sum_form_with(cx, node.a, w, depth - 1, visit)?,
+            sum_form_with(cx, node.b, w, depth - 1, visit)?,
         ),
         OpCode::Sub => join(
-            sum_form(cx, node.a, w, depth - 1),
-            scaled(sum_form(cx, node.b, w, depth - 1), u64::MAX),
+            sum_form_with(cx, node.a, w, depth - 1, visit)?,
+            scaled(sum_form_with(cx, node.b, w, depth - 1, visit)?, u64::MAX),
         ),
-        OpCode::Neg => Some(scaled(sum_form(cx, node.a, w, depth - 1), u64::MAX)),
+        OpCode::Neg => Some(scaled(
+            sum_form_with(cx, node.a, w, depth - 1, visit)?,
+            u64::MAX,
+        )),
         OpCode::Not => {
-            let (t, a, b) = scaled(sum_form(cx, node.a, w, depth - 1), u64::MAX);
+            let (t, a, b) = scaled(sum_form_with(cx, node.a, w, depth - 1, visit)?, u64::MAX);
             Some((t, a, b.wrapping_sub(1) & mask))
         }
         OpCode::Mul => match (const_u64(cx, node.a), const_u64(cx, node.b)) {
             (Some(c), _) => Some(cleared_term(
                 cx,
-                scaled(sum_form(cx, node.b, w, depth - 1), c),
+                scaled(sum_form_with(cx, node.b, w, depth - 1, visit)?, c),
                 w,
             )),
             (_, Some(c)) => Some(cleared_term(
                 cx,
-                scaled(sum_form(cx, node.a, w, depth - 1), c),
+                scaled(sum_form_with(cx, node.a, w, depth - 1, visit)?, c),
                 w,
             )),
             _ => None,
         },
         _ => None,
     };
-    form.unwrap_or(own)
+    Some(form.unwrap_or(own))
 }
 
-fn find_masked_sums(
-    cx: &Context,
-    core: u32,
-    max_nodes: usize,
-    max_leaves: usize,
-) -> Option<MaskedSums> {
-    let mut sums: Vec<(u32, u16, (ClearedTerm, u64, u64))> = Vec::new();
+fn find_masked_sums(cx: &Context, core: u32, ask: &mut Ask<'_>) -> Option<MaskedSums> {
+    let max_leaves = usize::from(ask.cfg.max_proof_leaves.clamp(1, HARD_MAX_VARS));
+    let mut candidates = IdSet::default();
     let mut seen: IdSet<u32> = IdSet::default();
     let mut stack = vec![core];
     while let Some(n) = stack.pop() {
+        ask.charge(1)?;
         if !seen.insert(n) {
             continue;
         }
-        if seen.len() > max_nodes {
+        if seen.len() > ask.cfg.max_nodes as usize {
+            ask.cut = true;
             return None;
         }
         let node = cx.node(n);
@@ -1563,24 +1649,40 @@ fn find_masked_sums(
             if w == 0 || w > 64 {
                 continue;
             }
-            if cx.node(a).op == OpCode::Not || !is_sum_node(cx, a) || sums.iter().any(|s| s.0 == a)
-            {
-                continue;
-            }
-            if let (Some(t), ca, cb) = sum_form(cx, a, w, SUM_DEPTH)
-                && t != (a, 0)
-            {
-                sums.push((a, w, (t, ca, cb)));
+            if matches!(
+                cx.node(a).op,
+                OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Neg
+            ) {
+                candidates.insert(a);
             }
         }
     }
-    sums.sort_unstable_by_key(|s| s.0);
+    // Only expand candidate sums after the whole cone has passed the structural node limit.
+    if candidates.is_empty() {
+        return None;
+    }
+    ask.charge(candidates.len() as u64)?;
+    let mut candidates: Vec<_> = candidates.into_iter().collect();
+    candidates.sort_unstable();
+    let mut sums = Vec::new();
+    for a in candidates {
+        let w = cx.wid(a);
+        if let (Some(t), ca, cb) = sum_form_with(cx, a, w, SUM_DEPTH, &mut || ask.charge(1))?
+            && t != (a, 0)
+        {
+            sums.push((a, w, (t, ca, cb)));
+        }
+    }
+    if sums.is_empty() {
+        return None;
+    }
     let mut out = MaskedSums {
         leaves: Vec::new(),
         of: IdMap::default(),
     };
     let mut kept: Vec<(u32, u16, (ClearedTerm, u64, u64))> = Vec::new();
     for &(q, w, (t, a, b)) in &sums {
+        ask.charge(1)?;
         let mask = low_u64(w);
         let of = kept.iter().find_map(|&(p, pw, (pt, pa, pb))| {
             if pw != w || pt != t {
@@ -1599,6 +1701,9 @@ fn find_masked_sums(
                 out.of.insert(q, of);
             }
             None => {
+                if kept.len() == max_leaves {
+                    return None;
+                }
                 kept.push((q, w, (t, a, b)));
                 out.leaves.push(q);
             }
@@ -1609,9 +1714,11 @@ fn find_masked_sums(
             out.leaves.push(t);
         }
     }
+    ask.charge(seen.len() as u64)?;
     let mut seen_sorted: Vec<u32> = seen.into_iter().collect();
     seen_sorted.sort_unstable();
     for n in seen_sorted {
+        ask.charge(1)?;
         let node = cx.node(n);
         if !matches!(node.op, OpCode::LShr | OpCode::RotR | OpCode::RotL) {
             continue;
@@ -1679,18 +1786,23 @@ fn classify(
         return None;
     }
     let root = strict.then_some(root_w);
-    let max_nodes = ask.cfg.max_nodes as usize;
+    let mut discovered = 0;
     let mut parts: IdMap<u32, Part> = IdMap::default();
     let mut abs: IdMap<u32, Kb> = IdMap::default();
     let mut order = Vec::new();
     let mut leaves = 0usize;
     let mut stack = vec![(e, false)];
     while let Some((n, expanded)) = stack.pop() {
+        ask.charge(1)?;
         if parts.contains_key(&n) {
             continue;
         }
-        if order.len() >= max_nodes {
-            return None;
+        if !expanded {
+            discovered += 1;
+            if discovered > ask.cfg.max_nodes {
+                ask.cut = true;
+                return None;
+            }
         }
         let w = cx.wid(n);
         if w == 0 || w > 64 {
@@ -1717,7 +1829,7 @@ fn classify(
         }
         if let Some(&(of, _)) = sums.and_then(|m| m.of.get(&n)) {
             if !parts.contains_key(&of) {
-                stack.push((n, expanded));
+                stack.push((n, true));
                 stack.push((of, false));
                 continue;
             }
@@ -1768,7 +1880,7 @@ fn classify(
                 let mut changed = false;
                 for &c in kids {
                     if matches!(parts.get(&c), Some(Part::Linear(_)))
-                        && ask.ws.own_size(cx, c) <= MAX_OWN_NODES
+                        && ask.own_size(cx, c)? <= MAX_OWN_NODES
                         && let Some(k) = ask.constant(cx, c)
                     {
                         let cw = cx.wid(c);
@@ -1783,10 +1895,13 @@ fn classify(
             }),
             None => None,
         };
-        let own_ok = supported && n != e && ask.ws.own_size(cx, n) <= MAX_OWN_NODES;
+
         let part = match part {
             Some(p) => p,
-            None => match own_ok.then(|| ask.constant(cx, n)).flatten() {
+            None => match (supported && n != e && ask.own_size(cx, n)? <= MAX_OWN_NODES)
+                .then(|| ask.constant(cx, n))
+                .flatten()
+            {
                 Some(k) => Part::Const(k & low_u64(w)),
                 None => {
                     leaves += 1;
@@ -1829,6 +1944,7 @@ fn classify(
     let mut live: IdSet<u32> = IdSet::default();
     let mut todo = vec![e];
     while let Some(n) = todo.pop() {
+        ask.charge(1)?;
         if !live.insert(n) {
             continue;
         }
@@ -2244,6 +2360,7 @@ fn test_constant(
         part @ Part::Bitwise(_) if part.local() => {}
         _ => return None,
     }
+    ask.charge(order.len() as u64)?;
     let vars: Vec<(usize, bool)> = order
         .iter()
         .enumerate()
@@ -2294,12 +2411,7 @@ fn test_constant(
     let evals = (u64::from(span))
         .saturating_mul((1u64 << n) - 1)
         .saturating_add(1);
-    let cost = evals.saturating_add(order.len() as u64);
-    if ask.work.saturating_add(cost) > ask.cfg.max_work {
-        ask.cut = true;
-        return None;
-    }
-    *ask.work = ask.work.saturating_add(cost);
+    ask.charge(evals)?;
 
     let b0 = r.map_or(0, |r| r.b0);
     let vals = &mut ask.ws.eval_vals;
@@ -2420,6 +2532,9 @@ fn complete_xorsum_inner(
     work: &mut u64,
     allow_rollback: bool,
 ) -> Result<Option<u32>, Error> {
+    if *work >= cfg.max_work {
+        return Ok(None);
+    }
     let max_nodes = cfg.max_nodes as usize;
     if dag_size_u32(cx, e, max_nodes + 1) > max_nodes {
         return Ok(None);
@@ -5089,6 +5204,9 @@ fn normalize_linear_mod_inner(
     work: &mut u64,
     allow_rollback: bool,
 ) -> Result<Option<u32>, Error> {
+    if *work >= cfg.max_work {
+        return Ok(None);
+    }
     let w = cx.wid(id);
     if w == 0 || w > 64 || valid_bits == 0 || valid_bits > w || cx.is_const(id) {
         return Ok(None);
@@ -5222,6 +5340,9 @@ fn simplify_mul_mod_inner(
     work: &mut u64,
     allow_rollback: bool,
 ) -> Result<Option<u32>, Error> {
+    if *work >= cfg.max_work {
+        return Ok(None);
+    }
     let node = cx.node(id);
     if node.op != OpCode::Mul {
         return Ok(None);
@@ -5303,6 +5424,86 @@ mod tests {
     use super::*;
     use crate::ParseOptions;
     use crate::value::Width;
+
+    #[test]
+    fn classifier_charges_failed_walks_and_bounds_descent_before_the_first_leaf() {
+        let mut cx = Context::new();
+        let mut root = cx.symbol("x", Width::W32).unwrap();
+        let mut visits = Vec::new();
+        for depth in 1..=1024 {
+            let y = cx.symbol(format!("y{depth}"), Width::W32).unwrap();
+            root = cx.sub(y, root).unwrap();
+            if depth == 16 || depth == 1024 {
+                let mut work = 0;
+                let cfg = LinearConfig::default().with_max_nodes(1);
+                let mut ws = LinearWorkspace::new();
+                assert_eq!(
+                    prove_linear_constant_u64(&cx, root.index(), &cfg, &mut ws, &mut work),
+                    None
+                );
+                assert!(work > 0 && work < 32);
+                visits.push(work);
+                assert!(!ws.const_memo.contains_key(&root.index()));
+            }
+        }
+        assert_eq!(visits[0], visits[1]);
+        let mut work = 0;
+        let mut ws = LinearWorkspace::new();
+        let cfg = LinearConfig::default().with_max_work(7);
+        assert_eq!(
+            prove_linear_constant_u64(&cx, root.index(), &cfg, &mut ws, &mut work),
+            None
+        );
+        assert_eq!(work, 7);
+        assert!(!ws.const_memo.contains_key(&root.index()));
+    }
+
+    #[test]
+    fn masked_sum_candidates_respect_the_node_limit_before_expanding_a_shared_sum() {
+        let mut cx = Context::new();
+        let mut a = cx.symbol("x", Width::W32).unwrap();
+        let mut b = cx.symbol("y", Width::W32).unwrap();
+        for _ in 0..16 {
+            (a, b) = (cx.sub(a, b).unwrap(), cx.add(a, b).unwrap());
+        }
+        let m = cx.symbol("mask", Width::W32).unwrap();
+        let root = cx.and(a, m).unwrap();
+        let cfg = LinearConfig::default()
+            .with_max_nodes(1)
+            .with_max_proof_depth(1);
+        let mut work = 0;
+        let mut ws = LinearWorkspace::new();
+        assert_eq!(
+            prove_linear_constant_u64(&cx, root.index(), &cfg, &mut ws, &mut work),
+            None
+        );
+        assert!(work > 0 && work < 64, "{work}");
+    }
+
+    #[test]
+    fn a_cut_classifier_can_retry_in_the_same_workspace() {
+        let mut cx = Context::new();
+        let root = cx
+            .parse("(x & y) + (x | y) - x - y", &ParseOptions::width(Width::W8))
+            .unwrap();
+        let mut ws = LinearWorkspace::new();
+        let cfg = LinearConfig::default().with_xorsum(false);
+        let id = root.index();
+        let mut work = 0;
+        let mut polls = 0;
+        assert_eq!(
+            prove_linear_constant_with(&cx, id, &cfg, &mut ws, &mut work, &mut |_| {
+                polls += 1;
+                polls <= 6
+            }),
+            None
+        );
+        assert_eq!(work, 6);
+        assert_eq!(
+            decide_linear_const(&mut cx, root, &cfg, &mut ws).unwrap(),
+            Some(BitVec::zero(Width::W8))
+        );
+    }
 
     #[test]
     fn scaled_terms_and_borrow_free_products_preserve_values() {

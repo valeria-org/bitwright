@@ -364,9 +364,9 @@ pub(in crate::engine) fn form_of(
             ..Form::atom(i, cx.width_of(i))
         };
         r.linear.cache.insert(i, atom);
-        let mut read = 0;
-        r.linear.whole.keep(i, f, met, &mut read);
-        r.meter.charge(Counter::PassWork, read / MAX_TERMS as u64)?;
+        r.linear.whole.keep(i, f, met, &mut |count| {
+            r.linear.term_work.charge(&mut r.meter, count, MAX_TERMS)
+        })?;
     }
     Ok(r.linear
         .cache
@@ -672,9 +672,9 @@ fn strip_annihilated_terms(
 fn sum_of(r: &mut Runner<'_, '_>, cx: &Context, a: &Form, b: &Form) -> Result<(Form, bool), Stop> {
     let f = merge_assumed_offsets(r, merge_masks(r, cx, merge(cx, a.add(b))));
     let met = f.terms.len() < a.terms.len() + b.terms.len();
-    let mut read = 0;
-    let whole = r.linear.whole.meeting(a, b, &f, &mut read);
-    r.meter.charge(Counter::PassWork, read / MAX_TERMS as u64)?;
+    let whole = r.linear.whole.meeting(a, b, &f, &mut |count| {
+        r.linear.term_work.charge(&mut r.meter, count, MAX_TERMS)
+    })?;
     Ok(match whole {
         // (`merge_fields` reads every term for each shifted one: within the cap only.)
         Some(whole) if whole.terms.len() <= MAX_TERMS => (merge(cx, whole), true),
@@ -2914,7 +2914,9 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
     }
     let last = if form.is_atom_of(n) {
         // A sum over the cap in which terms met is written out again, from its whole form.
-        match r.linear.whole.met(n) {
+        match r.linear.whole.met(n, |count| {
+            r.linear.term_work.charge(&mut r.meter, count, MAX_TERMS)
+        })? {
             Some(whole) => plain(r, cx, n, whole)?,
             None => Step::Normal(form.fin),
         }

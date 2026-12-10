@@ -117,7 +117,14 @@ impl Sym<'_> {
             }
             RNode::Bin(op, a, b) => {
                 let (a, b) = (self.bits(*a)?, self.bits(*b)?);
-                SVal::Bv(bin(&mut self.g, *op, &a, &b))
+                let bits = self
+                    .g
+                    .bounded_gates(self.max_nodes, |g| bin(g, *op, &a, &b));
+                let Some(bits) = bits else {
+                    self.too_large = true;
+                    return Err(Error::Unsupported("the circuit is too large".into()));
+                };
+                SVal::Bv(bits)
             }
             RNode::Cmp(op, a, b) => {
                 let (a, b) = (self.bits(*a)?, self.bits(*b)?);

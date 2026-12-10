@@ -2256,14 +2256,7 @@ fn difference_is_zero(
             if cap > 0 {
                 let bcfg = super::bitpos_mba::LinearConfig::default().with_max_work(cap);
                 let mut work = 0u64;
-                let ans = super::bitpos_mba::prove_linear_constant_u64(
-                    cx,
-                    n,
-                    &bcfg,
-                    &mut r.linear_mba.bitpos,
-                    &mut work,
-                );
-                r.meter.charge(Counter::PassWork, work)?;
+                let ans = bitpos_constant(r, cx, n, &bcfg, &mut work, &mut 0)?;
                 if ans == Some(0) {
                     return Ok(true);
                 }
@@ -3826,6 +3819,38 @@ fn masked_linear_form(
     )))
 }
 
+/// Charge direct constant proofs as they run. The caller charges any other signature work
+/// at the end of the candidate, excluding the units already paid here.
+fn bitpos_constant(
+    r: &mut Runner<'_, '_>,
+    cx: &Context,
+    n: u32,
+    cfg: &super::bitpos_mba::LinearConfig,
+    work: &mut u64,
+    charged: &mut u64,
+) -> Result<Option<u64>, Stop> {
+    let before = *work;
+    let mut stop = None;
+    let result = super::bitpos_mba::prove_linear_constant_with(
+        cx,
+        n,
+        cfg,
+        &mut r.linear_mba.bitpos,
+        work,
+        &mut |units| {
+            if stop.is_none() {
+                stop = r.meter.charge(Counter::PassWork, units).err();
+            }
+            stop.is_none()
+        },
+    );
+    *charged += *work - before;
+    match stop {
+        Some(why) => Err(why.into()),
+        None => Ok(result),
+    }
+}
+
 /// Runs bit-position arbitrary-mask linear MBA proving, normalization, `mba_mul_mod`, and
 /// `xorsum` completion on `n`, committing only when strictly smaller (or a constant).
 fn solve_bitpos_mba(
@@ -3869,6 +3894,8 @@ fn solve_bitpos_mba(
         .with_xorsum(false);
     let before = cx.len() as u32;
     let mut work = 0u64;
+    let mut charged = 0;
+    r.linear_mba.bitpos.proof_cut = false;
     let cand: Option<u32> = if is_mul {
         super::bitpos_mba::simplify_mul_mod_engine(
             cx,
@@ -3878,13 +3905,7 @@ fn solve_bitpos_mba(
             &mut work,
         )
         .map_err(Stop::Error)?
-    } else if let Some(v) = super::bitpos_mba::prove_linear_constant_u64(
-        cx,
-        n,
-        &bcfg,
-        &mut r.linear_mba.bitpos,
-        &mut work,
-    ) {
+    } else if let Some(v) = bitpos_constant(r, cx, n, &bcfg, &mut work, &mut charged)? {
         Some(r.build(cx, |cx| cx.mk_const_u64(w, v))?)
     } else {
         let mut c = super::bitpos_mba::normalize_linear_mod_engine(
@@ -3908,13 +3929,8 @@ fn solve_bitpos_mba(
             )
             .map_err(Stop::Error)?
         {
-            c = if let Some(v) = super::bitpos_mba::prove_linear_constant_u64(
-                cx,
-                completed,
-                &bcfg,
-                &mut r.linear_mba.bitpos,
-                &mut work,
-            ) {
+            c = if let Some(v) = bitpos_constant(r, cx, completed, &bcfg, &mut work, &mut charged)?
+            {
                 Some(r.build(cx, |cx| cx.mk_const_u64(w, v))?)
             } else {
                 super::bitpos_mba::normalize_linear_mod_engine(
@@ -3931,9 +3947,11 @@ fn solve_bitpos_mba(
         }
         c
     };
-    r.meter.charge(Counter::PassWork, work)?;
+    r.meter.charge(Counter::PassWork, work - charged)?;
     let Some(e) = cand.filter(|&e| e != n) else {
-        r.linear_mba.bitpos_none.insert(n);
+        if work < cap && !r.linear_mba.bitpos.proof_cut {
+            r.linear_mba.bitpos_none.insert(n);
+        }
         super::discard(r, cx, before);
         return Ok(None);
     };

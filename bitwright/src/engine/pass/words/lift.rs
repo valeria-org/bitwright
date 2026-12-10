@@ -334,7 +334,7 @@ impl Lift {
                 // Two arms a constant apart modulo `2^w` (`x − t` and `x + ~t`, each wrapped
                 // on its own): the one plus the constant where the condition holds, wrapped.
                 let d = self.alg.add(&a, &b, Int::from(-1))?;
-                let apart = self.alg.reduce(&d, w);
+                let apart = self.alg.reduce(&d, w)?;
                 if apart.is_const() && !d.is_const() {
                     let sum = self.alg.add(&b, &c, apart.c)?;
                     return self.alg.wrap(&sum, w, None);
@@ -603,7 +603,7 @@ impl Lift {
     /// Whether `a − b` is 0 modulo `2^k`, coefficient by coefficient.
     fn congruent(&mut self, a: &Form, b: &Form, k: u32) -> R<bool> {
         let d = self.alg.add(a, b, Int::from(-1))?;
-        let d = self.alg.reduce(&d, k);
+        let d = self.alg.reduce(&d, k)?;
         Ok(d.is_const() && d.c == 0)
     }
 

@@ -1148,10 +1148,19 @@ impl Context {
         roots: &[u32],
         repl: &IdMap<u32, u32>,
     ) -> Result<Vec<u32>, Error> {
+        self.try_substitute_ids(roots, repl, &mut || Ok(()))
+    }
+
+    pub(crate) fn try_substitute_ids<E: From<Error>>(
+        &mut self,
+        roots: &[u32],
+        repl: &IdMap<u32, u32>,
+        visit: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Vec<u32>, E> {
         if repl.is_empty() {
             return Ok(roots.to_vec());
         }
-        let order = self.post_order_ids_pruned(roots, |e| repl.contains_key(&e.index()));
+        let order = self.try_post_order_ids(roots, |e| repl.contains_key(&e.index()), visit)?;
         // What each node becomes: a replaced node what `repl` says, a node walked what it was
         // rebuilt into (itself where no operand changed), in a leased table. (The walk is of
         // everything below the roots, and a copy of `repl` grown to that was a hash map of
@@ -1162,6 +1171,7 @@ impl Context {
             None => repl[&c],
         };
         for i in order {
+            visit()?;
             let n = self.node(i);
             let mut kids = [n.a, n.b, n.c];
             let mut changed = false;

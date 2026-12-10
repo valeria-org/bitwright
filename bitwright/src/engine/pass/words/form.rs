@@ -319,6 +319,8 @@ pub(super) struct Algebra {
     form_ids: HashTable<(u64, FormId)>,
     /// Bounds of forms found, with the depth of the search they were found at.
     found: IdMap<Form, (Iv, u8)>,
+    /// Active interval searches, including indirect requests from wrapping or linking.
+    bound_depth: u8,
     /// Bounds of forms given (see `bound`).
     given: IdMap<Form, Iv>,
     depth: u32,
@@ -337,6 +339,8 @@ pub(super) struct Algebra {
     linking: u32,
     /// Terms handled, for the meter.
     pub(super) work: u64,
+    work_limit: Option<u64>,
+    pub(super) limited: bool,
     /// The operands of the XOR atoms (in their order: by structure) and their constants.
     lists: Vec<(Vec<FormId>, Int)>,
     list_ids: IdMap<(Vec<FormId>, Int), u32>,
@@ -352,6 +356,24 @@ pub(super) struct Algebra {
 }
 
 impl Algebra {
+    /// Bounds work inside one read or write, where the runner cannot poll its meter.
+    pub(super) fn allow_work(&mut self, remaining: u64) {
+        self.work_limit = Some(self.work.saturating_add(remaining));
+    }
+
+    fn spend(&mut self, units: usize) -> R<()> {
+        let next = self.work.saturating_add(units as u64);
+        if let Some(limit) = self.work_limit
+            && next > limit
+        {
+            self.work = limit;
+            self.limited = true;
+            return Err(Over);
+        }
+        self.work = next;
+        Ok(())
+    }
+
     pub(super) fn atom(&self, a: AtomId) -> Atom {
         self.atoms[a as usize]
     }
@@ -492,6 +514,7 @@ impl Algebra {
         if m == 0 {
             return Ok(x.clone());
         }
+        self.spend(x.t.len() + y.t.len() + 1)?;
         let mut t = Vec::with_capacity(x.t.len() + y.t.len());
         let (mut i, mut j) = (0, 0);
         while i < x.t.len() || j < y.t.len() {
@@ -521,7 +544,6 @@ impl Algebra {
                 }
             }
         }
-        self.work += t.len() as u64 + 1;
         if t.len() > PLAIN_TERMS {
             if self.plain || t.len() > MAX_TERMS {
                 return Err(Over);
@@ -727,12 +749,14 @@ impl Algebra {
         }
         let mut f = f;
         for _ in 0..MAX_SETTLE {
+            self.spend(f.t.len() + 1)?;
             let mut ands: Vec<AtomId> = Vec::new();
             for i in 0..f.t.len() {
                 let a = f.t[i].0;
                 match self.key[a as usize].0 {
                     AND if self.linked[a as usize] => ands.push(a),
                     XOR => {
+                        self.spend(f.t.len())?;
                         for j in 0..f.t.len() {
                             let u = f.t[j].0;
                             if u == a {
@@ -748,7 +772,6 @@ impl Algebra {
                     _ => {}
                 }
             }
-            self.work += f.t.len() as u64 + 1;
             let mut moved = None;
             for a in ands {
                 let Some(d) = self.relation(a) else {
@@ -953,7 +976,7 @@ impl Algebra {
         // operands.
         let mut flat: Vec<FormId> = Vec::new();
         for e in exact {
-            let r = self.rep(&e, q);
+            let r = self.rep(&e, q)?;
             if let Some(a) = r.single()
                 && let Atom::Xor(_, li) = self.atom(a)
             {
@@ -967,7 +990,7 @@ impl Algebra {
                 return Err(Over);
             }
         }
-        self.work += flat.len() as u64 + 1;
+        self.spend(flat.len() + 1)?;
         flat.sort_unstable_by_key(|&i| (self.hashes[i as usize], i));
         // Each operand once: two of one cancel.
         let mut list: Vec<FormId> = Vec::with_capacity(flat.len());
@@ -1013,13 +1036,13 @@ impl Algebra {
     /// The operand an XOR or an AND takes for the value `e` (in `[0, 2^q)`): `e` without its
     /// multiples of `2^q` where that is not negative (the word a truncation is of), else
     /// `e`; and `e` always where the operands are the values (see `values`).
-    fn rep(&mut self, e: &Form, q: u32) -> Form {
-        let r = self.reduce(e, q);
+    fn rep(&mut self, e: &Form, q: u32) -> R<Form> {
+        let r = self.reduce(e, q)?;
         if r == *e || !self.interval(&r).within(0, (Int::ONE << max_shift()) - 1) {
-            return e.clone();
+            return Ok(e.clone());
         }
         self.wordy |= self.linking == 0;
-        if self.values { e.clone() } else { r }
+        Ok(if self.values { e.clone() } else { r })
     }
 
     /// The XOR of operands that are all the same floor, or the same slice, of forms: that
@@ -1108,9 +1131,10 @@ impl Algebra {
 
     /// The form with every coefficient the residue modulo `2^p` nearest 0 (`2^(p−1)` itself
     /// stays), and the constant in `[0, 2^p)`: equal to the form modulo `2^p`.
-    pub(super) fn reduce(&mut self, f: &Form, p: u32) -> Form {
+    pub(super) fn reduce(&mut self, f: &Form, p: u32) -> R<Form> {
+        self.spend(f.t.len() + 1)?;
         if p > max_shift() {
-            return f.clone();
+            return Ok(f.clone());
         }
         let m = (Int::ONE << p) - 1;
         let half = Int::ONE << (p - 1);
@@ -1124,16 +1148,10 @@ impl Algebra {
                 t.push((a, r));
             }
         }
-        self.work += f.t.len() as u64 + 1;
-        Form { c: f.c & m, t }
+        Ok(Form { c: f.c & m, t })
     }
 
     // ----- bounds -----------------------------------------------------------------------
-
-    /// Bounds of the form's value.
-    pub(super) fn interval(&mut self, f: &Form) -> Iv {
-        self.interval_at(f, 0)
-    }
 
     /// The value of `f` lies in `iv`: `f` is the form of a node, and these are the node's
     /// bounds. They are read where a form is an operand that has to be a value of so many
@@ -1150,7 +1168,10 @@ impl Algebra {
         self.given.insert(f.clone(), met);
     }
 
-    fn interval_at(&mut self, f: &Form, depth: u8) -> Iv {
+    /// Bounds of the form's value. Nested searches share their depth, including those
+    /// requested indirectly by the AND/XOR relations.
+    pub(super) fn interval(&mut self, f: &Form) -> Iv {
+        let depth = self.bound_depth;
         if f.t.is_empty() {
             return Iv::point(f.c);
         }
@@ -1159,20 +1180,25 @@ impl Algebra {
         {
             return iv;
         }
+        self.bound_depth += 1;
         let iv = self.search(f, depth);
-        if self.found.len() >= MAX_ATOMS {
-            self.found.clear();
+        self.bound_depth -= 1;
+        // A stopped search is conservative. Keep complete results and allow an existing
+        // entry to improve at a shallower depth even when the table is full.
+        if !self.limited && (self.found.len() < MAX_ATOMS || self.found.contains_key(f)) {
+            self.found.insert(f.clone(), (iv, depth));
         }
-        self.found.insert(f.clone(), (iv, depth));
         iv
     }
 
     fn search(&mut self, f: &Form, depth: u8) -> Iv {
+        if self.spend(f.t.len() + 1).is_err() {
+            return Iv::ALL;
+        }
         let mut iv = Iv::point(f.c);
         for &(a, c) in &f.t {
             iv = iv.plus(self.bounds[a as usize].scaled(c));
         }
-        self.work += f.t.len() as u64 + 1;
         if depth >= BOUND_DEPTH || iv.value().is_some() {
             return iv;
         }
@@ -1180,6 +1206,9 @@ impl Algebra {
         // of the values 0, α + δ, β + δ and α + β + γ times the bit's weight.
         let mut tried = 0;
         for &(m, g) in &f.t {
+            if self.limited {
+                return iv;
+            }
             let Atom::And(p, xi, yi) = self.atom(m) else {
                 continue;
             };
@@ -1202,7 +1231,7 @@ impl Algebra {
             for (z, iz) in ops.iter_mut().zip(&mut ivs) {
                 *iz = match known {
                     true => self.range(z),
-                    false => self.interval_at(z, depth + 1),
+                    false => self.interval(z),
                 };
                 if !known
                     && !iz.within(0, top)
@@ -1210,7 +1239,7 @@ impl Algebra {
                     && depth + 1 < BOUND_DEPTH
                     && let Ok(low) = self.wrap(z, u32::from(p), None)
                 {
-                    *iz = self.interval_at(&low, depth + 1);
+                    *iz = self.interval(&low);
                     *z = low;
                 }
             }
@@ -1247,7 +1276,7 @@ impl Algebra {
                 if rest.t.len() >= f.t.len() {
                     continue;
                 }
-                let ir = self.interval_at(&rest, depth + 1);
+                let ir = self.interval(&rest);
                 let (xh, yh) = (ix.hi.unwrap_or(Int::from(0)), iy.hi.unwrap_or(Int::from(0)));
                 let bits = bit_len(xh).max(bit_len(yh));
                 let (mut lo, mut hi) = (Some(Int::ZERO), Some(Int::ZERO));
@@ -1315,6 +1344,9 @@ impl Algebra {
         // A remainder: `λ·(R − 2^k·floor(R / 2^k))` lies in `λ·[0, 2^k − 1]`.
         let mut tried = 0;
         for &(a, g) in &f.t {
+            if self.limited {
+                return iv;
+            }
             let Atom::Floor(ri, k) = self.atom(a) else {
                 continue;
             };
@@ -1334,21 +1366,37 @@ impl Algebra {
             if tried > 3 {
                 break;
             }
-            let ir = self.interval_at(&rest, depth + 1);
+            let ir = self.interval(&rest);
             let digit = Iv::new(Int::from(0), (Int::ONE << u32::from(k)) - 1).scaled(lam);
             iv = iv.meet(ir.plus(digit));
         }
         // A digit: `λ·(floor(R / 2^a) − 2^(b − a)·floor(R / 2^b))` lies in `λ·[0, 2^(b − a) − 1]`.
         let mut tried = 0;
+        // Only floors of the same numerator can form a digit. Keep their order so the
+        // first three matching identities are still the ones tried.
+        let mut floors = IdMap::<FormId, Vec<(AtomId, u8)>>::default();
         'digits: for &(hi, g) in &f.t {
             let Atom::Floor(ri, b) = self.atom(hi) else {
                 continue;
             };
-            for &(lo, _) in &f.t {
-                let Atom::Floor(rj, a) = self.atom(lo) else {
-                    continue;
-                };
-                if rj != ri || a >= b || g % (Int::ONE << u32::from(b - a)) != 0 {
+            if b <= 1 || g & Int::ONE != 0 {
+                continue;
+            }
+            if floors.is_empty() {
+                if self.spend(f.t.len()).is_err() {
+                    return iv;
+                }
+                for &(lo, _) in &f.t {
+                    if let Atom::Floor(rj, a) = self.atom(lo) {
+                        floors.entry(rj).or_default().push((lo, a));
+                    }
+                }
+            }
+            for &(lo, a) in &floors[&ri] {
+                if self.spend(1).is_err() {
+                    return iv;
+                }
+                if a >= b || g % (Int::ONE << u32::from(b - a)) != 0 {
                     continue;
                 }
                 let lam = -(g >> u32::from(b - a));
@@ -1361,7 +1409,7 @@ impl Algebra {
                 if tried > 3 {
                     break 'digits;
                 }
-                let ir = self.interval_at(&rest, depth + 1);
+                let ir = self.interval(&rest);
                 let digit = Iv::new(Int::from(0), (Int::ONE << u32::from(b - a)) - 1).scaled(lam);
                 iv = iv.meet(ir.plus(digit));
             }
@@ -1374,6 +1422,7 @@ impl Algebra {
     /// One level deeper; the caller leaves it again. (Refused at the bound without counting:
     /// a refusal leaves the depth as it was.)
     fn enter(&mut self) -> R<()> {
+        self.spend(1)?;
         if self.depth >= MAX_DEPTH {
             return Err(Over);
         }
@@ -1400,6 +1449,7 @@ impl Algebra {
         // of 2^k outside, and keeps the residue nearest 0.
         let m = (Int::ONE << k) - 1;
         let half = Int::ONE << (k - 1);
+        self.spend(f.t.len() + 1)?;
         let mut out = Form::konst(f.c >> k);
         let mut rest: Vec<(AtomId, Int)> = Vec::new();
         for &(a, c) in &f.t {
@@ -1415,7 +1465,6 @@ impl Algebra {
                 rest.push((a, r));
             }
         }
-        self.work += f.t.len() as u64 + 1;
         if rest.is_empty() {
             return Ok(out);
         }
@@ -1610,7 +1659,7 @@ impl Algebra {
         let top = (Int::ONE << p) - 1;
         let big = (Int::ONE << max_shift()) - 1;
         if !self.values {
-            let (rx, ry) = (self.reduce(x, p), self.reduce(y, p));
+            let (rx, ry) = (self.reduce(x, p).ok()?, self.reduce(y, p).ok()?);
             let (ix, iy) = (self.interval(&rx), self.interval(&ry));
             if ix.within(0, big) && iy.within(0, big) && (ix.within(0, top) || iy.within(0, top)) {
                 self.wordy |= self.linking == 0 && (rx != *x || ry != *y);
@@ -1627,7 +1676,7 @@ impl Algebra {
         if p > max_shift() {
             return Err(Over);
         }
-        let (mut x, mut y) = (self.reduce(x, p), self.reduce(y, p));
+        let (mut x, mut y) = (self.reduce(x, p)?, self.reduce(y, p)?);
         if x.is_const() && y.is_const() {
             return Ok(Form::konst(x.c & y.c));
         }
@@ -1867,5 +1916,81 @@ impl Algebra {
         );
         let s = self.make(Atom::Sel(ci, ai, bi), hash, iv)?;
         Ok(Self::one(s))
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn nested_whole_operands_share_the_bound_depth() {
+        let mut alg = Algebra::default();
+        let byte = Iv::new(0, 255.into());
+        let mut f = alg.leaf(0, 0, byte).unwrap();
+        let mut chain = vec![f.clone()];
+        for n in 1..=24 {
+            let y = alg.leaf(n, n.into(), byte).unwrap();
+            let and = alg.band(8, &f, &y).unwrap();
+            let xor = alg.bxor(8, &[f, y]).unwrap();
+            f = alg.sum(&xor, &and, 1).unwrap();
+            alg.bound(&f, byte);
+            chain.push(f.clone());
+        }
+        alg.found.clear();
+        let result = alg.interval(&f);
+        assert!(result.lo.is_none_or(|x| x <= 0) && result.hi.is_none_or(|x| x >= 255));
+        assert_eq!(alg.bound_depth, 0);
+        let last = chain.len() - 1;
+        for depth in 0..=BOUND_DEPTH {
+            assert_eq!(alg.found[&chain[last - usize::from(depth)]].1, depth);
+        }
+        assert!(
+            !alg.found
+                .contains_key(&chain[last - usize::from(BOUND_DEPTH) - 1])
+        );
+    }
+
+    #[test]
+    fn unrelated_floors_take_linear_work_and_a_partial_interval_stays_conservative() {
+        let mut alg = Algebra::default();
+        let mut sum = Form::default();
+        for n in 0..128 {
+            let x = alg.leaf(n, n.into(), Iv::new(0, 255.into())).unwrap();
+            let floor = alg.floor(&x, 2, None).unwrap();
+            sum = alg.sum(&sum, &floor, 2).unwrap();
+        }
+        let before = alg.work;
+        let expected = Iv::new(0, (128 * 2 * 63).into());
+        assert_eq!(alg.interval(&sum), expected);
+        assert!(alg.work - before <= 4 * 128 + 1);
+
+        alg.found.clear();
+        let before = alg.work;
+        alg.allow_work(140);
+        assert_eq!(alg.interval(&sum), expected);
+        assert_eq!(alg.work - before, 140);
+        assert!(alg.limited);
+        assert!(!alg.found.contains_key(&sum));
+        // With no work left, a new bound is unknown and a floor cannot be built.
+        assert_eq!(alg.interval(&sum), Iv::ALL);
+        assert!(alg.floor(&sum, 3, None).is_err());
+    }
+
+    #[test]
+    fn full_interval_memo_keeps_existing_answers() {
+        let mut alg = Algebra::default();
+        let x = alg.leaf(0, 0, Iv::new(0, 7.into())).unwrap();
+        let cached = alg.interval(&x);
+        for i in 1..MAX_ATOMS {
+            alg.found
+                .insert(Form::konst((i as u64).into()), (Iv::point(i as u64), 0));
+        }
+        let y = alg.leaf(1, 1, cached).unwrap();
+        assert_eq!(alg.interval(&y), cached);
+        assert_eq!(alg.found.len(), MAX_ATOMS);
+        let work = alg.work;
+        assert_eq!(alg.interval(&x), cached);
+        assert_eq!(alg.work, work);
     }
 }

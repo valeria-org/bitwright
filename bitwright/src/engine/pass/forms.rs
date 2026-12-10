@@ -4,7 +4,8 @@
 //! (16 bytes a term instead of 80); a wider form is kept whole. A read rebuilds the same form.
 //! And the sums over a pass's cap on terms, each with all of its terms ([`Whole`]).
 
-use super::Fin;
+use super::{Fin, Stop};
+use crate::engine::budget::{Counter, Meter};
 use crate::hash::IdMap;
 use crate::{BitVec, Width};
 
@@ -42,6 +43,14 @@ impl<F> Default for FormCache<F> {
 }
 
 impl<F: Parts> FormCache<F> {
+    pub(super) fn term_count(&self, i: u32) -> usize {
+        match self.map.get(&i) {
+            Some(Entry::Narrow { len, .. }) => *len as usize,
+            Some(Entry::Wide(form)) => form.parts().1.len(),
+            None => 0,
+        }
+    }
+
     pub(super) fn contains(&self, i: u32) -> bool {
         self.map.contains_key(&i)
     }
@@ -173,8 +182,7 @@ pub(crate) const MAX_WHOLE_TERMS: usize = 1024;
 /// A sum of two forms looks into these for terms that meet out of sight, and only then is
 /// taken apart: a sum in which nothing meets costs what it did.
 ///
-/// What a method reads of whole forms it adds to its `read`, in terms: the pass charges a unit
-/// of its work per as many terms as a form has at most (what it charges a node for its form).
+/// Reads are billed before expanding a vector or searching its entries.
 pub(crate) struct Whole<F> {
     forms: FormCache<F>,
     /// The sums over the cap in which terms met: the pass writes these out again.
@@ -203,9 +211,14 @@ impl<F: Sum> Whole<F> {
     /// `form` with every sum over the cap among its atoms taken apart (one level is all: a
     /// whole form has none), and whether two of the terms that gives were of one atom; `None`
     /// when it is over [`MAX_WHOLE_TERMS`] terms, or twice that before they are put together.
-    fn expand(&self, form: &F, read: &mut u64) -> Option<(F, bool)> {
+    fn expand(
+        &self,
+        form: &F,
+        read: &mut impl FnMut(usize) -> Result<(), Stop>,
+    ) -> Result<Option<(F, bool)>, Stop> {
         let (konst, terms, fin) = form.parts();
         let (mut konst, mut fin) = (*konst, fin);
+        read(terms.len())?;
         let mut all: Vec<(u32, BitVec)> = Vec::with_capacity(terms.len());
         for &(a, k) in terms {
             let Some((c, inside, f)) = self.forms.parts_of(a) else {
@@ -213,9 +226,9 @@ impl<F: Sum> Whole<F> {
                 continue;
             };
             if all.len() + inside.len() > 2 * MAX_WHOLE_TERMS {
-                *read += all.len() as u64;
-                return None;
+                return Ok(None);
             }
+            read(inside.len())?;
             konst = F::join(&konst, &F::scale(&k, &c));
             all.extend((0..inside.len()).map(|j| {
                 let (x, c) = inside.get(j);
@@ -223,7 +236,6 @@ impl<F: Sum> Whole<F> {
             }));
             fin = fin.and(f);
         }
-        *read += all.len() as u64;
         all.sort_unstable_by_key(|t| t.0);
         let mut met = false;
         let mut out: Vec<(u32, BitVec)> = Vec::with_capacity(all.len());
@@ -237,69 +249,125 @@ impl<F: Sum> Whole<F> {
             }
         }
         out.retain(|t| !t.1.is_zero());
-        (out.len() <= MAX_WHOLE_TERMS).then(|| (F::from_parts(konst, out, fin), met))
+        Ok((out.len() <= MAX_WHOLE_TERMS).then(|| (F::from_parts(konst, out, fin), met)))
     }
 
     /// `form` with every sum over the cap among its atoms taken apart, whether or not terms
     /// meet in it; `None` when it has none (or taken apart is over [`MAX_WHOLE_TERMS`] terms).
-    pub(super) fn apart(&self, form: &F, read: &mut u64) -> Option<F> {
+    pub(super) fn apart(
+        &self,
+        form: &F,
+        read: &mut impl FnMut(usize) -> Result<(), Stop>,
+    ) -> Result<Option<F>, Stop> {
         if self.over(form).is_empty() {
-            return None;
+            return Ok(None);
         }
-        self.expand(form, read).map(|(whole, _)| whole)
+        Ok(self.expand(form, read)?.map(|(whole, _)| whole))
     }
 
     /// `sum`, the sum of the forms `a` and `b`, taken apart where terms meet in it out of
     /// sight: a term of one operand is inside a sum over the cap that is an atom of the other,
     /// or two such sums, one of each operand, have a term of one atom. `None` when none does
     /// (or the sum taken apart is over [`MAX_WHOLE_TERMS`] terms): `sum` is the form then.
-    pub(super) fn meeting(&self, a: &F, b: &F, sum: &F, read: &mut u64) -> Option<F> {
+    pub(super) fn meeting(
+        &self,
+        a: &F,
+        b: &F,
+        sum: &F,
+        read: &mut impl FnMut(usize) -> Result<(), Stop>,
+    ) -> Result<Option<F>, Stop> {
         let (oa, ob) = (self.over(a), self.over(b));
         if oa.is_empty() && ob.is_empty() {
-            return None;
+            return Ok(None);
         }
         // A search reads about as many terms as the whole form's length has bits.
-        let mut inside = |over: &[u32], other: &F| {
-            over.iter().any(|&o| {
+        let mut inside = |over: &[u32], other: &F| -> Result<bool, Stop> {
+            for &o in over {
                 let (_, terms, _) = self.forms.parts_of(o).expect("it has a whole form");
-                let cost = u64::from(terms.len().max(1).ilog2()) + 1;
-                other.parts().1.iter().any(|t| {
-                    *read += cost;
-                    terms.has(t.0)
-                })
-            })
+                let cost = terms.len().max(1).ilog2() as usize + 1;
+                for t in other.parts().1 {
+                    read(cost)?;
+                    if terms.has(t.0) {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
         };
-        // Two sums over the cap, one of each operand, are taken apart to see (one sum in both
-        // operands meets itself in the forms' own sum).
-        let may = inside(&oa, b) || inside(&ob, a) || oa.iter().any(|o| ob.iter().any(|p| o != p));
+        let distinct = match (oa.first(), ob.first()) {
+            (Some(a), Some(b)) => a != b || oa.len() > 1 || ob.len() > 1,
+            _ => false,
+        };
+        let may = distinct || inside(&oa, b)? || inside(&ob, a)?;
         if !may {
-            return None;
+            return Ok(None);
         }
-        let (whole, met) = self.expand(sum, read)?;
-        met.then_some(whole)
+        Ok(self
+            .expand(sum, read)?
+            .and_then(|(whole, met)| met.then_some(whole)))
     }
 
     /// Keeps the whole form of `i`, a sum over the cap whose form is `form`, unless it is over
     /// [`MAX_WHOLE_TERMS`] terms; terms `met` in `form`, or meet as it is taken apart.
-    pub(super) fn keep(&mut self, i: u32, form: F, met: bool, read: &mut u64) {
+    pub(super) fn keep(
+        &mut self,
+        i: u32,
+        form: F,
+        met: bool,
+        read: &mut impl FnMut(usize) -> Result<(), Stop>,
+    ) -> Result<(), Stop> {
         let (whole, met) = if self.over(&form).is_empty() {
-            *read += form.parts().1.len() as u64;
+            read(form.parts().1.len())?;
             (form, met)
         } else {
-            match self.expand(&form, read) {
+            match self.expand(&form, read)? {
                 Some((whole, inside)) => (whole, met || inside),
-                None => return,
+                None => return Ok(()),
             }
         };
         self.forms.insert(i, whole);
         if met {
             self.met.insert(i, ());
         }
+        Ok(())
     }
 
     /// The whole form of `i`, when `i` is a sum over the cap in which terms met.
-    pub(super) fn met(&self, i: u32) -> Option<F> {
-        self.met.get(&i).and_then(|()| self.forms.get(i))
+    pub(super) fn met(
+        &self,
+        i: u32,
+        read: impl FnOnce(usize) -> Result<(), Stop>,
+    ) -> Result<Option<F>, Stop> {
+        if !self.met.contains_key(&i) {
+            return Ok(None);
+        }
+        read(self.forms.term_count(i))?;
+        Ok(self.forms.get(i))
+    }
+}
+
+/// Batches term reads while retaining unused credit across nodes in a pass.
+#[derive(Default)]
+pub(super) struct TermWork {
+    credit: usize,
+}
+
+impl TermWork {
+    pub(super) fn charge(
+        &mut self,
+        meter: &mut Meter<'_>,
+        terms: usize,
+        batch: usize,
+    ) -> Result<(), Stop> {
+        if terms <= self.credit {
+            self.credit -= terms;
+            return Ok(());
+        }
+        let needed = terms - self.credit;
+        let units = needed.div_ceil(batch);
+        meter.charge(Counter::PassWork, units as u64)?;
+        self.credit = units * batch - needed;
+        Ok(())
     }
 }
 
@@ -310,6 +378,7 @@ pub(crate) struct Forms<F> {
     pub(crate) cache: FormCache<F>,
     /// The linear pass's sums over its cap on terms, whole (see `pass::forms::Whole`).
     pub(crate) whole: Whole<F>,
+    pub(super) term_work: TermWork,
 }
 
 impl<F> Default for Forms<F> {
@@ -317,6 +386,7 @@ impl<F> Default for Forms<F> {
         Forms {
             cache: Default::default(),
             whole: Default::default(),
+            term_work: Default::default(),
         }
     }
 }

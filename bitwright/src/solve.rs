@@ -457,6 +457,7 @@ pub struct Solver {
     kept_conflicts: Option<u64>,
     /// The context's `declaration_revision` when `model` and `cache` were recorded.
     declaration_revision: u64,
+    arena: Option<core::num::NonZeroU32>,
 }
 
 impl Solver {
@@ -665,7 +666,13 @@ impl Solver {
         asked: &[(CoreItem, Expr)],
         deadline: Option<Deadline<'_>>,
     ) -> Result<Decision, Error> {
-        if self.declaration_revision != cx.declaration_revision {
+        let arena = cx.arena_revision().0;
+        if self.arena != Some(arena) || self.declaration_revision != cx.declaration_revision {
+            if self.arena != Some(arena) {
+                self.circuit = None;
+                self.kept_conflicts = None;
+                self.arena = Some(arena);
+            }
             self.declaration_revision = cx.declaration_revision;
             self.model = None;
             self.array_model = None;
@@ -872,7 +879,7 @@ impl Solver {
         let caching = self.cfg.cache_entries > 0 && !has_arrays;
         let key = if caching {
             let mut k = es.to_vec();
-            k.sort_by_key(|e| e.index());
+            k.sort_by_key(|e| e.to_bits());
             k.dedup();
             k
         } else {
@@ -896,16 +903,20 @@ impl Solver {
             }
             let contains = |(sub, _): &&(Vec<Expr>, Tier)| {
                 sub.len() < key.len()
-                    && sub
-                        .iter()
-                        .all(|e| key.binary_search_by_key(&e.index(), |k| k.index()).is_ok())
+                    && sub.iter().all(|e| {
+                        key.binary_search_by_key(&e.to_bits(), |k| k.to_bits())
+                            .is_ok()
+                    })
             };
             if let Some((sub, tier)) = (self.cache.unsat.iter().rev().take(SUBSET_TESTS))
                 .find(contains)
                 .cloned()
             {
                 let conflicting: Vec<usize> = (es.iter().enumerate())
-                    .filter(|(_, e)| sub.binary_search_by_key(&e.index(), |k| k.index()).is_ok())
+                    .filter(|(_, e)| {
+                        sub.binary_search_by_key(&e.to_bits(), |k| k.to_bits())
+                            .is_ok()
+                    })
                     .map(|(k, _)| k)
                     .collect();
                 let conflicting = (!conflicting.is_empty()).then_some(conflicting);
@@ -2178,119 +2189,129 @@ impl Solver {
                 Optimum::Found(v) => (v, true),
             }
         };
-        let saved_model = self.model.clone();
-        let saved_last = self.last.clone();
-
-        if umin_exact && umin == base.urange().hi() {
-            return Ok(Some(Facts::constant(&umin)));
-        }
-
-        let (umax, umax_exact) = {
-            let mut rec =
-                |v: &BitVec| record_into(v, &mut seen_zero, &mut seen_one, &mut any_witness);
-            match self.optimize_unsigned(cx, expr, true, assumptions, deadline, Some(&mut rec))? {
-                Optimum::Unsat => return Ok(None),
-                Optimum::Unknown(_) => (base.urange().hi(), false),
-                Optimum::Found(v) => (v, true),
+        self.preserving_witness(|solver| {
+            if umin_exact && umin == base.urange().hi() {
+                return Ok(Some(Facts::constant(&umin)));
             }
-        };
-        if umin == umax {
-            return Ok(Some(Facts::constant(&umin)));
-        }
 
-        let (smin, smax) = if umin_exact && umax_exact && umin.msb() == umax.msb() {
-            (umin, umax)
-        } else {
-            let s_lo = {
+            let (umax, umax_exact) = {
                 let mut rec =
                     |v: &BitVec| record_into(v, &mut seen_zero, &mut seen_one, &mut any_witness);
-                match self.optimize_signed(
+                match solver.optimize_unsigned(
                     cx,
                     expr,
-                    false,
+                    true,
                     assumptions,
                     deadline,
                     Some(&mut rec),
                 )? {
                     Optimum::Unsat => return Ok(None),
-                    Optimum::Unknown(_) => base.srange().lo(),
-                    Optimum::Found(v) => v,
+                    Optimum::Unknown(_) => (base.urange().hi(), false),
+                    Optimum::Found(v) => (v, true),
                 }
             };
-            let s_hi = {
-                let mut rec =
-                    |v: &BitVec| record_into(v, &mut seen_zero, &mut seen_one, &mut any_witness);
-                match self.optimize_signed(cx, expr, true, assumptions, deadline, Some(&mut rec))? {
-                    Optimum::Unsat => return Ok(None),
-                    Optimum::Unknown(_) => base.srange().hi(),
-                    Optimum::Found(v) => v,
-                }
-            };
-            (s_lo, s_hi)
-        };
-
-        let ur = URange::new(umin, umax).unwrap_or_else(|| base.urange());
-        let sr = SRange::new(smin, smax).unwrap_or_else(|| base.srange());
-        let prelim = Facts::new(base.known(), ur, sr)
-            .and_then(|f| f.meet(&base))
-            .unwrap_or(base);
-
-        let mut kz = prelim.known().known_zero();
-        let mut ko = prelim.known().known_one();
-        let mut probe_assumptions: Vec<Expr> = Vec::with_capacity(assumptions.len() + 1);
-        probe_assumptions.extend_from_slice(assumptions);
-
-        for k in 0..w.bits() {
-            if prelim.known().known().bit(k) == Some(true) {
-                continue;
-            }
-            let s0 = seen_zero.bit(k) == Some(true);
-            let s1 = seen_one.bit(k) == Some(true);
-            if s0 && s1 {
-                continue;
-            }
-            if deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
-                break;
+            if umin == umax {
+                return Ok(Some(Facts::constant(&umin)));
             }
 
-            let bit_one = cx.extract(expr, k, Width::W1)?;
-            let test_lit = if s0 {
-                bit_one
+            let (smin, smax) = if umin_exact && umax_exact && umin.msb() == umax.msb() {
+                (umin, umax)
             } else {
-                cx.un(UnOp::Not, bit_one)?
+                let s_lo = {
+                    let mut rec = |v: &BitVec| {
+                        record_into(v, &mut seen_zero, &mut seen_one, &mut any_witness)
+                    };
+                    match solver.optimize_signed(
+                        cx,
+                        expr,
+                        false,
+                        assumptions,
+                        deadline,
+                        Some(&mut rec),
+                    )? {
+                        Optimum::Unsat => return Ok(None),
+                        Optimum::Unknown(_) => base.srange().lo(),
+                        Optimum::Found(v) => v,
+                    }
+                };
+                let s_hi = {
+                    let mut rec = |v: &BitVec| {
+                        record_into(v, &mut seen_zero, &mut seen_one, &mut any_witness)
+                    };
+                    match solver.optimize_signed(
+                        cx,
+                        expr,
+                        true,
+                        assumptions,
+                        deadline,
+                        Some(&mut rec),
+                    )? {
+                        Optimum::Unsat => return Ok(None),
+                        Optimum::Unknown(_) => base.srange().hi(),
+                        Optimum::Found(v) => v,
+                    }
+                };
+                (s_lo, s_hi)
             };
-            probe_assumptions.truncate(assumptions.len());
-            probe_assumptions.push(test_lit);
 
-            match self.check_within(cx, &probe_assumptions, deadline)? {
-                Status::Unsat => {
-                    let mask = crate::facts::known::bv_shl(&BitVec::one(w), u32::from(k));
-                    if s0 {
-                        kz = crate::facts::known::bv_or(&kz, &mask);
-                    } else {
-                        ko = crate::facts::known::bv_or(&ko, &mask);
-                    }
+            let ur = URange::new(umin, umax).unwrap_or_else(|| base.urange());
+            let sr = SRange::new(smin, smax).unwrap_or_else(|| base.srange());
+            let prelim = Facts::new(base.known(), ur, sr)
+                .and_then(|f| f.meet(&base))
+                .unwrap_or(base);
+
+            let mut kz = prelim.known().known_zero();
+            let mut ko = prelim.known().known_one();
+            let mut probe_assumptions: Vec<Expr> = Vec::with_capacity(assumptions.len() + 1);
+            probe_assumptions.extend_from_slice(assumptions);
+
+            for k in 0..w.bits() {
+                if prelim.known().known().bit(k) == Some(true) {
+                    continue;
                 }
-                Status::Sat => {
-                    if let Some(v) = self.value(cx, expr)? {
-                        record_into(&v, &mut seen_zero, &mut seen_one, &mut any_witness);
-                    }
+                let s0 = seen_zero.bit(k) == Some(true);
+                let s1 = seen_one.bit(k) == Some(true);
+                if s0 && s1 {
+                    continue;
                 }
-                Status::Unknown(Unknown::Deadline) => break,
-                Status::Unknown(_) => {}
+                if deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
+                    break;
+                }
+
+                let bit_one = cx.extract(expr, k, Width::W1)?;
+                let test_lit = if s0 {
+                    bit_one
+                } else {
+                    cx.un(UnOp::Not, bit_one)?
+                };
+                probe_assumptions.truncate(assumptions.len());
+                probe_assumptions.push(test_lit);
+
+                match solver.check_within(cx, &probe_assumptions, deadline)? {
+                    Status::Unsat => {
+                        let mask = crate::facts::known::bv_shl(&BitVec::one(w), u32::from(k));
+                        if s0 {
+                            kz = crate::facts::known::bv_or(&kz, &mask);
+                        } else {
+                            ko = crate::facts::known::bv_or(&ko, &mask);
+                        }
+                    }
+                    Status::Sat => {
+                        if let Some(v) = solver.value(cx, expr)? {
+                            record_into(&v, &mut seen_zero, &mut seen_one, &mut any_witness);
+                        }
+                    }
+                    Status::Unknown(Unknown::Deadline) => break,
+                    Status::Unknown(_) => {}
+                }
             }
-        }
 
-        if saved_model.is_some() {
-            self.model = saved_model;
-            self.last = saved_last;
-        }
-
-        let kb = KnownBits::new(kz, ko).unwrap_or_else(|| prelim.known());
-        let tightened = Facts::new(kb, ur, sr)
-            .and_then(|f| f.meet(&prelim))
-            .unwrap_or(prelim);
-        Ok(Some(tightened))
+            let kb = KnownBits::new(kz, ko).unwrap_or_else(|| prelim.known());
+            let tightened = Facts::new(kb, ur, sr)
+                .and_then(|f| f.meet(&prelim))
+                .unwrap_or(prelim);
+            Ok(Some(tightened))
+        })
     }
 
     /// Checks whether `target` is uniquely determined by `inputs` under the current assertions:
@@ -2326,17 +2347,7 @@ impl Solver {
         if cx.as_const(target)?.is_some() || inputs.contains(&target) {
             return Ok(Truth::True);
         }
-        let target_syms = cx.symbols_in(&[target])?;
-        if target_syms.is_empty() {
-            return Ok(Truth::True);
-        }
-        let mut direct_input_syms = HashSet::new();
-        for &inp in inputs {
-            if let Some(id) = cx.symbol_id(inp)? {
-                direct_input_syms.insert(id);
-            }
-        }
-        if target_syms.iter().all(|s| direct_input_syms.contains(s)) {
+        if built_from_inputs(cx, target, inputs) {
             return Ok(Truth::True);
         }
 
@@ -2349,38 +2360,37 @@ impl Solver {
             all_roots.extend_from_slice(inputs);
             all_roots.push(target);
 
-            let syms = cx.symbols_in(&all_roots)?;
-            let mut subst_map: Vec<(Expr, Expr)> = Vec::with_capacity(syms.len());
-            let mut kb_preds: Vec<Expr> = Vec::new();
-            let mut seen = HashSet::with_capacity(syms.len());
-            for sym in syms {
-                if !seen.insert(sym) {
-                    continue;
-                }
-                let (Some(key), Some(sw)) = (cx.symbol_key(sym).cloned(), cx.symbol_width(sym))
-                else {
-                    continue;
+            let ids = cx.ids(&all_roots)?;
+            let mut replacements = crate::hash::IdMap::default();
+            let mut kb_preds = Vec::new();
+            for id in cx.post_order_ids(&ids) {
+                let fresh = match cx.node(id).op {
+                    crate::expr::OpCode::Sym => {
+                        let original = cx.handle(id);
+                        let fresh = cx.fresh_symbol(cx.width_of(id))?;
+                        if let Some(kb) = cx.declared_known(original)? {
+                            let mask = cx.constant(&kb.known())?;
+                            let ones = cx.constant(&kb.known_one())?;
+                            for symbol in [original, fresh] {
+                                let masked = cx.bin(BinOp::And, symbol, mask)?;
+                                kb_preds.push(cx.eq(masked, ones)?);
+                            }
+                        }
+                        fresh.index()
+                    }
+                    crate::expr::OpCode::ArrSym => {
+                        let (index, elem) = cx.array_sort(cx.array_handle(id))?;
+                        cx.fresh_array_symbol(index, elem)?.index()
+                    }
+                    _ => continue,
                 };
-                let Some(sym1) = cx.find_symbol(&key) else {
-                    continue;
-                };
-                let sym2 = cx.fresh_symbol(sw)?;
-                if let Some(kb) = cx.declared_known(sym1)? {
-                    let mask = cx.constant(&kb.known())?;
-                    let ones = cx.constant(&kb.known_one())?;
-                    let m1 = cx.bin(BinOp::And, sym1, mask)?;
-                    let m2 = cx.bin(BinOp::And, sym2, mask)?;
-                    kb_preds.push(cx.cmp(crate::CmpOpExt::Eq, m1, ones)?);
-                    kb_preds.push(cx.cmp(crate::CmpOpExt::Eq, m2, ones)?);
-                }
-                subst_map.push((sym1, sym2));
+                replacements.insert(id, fresh);
             }
-
-            let copy2 = if subst_map.is_empty() {
-                all_roots.clone()
-            } else {
-                cx.substitute(&all_roots, &subst_map)?
-            };
+            let copy2: Vec<_> = cx
+                .substitute_ids(&ids, &replacements)?
+                .into_iter()
+                .map(|id| cx.handle(id))
+                .collect();
             let n_assert = self.assertions.len();
             let n_assume = assumptions.len();
             let n_in = inputs.len();
@@ -2475,9 +2485,36 @@ impl Solver {
                 }
             }
         }
-        let saved_model = self.model.clone();
-        let saved_last = self.last.clone();
+        self.preserving_witness(|solver| {
+            solver.synthesize_from_samples(cx, target, tw, inputs, assumptions, deadline, samples)
+        })
+    }
 
+    fn preserving_witness<T>(
+        &mut self,
+        probe: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let saved = (
+            self.model.clone(),
+            self.array_model.clone(),
+            self.last.clone(),
+        );
+        let result = probe(self);
+        (self.model, self.array_model, self.last) = saved;
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn synthesize_from_samples(
+        &mut self,
+        cx: &mut Context,
+        target: Expr,
+        tw: Width,
+        inputs: &[Expr],
+        assumptions: &[Expr],
+        deadline: Option<Deadline<'_>>,
+        mut samples: Vec<(Vec<BitVec>, BitVec)>,
+    ) -> Result<Option<Expr>, Error> {
         // Check whether `target` is constant under `self.assertions` + `assumptions`.
         if let Some((_, v0)) = samples.first().cloned() {
             let c0 = cx.constant(&v0)?;
@@ -2486,8 +2523,6 @@ impl Solver {
             probe_a.push(ne0);
             match self.check_within(cx, &probe_a, deadline)? {
                 Status::Unsat => {
-                    self.model = saved_model;
-                    self.last = saved_last;
                     return Ok(Some(c0));
                 }
                 Status::Sat => {
@@ -2499,8 +2534,6 @@ impl Solver {
                 }
                 Status::Unknown(_) => {
                     if deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
-                        self.model = saved_model;
-                        self.last = saved_last;
                         return Ok(None);
                     }
                 }
@@ -2509,31 +2542,17 @@ impl Solver {
 
         // 2. Empty `inputs`: since `target` takes >= 2 values, it cannot be a function of `[]`.
         if inputs.is_empty() {
-            self.model = saved_model;
-            self.last = saved_last;
             return Ok(None);
         }
 
         // 3. Direct syntactic membership or symbol subset check.
         if inputs.contains(&target) {
-            self.model = saved_model;
-            self.last = saved_last;
             return Ok(Some(target));
         }
-        let target_syms = cx.symbols_in(&[target])?;
-        let mut direct_in_syms = HashSet::new();
-        for &inp in inputs {
-            if let Some(id) = cx.symbol_id(inp)? {
-                direct_in_syms.insert(id);
-            }
-        }
-        if !target_syms.is_empty() && target_syms.iter().all(|s| direct_in_syms.contains(s)) {
-            let simp = crate::engine::Engine::standard().simplify(cx, target)?.expr;
+        if built_from_inputs(cx, target, inputs) {
             if let CheckCand::Verified(out) =
-                self.verify_functional_cand(cx, target, simp, inputs, assumptions, deadline)?
+                self.verify_functional_cand(cx, target, target, inputs, assumptions, deadline)?
             {
-                self.model = saved_model;
-                self.last = saved_last;
                 return Ok(Some(out));
             }
         }
@@ -2541,13 +2560,9 @@ impl Solver {
         // 4. Implicit functional dependency gate.
         let det = self.is_determined_by_within(cx, target, inputs, assumptions, deadline)?;
         if det == Truth::False {
-            self.model = saved_model;
-            self.last = saved_last;
             return Ok(None);
         }
         if det == Truth::Unknown && deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
-            self.model = saved_model;
-            self.last = saved_last;
             return Ok(None);
         }
 
@@ -2579,8 +2594,6 @@ impl Solver {
             let cand = cx.substitute(&[cand_p], &proxy_to_input)?[0];
             match self.verify_functional_cand(cx, target, cand, inputs, assumptions, deadline)? {
                 CheckCand::Verified(out) => {
-                    self.model = saved_model;
-                    self.last = saved_last;
                     return Ok(Some(out));
                 }
                 CheckCand::Counterexample(cex) => {
@@ -2593,8 +2606,6 @@ impl Solver {
         }
 
         if det != Truth::True {
-            self.model = saved_model;
-            self.last = saved_last;
             return Ok(None);
         }
 
@@ -2611,8 +2622,6 @@ impl Solver {
             deadline,
             &mut samples,
         )? {
-            self.model = saved_model;
-            self.last = saved_last;
             return Ok(Some(out));
         }
 
@@ -2628,8 +2637,6 @@ impl Solver {
             deadline,
             &mut samples,
         )? {
-            self.model = saved_model;
-            self.last = saved_last;
             return Ok(Some(out));
         }
 
@@ -2645,13 +2652,9 @@ impl Solver {
             deadline,
             &mut samples,
         )? {
-            self.model = saved_model;
-            self.last = saved_last;
             return Ok(Some(out));
         }
 
-        self.model = saved_model;
-        self.last = saved_last;
         Ok(None)
     }
 
@@ -2667,7 +2670,8 @@ impl Solver {
         let mut all = Vec::with_capacity(inputs.len() + 1);
         all.extend_from_slice(inputs);
         all.push(target);
-        let mut vals = eval_in(cx, &all, m)?;
+        let mut vals =
+            eval_in_with_arrays(cx, &all, m, self.array_model.as_deref().unwrap_or(&[]))?;
         let out_v = vals.pop().expect("target appended");
         Ok(Some((vals, out_v)))
     }
@@ -2706,13 +2710,20 @@ impl Solver {
         assumptions: &[Expr],
         deadline: Option<Deadline<'_>>,
     ) -> Result<CheckCand, Error> {
-        let simp = crate::engine::Engine::standard().simplify(cx, cand)?.expr;
-        let ne = cx.cmp(crate::CmpOpExt::Ne, target, simp)?;
+        let simplified = crate::engine::Engine::standard().simplify(cx, cand)?.expr;
+        let candidate = if built_from_inputs(cx, simplified, inputs) {
+            simplified
+        } else if built_from_inputs(cx, cand, inputs) {
+            cand
+        } else {
+            return Ok(CheckCand::Undecided);
+        };
+        let ne = cx.cmp(crate::CmpOpExt::Ne, target, candidate)?;
         let mut check_a = Vec::with_capacity(assumptions.len() + 1);
         check_a.extend_from_slice(assumptions);
         check_a.push(ne);
         match self.check_within(cx, &check_a, deadline)? {
-            Status::Unsat => Ok(CheckCand::Verified(simp)),
+            Status::Unsat => Ok(CheckCand::Verified(candidate)),
             Status::Sat => match self.read_io_sample(cx, inputs, target)? {
                 Some(cex) => Ok(CheckCand::Counterexample(cex)),
                 None => Ok(CheckCand::Undecided),
@@ -5298,6 +5309,20 @@ fn holds_with_arrays(
     Ok(eval_in_map_with_arrays(cx, ps, &map, arrays)?
         .iter()
         .all(|v| !v.is_zero()))
+}
+
+/// Treat supplied expressions as leaves. Any remaining free word or array
+/// would make this an open expression in the caller's inputs.
+fn built_from_inputs(cx: &mut Context, expr: Expr, inputs: &[Expr]) -> bool {
+    let inputs: HashSet<_> = inputs.iter().copied().collect();
+    cx.post_order_ids_pruned(&[expr.index()], |e| inputs.contains(&e))
+        .into_iter()
+        .all(|id| {
+            !matches!(
+                cx.node(id).op,
+                crate::expr::OpCode::Sym | crate::expr::OpCode::ArrSym
+            )
+        })
 }
 
 enum CheckCand {

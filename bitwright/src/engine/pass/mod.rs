@@ -476,7 +476,11 @@ pub(super) fn push_context(
     root: u32,
     max_new: u32,
 ) -> Result<Option<u32>, Stop> {
-    r.build(cx, |cx| context::push(cx, root, max_new))
+    r.build_metered(cx, |cx, meter| {
+        context::push(cx, root, max_new, &mut || {
+            Ok(meter.charge(Counter::PassWork, 1)?)
+        })
+    })
 }
 
 /// `root` with its pieces that depend only on a few conditions written as tables

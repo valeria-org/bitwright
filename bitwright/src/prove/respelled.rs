@@ -84,7 +84,7 @@ struct Fingerprints {
 }
 
 impl Fingerprints {
-    fn build(cx: &Context, roots: &[u32], limit: usize) -> Self {
+    fn build(cx: &Context, roots: &[u32], limit: usize) -> Option<Self> {
         let mut order = Vec::new();
         let mut seen: IdMap<u32, ()> = IdMap::default();
         let mut stack: Vec<(u32, bool)> = Vec::new();
@@ -96,8 +96,11 @@ impl Fingerprints {
                 order.push(id);
                 continue;
             }
-            if seen.contains_key(&id) || seen.len() >= limit {
+            if seen.contains_key(&id) {
                 continue;
+            }
+            if seen.len() >= limit {
+                return None;
             }
             seen.insert(id, ());
             stack.push((id, true));
@@ -273,7 +276,7 @@ impl Fingerprints {
             };
             vals.insert(id, v);
         }
-        Self { vals, bloom, size }
+        Some(Self { vals, bloom, size })
     }
 
     fn bool_sig(&self, id: u32) -> Option<u8> {
@@ -546,6 +549,7 @@ fn collect_facts(
 /// Non-reentrant unconditional sub-prover used by Passes A, B, and C.
 struct SubProver<'a> {
     engine: &'a Engine,
+    cfg: &'a Config,
     per_call: Budget,
     deadline: Option<Deadline<'a>>,
     proofs_left: usize,
@@ -554,25 +558,28 @@ struct SubProver<'a> {
     xor_cache: BTreeMap<(u32, u32, bool), bool>,
 }
 
+fn quarter(b: Budget) -> Budget {
+    Budget {
+        node_visits: b.node_visits.div_ceil(4),
+        candidates: b.candidates.div_ceil(4),
+        match_steps: b.match_steps.div_ceil(4),
+        rewrites: b.rewrites.div_ceil(4),
+        new_nodes: b.new_nodes.div_ceil(4),
+        fact_work: b.fact_work.div_ceil(4),
+        pass_work: b.pass_work.div_ceil(4),
+        mba_calls: b.mba_calls.div_ceil(4),
+        mba_steps: b.mba_steps.div_ceil(4),
+        eqsat_nodes: b.eqsat_nodes.div_ceil(4),
+        eqsat_work: b.eqsat_work.div_ceil(4),
+    }
+}
+
 impl<'a> SubProver<'a> {
-    fn new(engine: &'a Engine, cfg_budget: &Budget, deadline: Option<Deadline<'a>>) -> Self {
-        let cap = Budget::fuel(SUB_ENGINE_FUEL);
-        let quarter = Budget {
-            node_visits: (cfg_budget.node_visits / 4).max(1),
-            candidates: (cfg_budget.candidates / 4).max(1),
-            match_steps: (cfg_budget.match_steps / 4).max(1),
-            rewrites: (cfg_budget.rewrites / 4).max(1),
-            new_nodes: (cfg_budget.new_nodes / 4).max(1),
-            fact_work: (cfg_budget.fact_work / 4).max(1),
-            pass_work: (cfg_budget.pass_work / 4).max(1),
-            mba_calls: (cfg_budget.mba_calls / 4).max(1),
-            mba_steps: (cfg_budget.mba_steps / 4).max(1),
-            eqsat_nodes: (cfg_budget.eqsat_nodes / 4).max(1),
-            eqsat_work: (cfg_budget.eqsat_work / 4).max(1),
-        };
+    fn new(engine: &'a Engine, cfg: &'a Config, deadline: Option<Deadline<'a>>) -> Self {
         Self {
             engine,
-            per_call: cap.min(&quarter),
+            cfg,
+            per_call: Budget::fuel(SUB_ENGINE_FUEL).min(&quarter(cfg.simplify_budget)),
             deadline,
             proofs_left: MAX_PROOFS,
             bitpos_ws: crate::engine::pass::bitpos_mba::LinearWorkspace::new(),
@@ -608,7 +615,7 @@ impl<'a> SubProver<'a> {
         if let Some(&res) = self.eq_cache.get(&key) {
             return Ok(res);
         }
-        if self.proofs_left == 0 || self.expired() {
+        if self.proofs_left == 0 || self.expired() || !charge_work(allowance, 1) {
             return Ok(false);
         }
         self.proofs_left -= 1;
@@ -617,11 +624,12 @@ impl<'a> SubProver<'a> {
             self.prove_bool_equiv_uncached(cx, p, q, false, allowance)?
         } else {
             let mut proved = false;
-            if w <= 64 {
-                let lcfg =
-                    crate::engine::pass::bitpos_mba::LinearConfig::default().with_max_work(1 << 14);
+            let linear_work = allowance.remaining().pass_work.min(1 << 14);
+            if w <= 64 && linear_work > 0 {
+                let lcfg = crate::engine::pass::bitpos_mba::LinearConfig::default()
+                    .with_max_work(linear_work);
                 let mut work = 0u64;
-                if crate::engine::pass::bitpos_mba::decide_linear_equal_id(
+                let equal = crate::engine::pass::bitpos_mba::decide_linear_equal_id(
                     cx,
                     p,
                     q,
@@ -629,9 +637,8 @@ impl<'a> SubProver<'a> {
                     &lcfg,
                     &mut self.bitpos_ws,
                     &mut work,
-                )? {
-                    proved = true;
-                }
+                )?;
+                proved = charge_work(allowance, work) && equal;
             }
             if !proved && !self.expired() {
                 let eq = cx.c_cmp(CmpOp::Eq, p, q)?;
@@ -674,7 +681,7 @@ impl<'a> SubProver<'a> {
         if let Some(&res) = self.xor_cache.get(&key) {
             return Ok(res);
         }
-        if self.proofs_left == 0 || self.expired() {
+        if self.proofs_left == 0 || self.expired() || !charge_work(allowance, 1) {
             return Ok(false);
         }
         self.proofs_left -= 1;
@@ -724,35 +731,73 @@ impl<'a> SubProver<'a> {
         if let Some(cv) = cx.const_val(sid) {
             return Ok(!cv.is_zero());
         }
-        if self.expired() {
+        if self.expired() || allowance.remaining().pass_work == 0 {
+            return Ok(false);
+        }
+        let walk_cap = allowance.remaining().pass_work.min(65_536) as usize;
+        let words = dag_size_capped(cx, sid, walk_cap);
+        if !charge_work(allowance, words as u64) || words > walk_cap {
             return Ok(false);
         }
         // Small unconditional demanded-bits enumeration (handles narrow slice checks fast).
         let enum_cfg = Config::default()
-            .with_early_enumeration_bits(10)
-            .with_enumeration_work(1 << 18);
-        if let Some((out, _, false)) =
+            .with_early_enumeration_bits(self.cfg.early_enumeration_bits.min(10))
+            .with_enumeration_work(
+                self.cfg
+                    .enumeration_work
+                    .min(1 << 18)
+                    .min(allowance.remaining().pass_work),
+            );
+        if let Some((out, _, word_evaluations, false)) =
             sample_words::try_early_enumerate(cx, sid, &[], None, &enum_cfg, self.deadline)
         {
+            if !charge_work(allowance, word_evaluations) {
+                return Ok(false);
+            }
             match out {
                 super::Outcome::Proved(_) => return Ok(true),
                 super::Outcome::Refuted(_) => return Ok(false),
                 super::Outcome::Unknown(_) => {}
             }
         }
-        if dag_size_capped(cx, sid, SUB_SAT_MAX_WORD_NODES) > SUB_SAT_MAX_WORD_NODES {
+        if words > SUB_SAT_MAX_WORD_NODES || self.expired() {
             return Ok(false);
         }
-        mini_sat_valid(cx, sid)
+        mini_sat_valid(cx, sid, self.cfg, allowance)
     }
 }
 
+/// Candidate evaluation, AIG nodes and mini-search operations all use the shared
+/// simplification pass-work account, including across calls on sibling conjuncts.
+fn charge_work(allowance: &mut Allowance, units: u64) -> bool {
+    let available = allowance.remaining().pass_work;
+    allowance.spend(&Budget {
+        pass_work: units.min(available),
+        ..Budget::ZERO
+    });
+    units <= available
+}
+
 /// Non-reentrant bit-blast + ANF + mini-SAT validity check on a small unconditional 1-bit goal.
-fn mini_sat_valid(cx: &mut Context, goal: u32) -> Result<bool, Error> {
-    let mut b = Blaster::new(cx, SUB_SAT_MAX_AIG_NODES);
+fn mini_sat_valid(
+    cx: &mut Context,
+    goal: u32,
+    cfg: &Config,
+    allowance: &mut Allowance,
+) -> Result<bool, Error> {
+    let max_nodes = SUB_SAT_MAX_AIG_NODES
+        .min(cfg.max_nodes)
+        .min(allowance.remaining().pass_work.min(usize::MAX as u64) as usize);
+    if max_nodes <= 1 {
+        return Ok(false);
+    }
+    let mut b = Blaster::new(cx, max_nodes);
+    b.g.limit_nodes(max_nodes);
     b.compact_adders = true;
-    let lit = match b.blast(goal) {
-        Ok(bits) if b.g.len() <= SUB_SAT_MAX_AIG_NODES => bits[0],
+    let result = b.blast(goal);
+    let within_budget = charge_work(allowance, b.g.len() as u64);
+    let lit = match result {
+        Ok(bits) if within_budget && b.g.len() <= max_nodes => bits[0],
         _ => return Ok(false),
     };
     if !b.ext_calls.is_empty() || !b.arrays.is_empty() {
@@ -764,11 +809,27 @@ fn mini_sat_valid(cx: &mut Context, goal: u32) -> Result<bool, Error> {
     if lit == aig::FALSE {
         return Ok(false);
     }
-    let (verdict, _) = anf::decide(&b.g, lit, &b.ext_axioms, 4096);
-    match verdict {
-        anf::Verdict::Valid => return Ok(true),
-        anf::Verdict::Fails(_) => return Ok(false),
-        anf::Verdict::Unknown => {}
+    let algebra_work = allowance
+        .remaining()
+        .pass_work
+        .min(cfg.algebra_work)
+        .min(4096);
+    if algebra_work != 0 {
+        let (verdict, stats) = anf::decide(&b.g, lit, &b.ext_axioms, algebra_work);
+        if !charge_work(allowance, stats.products) {
+            return Ok(false);
+        }
+        match verdict {
+            anf::Verdict::Valid => return Ok(true),
+            anf::Verdict::Fails(_) => return Ok(false),
+            anf::Verdict::Unknown => {}
+        }
+    }
+    if cfg.max_conflicts == 0
+        || cfg.max_propagations == 0
+        || !charge_work(allowance, b.g.len() as u64)
+    {
+        return Ok(false);
     }
     let mut solver = Solver::new();
     let mut roots = Vec::with_capacity(1 + b.ext_axioms.len());
@@ -779,11 +840,50 @@ fn mini_sat_valid(cx: &mut Context, goal: u32) -> Result<bool, Error> {
         cnf.assert(e, &mut solver);
     }
     cnf.assert(lit ^ 1, &mut solver);
+    let remaining = allowance.remaining().pass_work;
     let limits = Limits {
-        conflicts: SUB_SAT_MAX_CONFLICTS,
-        propagations: SUB_SAT_MAX_PROPAGATIONS,
+        conflicts: cfg.max_conflicts.min(SUB_SAT_MAX_CONFLICTS).min(remaining),
+        propagations: cfg
+            .max_propagations
+            .min(SUB_SAT_MAX_PROPAGATIONS)
+            .min(remaining),
     };
-    Ok(matches!(solver.solve_within(limits), Answer::Unsat))
+    let answer = solver.solve_within(limits);
+    Ok(
+        charge_work(allowance, solver.propagations.max(solver.conflicts))
+            && matches!(answer, Answer::Unsat),
+    )
+}
+
+/// This optional prepass precedes the question's ordinary simplification. Leave three
+/// quarters of the original budget for that simplification, even when several
+/// sibling conjuncts are respelled in succession.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn before_simplification(
+    cx: &mut Context,
+    goal: u32,
+    assumptions: Option<&Assumptions>,
+    extra_facts: &[(u32, bool)],
+    cfg: &Config,
+    engine: &Engine,
+    shared: &mut Allowance,
+    deadline: Option<Deadline<'_>>,
+) -> Result<u32, Error> {
+    let initial = cfg.simplify_budget;
+    let reserved = initial.saturating_sub(&quarter(initial));
+    let mut allowance = Allowance::new(shared.remaining().saturating_sub(&reserved));
+    let result = apply(
+        cx,
+        goal,
+        assumptions,
+        extra_facts,
+        cfg,
+        engine,
+        &mut allowance,
+        deadline,
+    );
+    shared.spend(&allowance.spent());
+    result
 }
 
 /// Rewrites `goal` by replacing BV comparisons and 1-bit guards that are unconditionally
@@ -806,6 +906,9 @@ pub(super) fn apply(
         return Ok(goal);
     }
     let current = assumptions.map(|a| a.refreshed(cx)).transpose()?;
+    if allowance.remaining().pass_work == 0 {
+        return Ok(goal);
+    }
     let (cmp_facts, cond_facts, direct_facts) = collect_facts(cx, current.as_deref(), extra_facts);
 
     // Single bounded walk of `goal` to collect comparisons and candidate 1-bit guards.
@@ -908,9 +1011,20 @@ pub(super) fn apply(
     for &(f, _) in &cond_facts {
         fp_roots.push(f);
     }
-    let fp = Fingerprints::build(cx, &fp_roots, MAX_NODES * 2);
+    let fp_limit =
+        (allowance.remaining().pass_work / SAMPLES as u64).min((MAX_NODES * 2) as u64) as usize;
+    if fp_limit == 0 {
+        return Ok(goal);
+    }
+    let Some(fp) = Fingerprints::build(cx, &fp_roots, fp_limit) else {
+        // The prefilter could not inspect the whole candidate. Missing samples
+        // must not turn a tight budget into extra speculative proof attempts.
+        charge_work(allowance, fp_limit as u64);
+        return Ok(goal);
+    };
+    charge_work(allowance, fp.vals.len() as u64 * SAMPLES as u64);
 
-    let mut prover = SubProver::new(engine, &cfg.simplify_budget, deadline);
+    let mut prover = SubProver::new(engine, cfg, deadline);
     let mut repl: IdMap<u32, u32> = IdMap::default();
     let mut const_true: Option<u32> = None;
     let mut const_false: Option<u32> = None;
@@ -943,6 +1057,9 @@ pub(super) fn apply(
                 break;
             }
             for &(fa, fb, wmask) in &cmp_facts {
+                if !charge_work(allowance, 1) {
+                    break 'cmps;
+                }
                 // Same orientation: (a, b) vs (fa, fb).
                 if let Some(val) = worlds::decide(wmask, op) {
                     let pair = if a == fa && b != fb {
@@ -992,6 +1109,9 @@ pub(super) fn apply(
             }
             let c_sig = fp.bool_sig(c);
             for &(f, val) in &cond_facts {
+                if !charge_work(allowance, 1) {
+                    break 'cands;
+                }
                 if c == f || !fp.shares_symbol(c, f) {
                     continue;
                 }
@@ -1031,7 +1151,7 @@ pub(super) fn apply(
         // Group by canonical 8-bit signature `min(sig, !sig)` so only signature-compatible
         // guards are compared.
         let mut buckets: BTreeMap<u8, Vec<(u32, u8)>> = BTreeMap::new();
-        for (sz, g) in ordered {
+        'guards: for (sz, g) in ordered {
             if prover.proofs_left == 0 || prover.expired() {
                 break;
             }
@@ -1042,6 +1162,9 @@ pub(super) fn apply(
             let reps = buckets.entry(canon).or_default();
             let mut matched: Option<(u32, bool)> = None;
             for &(rep, rep_sig) in reps.iter() {
+                if !charge_work(allowance, 1) {
+                    break 'guards;
+                }
                 if !fp.shares_symbol(rep, g) {
                     continue;
                 }
@@ -1074,4 +1197,47 @@ pub(super) fn apply(
         return Ok(goal);
     }
     Ok(cx.substitute_ids(&[goal], &repl)?[0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Width;
+
+    #[test]
+    fn division_gate_budget_in_respell_uses_the_shared_account() {
+        let mut cx = Context::new();
+        let x = cx.symbol("x", Width::W128).unwrap();
+        let y = cx.symbol("y", Width::W128).unwrap();
+        let z = cx.symbol("z", Width::W128).unwrap();
+        let q = cx.udiv(x, y).unwrap();
+        let rem = cx.urem(x, y).unwrap();
+        let aligned = cx.sub(x, rem).unwrap();
+        let q2 = cx.udiv(aligned, y).unwrap();
+        let condition = cx.eq(z, q2).unwrap();
+        let equivalent = cx.eq(z, q).unwrap();
+        let mut facts = Assumptions::new();
+        facts.assume_true(&mut cx, equivalent).unwrap();
+        let no_fuel = Config::default().with_simplify_fuel(0);
+        assert_eq!(
+            super::super::respell(&mut cx, condition, &facts, &no_fuel).unwrap(),
+            condition
+        );
+
+        let cfg = Config::default();
+        let true_id = cx.bool(true).unwrap().index();
+        let mut allowance = Allowance::new(Budget {
+            pass_work: 500,
+            ..Budget::ZERO
+        });
+        assert!(!mini_sat_valid(&mut cx, condition.index(), &cfg, &mut allowance).unwrap());
+        assert_eq!(allowance.spent().pass_work, 500);
+        // The same account carries into the next candidate even for a trivial circuit.
+        assert!(!mini_sat_valid(&mut cx, true_id, &cfg, &mut allowance).unwrap());
+        let mut fresh = Allowance::new(Budget::fuel(16));
+        assert!(mini_sat_valid(&mut cx, true_id, &cfg, &mut fresh).unwrap());
+        let before = fresh.spent();
+        assert!(!mini_sat_valid(&mut cx, true_id, &cfg.with_max_nodes(1), &mut fresh).unwrap());
+        assert_eq!(fresh.spent(), before);
+    }
 }
