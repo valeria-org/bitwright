@@ -86,6 +86,69 @@ impl GuardFacts {
     }
 }
 
+/// Follow short chains of set-bit containment and propagate disjointness down them.
+/// Larger guard sets still use all their direct facts.
+fn implied_masks<E>(
+    rels: &[RelFact],
+    visit: &mut impl FnMut() -> Result<(), E>,
+) -> Result<Vec<RelFact>, E> {
+    const LIMIT: usize = 16;
+    let mut extra = Vec::new();
+    if !(2..=LIMIT).contains(&rels.len())
+        || !rels.iter().any(|r| matches!(r, RelFact::Contained { .. }))
+        || rels
+            .iter()
+            .filter(|r| matches!(r, RelFact::Contained { .. } | RelFact::Disjoint { .. }))
+            .nth(1)
+            .is_none()
+    {
+        return Ok(extra);
+    }
+    let mut i = 0;
+    while i < rels.len() + extra.len() {
+        for direct in rels {
+            visit()?;
+            let current = if i < rels.len() {
+                &rels[i]
+            } else {
+                &extra[i - rels.len()]
+            };
+            let (subset, middle, other) = match (current, direct) {
+                (RelFact::Contained { subset, superset }, other) => (*subset, *superset, other),
+                (other @ RelFact::Disjoint { .. }, RelFact::Contained { subset, superset }) => {
+                    (*subset, *superset, other)
+                }
+                _ => continue,
+            };
+            let fact = match other {
+                RelFact::Contained {
+                    subset: next,
+                    superset,
+                } if *next == middle && *superset != subset => RelFact::Contained {
+                    subset,
+                    superset: *superset,
+                },
+                RelFact::Disjoint { a, b } if middle == *a || middle == *b => {
+                    let peer = if middle == *a { *b } else { *a };
+                    RelFact::Disjoint {
+                        a: subset.min(peer),
+                        b: subset.max(peer),
+                    }
+                }
+                _ => continue,
+            };
+            if !rels.contains(&fact) && !extra.contains(&fact) {
+                extra.push(fact);
+                if extra.len() == LIMIT {
+                    return Ok(extra);
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(extra)
+}
+
 /// Outcome of inspecting `lhs == rhs` for a two-source bit-slice or full-width congruence.
 pub(crate) enum SliceCheck {
     None,
@@ -419,21 +482,47 @@ fn fixes_with<E>(
     depth: u32,
     visit: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<(), E> {
-    visit()?;
-    if depth > 16 || cx.wid(c) != 1 || cx.is_const(c) {
+    // Small guard trees need no table. Once a scan grows, shared conditions
+    // only need another visit if the new path leaves more depth to explore.
+    let mut small_visits = 0;
+    let mut earliest = IdMap::default();
+    fixes_at(cx, c, want, out, depth, &mut |id, polarity, level| {
+        visit()?;
+        if small_visits < 16 {
+            small_visits += 1;
+            return Ok(true);
+        }
+        let previous = earliest.entry((id, polarity)).or_insert(u32::MAX);
+        if level >= *previous {
+            return Ok(false);
+        }
+        *previous = level;
+        Ok(true)
+    })
+}
+
+fn fixes_at<E>(
+    cx: &Context,
+    c: u32,
+    want: bool,
+    out: &mut GuardFacts,
+    depth: u32,
+    visit: &mut impl FnMut(u32, bool, u32) -> Result<bool, E>,
+) -> Result<(), E> {
+    if !visit(c, want, depth)? || depth > 16 || cx.wid(c) != 1 || cx.is_const(c) {
         return Ok(());
     }
     let n = cx.node(c);
     match n.op {
-        OpCode::Not => fixes_with(cx, n.a, !want, out, depth + 1, visit)?,
+        OpCode::Not => fixes_at(cx, n.a, !want, out, depth + 1, visit)?,
         OpCode::And if want => {
             out.bits.push(Fact {
                 x: c,
                 mask: BitVec::one(Width::W1),
                 value: BitVec::from_bool(want),
             });
-            fixes_with(cx, n.a, true, out, depth + 1, visit)?;
-            fixes_with(cx, n.b, true, out, depth + 1, visit)?;
+            fixes_at(cx, n.a, true, out, depth + 1, visit)?;
+            fixes_at(cx, n.b, true, out, depth + 1, visit)?;
         }
         OpCode::Or if !want => {
             out.bits.push(Fact {
@@ -441,8 +530,8 @@ fn fixes_with<E>(
                 mask: BitVec::one(Width::W1),
                 value: BitVec::from_bool(want),
             });
-            fixes_with(cx, n.a, false, out, depth + 1, visit)?;
-            fixes_with(cx, n.b, false, out, depth + 1, visit)?;
+            fixes_at(cx, n.a, false, out, depth + 1, visit)?;
+            fixes_at(cx, n.b, false, out, depth + 1, visit)?;
         }
         OpCode::Select => {
             out.bits.push(Fact {
@@ -454,14 +543,14 @@ fn fixes_with<E>(
                 .const_val(n.c)
                 .is_some_and(|v| v.to_u64() == Some(u64::from(!want)))
             {
-                fixes_with(cx, n.a, true, out, depth + 1, visit)?;
-                fixes_with(cx, n.b, want, out, depth + 1, visit)?;
+                fixes_at(cx, n.a, true, out, depth + 1, visit)?;
+                fixes_at(cx, n.b, want, out, depth + 1, visit)?;
             } else if cx
                 .const_val(n.b)
                 .is_some_and(|v| v.to_u64() == Some(u64::from(!want)))
             {
-                fixes_with(cx, n.a, false, out, depth + 1, visit)?;
-                fixes_with(cx, n.c, want, out, depth + 1, visit)?;
+                fixes_at(cx, n.a, false, out, depth + 1, visit)?;
+                fixes_at(cx, n.c, want, out, depth + 1, visit)?;
             }
         }
         OpCode::Extract => {
@@ -522,6 +611,35 @@ fn fixes_with<E>(
                         out.conflict = true;
                     }
                 }
+            }
+        }
+        OpCode::Ult | OpCode::Ule => {
+            out.bits.push(Fact {
+                x: c,
+                mask: BitVec::one(Width::W1),
+                value: BitVec::from_bool(want),
+            });
+            let (x, y) = match (n.op, want) {
+                (OpCode::Ult, true) => (n.a, n.b),
+                (OpCode::Ule, false) => (n.b, n.a),
+                _ => return Ok(()),
+            };
+            // x <u y implies y != 0, quotient zero and remainder x. Probe the
+            // intern table so an unrelated guard does not trigger an arm walk.
+            let w = cx.width_of(x);
+            if let Some(q) = cx.find(&Node::new(OpCode::UDiv, w.bits(), x, y, 0)) {
+                out.bits.push(Fact {
+                    x: q,
+                    mask: BitVec::ones(w),
+                    value: BitVec::zero(w),
+                });
+            }
+            if let Some(r) = cx.find(&Node::new(OpCode::URem, w.bits(), x, y, 0)) {
+                out.rels.push(RelFact::Full {
+                    hi: r,
+                    lo: x,
+                    op: RelOp::Equal,
+                });
             }
         }
         OpCode::FEq if want => {
@@ -1116,10 +1234,22 @@ fn put_in<E: From<Error>>(
     merged.extend(more);
 
     // Every child precedes its parent in the arena. A later fact cannot occur in this arm.
+    use crate::engine::dispatch::bit;
+    const MASK_SITES: u128 =
+        bit(OpCode::And) | bit(OpCode::Or) | bit(OpCode::Xor) | bit(OpCode::Add) | bit(OpCode::Sub);
+    let has_mask_site = cx.meta[e as usize].ops & MASK_SITES != 0;
+    let implied = if has_mask_site {
+        implied_masks(&gf.rels, visit)?
+    } else {
+        Vec::new()
+    };
+    let relations = gf.rels.iter().chain(&implied);
     let may_apply = merged.iter().any(|f| f.x <= e)
-        || gf.rels.iter().any(|rel| match rel {
-            RelFact::Disjoint { a, b } => *a <= e && *b <= e,
-            RelFact::Contained { subset, superset } => *subset <= e && *superset <= e,
+        || relations.clone().any(|rel| match rel {
+            RelFact::Disjoint { a, b } => has_mask_site && *a <= e && *b <= e,
+            RelFact::Contained { subset, superset } => {
+                has_mask_site && *subset <= e && *superset <= e
+            }
             RelFact::Full { hi, .. } | RelFact::Slice { hi, .. } => *hi <= e,
         });
     if !may_apply {
@@ -1157,7 +1287,7 @@ fn put_in<E: From<Error>>(
     }
 
     let mut slice_rels: Vec<(u32, u32, BitVec, BitVec)> = Vec::new();
-    for rel in &gf.rels {
+    for rel in relations {
         visit()?;
         match rel {
             RelFact::Disjoint { a, b }
@@ -1173,6 +1303,15 @@ fn put_in<E: From<Error>>(
                 } else {
                     (*a, *b)
                 };
+                // Removing a subset of the set bits needs no borrow. Subtraction is
+                // directional, unlike the commutative operations below.
+                if matches!(rel, RelFact::Contained { .. })
+                    && let Some(site) = cx.find(&Node::new(OpCode::Sub, cx.wid(*b), *b, *a, 0))
+                    && in_cone.contains_key(&site)
+                    && !repl.contains_key(&site)
+                {
+                    repl.insert(site, cx.c_bin(BinOp::Xor, *b, *a)?);
+                }
                 for op in [OpCode::And, OpCode::Or, OpCode::Xor, OpCode::Add] {
                     let Some(site) = cx
                         .find(&Node::new(op, cx.wid(l), l, r, 0))
@@ -2176,6 +2315,37 @@ pub(super) fn join(cx: &mut Context, c: u32, t: u32, f: u32) -> Result<u32, Erro
 mod budget_tests {
     use super::*;
     use crate::engine::{Budget, End, Engine, Exhausted, Run, Strategy};
+
+    #[test]
+    fn shared_guard_scans_revisit_only_for_a_shorter_path_or_a_different_polarity() {
+        let mut cx = Context::new();
+        let x = cx.symbol("x", Width::W1).unwrap().index();
+        let y = cx.symbol("y", Width::W1).unwrap().index();
+        let (mut prev, mut cur) = (x, y);
+        for _ in 0..21 {
+            let next = cx.mk(Node::new(OpCode::And, 1, cur, prev, 0)).unwrap();
+            (prev, cur) = (cur, next);
+        }
+        let mut calls = 0;
+        let mut facts = GuardFacts::default();
+        fixes_with(&cx, cur, true, &mut facts, 0, &mut || {
+            calls += 1;
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        // The unfolded traversal visits over 50,000 nodes, including its depth cutoffs.
+        assert!(calls < 400, "{calls} guard visits");
+        assert!(facts.bits.iter().any(|f| f.x == x && !f.value.is_zero()));
+        assert!(facts.bits.iter().any(|f| f.x == y && !f.value.is_zero()));
+
+        // After the shared subtree has been scanned under true, !x must still
+        // contribute x = 0 so the contradictory conjunction can be recognized.
+        let not_x = cx.c_un(UnOp::Not, x).unwrap();
+        let conflict = cx.mk(Node::new(OpCode::And, 1, cur, not_x, 0)).unwrap();
+        let mut facts = GuardFacts::default();
+        fixes(&cx, conflict, true, &mut facts, 0);
+        assert!(merge_bit_facts(&facts.bits).is_err());
+    }
 
     #[test]
     fn context_push_charges_nested_selects_even_when_every_guard_misses() {

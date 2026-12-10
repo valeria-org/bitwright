@@ -261,15 +261,20 @@ impl URange {
             return Some(1);
         }
         let diff = BitVec::bin_unchecked(BinOp::Sub, &self.hi, &self.lo);
+        let step = u128::from(self.stride);
+        if let Some(span) = diff.to_u128() {
+            return (span / step).checked_add(1);
+        }
+        // A wide span can still have a 128-bit quotient. Dividing by a
+        // single-limb stride can remove at most one limb from the quotient.
         let limbs = diff.limbs();
-        if limbs.len() > 2 && limbs[2..].iter().any(|&l| l != 0) {
+        let top = u128::from(limbs[2]);
+        if limbs[3..].iter().any(|&l| l != 0) || top >= step {
             return None;
         }
-        let lo = limbs.first().copied().unwrap_or(0);
-        let hi = limbs.get(1).copied().unwrap_or(0);
-        let span = u128::from(lo) | (u128::from(hi) << 64);
-        let step = u128::from(self.stride.max(1));
-        (span / step).checked_add(1)
+        let upper = (top << 64) | u128::from(limbs[1]);
+        let lower = ((upper % step) << 64) | u128::from(limbs[0]);
+        (((upper / step) << 64) | (lower / step)).checked_add(1)
     }
 
     /// The intersection; `None` if empty or the widths differ.

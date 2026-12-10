@@ -18,7 +18,8 @@ pub struct Budget {
     pub rewrites: u64,
     /// Nodes created.
     pub new_nodes: u64,
-    /// Fact transfer functions run for guards and passes.
+    /// Fact work for guards and passes. Each unit allows one transfer and up to
+    /// 128 base DAG traversal steps.
     pub fact_work: u64,
     /// Normal-form pass work (one per node a pass reads or emits), and the MBA gate's own
     /// certificates: a node evaluation each, and 256 per monomial operation of their symbolic
@@ -70,7 +71,7 @@ impl Budget {
 
     /// Caps on one call scaled by one number, in the proportions of [`Budget::default`] (which
     /// is `Budget::fuel(1 << 22)`): `fuel` node visits, candidates, rewrites, new nodes and
-    /// e-nodes; `16·fuel` matcher steps, fact transfers, pass work and equality-saturation
+    /// e-nodes; `16·fuel` matcher steps, fact work, pass work and equality-saturation
     /// work; `fuel / 1024` MBA solver calls (at least 1 unless `fuel` is 0) and `4·fuel` MBA
     /// solver steps (a step costs about as much as two to three units of pass work, so the
     /// solver spends about what the passes do). Like every budget,
@@ -132,7 +133,7 @@ impl Budget {
 
 impl Default for Budget {
     /// Generous caps for one call, [`Budget::fuel`]`(1 << 22)`: 2^22 visits, candidates,
-    /// rewrites and new nodes, 2^26 matcher steps, fact transfers and pass work, 4096 MBA
+    /// rewrites and new nodes, 2^26 matcher steps, fact work and pass work, 4096 MBA
     /// solver calls and 2^24 MBA solver steps.
     fn default() -> Self {
         Budget::fuel(1 << 22)

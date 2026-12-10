@@ -346,21 +346,23 @@ impl KnownBits {
             .collect();
         let ones = self.one.limbs();
         let mut limbs = [0u64; crate::value::wide::MAX_LIMBS];
+        limbs[..ones.len()].copy_from_slice(ones);
         let mut out = Vec::new();
-        for k in 0u64..(1u64 << n) {
-            limbs.fill(0);
-            limbs[..ones.len()].copy_from_slice(ones);
-            for (j, &p) in positions.iter().enumerate() {
-                if (k >> j) & 1 == 1 {
-                    limbs[usize::from(p) / 64] |= 1 << (p % 64);
-                }
-            }
-            let v = BitVec::wrapping_from_limbs(self.width(), &limbs);
+        let total = 1u64 << n;
+        for k in 0..total {
+            let v = BitVec::from_canonical(self.width(), limbs);
             if keep(&v) {
                 if out.len() == limit {
                     return None;
                 }
                 out.push(v);
+            }
+            if k + 1 < total {
+                // Increment the packed assignment. Only its trailing ones and the
+                // next zero change, fewer than two bit flips per value on average.
+                for &p in &positions[..=k.trailing_ones() as usize] {
+                    limbs[usize::from(p) / 64] ^= 1 << (p % 64);
+                }
             }
         }
         Some(out)

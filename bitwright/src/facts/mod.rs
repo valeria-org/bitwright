@@ -8,6 +8,7 @@
 
 mod backward;
 pub(crate) mod constraint;
+pub(crate) mod finite;
 pub(crate) mod fp;
 pub(crate) mod known;
 mod narrow;
@@ -131,109 +132,71 @@ impl Facts {
         self.known.contains(v) && self.urange.contains(v) && self.srange.contains(v)
     }
 
-    /// Enumerates every value consistent with all components of `self` (known bits, unsigned
-    /// strided interval, and signed interval), sorted ascending unsigned, when at most `limit`
-    /// values exist; returns `None` when more than `limit` values are possible.
+    /// Enumerates every value consistent with all three components, in ascending unsigned
+    /// order. Returns `None` if more than `limit` values survive or scanning would exceed
+    /// the work bound.
     pub fn enumerate_values(&self, limit: u32) -> Option<Vec<BitVec>> {
+        self.enumerate_bounded(limit, None)
+    }
+
+    /// An explicit cap bounds every scan and allows sparse-mask scans up to the cap
+    /// regardless of the result limit. Other scans stay proportional to that limit.
+    fn enumerate_bounded(&self, limit: u32, scan_cap: Option<u128>) -> Option<Vec<BitVec>> {
         if limit == 0 {
             return None;
         }
         if let Some(c) = self.as_constant() {
             return Some(vec![c]);
         }
-        let lim = limit as usize;
-        let scan_cap = u128::from(limit).saturating_mul(4).max(64);
-        let w = self.width();
-        let bits = w.bits();
-
-        // Path A: small unsigned strided interval.
-        if let Some(card) = self.urange.cardinality()
-            && card <= scan_cap
-        {
-            let stride = self.urange.stride().max(1);
-            let step_bv = BitVec::wrapping_from_u64(w, stride);
-            let mut out = Vec::new();
-            let mut cur = self.urange.lo();
-            for _ in 0..card {
-                if self.contains(&cur) {
-                    if out.len() >= lim {
-                        return None;
-                    }
-                    out.push(cur);
-                }
-                if cur == self.urange.hi() {
-                    break;
-                }
-                cur = BitVec::bin_unchecked(crate::ops::BinOp::Add, &cur, &step_bv);
-            }
-            out.sort();
-            return Some(out);
-        }
-
-        // Path B: sparse known-bits mask (few unknown bit positions, e.g. `x & 0x8000_0005`).
-        let mut unknown_bits = Vec::new();
-        let known_mask = self.known.known();
-        for b in 0..bits {
-            if known_mask.bit(b) != Some(true) {
-                unknown_bits.push(b);
-                if unknown_bits.len() > 10 {
-                    break;
-                }
+        let usual_budget = (u128::from(limit) * 4).max(64);
+        let mask_budget = scan_cap.unwrap_or(usual_budget);
+        let range_budget = usual_budget.min(mask_budget);
+        let unsigned = self.urange.cardinality().unwrap_or(u128::MAX);
+        let signed = self.srange.cardinality().unwrap_or(u128::MAX);
+        let span = unsigned.min(signed);
+        let unknown = known::count_ones(&self.known.unknown_mask());
+        if unknown <= 20 {
+            let masks = 1u128 << unknown;
+            if masks <= mask_budget && (masks < span || span > range_budget) {
+                return self.known.enumerate_where(unknown, limit as usize, |v| {
+                    self.urange.contains(v) && self.srange.contains(v)
+                });
             }
         }
-        if unknown_bits.len() <= 10 && (1u128 << unknown_bits.len()) <= scan_cap {
-            let base = self.known.known_one();
-            let total = 1usize << unknown_bits.len();
-            let mut out = Vec::new();
-            for mask in 0..total {
-                let mut v = base;
-                for (j, &bit_pos) in unknown_bits.iter().enumerate() {
-                    if (mask >> j) & 1 != 0 {
-                        let bit_bv = known::bv_shl(&BitVec::one(w), u32::from(bit_pos));
-                        v = known::bv_or(&v, &bit_bv);
-                    }
-                }
-                if self.contains(&v) {
-                    if out.len() >= lim {
-                        return None;
-                    }
-                    out.push(v);
-                }
-            }
-            out.sort();
-            return Some(out);
+        if span > range_budget {
+            return None;
         }
 
-        // Path C: small signed interval crossing zero (where unsigned hull is full).
-        let sdiff =
-            BitVec::bin_unchecked(crate::ops::BinOp::Sub, &self.srange.hi(), &self.srange.lo());
-        let slimbs = sdiff.limbs();
-        if (slimbs.len() <= 2 || slimbs[2..].iter().all(|&l| l == 0))
-            && let Some(span) = (u128::from(slimbs.first().copied().unwrap_or(0))
-                | (u128::from(slimbs.get(1).copied().unwrap_or(0)) << 64))
-                .checked_add(1)
-            && span <= scan_cap
-        {
-            let one = BitVec::one(w);
-            let mut out = Vec::new();
-            let mut cur = self.srange.lo();
-            for _ in 0..span {
-                if self.contains(&cur) {
-                    if out.len() >= lim {
-                        return None;
-                    }
-                    out.push(cur);
+        // Every possible value lies in each candidate domain. Scan the smallest one,
+        // checking only the other components.
+        let scan_signed = signed < unsigned;
+        let (mut value, stride) = if scan_signed {
+            (self.srange.lo(), 1)
+        } else {
+            (self.urange.lo(), self.urange.stride().max(1))
+        };
+        let step = BitVec::wrapping_from_u64(self.width(), stride);
+        let mut out = Vec::new();
+        for _ in 0..span {
+            let in_other_range = if scan_signed {
+                self.urange.contains(&value)
+            } else {
+                self.srange.contains(&value)
+            };
+            if in_other_range && self.known.contains(&value) {
+                if out.len() == limit as usize {
+                    return None;
                 }
-                if cur == self.srange.hi() {
-                    break;
-                }
-                cur = BitVec::bin_unchecked(crate::ops::BinOp::Add, &cur, &one);
+                out.push(value);
             }
-            out.sort();
-            return Some(out);
+            value = BitVec::bin_unchecked(crate::BinOp::Add, &value, &step);
         }
-
-        None
+        if scan_signed && self.srange.lo().msb() && !self.srange.hi().msb() {
+            // The negative and nonnegative portions are already individually sorted.
+            let negatives = out.partition_point(|v| v.msb());
+            out.rotate_left(negatives);
+        }
+        Some(out)
     }
 
     /// Facts true of both (the intersection); `None` if contradictory or of different widths.
@@ -607,14 +570,17 @@ pub struct Proof {
     pub relies_on: Reliance,
 }
 
-/// A capped base-fact computation in progress: the post-order of the uncached part below
-/// `root`, and how far it got. A later query for the same root resumes here.
+/// A suspended post-order traversal. Each frame remembers the next operand to visit.
 #[derive(Clone, Debug)]
 struct Pending {
     root: u32,
-    order: Vec<u32>,
-    pos: usize,
+    stack: Vec<(u32, u8)>,
 }
+
+// Edge and cache probes are much cheaper than transfers. Bound both costs while letting
+// a 1,000-transfer call descend an ordinary 100,000-node arithmetic chain.
+const WALK_STEPS_PER_TRANSFER: u64 = 128;
+const MAX_PENDING_ROOTS: usize = 4;
 
 /// Facts of width up to 64 as seven words: the known zero and one bits, the unsigned bounds and
 /// stride, and the signed bounds.
@@ -805,15 +771,6 @@ impl BaseFacts {
         }
     }
 
-    /// Makes room for the nodes below `len` and `more` new entries, so a query grows the tables
-    /// once instead of step by step.
-    fn reserve(&mut self, len: usize, more: usize) {
-        if self.slot.len() < len {
-            self.slot.resize(len, 0);
-        }
-        self.narrow.reserve(more);
-    }
-
     fn clear(&mut self) {
         self.slot.clear();
         self.narrow.clear();
@@ -860,9 +817,11 @@ pub(crate) struct FactCache {
     base: BaseFacts,
     overlay: FactMap,
     overlay_key: Option<Assumptions>,
-    pending: Option<Pending>,
-    /// Transfer functions run so far (never reset; the engine charges differences).
+    pending: Vec<Pending>,
+    /// Fact work units spent so far (transfers or batches of traversal steps).
     pub(crate) work: u64,
+    #[cfg(test)]
+    base_walked: u64,
     /// Queries answered imprecisely because a work cap was reached (never reset).
     pub(crate) capped: u64,
     /// Nodes the overlay walks visited (never reset; for tests of its cost).
@@ -886,7 +845,7 @@ impl FactCache {
         self.base.clear();
         self.overlay.clear();
         self.overlay_key = None;
-        self.pending = None;
+        self.pending.clear();
     }
 
     /// Forgets the nodes `len` and above (a rollback): their facts, and everything under
@@ -895,7 +854,7 @@ impl FactCache {
         self.base.truncate(len, width_of);
         self.overlay.clear();
         self.overlay_key = None;
-        self.pending = None;
+        self.pending.clear();
     }
 }
 
@@ -1700,38 +1659,14 @@ impl Context {
         }
     }
 
-    /// Post-order of the part of the DAG below `root` whose facts are not cached.
-    fn uncached_order(&mut self, root: u32) -> Vec<u32> {
-        self.marks.begin(self.len());
-        let mut order = Vec::new();
-        let mut stack: Vec<(u32, u8)> = vec![(root, 0)];
-        self.marks.test_and_set(root);
-        while let Some(top) = stack.last_mut() {
-            let (i, k) = *top;
-            let n = self.node(i);
-            if (k as usize) < n.op.arity() {
-                top.1 += 1;
-                let c = [n.a, n.b, n.c][k as usize];
-                if !self.facts.base.contains(c) && !self.marks.test_and_set(c) {
-                    stack.push((c, 0));
-                }
-            } else {
-                stack.pop();
-                order.push(i);
-            }
-        }
-        order
-    }
-
-    /// Computes base facts for `root` and every uncached node below it, running at most
-    /// `fact_work` transfers. Returns `None` if the cap was reached first; the next call for
-    /// the same root resumes where this one stopped, so total work stays linear.
+    /// Computes base facts for `root` within the context's fact work allowance.
+    /// Returns `None` if discovery or transfers reach their budget before the root.
     fn compute_facts(&mut self, root: u32) -> Option<Facts> {
         let cap = self.config().fact_work.max(1);
         self.compute_facts_cap(root, cap)
     }
 
-    /// [`Self::compute_facts`] with at most `cap` transfers (and at most the context's cap).
+    /// [`Self::compute_facts`] with the smaller of `cap` and the context's allowance.
     fn compute_facts_cap(&mut self, root: u32, cap: u32) -> Option<Facts> {
         if let Some(f) = self.cached_facts(root) {
             return Some(f);
@@ -1753,46 +1688,68 @@ impl Context {
             self.facts.capped += 1;
             return false;
         }
-        let cap = cap as usize;
-        let mut pending = match self.facts.pending.take() {
-            Some(p) if p.root == root => p,
-            _ => Pending {
+        let cap = u64::from(cap);
+        let mut pending = match self.facts.pending.iter().position(|p| p.root == root) {
+            Some(pos) => self.facts.pending.remove(pos),
+            None => Pending {
                 root,
-                order: self.uncached_order(root),
-                pos: 0,
+                stack: vec![(root, 0)],
             },
         };
-        let len = self.len();
-        self.facts
-            .base
-            .reserve(len, pending.order.len() - pending.pos);
-        let mut done = 0usize;
-        while pending.pos < pending.order.len() {
-            let i = pending.order[pending.pos];
-            if !self.facts.base.contains(i) {
-                if done >= cap {
-                    self.facts.pending = Some(pending);
-                    self.facts.capped += 1;
-                    return false;
-                }
-                let (f, fp_side) = self.transfer_node_with_fp(
-                    i,
-                    |c| {
-                        self.cached_facts(c)
-                            .expect("operands' facts are computed first")
-                    },
-                    |c| self.cached_fp(c),
-                );
-                self.facts.base.insert(i, f);
-                if let Some((fmt, fl)) = fp_side {
-                    self.facts.base.insert_fp(i, fmt, fl);
-                }
-                done += 1;
-                self.facts.work += 1;
+        let (mut steps, mut transfers) = (0, 0);
+        while steps < cap * WALK_STEPS_PER_TRANSFER && transfers < cap {
+            let Some(frame) = pending.stack.last_mut() else {
+                break;
+            };
+            let (i, k) = *frame;
+            steps += 1;
+            // A query for an overlapping root may have finished this frame since suspension.
+            if self.facts.base.contains(i) {
+                pending.stack.pop();
+                continue;
             }
-            pending.pos += 1;
+            let n = self.node(i);
+            if usize::from(k) < n.op.arity() {
+                frame.1 += 1;
+                let c = [n.a, n.b, n.c][usize::from(k)];
+                if !self.facts.base.contains(c) {
+                    pending.stack.push((c, 0));
+                }
+                continue;
+            }
+            let (f, fp_side) = self.transfer_node_with_fp(
+                i,
+                |c| {
+                    self.cached_facts(c)
+                        .expect("operands' facts are computed first")
+                },
+                |c| self.cached_fp(c),
+            );
+            self.facts.base.insert(i, f);
+            if let Some((fmt, fl)) = fp_side {
+                self.facts.base.insert_fp(i, fmt, fl);
+            }
+            pending.stack.pop();
+            transfers += 1;
         }
-        self.facts.base.contains(root)
+        self.facts.work += transfers.max(steps.div_ceil(WALK_STEPS_PER_TRANSFER));
+        #[cfg(test)]
+        {
+            self.facts.base_walked += steps;
+        }
+        // This walk may have finished the roots of other suspended walks as well.
+        self.facts
+            .pending
+            .retain(|p| !self.facts.base.contains(p.root));
+        if pending.stack.is_empty() {
+            return true;
+        }
+        if self.facts.pending.len() == MAX_PENDING_ROOTS {
+            self.facts.pending.remove(0);
+        }
+        self.facts.pending.push(pending);
+        self.facts.capped += 1;
+        false
     }
 
     /// The cached base facts of node `i`.
@@ -1854,8 +1811,9 @@ impl Context {
             .unwrap_or_else(|| Facts::top(self.width_of(i))))
     }
 
-    /// Facts about `e`, or `None` if the per-query work cap was reached first. Progress is
-    /// kept: repeating the call for the same expression continues where it stopped.
+    /// Facts about `e`, or `None` if the per-query work cap was reached first. The context
+    /// resumes the four most recently suspended roots. Completed subexpression facts can
+    /// be reused by any root until their context state changes.
     pub fn try_facts(&mut self, e: Expr) -> Result<Option<Facts>, Error> {
         let i = self.id(e)?;
         Ok(self.compute_facts(i))
@@ -1869,34 +1827,16 @@ impl Context {
         Ok(self.facts(e)?.as_constant())
     }
 
-    /// The values `e`'s facts allow, if there are at most `limit` of them (and at most 2^20
-    /// candidates to examine). Every value `e` can take is included; some included values may
-    /// be impossible, since facts over-approximate.
+    /// A bounded set covering every value `e` can take. Selector arms and their decoders
+    /// can tighten the range and known-bit approximation. Some candidates may be impossible.
     pub fn enumerate_values(&mut self, e: Expr, limit: u32) -> Result<Option<Vec<BitVec>>, Error> {
         let f = self.facts(e)?;
-        let limit = u64::from(limit.min(1 << 20));
-        // From the unsigned range when it is narrow.
-        let span = BitVec::bin_unchecked(crate::BinOp::Sub, &f.urange.hi(), &f.urange.lo());
-        let stride = f.urange.stride().max(1);
-        if span.to_u64().is_some_and(|d| d / stride < limit) {
-            let mut out = Vec::new();
-            let mut v = f.urange.lo();
-            // Members only: the stride steps from one to the next.
-            let step = BitVec::wrapping_from_u64(f.width(), stride);
-            loop {
-                if f.contains(&v) {
-                    out.push(v);
-                }
-                if v == f.urange.hi() {
-                    break;
-                }
-                v = BitVec::bin_unchecked(crate::BinOp::Add, &v, &step);
-            }
-            return Ok(Some(out));
+        if let Some(set) = finite::candidates(self, self.id(e)?, f, false, limit) {
+            return Ok(Some(set));
         }
-        // From the known bits otherwise.
-        Ok(f.known
-            .enumerate_where(20, limit as usize, |v| f.contains(v)))
+        // This entry point historically scans sparse known-bit domains up to 2^20
+        // candidates even when the requested result limit is small.
+        Ok(f.enumerate_bounded(limit.min(1 << 20), Some(1 << 20)))
     }
 
     /// Facts about `e` under `assumptions`, or `None` if the assumptions are infeasible for
@@ -1910,7 +1850,7 @@ impl Context {
         self.facts_with_cap(e, assumptions, cap)
     }
 
-    /// Base facts with at most `cap` transfers; `None` if the cap was reached first.
+    /// Base facts with at most `cap` fact work units, or `None` if the cap was reached first.
     pub(crate) fn try_facts_cap(&mut self, e: Expr, cap: u32) -> Result<Option<Facts>, Error> {
         let i = self.id(e)?;
         Ok(self.compute_facts_cap(i, cap))
@@ -1951,14 +1891,24 @@ impl Context {
         Ok(self.facts_under_cap(e, assumptions, cap)?.ok())
     }
 
-    /// Enumerates all values that `e`'s inferred [`Facts`] allow under optional `assumptions`,
-    /// sorted ascending unsigned, when at most `limit` values exist. Returns `Ok(Some(Vec::new()))`
-    /// if `assumptions` are infeasible, and `Ok(None)` when more than `limit` values are possible.
+    /// Enumerates a conservative set of values under optional assumptions, sorted unsigned.
+    /// An empty set proves infeasibility. Returns `None` if no bounded set was obtained.
     pub fn enumerate_values_under(
         &mut self,
         e: Expr,
         assumptions: Option<&Assumptions>,
         limit: u32,
+    ) -> Result<Option<Vec<BitVec>>, Error> {
+        let mut budget = self.config().fact_work;
+        self.enumerate_values_under_budget(e, assumptions, limit, &mut budget)
+    }
+
+    pub(crate) fn enumerate_values_under_budget(
+        &mut self,
+        e: Expr,
+        assumptions: Option<&Assumptions>,
+        limit: u32,
+        finite_work: &mut u32,
     ) -> Result<Option<Vec<BitVec>>, Error> {
         let facts = match assumptions {
             Some(a) => match self.facts_under(e, a)? {
@@ -1967,10 +1917,18 @@ impl Context {
             },
             None => self.facts(e)?,
         };
-        Ok(facts.enumerate_values(limit))
+        Ok(finite::candidates_with_work(
+            self,
+            self.id(e)?,
+            facts,
+            assumptions.is_some(),
+            limit,
+            finite_work,
+        )
+        .or_else(|| facts.enumerate_values(limit)))
     }
 
-    /// [`Context::facts_with`] with at most `cap` transfers per query (and at most the
+    /// [`Context::facts_with`] with at most `cap` fact work units per query (and at most the
     /// context's cap); a capped query answers `top`, counted in `capped`.
     pub(crate) fn facts_with_cap(
         &mut self,
@@ -1985,7 +1943,7 @@ impl Context {
     }
 
     /// Facts about `e` under `assumptions` and the constraints they rely on, with at most `cap`
-    /// transfers; `Err` with the conflicting constraints if the assumptions are infeasible.
+    /// fact work units; `Err` with the conflicting constraints if the assumptions are infeasible.
     pub(crate) fn facts_under_cap(
         &mut self,
         e: Expr,
@@ -2516,6 +2474,11 @@ impl Context {
                 }
             }
         };
+        if truth == Truth::Unknown
+            && let Some(v) = self.finite_comparison(&q, &fs)
+        {
+            return Ok(proof(Truth::from_opt(Some(v)), rel));
+        }
         // What the facts leave open, residues may decide (`x·x != 7·y·y − 1`), relying on
         // nothing.
         if truth == Truth::Unknown
@@ -2524,6 +2487,45 @@ impl Context {
             return Ok(proof(Truth::from_opt(Some(v)), Reliance::NONE));
         }
         Ok(proof(truth, rel))
+    }
+
+    /// Can every enumerated selector value give the same comparison result?
+    fn finite_comparison(&self, query: &Query<'_>, fs: &[Facts]) -> Option<bool> {
+        let (expr, facts, op, k, flip) = match *query {
+            Query::IsZero(e) | Query::IsNonZero(e) => {
+                let op = if matches!(query, Query::IsZero(_)) {
+                    CmpOp::Eq
+                } else {
+                    CmpOp::Ne
+                };
+                (e, fs[0], op, BitVec::zero(fs[0].width()), false)
+            }
+            Query::Eq(a, b) | Query::Cmp(_, a, b) => {
+                let (op, swap) = match *query {
+                    Query::Cmp(op, ..) => op.canonical(),
+                    _ => (CmpOp::Eq, false),
+                };
+                if let Some(k) = fs[1].as_constant() {
+                    (a, fs[0], op, k, swap)
+                } else {
+                    (b, fs[1], op, fs[0].as_constant()?, !swap)
+                }
+            }
+            _ => return None,
+        };
+        // Only the two input facts may contribute assumption dependencies to the proof.
+        // Inspect unconditional child facts; a narrower scoped child could rely on
+        // an assumption that did not tighten either input's interval or known bits.
+        let vals = finite::candidates_with_work(self, expr.index(), facts, false, 16, &mut 256)?;
+        let test = |v: &BitVec| {
+            if flip {
+                BitVec::cmp_unchecked(op, &k, v)
+            } else {
+                BitVec::cmp_unchecked(op, v, &k)
+            }
+        };
+        let first = test(vals.first()?);
+        vals.iter().all(|v| test(v) == first).then_some(first)
     }
 
     /// A comparison, a test against zero or a bit test decided by residues (see

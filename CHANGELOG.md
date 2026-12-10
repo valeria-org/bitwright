@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.32.46
+
+- Value-set analysis retains sparse alternatives through selectors, masks, arithmetic and width changes. Comparisons can rule out missing dispatcher targets, and enumeration can certify completeness once every candidate has a witness. Case splitting charges for the finite-set work it uses.
+- Shift and rotate transfers use small strided count sets. Wide strided ranges report their cardinality whenever the count fits in 128 bits.
+- Value enumeration chooses the smallest bounded scan among signed ranges, unsigned strides and known-bit masks. Sparse masks with more than ten unknown bits can now be enumerated directly from `Facts`.
+- Base fact queries meter DAG traversal as well as transfers. A one-unit query can inspect up to 128 traversal steps, and the four most recently suspended roots can resume where they stopped.
+- Fixed a false SAT result when a scalar extension expands into array operations. The native solver checks the array constraints introduced during expansion, and the extension self-test can evaluate such expansions.
+- Lazy array witnesses and comparisons now respect the native solver's circuit budget, including on incremental retries.
+- Nested conditional arrays keep their index width at construction. Concrete array evaluation now shares unchanged versions and updates a store chain in place once the preceding version has had its last use.
+- Array reads can recover a known value behind one possibly aliasing write. Comparing an array with its own single update reduces to equality at the written cell.
+- Comparisons against the high half of an unsigned product by a constant can reduce to bounds on the input. Guarded branches can reuse strict unsigned order for division and remainder, and combine bit-containment facts for borrow-free subtraction and disjointness.
+- Guard fact extraction reuses shared Boolean subexpressions while tracking the guard polarity and the remaining inspection depth.
+
 ## 0.32.45
 
 - Fixed false UNSAT answers after clearing a context and reusing a solver or incremental circuit.

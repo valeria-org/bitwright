@@ -1710,7 +1710,7 @@ impl Solver {
                 Status::Unknown(why) => Values::Unknown(why),
             });
         }
-        match self.facts_from_assertions(cx, expr, assumptions)? {
+        let target_facts = match self.facts_from_assertions(cx, expr, assumptions)? {
             None => return Ok(Values::Exact(Vec::new())),
             Some(f) if f.as_constant().is_some() => {
                 let c = f.as_constant().unwrap();
@@ -1720,8 +1720,8 @@ impl Solver {
                     Status::Unknown(why) => Values::Unknown(why),
                 });
             }
-            Some(_) => {}
-        }
+            Some(f) => f,
+        };
         let all_preds: Vec<_> = self.assertions.iter().chain(assumptions).copied().collect();
         let pred_ids = cx.ids(&all_preds)?;
         let expr_id = cx.id(expr)?;
@@ -1773,6 +1773,25 @@ impl Solver {
                 }
             }
         }
+        // A covering set eliminates the final blocking query once every candidate has
+        // an actual witness. A candidate alone never establishes reachability.
+        let cover = if deadline.is_none_or(|d| d.clock.now_ticks() < d.at) {
+            crate::facts::finite::candidates(
+                cx,
+                expr_id,
+                target_facts,
+                false,
+                limit.min(crate::facts::finite::MAX_VALUES) as u32,
+            )
+        } else {
+            None
+        };
+        let witnessed_cover = |found: &[BitVec]| {
+            cover
+                .as_ref()
+                .filter(|vs| vs.len() == found.len() && vs.iter().all(|v| found.contains(v)))
+                .map(|vs| Values::Exact(vs.clone()))
+        };
         self.push();
         let res = (|| -> Result<Values, Error> {
             for &a in assumptions {
@@ -1794,6 +1813,9 @@ impl Solver {
                     .with_moves(crate::sample::Moves::OnSparse);
                 let ss = crate::sample::collect_until(cx, &[expr], Some(&assum), &scfg, deadline)?;
                 let seeded = ss.values(cx, expr, limit)?;
+                if let Some(exact) = witnessed_cover(&seeded) {
+                    return Ok(exact);
+                }
                 if seeded.len() > limit {
                     return Ok(Values::AtLeast(seeded.into_iter().take(limit).collect()));
                 }
@@ -1828,6 +1850,9 @@ impl Solver {
                             )));
                         };
                         found.push(v);
+                        if let Some(exact) = witnessed_cover(&found) {
+                            return Ok(exact);
+                        }
                         let k = cx.constant(&v)?;
                         let ne = cx.cmp(crate::CmpOpExt::Ne, expr, k)?;
                         self.assert(cx, ne)?;

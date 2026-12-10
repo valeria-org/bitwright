@@ -502,6 +502,69 @@ fn all_strided(w: u16) -> Vec<URange> {
     out
 }
 
+#[test]
+fn wide_strided_cardinality_limits_the_quotient() {
+    let w = width(192);
+    let zero = BitVec::zero(w);
+    let edge = BitVec::wrapping_from_limbs(w, &[0, 0, 1]);
+    let range = URange::strided(zero, edge, 2).unwrap();
+    assert_eq!(range.cardinality(), Some((1u128 << 127) + 1));
+    for step in [2, 13, u64::MAX] {
+        let stride = BitVec::wrapping_from_u64(w, step);
+        for quotient in [u128::MAX - 1, u128::MAX] {
+            let q = BitVec::wrapping_from_u128(w, quotient);
+            let span = BitVec::bin_unchecked(BinOp::Mul, &stride, &q);
+            let lo = BitVec::one(w);
+            let hi = BitVec::bin_unchecked(BinOp::Add, &span, &lo);
+            let r = URange::strided(lo, hi, step).unwrap();
+            assert_eq!(r.cardinality(), quotient.checked_add(1));
+        }
+    }
+    assert_eq!(URange::full(width(512)).cardinality(), None);
+}
+
+#[test]
+fn all_three_bit_reduced_products_agree_with_concrete_enumeration() {
+    let w = width(3);
+    let bv = |v| BitVec::wrapping_from_u64(w, v);
+    let unsigned = all_strided(3);
+    for zeros in 0..8 {
+        for ones in 0..8 {
+            if zeros & ones != 0 {
+                continue;
+            }
+            let bits = KnownBits::new(bv(zeros), bv(ones)).unwrap();
+            for u in &unsigned {
+                let lo = u.lo().to_u64().unwrap();
+                let hi = u.hi().to_u64().unwrap();
+                let step = u.stride().max(1);
+                for sl in 0..8 {
+                    for sh in sl..8 {
+                        // Flipping the sign bit maps signed order to unsigned rank.
+                        let s = SRange::new(bv(sl ^ 4), bv(sh ^ 4)).unwrap();
+                        let expected: Vec<_> = (0u64..8)
+                            .filter(|&v| {
+                                v & zeros == 0
+                                    && v & ones == ones
+                                    && lo <= v
+                                    && v <= hi
+                                    && (v - lo) % step == 0
+                                    && sl <= (v ^ 4)
+                                    && (v ^ 4) <= sh
+                            })
+                            .map(bv)
+                            .collect();
+                        let actual = Facts::new(bits, *u, s)
+                            .map(|f| f.enumerate_values(8).unwrap())
+                            .unwrap_or_default();
+                        assert_eq!(actual, expected, "{bits:?}, {u:?}, {s:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn set_of(u: &URange) -> Vec<u64> {
     let w = u.width().bits();
     (0..1u64 << w)
@@ -1746,6 +1809,74 @@ fn infeasible_assumptions_answer_true_after_validation() {
         })
         .is_err()
     );
+}
+
+#[test]
+fn cold_fact_discovery_is_bounded_and_alternating_roots_resume() {
+    let mut cx = Context::with_config(crate::ContextConfig::default().with_fact_work(1));
+    let x = cx.symbol("x", Width::W32).unwrap();
+    let one = cx.one(Width::W32).unwrap();
+    let mut spine = x;
+    for _ in 0..10_000 {
+        spine = cx.add(spine, one).unwrap();
+    }
+    let other = cx.not(spine).unwrap();
+    let mut results = [None, None];
+    for round in 0..10_200 {
+        for (root, result) in [spine, other].into_iter().zip(&mut results) {
+            let before = (cx.facts.base_walked, cx.facts.work);
+            *result = cx.try_facts(root).unwrap();
+            assert!(cx.facts.base_walked - before.0 <= WALK_STEPS_PER_TRANSFER);
+            assert!(cx.facts.work - before.1 <= 1);
+        }
+        if round == 0 {
+            assert_eq!(results, [None, None]);
+            assert_eq!(cx.facts.base_walked, 2 * WALK_STEPS_PER_TRANSFER);
+            assert_eq!(cx.facts.work, 2);
+            assert_eq!(cx.facts.base.live, 0);
+        }
+        if results.iter().all(Option::is_some) {
+            break;
+        }
+    }
+    assert_eq!(results, [Some(Facts::top(Width::W32)); 2]);
+    assert!(cx.facts.pending.is_empty());
+    // Both traversals can descend the shared spine once; already-transferred nodes stay cached.
+    assert!(cx.facts.base_walked < 7 * 10_000);
+}
+
+#[test]
+fn suspended_fact_walks_are_bounded_and_invalidated() {
+    let mut cx = Context::with_config(crate::ContextConfig::default().with_fact_work(1));
+    let x = cx.symbol("x", Width::W32).unwrap();
+    let one = cx.one(Width::W32).unwrap();
+    let start = cx.checkpoint();
+    let mut acc = x;
+    for _ in 0..300 {
+        acc = cx.add(acc, one).unwrap();
+    }
+    for _ in 0..MAX_PENDING_ROOTS + 2 {
+        acc = cx.add(acc, one).unwrap();
+        assert!(cx.try_facts(acc).unwrap().is_none());
+    }
+    assert_eq!(cx.facts.pending.len(), MAX_PENDING_ROOTS);
+    cx.declare_known(x, KnownBits::constant(&BitVec::one(Width::W32)))
+        .unwrap();
+    assert!(cx.facts.pending.is_empty());
+    assert!(cx.try_facts(acc).unwrap().is_none());
+    cx.rollback(start).unwrap();
+    assert!(cx.facts.pending.is_empty());
+    assert_eq!(
+        cx.try_facts(x).unwrap().unwrap().as_constant(),
+        Some(BitVec::one(Width::W32))
+    );
+    let mut new_acc = x;
+    for _ in 0..300 {
+        new_acc = cx.add(new_acc, one).unwrap();
+    }
+    assert!(cx.try_facts(new_acc).unwrap().is_none());
+    cx.clear();
+    assert!(cx.facts.pending.is_empty());
 }
 
 #[test]

@@ -93,20 +93,6 @@ fn from_urange(lo: BitVec, hi: BitVec) -> Facts {
     .unwrap_or_else(|| Facts::top(w))
 }
 
-/// Up to `limit` concrete values consistent with `f`, if there are that few.
-fn small_set(f: &Facts, limit_bits: u32) -> Option<Vec<BitVec>> {
-    f.known
-        .enumerate_where(limit_bits, usize::MAX, |v| f.contains(v))
-}
-
-/// Join of `g(v)` over every value `v` of `f`, if there are at most 16.
-fn over_values(f: &Facts, mut g: impl FnMut(&BitVec) -> Facts) -> Option<Facts> {
-    let vals = small_set(f, 4)?;
-    let mut it = vals.iter();
-    let first = g(it.next()?);
-    Some(it.fold(first, |acc, v| acc.hull(&g(v))))
-}
-
 // ----- known-bits helpers ----------------------------------------------------------------------
 
 /// Known bits of `a + b + carry_in` (LLVM's computeForAddCarry, width-generic).
@@ -717,11 +703,6 @@ fn binary(op: BinOp, a: &Facts, b: &Facts) -> Facts {
     let full_s = SRange::full(w);
     let bin = |x: &BitVec, y: &BitVec| BitVec::bin_unchecked(op, x, y);
     let bc = b.known.as_constant();
-    // An exactly known count is handled precisely for every shift and rotate.
-    let count = bc.as_ref().map(|c| {
-        c.to_u64()
-            .map_or(u32::MAX, |v| v.min(u64::from(u32::MAX)) as u32)
-    });
     let reduce = |k: KnownBits, u: URange, s: SRange| Facts::reduce(k, u, s).unwrap_or_else(top);
     if matches!(op, BinOp::And | BinOp::Or | BinOp::Xor)
         && let Some(f) = bitwise_identity(op, a, b)
@@ -943,22 +924,49 @@ fn binary(op: BinOp, a: &Facts, b: &Facts) -> Facts {
         BinOp::And | BinOp::Or | BinOp::Xor if w.bits() <= 64 => bitwise_word(op, a, b),
         BinOp::And | BinOp::Or | BinOp::Xor => bitwise_wide(op, a, b),
         BinOp::Shl | BinOp::LShr | BinOp::AShr | BinOp::RotL | BinOp::RotR => {
-            if let Some(c) = count {
-                let rotate = matches!(op, BinOp::RotL | BinOp::RotR);
-                if !rotate && w.bits() <= 64 {
-                    return shift_const_word(op, a, c);
-                }
+            let rotate = matches!(op, BinOp::RotL | BinOp::RotR);
+            let width = u64::from(w.bits());
+            let at = |v: &BitVec| {
                 let c = if rotate {
-                    // The count's full value modulo W.
-                    let cv = b.known.as_constant().unwrap_or(BitVec::zero(w));
-                    let m = BitVec::bin_unchecked(BinOp::URem, &cv, &small(w, u64::from(w.bits())));
-                    m.to_u64().unwrap_or(0) as u32
+                    rem(v, width) as u32
                 } else {
-                    c
+                    v.to_u64().unwrap_or(width).min(width) as u32
                 };
-                return shift_const_wide(op, a, c);
+                if c == 0 {
+                    *a
+                } else if !rotate && w.bits() <= 64 {
+                    shift_const_word(op, a, c)
+                } else {
+                    shift_const_wide(op, a, c)
+                }
+            };
+            if let Some(c) = bc {
+                return at(&c);
             }
-            if let Some(f) = over_values(b, |cv| binary(op, a, &Facts::constant(cv))) {
+            // Rotations observe only the count modulo W. All members of this
+            // progression have the same residue, however many members it has.
+            if rotate && b.urange.stride().is_multiple_of(width) {
+                return at(&b.urange.lo());
+            }
+            if !rotate && b.urange.lo().to_u64().unwrap_or(width) >= width {
+                return at(&b.urange.lo());
+            }
+            // A large stride or a narrow interval can leave just a few counts
+            // even when many bit positions are unknown.
+            let counts = b
+                .known
+                .enumerate_where(4, 16, |v| b.contains(v))
+                .or_else(|| {
+                    let small_range = b.urange.cardinality().is_some_and(|n| n <= 16)
+                        || b.srange.cardinality().is_some_and(|n| n <= 16);
+                    small_range.then(|| b.enumerate_values(16)).flatten()
+                });
+            if let Some(f) = counts.and_then(|values| {
+                values
+                    .iter()
+                    .map(at)
+                    .reduce(|left, right| left.hull(&right))
+            }) {
                 return f;
             }
             shift_symbolic(op, a, b)

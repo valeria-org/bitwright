@@ -1039,6 +1039,8 @@ pub(crate) struct Blaster<'c> {
     carry_save_multiplication: bool,
     compact_adders: bool,
     hardwire_declared: bool,
+    /// Original extension node to its expansion in a reusable circuit.
+    expansions: IdMap<u32, u32>,
     udivrem_cache: IdMap<(u32, u32), (Bits, Bits)>,
     max_nodes: usize,
     /// Blasting stopped at `max_nodes`.
@@ -1062,6 +1064,7 @@ impl<'c> Blaster<'c> {
             carry_save_multiplication: false,
             compact_adders: false,
             hardwire_declared: true,
+            expansions: IdMap::default(),
             udivrem_cache: IdMap::default(),
             max_nodes,
             too_large: false,
@@ -1549,7 +1552,11 @@ impl<'c> Blaster<'c> {
         if let Some(ex) = op.expand(self.cx, &args) {
             let outs = ex?;
             let e = self.cx.id(outs[k])?;
-            return self.blast(e);
+            let bits = self.blast(e)?;
+            if !self.hardwire_declared {
+                self.expansions.insert(i, e);
+            }
+            return Ok(bits);
         }
         let w = usize::from(n.width);
         let arg_bits: Vec<Bits> = arg_ids.iter().map(|&c| self.bits[&c].clone()).collect();
@@ -1708,8 +1715,8 @@ struct Search {
     swept: sweep::Work,
     ext_calls: Vec<ExtCall>,
     arrays: arrays::ArrayState,
-    /// Retained AIG when lazy array refinement may allocate fresh equality/Skolem literals.
-    aig: Option<Aig>,
+    /// Retained AIG and its construction cap for lazy array refinement.
+    aig: Option<(Aig, usize)>,
     certificate: bool,
     uf_refinements: u32,
     arr_refinements: u32,
@@ -3893,7 +3900,7 @@ impl Question {
             swept,
             ext_calls: b.ext_calls,
             arrays: b.arrays,
-            aig: has_arrays.then_some(b.g),
+            aig: has_arrays.then_some((b.g, cfg.max_nodes)),
             certificate: cfg.certificate,
             uf_refinements: 0,
             arr_refinements: 0,
@@ -4026,18 +4033,22 @@ impl Question {
                     if has_arrays {
                         let res = {
                             let s = self.search.as_mut().expect("checked");
-                            let g = s.aig.as_mut().expect("retained for arrays");
-                            s.arrays.check_and_refine(
+                            let (g, max_nodes) = s.aig.as_mut().expect("retained for arrays");
+                            let result = s.arrays.check_and_refine(
                                 cx,
                                 g,
                                 &mut s.cnf,
                                 &mut s.solver,
                                 &model,
                                 None,
-                            )?
+                                *max_nodes,
+                            );
+                            self.stats.nodes = g.len();
+                            result
                         };
                         match res {
-                            arrays::RefineResult::Refined => {
+                            Err(why) => break Outcome::Unknown(why),
+                            Ok(arrays::RefineResult::Refined) => {
                                 let s = self.search.as_mut().expect("checked");
                                 s.arr_refinements += 1;
                                 if s.arr_refinements >= arrays::MAX_ARRAY_REFINEMENTS {
@@ -4054,7 +4065,7 @@ impl Question {
                                 }
                                 continue;
                             }
-                            arrays::RefineResult::Consistent(arr_model) => {
+                            Ok(arrays::RefineResult::Consistent(arr_model)) => {
                                 if let Some(refuted) =
                                     self.try_refuted_with_arrays(cx, ce.clone(), &arr_model)?
                                 {

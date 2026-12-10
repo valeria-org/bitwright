@@ -68,6 +68,7 @@ pub struct Incremental<B = Solver> {
     bits: IdMap<u32, Bits>,
     symbols: Vec<(u32, Bits)>,
     ext_calls: Vec<ExtCall>,
+    expansions: IdMap<u32, u32>,
     arrays: ArrayState,
     last_array_model: Option<crate::ArrayModel>,
     /// The gates each predicate added when it was first asked.
@@ -95,6 +96,7 @@ impl<B: Backend> Incremental<B> {
             bits: IdMap::default(),
             symbols: Vec::new(),
             ext_calls: Vec::new(),
+            expansions: IdMap::default(),
             arrays: ArrayState::default(),
             last_array_model: None,
             added: IdMap::default(),
@@ -103,6 +105,19 @@ impl<B: Backend> Incremental<B> {
             max_nodes,
             question_nodes: usize::MAX,
         }
+    }
+
+    fn clear_circuit(&mut self) {
+        // Fresh backend variables keep the old clauses on a disjoint circuit.
+        self.g = Aig::new();
+        self.cnf = Cnf::empty(false);
+        self.bits.clear();
+        self.symbols.clear();
+        self.ext_calls.clear();
+        self.expansions.clear();
+        self.arrays = ArrayState::default();
+        self.added.clear();
+        self.last_array_model = None;
     }
 
     /// The gates a question may add to the circuit for each predicate it has not seen (any
@@ -157,15 +172,7 @@ impl<B: Backend> Incremental<B> {
         let ids = cx.ids(predicates)?;
         let arena = cx.arena_revision().0;
         if self.arena.replace(arena).is_some_and(|old| old != arena) {
-            // CNF assigns fresh backend variables to the new graph. The old clauses
-            // remain on disjoint variables, as for a forgotten checkpoint.
-            self.g = Aig::new();
-            self.cnf = Cnf::empty(false);
-            self.bits.clear();
-            self.symbols.clear();
-            self.ext_calls.clear();
-            self.arrays = ArrayState::default();
-            self.added.clear();
+            self.clear_circuit();
         }
         let mut roots = Vec::with_capacity(ids.len());
         let unseen = ids.iter().filter(|i| !self.bits.contains_key(i)).count();
@@ -206,6 +213,7 @@ impl<B: Backend> Incremental<B> {
                     }
                 }
             }
+            self.expansions.extend(b.expansions.drain());
             (
                 self.g,
                 self.bits,
@@ -271,18 +279,31 @@ impl<B: Backend> Incremental<B> {
         let mut rem_limits = limits;
         let mut uf_refinements = 0u32;
         let mut arr_refinements = 0u32;
-        let query_has_arrays = ids.iter().any(|&i| cx.has_arrays(i));
-        let active_nodes_opt: Option<IdMap<u32, ()>> =
-            if query_has_arrays || !self.ext_calls.is_empty() {
-                Some(
-                    cx.post_order_ids(&ids)
-                        .into_iter()
-                        .map(|id| (id, ()))
-                        .collect(),
-                )
-            } else {
-                None
-            };
+        let mut query_has_arrays = ids.iter().any(|&i| cx.has_arrays(i));
+        let query_has_extensions = ids
+            .iter()
+            .any(|&i| cx.meta[i as usize].ops & crate::expr::OpCode::EXT_OPS_MASK != 0);
+        let may_need_theory = query_has_arrays
+            || (query_has_extensions
+                && (!self.ext_calls.is_empty()
+                    || !self.arrays.is_empty() && !self.expansions.is_empty()));
+        let active_nodes_opt = may_need_theory.then(|| {
+            // Expansion edges are absent from the source DAG. Follow them so arrays and
+            // opaque calls introduced by lowering participate in the same model check.
+            let mut active = IdMap::default();
+            let mut stack = ids.clone();
+            while let Some(node) = stack.pop() {
+                if active.insert(node, ()).is_some() {
+                    continue;
+                }
+                stack.extend(cx.node(node).children());
+                if let Some(&expansion) = self.expansions.get(&node) {
+                    query_has_arrays |= cx.has_arrays(expansion);
+                    stack.push(expansion);
+                }
+            }
+            active
+        });
         loop {
             let step_before = (self.solver.conflicts(), self.solver.propagations());
             let ans = self.solver.solve_assuming(&lits, rem_limits);
@@ -292,19 +313,17 @@ impl<B: Backend> Incremental<B> {
             rem_limits.propagations = rem_limits.propagations.saturating_sub(dp);
             match ans {
                 sat::Answer::Sat(model) => {
-                    let needed: Option<IdMap<u32, ()>> = if self.ext_calls.is_empty()
-                        && !query_has_arrays
-                        && self.symbols.len() > 32
-                    {
-                        Some(
-                            cx.symbols_in(predicates)?
-                                .into_iter()
-                                .map(|id| (id.index(), ()))
-                                .collect(),
-                        )
-                    } else {
-                        None
-                    };
+                    let needed: Option<IdMap<u32, ()>> =
+                        if !may_need_theory && self.symbols.len() > 32 {
+                            Some(
+                                cx.symbols_in(predicates)?
+                                    .into_iter()
+                                    .map(|id| (id.index(), ()))
+                                    .collect(),
+                            )
+                        } else {
+                            None
+                        };
                     let mut out =
                         Vec::with_capacity(needed.as_ref().map_or(self.symbols.len(), |s| s.len()));
                     for (node, bits) in &self.symbols {
@@ -338,7 +357,7 @@ impl<B: Backend> Incremental<B> {
                         }
                         out.push((key, v));
                     }
-                    if self.ext_calls.is_empty() && !query_has_arrays {
+                    if !may_need_theory || (self.ext_calls.is_empty() && !query_has_arrays) {
                         return Ok(Answer::Sat(out));
                     }
                     let mut arr_model: crate::ArrayModel = Vec::new();
@@ -350,8 +369,10 @@ impl<B: Backend> Incremental<B> {
                             &mut self.solver,
                             &model,
                             active_nodes_opt.as_ref(),
-                        )? {
-                            arrays::RefineResult::Refined => {
+                            allowed,
+                        ) {
+                            Err(why) => return Ok(Answer::Unknown(why)),
+                            Ok(arrays::RefineResult::Refined) => {
                                 arr_refinements += 1;
                                 if arr_refinements >= arrays::MAX_ARRAY_REFINEMENTS
                                     || rem_limits.conflicts == 0
@@ -364,7 +385,7 @@ impl<B: Backend> Incremental<B> {
                                 }
                                 continue;
                             }
-                            arrays::RefineResult::Consistent(am) => {
+                            Ok(arrays::RefineResult::Consistent(am)) => {
                                 arr_model = am;
                             }
                         }
@@ -456,10 +477,21 @@ impl<B: Backend> Incremental<B> {
     }
 
     /// Makes it safe across a [`Context::rollback`] to `at`, to be called before it: forgets
-    /// which gates stand for the expressions created since the checkpoint. (Their gates and
-    /// clauses stay, harmless and unused; a long session starts a new `Incremental` now and
-    /// then.)
+    /// which gates stand for the expressions created since the checkpoint. Their clauses stay
+    /// in the backend. If a surviving expression depends on a discarded extension expansion,
+    /// the next question builds a fresh circuit.
     pub fn forget_since(&mut self, at: Checkpoint) {
+        // A kept predicate may reference an expansion generated during its first check.
+        // Its cached bits cannot outlive theory records for the discarded expansion.
+        if self
+            .expansions
+            .iter()
+            .any(|(&node, &body)| node < at.nodes() && body >= at.nodes())
+        {
+            self.clear_circuit();
+            return;
+        }
+        self.expansions.retain(|&node, _| node < at.nodes());
         self.bits.retain(|&i, _| i < at.nodes());
         self.symbols.retain(|&(i, _)| i < at.nodes());
         self.ext_calls

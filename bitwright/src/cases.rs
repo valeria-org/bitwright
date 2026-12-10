@@ -243,7 +243,7 @@ fn try_compact_bits_linear(
     if !(2..=64).contains(&d_w.bits()) {
         return Ok(None);
     }
-    let Some(domain) = cx.facts(d)?.enumerate_values(HARD_MAX_DOMAIN_VALUES) else {
+    let Some(domain) = cx.enumerate_values_under(d, None, HARD_MAX_DOMAIN_VALUES)? else {
         return Ok(None);
     };
     if domain.len() < 2 {
@@ -948,7 +948,15 @@ impl Splitter<'_> {
             if max_height.is_some_and(|limit| h >= limit) {
                 continue;
             }
-            let Some(vals) = cx.enumerate_values_under(e, active, max_vals)? else {
+            let budget = self
+                .allowance
+                .remaining()
+                .pass_work
+                .min(u64::from(u32::MAX)) as u32;
+            let mut remaining = budget;
+            let values = cx.enumerate_values_under_budget(e, active, max_vals, &mut remaining)?;
+            self.charge_walk(budget - remaining);
+            let Some(vals) = values else {
                 continue;
             };
             if vals.len() >= 2 {

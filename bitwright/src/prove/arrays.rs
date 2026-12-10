@@ -8,10 +8,10 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use super::Unknown;
 use super::aig::{self, Aig, Cnf, L};
 use super::blast::{self, Bits};
 use super::sat::{Backend, Lit};
-use crate::error::Error;
 use crate::expr::{ArrayModel, ConcreteArray, Context};
 use crate::hash::IdMap;
 use crate::{BitVec, SymbolKey, Width};
@@ -322,32 +322,38 @@ impl ArrayState {
         g: &mut Aig,
         cnf: &mut Cnf,
         solver: &mut S,
-    ) -> L {
+        max_nodes: usize,
+    ) -> Result<L, Unknown> {
         if a == b {
-            return aig::TRUE;
+            return Ok(aig::TRUE);
         }
         let key = (a.0.min(b.0), a.0.max(b.0));
         if let Some(&l) = self.idx_eq_cache.get(&key) {
             if l > aig::TRUE && cnf.mapped_lit(l).is_none() {
                 cnf.extend(g, &[l], solver, false);
             }
-            return l;
+            return Ok(l);
         }
-        let l = blast::eq(
-            g,
-            &self.idx_bits[key.0 as usize].1,
-            &self.idx_bits[key.1 as usize].1,
-        );
+        let l = g
+            .bounded_gates(max_nodes, |g| {
+                blast::eq(
+                    g,
+                    &self.idx_bits[key.0 as usize].1,
+                    &self.idx_bits[key.1 as usize].1,
+                )
+            })
+            .ok_or_else(|| Unknown::TooLarge { nodes: g.len() })?;
         if l > aig::TRUE {
             cnf.extend(g, &[l], solver, false);
         }
         self.idx_eq_cache.insert(key, l);
-        l
+        Ok(l)
     }
 
     /// Checks a SAT assignment `model` against all array axioms over `active_nodes` (or all
     /// tracked array terms when `active_nodes` is `None`). Either emits universally valid
     /// blocking lemmas (`RefineResult::Refined`) or reconstructs a consistent [`ArrayModel`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn check_and_refine<S: Backend + ?Sized>(
         &mut self,
         cx: &Context,
@@ -356,7 +362,8 @@ impl ArrayState {
         solver: &mut S,
         model: &[bool],
         active_nodes: Option<&IdMap<u32, ()>>,
-    ) -> Result<RefineResult, Error> {
+        max_nodes: usize,
+    ) -> Result<RefineResult, Unknown> {
         if self.is_empty() {
             return Ok(RefineResult::Consistent(Vec::new()));
         }
@@ -368,14 +375,10 @@ impl ArrayState {
             reads: Vec<usize>,
             eqs: Vec<usize>,
         }
-        let mut groups: BTreeMap<(u16, u16), SortGroup> = BTreeMap::new();
+        let mut groups: BTreeMap<(Width, Width), SortGroup> = BTreeMap::new();
         for (i, a) in self.arr_nodes.iter().enumerate() {
             if active_nodes.is_none_or(|act| act.contains_key(&a.node)) {
-                groups
-                    .entry((a.idx_w.bits(), a.elem_w.bits()))
-                    .or_default()
-                    .arrs
-                    .push(i);
+                groups.entry((a.idx_w, a.elem_w)).or_default().arrs.push(i);
             }
         }
         for (i, r) in self.reads.iter().enumerate() {
@@ -387,11 +390,7 @@ impl ArrayState {
                 }
             };
             if active && self.node_to_arr.contains_key(&r.arr) {
-                groups
-                    .entry((r.idx_w.bits(), r.elem_w.bits()))
-                    .or_default()
-                    .reads
-                    .push(i);
+                groups.entry((r.idx_w, r.elem_w)).or_default().reads.push(i);
             }
         }
         for (i, e) in self.eqs.iter().enumerate() {
@@ -399,11 +398,7 @@ impl ArrayState {
                 && self.node_to_arr.contains_key(&e.lhs)
                 && self.node_to_arr.contains_key(&e.rhs)
             {
-                groups
-                    .entry((e.idx_w.bits(), e.elem_w.bits()))
-                    .or_default()
-                    .eqs
-                    .push(i);
+                groups.entry((e.idx_w, e.elem_w)).or_default().eqs.push(i);
             }
         }
 
@@ -425,9 +420,8 @@ impl ArrayState {
         let mut array_model: ArrayModel = Vec::new();
         let mut skolem_requests: Vec<usize> = Vec::new();
 
-        for ((iw_bits, ew_bits), group) in groups {
-            let idx_w = Width::new(iw_bits)?;
-            let elem_w = Width::new(ew_bits)?;
+        for ((idx_w, elem_w), group) in groups {
+            let iw_bits = idx_w.bits();
             let n = group.arrs.len();
             if n == 0 {
                 continue;
@@ -571,7 +565,7 @@ impl ArrayState {
                         if let (Some(i1), Some(i2)) = (first.idx, other.idx)
                             && i1 != i2
                         {
-                            let eq_l = self.eq_idx_lit(i1, i2, g, cnf, solver);
+                            let eq_l = self.eq_idx_lit(i1, i2, g, cnf, solver, max_nodes)?;
                             guards.push((eq_l, true));
                         }
                         if emit_eq_implication(
@@ -645,7 +639,7 @@ impl ArrayState {
                         if let (Some(ia), Some(ib)) = (anchor, src_b.idx)
                             && ia != ib
                         {
-                            let eq_l = self.eq_idx_lit(ia, ib, g, cnf, solver);
+                            let eq_l = self.eq_idx_lit(ia, ib, g, cnf, solver, max_nodes)?;
                             guards.push((eq_l, true));
                         }
                         let mut cur = target_loc;
@@ -656,7 +650,9 @@ impl ArrayState {
                                     EdgeKind::Ite(cb, want) => guards.push((*cb, *want)),
                                     EdgeKind::Store(s_idx, _) => {
                                         if let Some(ia) = anchor {
-                                            let eq_l = self.eq_idx_lit(ia, *s_idx, g, cnf, solver);
+                                            let eq_l = self.eq_idx_lit(
+                                                ia, *s_idx, g, cnf, solver, max_nodes,
+                                            )?;
                                             guards.push((eq_l, false));
                                         }
                                     }
@@ -778,7 +774,8 @@ impl ArrayState {
                                 let w_bits = blast::konst(&BitVec::wrapping_from_u64(idx_w, w_val));
                                 let w_idx = self.add_fresh_idx(w_bits);
                                 for (s_idx, _) in &store_edges {
-                                    let eq_l = self.eq_idx_lit(*s_idx, w_idx, g, cnf, solver);
+                                    let eq_l =
+                                        self.eq_idx_lit(*s_idx, w_idx, g, cnf, solver, max_nodes)?;
                                     guards.push((eq_l, false));
                                 }
                                 if emit_eq_implication(cnf, solver, &guards, bits0, bits1) {
@@ -891,6 +888,14 @@ impl ArrayState {
             }
             let (node, lhs, rhs, idx_w, elem_w, eq_bit) =
                 (e.node, e.lhs, e.rhs, e.idx_w, e.elem_w, e.eq_bit);
+            // The fresh index and two fresh reads cost I + 2E inputs. Their inequality
+            // uses three gates per XOR and E - 1 gates to combine the bits. Check before
+            // allocating inputs, which cannot be shared on a later retry.
+            let elem_bits = usize::from(elem_w.bits());
+            let witness_nodes = usize::from(idx_w.bits()) + 6 * elem_bits - 1;
+            if max_nodes.saturating_sub(g.len()) < witness_nodes {
+                return Err(Unknown::TooLarge { nodes: g.len() });
+            }
             e.has_skolem = true;
 
             let w_bits: Bits = (0..idx_w.bits()).map(|_| g.input()).collect();

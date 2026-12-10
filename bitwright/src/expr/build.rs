@@ -1549,14 +1549,19 @@ impl Context {
 
     pub(crate) fn c_array_select(&mut self, mut arr: u32, idx: u32) -> Result<u32, Error> {
         let mut read_address = None;
-        // Walk past writes at distinct modular offsets of the same address base.
-        for _ in 0..4096 {
+        let mut uncertain_store = None;
+        let mut remaining = 4096;
+        let value = loop {
+            if remaining == 0 {
+                break None;
+            }
+            remaining -= 1;
             let n = self.node(arr);
             match n.op {
-                OpCode::ArrConst => return Ok(n.a),
+                OpCode::ArrConst => break Some(n.a),
                 OpCode::ArrStore => {
                     if n.b == idx {
-                        return Ok(n.c);
+                        break Some(n.c);
                     }
                     let (base, offset) = match read_address {
                         Some(address) => address,
@@ -1577,16 +1582,32 @@ impl Context {
                     )?;
                     if base == store_base {
                         if offset == store_offset {
-                            return Ok(n.c);
+                            break Some(n.c);
                         }
-                        arr = n.a;
-                        continue;
+                    } else if uncertain_store.is_none() {
+                        // Look just beyond one possible alias for a known value. A miss
+                        // keeps this store intact and allocates no comparison or mux.
+                        uncertain_store = Some(arr);
+                        remaining = remaining.min(8);
+                    } else {
+                        break None;
                     }
-                    break;
+                    arr = n.a;
                 }
-                _ => break,
+                _ => break None,
             }
+        };
+        if let Some(value) = value {
+            if let Some(store) = uncertain_store {
+                let n = self.node(store);
+                if n.c != value {
+                    let aliases = self.c_cmp(CmpOp::Eq, idx, n.b)?;
+                    return self.c_select(aliases, n.c, value);
+                }
+            }
+            return Ok(value);
         }
+        let arr = uncertain_store.unwrap_or(arr);
         let elem_w = self.wid(arr);
         self.mk(Node::new(OpCode::ArrSelect, elem_w, arr, idx, 0))
     }
@@ -1596,6 +1617,13 @@ impl Context {
             return self.mk_const_u64(1, 1);
         }
         let (na, nb) = (self.node(a), self.node(b));
+        // A single update can differ from its own base only at its written index.
+        for (store, base) in [(na, b), (nb, a)] {
+            if store.op == OpCode::ArrStore && store.a == base {
+                let previous = self.c_array_select(base, store.b)?;
+                return self.c_cmp(CmpOp::Eq, previous, store.c);
+            }
+        }
         if na.op == OpCode::ArrStore
             && nb.op == OpCode::ArrStore
             && na.a == nb.a

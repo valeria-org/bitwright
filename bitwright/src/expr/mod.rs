@@ -143,7 +143,8 @@ pub struct ContextConfig {
     pub max_nodes: u32,
     /// Seed for the interning table's layout. It never changes any result.
     pub hash_seed: u64,
-    /// The most transfer functions one fact query may run before answering `top`.
+    /// Per-query fact work. Each unit allows one transfer and up to 128 base DAG
+    /// traversal steps. Public base queries treat zero as a one-unit limit so retries advance.
     pub fact_work: u32,
 }
 
@@ -389,6 +390,8 @@ pub struct Context {
     pub(crate) wide_consts: Vec<u64>,
     pub(crate) symbols: SymbolTable,
     pub(crate) arr_symbols: ArrSymbolTable,
+    // An array conditional has three children and no inline index width.
+    array_ite_widths: IdMap<u32, Width>,
     config: ContextConfig,
     generation: u32,
     // Forks share expression handles but have independent node storage.
@@ -450,6 +453,7 @@ impl Context {
             wide_consts: self.wide_consts.clone(),
             symbols: self.symbols.clone(),
             arr_symbols: self.arr_symbols.clone(),
+            array_ite_widths: self.array_ite_widths.clone(),
             config: self.config.clone(),
             generation: self.generation,
             arena_revision: (fresh_tag(), 0),
@@ -487,6 +491,7 @@ impl Context {
             wide_consts: Vec::new(),
             symbols: SymbolTable::default(),
             arr_symbols: ArrSymbolTable::default(),
+            array_ite_widths: IdMap::default(),
             config,
             generation: 0,
             declaration_revision: 0,
@@ -584,6 +589,7 @@ impl Context {
         self.wide_consts.clear();
         self.symbols.clear();
         self.arr_symbols.clear();
+        self.array_ite_widths.clear();
         self.declaration_revision = 0;
         self.dag_cache.clear();
         if let Some(plan) = &mut self.eval_plan {
@@ -659,6 +665,9 @@ impl Context {
         }
         let seed = self.config.hash_seed;
         for i in nodes..self.nodes.len() {
+            if self.nodes[i].op == OpCode::ArrIte {
+                self.array_ite_widths.remove(&(i as u32));
+            }
             let hash = combine(seed, self.meta[i].shash);
             if let Ok(entry) = self.interner.find_entry(hash, |&j| j as usize == i) {
                 entry.remove();
@@ -793,20 +802,15 @@ impl Context {
     }
 
     /// Returns `(index_width, elem_width)` of any array-sorted node `i`.
-    pub(crate) fn array_sort_of(&self, mut i: u32) -> Option<(Width, Width)> {
-        loop {
-            let n = self.node(i);
-            match n.op {
-                OpCode::ArrSym | OpCode::ArrConst => {
-                    return Some((Width::new(n.b as u16).ok()?, Width::new(n.width).ok()?));
-                }
-                OpCode::ArrStore => {
-                    return Some((self.width_of(n.b), Width::new(n.width).ok()?));
-                }
-                OpCode::ArrIte => i = n.b,
-                _ => return None,
-            }
-        }
+    pub(crate) fn array_sort_of(&self, i: u32) -> Option<(Width, Width)> {
+        let n = self.node(i);
+        let index = match n.op {
+            OpCode::ArrSym | OpCode::ArrConst => Width::new(n.b as u16).ok()?,
+            OpCode::ArrStore => self.width_of(n.b),
+            OpCode::ArrIte => *self.array_ite_widths.get(&i)?,
+            _ => return None,
+        };
+        Some((index, self.width_of(i)))
     }
 
     /// Whether the DAG below node `i` contains any array operation.
@@ -912,6 +916,12 @@ impl Context {
     fn push(&mut self, n: Node, shash: u64) -> Result<u32, Error> {
         self.room()?;
         let idx = self.nodes.len() as u32;
+        if n.op == OpCode::ArrIte {
+            let (index, _) = self
+                .array_sort_of(n.b)
+                .ok_or_else(|| Error::Contract("conditional arm has no array sort".into()))?;
+            self.array_ite_widths.insert(idx, index);
+        }
         let (mut height, mut tree) = (0u32, 1u32);
         let mut ops = 1u128 << (n.op as u8);
         for c in n.children() {

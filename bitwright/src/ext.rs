@@ -850,6 +850,15 @@ fn self_test(op: &dyn ExtOp) -> Result<(), String> {
                     at()
                 ));
             }
+            let roots = cx.ids(&ex).map_err(|e| e.to_string())?;
+            if roots.iter().any(|&id| {
+                cx.meta[id as usize].ops & (1u128 << crate::expr::OpCode::ArrSym as u8) != 0
+            }) {
+                return Err(format!(
+                    "expand reads an array symbol outside its arguments{}",
+                    at()
+                ));
+            }
             for _ in 0..8 {
                 let args: Vec<BitVec> = widths.iter().map(|&w| rng.value(w)).collect();
                 let env: Vec<(crate::SymbolKey, BitVec)> = args
@@ -857,7 +866,9 @@ fn self_test(op: &dyn ExtOp) -> Result<(), String> {
                     .enumerate()
                     .map(|(i, v)| (crate::SymbolKey::from(format!("a{i}").as_str()), *v))
                     .collect();
-                let got = cx.eval(&ex, &env[..]).map_err(|e| e.to_string())?;
+                let got = cx
+                    .eval_with_arrays(&ex, &env[..], &[])
+                    .map_err(|e| e.to_string())?;
                 if got != run_eval(op, &args)? {
                     return Err(format!("expand disagrees with eval{}", at()));
                 }

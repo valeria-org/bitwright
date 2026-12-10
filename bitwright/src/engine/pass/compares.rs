@@ -2269,9 +2269,110 @@ fn subtraction_partition(cx: &Context, left: u32, right: u32, negated: bool) -> 
     None
 }
 
+/// First input whose unsigned high product by `k` reaches `t`: ceil(t·2^W/k).
+/// The caller has clipped the output interval, so 0 <= t < k and the answer fits.
+fn high_product_cut(r: &mut Runner<'_, '_>, t: &BitVec, k: &BitVec) -> Result<BitVec, Stop> {
+    let w = t.width();
+    if t.is_zero() {
+        return Ok(*t);
+    }
+    let limbs = u64::from(w.bits().div_ceil(64));
+    if let Ok(double) = Width::new(w.bits() * 2) {
+        r.meter.charge(Counter::PassWork, limbs * limbs)?;
+        // (t·2^W - 1)/k + 1 needs only one division.
+        let numerator = BitVec::concat(&dec(t), &BitVec::ones(w)).map_err(crate::Error::from)?;
+        let divisor = k.zext(double).map_err(crate::Error::from)?;
+        let q = BitVec::bin_unchecked(BinOp::UDiv, &numerator, &divisor);
+        return Ok(inc(&q.trunc(w).map_err(crate::Error::from)?));
+    }
+    // Generate the W fractional bits of t/k when a double-width value would exceed
+    // the largest BitVec. The subtraction also handles a carry out of 2·remainder.
+    r.meter
+        .charge(Counter::PassWork, u64::from(w.bits()) * limbs)?;
+    let mut remainder = *t;
+    let mut q = BitVec::zero(w);
+    for _ in 0..w.bits() {
+        q = add(&q, &q);
+        let doubled = add(&remainder, &remainder);
+        if remainder.msb() || ule(k, &doubled) {
+            remainder = sub(&doubled, k);
+            q = inc(&q);
+        } else {
+            remainder = doubled;
+        }
+    }
+    Ok(if remainder.is_zero() { q } else { inc(&q) })
+}
+
+/// Pull a constant comparison through floor(x·k/2^W). Its attainable outputs
+/// are [0,k-1] for k > 0. Signed order and inequality may give two intervals.
+fn high_product_comparison(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+    cmp: CmpOp,
+) -> Result<Option<Step>, Stop> {
+    let node = cx.node(n);
+    let (p, c, product_first) = if cx.node(node.a).op == OpCode::UMulHi {
+        (cx.node(node.a), cx.const_val(node.b), true)
+    } else if cx.node(node.b).op == OpCode::UMulHi {
+        (cx.node(node.b), cx.const_val(node.a), false)
+    } else {
+        return Ok(None);
+    };
+    let (Some(c), Some(k)) = (c, cx.const_val(p.b)) else {
+        return Ok(None);
+    };
+    let w = k.width();
+    let last = if k.is_zero() { k } else { dec(&k) };
+    let outputs = intersect(
+        &interval_of(cmp, &c, product_first),
+        &vec![(BitVec::zero(w), last)],
+    );
+    let mut inputs = Set::new();
+    for (lo, hi) in outputs {
+        let first = high_product_cut(r, &lo, &k)?;
+        let end = if hi == last {
+            BitVec::ones(w)
+        } else {
+            dec(&high_product_cut(r, &inc(&hi), &k)?)
+        };
+        inputs.push((first, end));
+    }
+    let x = p.a;
+    let before = cx.len() as u32;
+    let Some(e) = emit_values(r, cx, x, &inputs, None)? else {
+        return Ok(None);
+    };
+    // An interior interval may cost as many nodes as the original test. Its
+    // subtraction replaces the multiplication and cannot recreate it.
+    super::finish_with(
+        r,
+        cx,
+        PassKind::Compares,
+        n,
+        e,
+        before,
+        &[x],
+        Fin::FINAL,
+        true,
+    )
+    .map(Some)
+}
+
 /// The compares pass at `n`.
 pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
     let node = cx.node(n);
+    let cut_fin = if let Some(cmp) = node.op.as_cmp()
+        && let Some(step) = high_product_comparison(r, cx, n, cmp)?
+    {
+        match step {
+            Step::Normal(fin) => fin,
+            done => return Ok(done),
+        }
+    } else {
+        Fin::FINAL
+    };
     if node.width == 1
         && matches!(node.op, OpCode::And | OpCode::Or)
         && let Some(y) = subtraction_partition(cx, node.a, node.b, node.op == OpCode::And)
@@ -3245,7 +3346,7 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                     }
                 }
             }
-            let mut spec_fin = Fin::FINAL;
+            let mut spec_fin = cut_fin;
             if matches!(node.op, OpCode::And | OpCode::Or)
                 && cx.wid(n) == 1
                 && matches!(
@@ -3362,7 +3463,16 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         }),
         _ => {}
     }
-    let step = finish(r, cx, PassKind::Compares, n, e, before, &atoms, info_fin)?;
+    let step = finish(
+        r,
+        cx,
+        PassKind::Compares,
+        n,
+        e,
+        before,
+        &atoms,
+        info_fin.and(cut_fin),
+    )?;
     let Step::Normal(mut fin) = step else {
         return Ok(step);
     };

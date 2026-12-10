@@ -339,6 +339,10 @@ impl OpCode {
         OpCode::ArrEq,
     ];
 
+    /// Bitmask of all extension opcodes in `Meta::ops`.
+    #[cfg(feature = "prove")]
+    pub(crate) const EXT_OPS_MASK: u128 = ((1u128 << EXT.len()) - 1) << (OpCode::Ext1o0 as u8);
+
     /// Bitmask of all array opcodes in `Meta::ops`.
     pub(crate) const ARR_OPS_MASK: u128 = (1u128 << (OpCode::ArrSym as u8))
         | (1u128 << (OpCode::ArrConst as u8))

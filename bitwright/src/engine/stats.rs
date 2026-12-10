@@ -41,7 +41,7 @@ pub struct Stats {
     pub quarantined: u64,
     /// Nodes created.
     pub new_nodes: u64,
-    /// Fact transfer functions run for guards and passes.
+    /// Fact work spent by guards and passes, in the units of [`super::Budget::fact_work`].
     pub fact_work: u64,
     /// Normal-form pass work.
     pub pass_work: u64,

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
+use std::rc::Rc;
 
 use super::{Context, Expr, Node, OpCode};
 use crate::error::Error;
@@ -690,12 +691,16 @@ impl ConcreteArray {
     /// Returns a new array updated at `index` with `value`.
     pub fn store(&self, index: BitVec, value: BitVec) -> Self {
         let mut next = self.clone();
-        if value == next.default {
-            next.entries.remove(&index);
-        } else {
-            next.entries.insert(index, value);
-        }
+        next.set(index, value);
         next
+    }
+
+    fn set(&mut self, index: BitVec, value: BitVec) {
+        if value == self.default {
+            self.entries.remove(&index);
+        } else {
+            self.entries.insert(index, value);
+        }
     }
 
     /// Extensional equality of two concrete arrays of the same sort, exact even when
@@ -771,6 +776,22 @@ impl<F: Fn(&SymbolKey, Width) -> Option<BitVec>> Env for FnEnv<F> {
     }
 }
 
+#[derive(Default)]
+struct ArrayEvaluation {
+    words: IdMap<u32, BitVec>,
+    arrays: IdMap<u32, Rc<ConcreteArray>>,
+}
+
+fn array_inputs(n: Node) -> impl Iterator<Item = u32> {
+    let inputs = match n.op {
+        OpCode::ArrStore | OpCode::ArrSelect => [Some(n.a), None],
+        OpCode::ArrIte => [Some(n.b), Some(n.c)],
+        OpCode::ArrEq => [Some(n.a), Some(n.b)],
+        _ => [None, None],
+    };
+    inputs.into_iter().flatten()
+}
+
 impl Context {
     /// Evaluates `roots` under `env` and concrete `arrays` (for expressions containing array
     /// reads or array equalities). Unlisted array symbols default to all-zero constant arrays.
@@ -787,65 +808,8 @@ impl Context {
         if ids.iter().all(|&i| !self.has_arrays(i)) {
             return self.eval_ids(&ids, env);
         }
-        let order = self.post_order_ids(&ids);
-        let mut bv_vals: IdMap<u32, BitVec> = IdMap::default();
-        let mut arr_vals: IdMap<u32, ConcreteArray> = IdMap::default();
-        for id in order {
-            let n = self.node(id);
-            match n.op {
-                OpCode::ArrSym => {
-                    let entry = &self.arr_symbols.entries[n.a as usize];
-                    let arr = match arrays.iter().find(|(k, _)| k == &entry.key) {
-                        Some((_, a)) => {
-                            if a.index_width != entry.index_width
-                                || a.elem_width != entry.elem_width
-                            {
-                                return Err(Error::Unsupported(format!(
-                                    "array `{}` sort mismatch during evaluation",
-                                    entry.key
-                                )));
-                            }
-                            a.clone()
-                        }
-                        None => ConcreteArray::constant(
-                            entry.index_width,
-                            BitVec::zero(entry.elem_width),
-                        ),
-                    };
-                    arr_vals.insert(id, arr);
-                }
-                OpCode::ArrConst => {
-                    let iw = Width::new(n.b as u16)?;
-                    let val = bv_vals[&n.a];
-                    arr_vals.insert(id, ConcreteArray::constant(iw, val));
-                }
-                OpCode::ArrStore => {
-                    let base = &arr_vals[&n.a];
-                    let idx = bv_vals[&n.b];
-                    let val = bv_vals[&n.c];
-                    arr_vals.insert(id, base.store(idx, val));
-                }
-                OpCode::ArrIte => {
-                    let cond = bv_vals[&n.a];
-                    let chosen = if !cond.is_zero() { n.b } else { n.c };
-                    let val = arr_vals[&chosen].clone();
-                    arr_vals.insert(id, val);
-                }
-                OpCode::ArrSelect => {
-                    let val = arr_vals[&n.a].get(&bv_vals[&n.b]);
-                    bv_vals.insert(id, val);
-                }
-                OpCode::ArrEq => {
-                    let eq = arr_vals[&n.a].extensional_eq(&arr_vals[&n.b]);
-                    bv_vals.insert(id, BitVec::from_bool(eq));
-                }
-                _ => {
-                    let v = self.eval_node(id, |c| bv_vals[&c], |k, w| env.value(k, w))?;
-                    bv_vals.insert(id, v);
-                }
-            }
-        }
-        Ok(ids.iter().map(|i| bv_vals[i]).collect())
+        let values = self.eval_array_nodes(&ids, env, arrays)?;
+        Ok(ids.iter().map(|i| values.words[i]).collect())
     }
 
     /// Evaluates an array expression `root` under `env` and concrete `arrays`.
@@ -856,9 +820,30 @@ impl Context {
         arrays: &[(SymbolKey, ConcreteArray)],
     ) -> Result<ConcreteArray, Error> {
         let rid = self.array_id(root)?;
-        let order = self.post_order_ids(&[rid]);
-        let mut bv_vals: IdMap<u32, BitVec> = IdMap::default();
-        let mut arr_vals: IdMap<u32, ConcreteArray> = IdMap::default();
+        let mut values = self.eval_array_nodes(&[rid], env, arrays)?;
+        Ok(Rc::unwrap_or_clone(
+            values.arrays.remove(&rid).expect("root evaluated"),
+        ))
+    }
+
+    fn eval_array_nodes(
+        &mut self,
+        roots: &[u32],
+        env: &(impl Env + ?Sized),
+        arrays: &[(SymbolKey, ConcreteArray)],
+    ) -> Result<ArrayEvaluation, Error> {
+        let order = self.post_order_ids(roots);
+        let mut last_use = IdMap::default();
+        for &id in &order {
+            for input in array_inputs(self.node(id)) {
+                last_use.insert(input, id);
+            }
+        }
+        let mut values = ArrayEvaluation::default();
+        let ArrayEvaluation {
+            words,
+            arrays: versions,
+        } = &mut values;
         for id in order {
             let n = self.node(id);
             match n.op {
@@ -881,40 +866,50 @@ impl Context {
                             BitVec::zero(entry.elem_width),
                         ),
                     };
-                    arr_vals.insert(id, arr);
+                    versions.insert(id, Rc::new(arr));
                 }
                 OpCode::ArrConst => {
                     let iw = Width::new(n.b as u16)?;
-                    let val = bv_vals[&n.a];
-                    arr_vals.insert(id, ConcreteArray::constant(iw, val));
+                    let val = words[&n.a];
+                    versions.insert(id, Rc::new(ConcreteArray::constant(iw, val)));
                 }
                 OpCode::ArrStore => {
-                    let base = &arr_vals[&n.a];
-                    let idx = bv_vals[&n.b];
-                    let val = bv_vals[&n.c];
-                    arr_vals.insert(id, base.store(idx, val));
+                    // A chain of stores owns its map after the last read of the previous
+                    // version. Forks keep sharing until a write needs its own copy.
+                    let mut base = if last_use[&n.a] == id {
+                        versions.remove(&n.a).expect("evaluated store base")
+                    } else {
+                        Rc::clone(&versions[&n.a])
+                    };
+                    Rc::make_mut(&mut base).set(words[&n.b], words[&n.c]);
+                    versions.insert(id, base);
                 }
                 OpCode::ArrIte => {
-                    let cond = bv_vals[&n.a];
+                    let cond = words[&n.a];
                     let chosen = if !cond.is_zero() { n.b } else { n.c };
-                    let val = arr_vals[&chosen].clone();
-                    arr_vals.insert(id, val);
+                    let val = versions[&chosen].clone();
+                    versions.insert(id, val);
                 }
                 OpCode::ArrSelect => {
-                    let val = arr_vals[&n.a].get(&bv_vals[&n.b]);
-                    bv_vals.insert(id, val);
+                    let val = versions[&n.a].get(&words[&n.b]);
+                    words.insert(id, val);
                 }
                 OpCode::ArrEq => {
-                    let eq = arr_vals[&n.a].extensional_eq(&arr_vals[&n.b]);
-                    bv_vals.insert(id, BitVec::from_bool(eq));
+                    let eq = versions[&n.a].extensional_eq(&versions[&n.b]);
+                    words.insert(id, BitVec::from_bool(eq));
                 }
                 _ => {
-                    let v = self.eval_node(id, |c| bv_vals[&c], |k, w| env.value(k, w))?;
-                    bv_vals.insert(id, v);
+                    let v = self.eval_node(id, |c| words[&c], |k, w| env.value(k, w))?;
+                    words.insert(id, v);
+                }
+            }
+            for input in array_inputs(n) {
+                if last_use[&input] == id {
+                    versions.remove(&input);
                 }
             }
         }
-        Ok(arr_vals.remove(&rid).expect("root evaluated"))
+        Ok(values)
     }
 
     /// Evaluates `roots` under `env`. Iterative and memoized per call: a shared node is
