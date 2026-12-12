@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.34.0
+
+### Behavior changes
+
+Simplified expressions can differ from 0.33.0 with the same settings. Review output snapshots when upgrading.
+
+- The engine can prove predicates on masked sums by tracking carries only through the observed bit. It can replace a result with an input bit or its inverse when both values are proved.
+- Weighted arithmetic can cancel across extracted and rotated fields. Sparse demands can follow mixed-width casts under a larger work budget.
+- The optional `batch::Portfolio` retries questions that reach a search or size limit. Each stage reuses its own session. The default batch policy is unchanged.
+
 ## 0.33.0
 
 ### Behavior changes

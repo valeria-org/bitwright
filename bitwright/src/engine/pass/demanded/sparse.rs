@@ -4,6 +4,7 @@
 
 use super::{Counter, Fin, IdMap, PassKind, Runner, Step, Stop};
 use crate::engine::dispatch::bit;
+use crate::engine::pass::{bitpos_mba, linear_mba};
 use crate::expr::{Context, OpCode};
 use crate::facts::known::{bv_and, leading_zeros};
 use crate::{BinOp, BitVec, UnOp};
@@ -128,6 +129,34 @@ fn weighted_sum(
     let ok = tab.read(cx, root).is_some();
     *remaining -= tab.work;
     r.meter.charge(Counter::PassWork, tab.work)?;
+    // A truncation and its zero extension look like a fresh atom to the
+    // uniform table. Check the original bit positions before losing that
+    // relation. An exact constant here can collapse the next sum during
+    // this same bottom-up walk, even across intervening word arithmetic.
+    // Reserve this extra work for budgets large enough to give a
+    // 2,048-unit proof at most 1/128 of the configured pass work.
+    if r.meter.limit.pass_work >= 1 << 18
+        && tab.work >= 12
+        && tab.atoms.iter().any(|&v| {
+            cx.node(v).op == OpCode::Zext && cx.meta[v as usize].ops & bit(OpCode::Extract) != 0
+        })
+        && tab
+            .atoms
+            .iter()
+            .any(|&v| !matches!(cx.node(v).op, OpCode::Zext | OpCode::Const))
+    {
+        let cfg = bitpos_mba::LinearConfig::default()
+            .with_max_work((*remaining).min(2048))
+            .with_max_nodes(128);
+        let mut work = 0;
+        let value = linear_mba::bitpos_constant(r, cx, root, &cfg, &mut work, &mut 0)?;
+        *remaining -= work;
+        if let Some(k) = value {
+            return Ok(Some(
+                r.build(cx, |cx| cx.mk_const_u64(m.width().bits(), k))?,
+            ));
+        }
+    }
     if !ok || tab.weights.is_empty() || tab.work < 12 {
         return Ok(None);
     }

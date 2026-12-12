@@ -5,6 +5,9 @@ use super::{BitVec, Context, Counter, Fin, OpCode, PassKind, Runner, Step, Stop}
 use super::{collect_arm_bitwise, eval_arm_bitwise, finish};
 use crate::engine::dispatch::bit;
 
+mod offsets;
+mod slices;
+
 /// Keep a shared word opaque when it occurs both as an addend and inside
 /// a Boolean term. Expanding only the former would lose their correlation.
 fn terms(
@@ -54,6 +57,14 @@ fn terms(
                 }
                 _ => {}
             }
+            if let Some((t, c, scale)) = slices::shifted(cx, id, k, cuts) {
+                if out.len() > 30 {
+                    return None;
+                }
+                out.push((t, scale));
+                out.push((c, scale.wrapping_neg()));
+                continue;
+            }
         }
         if out.len() == 32 {
             return None;
@@ -102,7 +113,8 @@ fn prepare(cx: &Context, roots: &[(u32, u64)], work: &mut usize) -> Option<Sum> 
 }
 
 /// A rotation shares the non-wrapping columns with a logical shift on
-/// the same input. No relation is imposed on the wrapped columns.
+/// the same input. No relation is imposed on the wrapped columns. Only
+/// the low limb is observed, even for a rotation of a wider source.
 fn overlap(cx: &Context, rot: u32, shift: u32) -> Option<u64> {
     let (a, b) = (cx.node(rot), cx.node(shift));
     if !matches!(a.op, OpCode::RotL | OpCode::RotR)
@@ -120,8 +132,10 @@ fn overlap(cx: &Context, rot: u32, shift: u32) -> Option<u64> {
     };
     let d = cx.const_val(b.b)?.to_u64()?;
     match b.op {
-        OpCode::LShr if d == right => Some(u64::MAX >> (64 - width + d)),
-        OpCode::Shl if d < width && (d + right).is_multiple_of(width) => Some(u64::MAX << d),
+        OpCode::LShr if d == right => Some(u64::MAX >> (64 - (width - d).min(64))),
+        OpCode::Shl if d < width.min(64) && (d + right).is_multiple_of(width) => {
+            Some(u64::MAX << d)
+        }
         _ => None,
     }
 }
@@ -141,7 +155,15 @@ fn legal_rows(
     let mut rows = [u64::MAX; 64];
     let mut fin = Fin::FINAL;
     for (i, &id) in atoms.iter().enumerate() {
-        let (known, f) = super::super::known_words(r, cx, id)?;
+        let (known, f) = if cx.wid(id) <= 64 {
+            super::super::known_words(r, cx, id)?
+        } else {
+            let (facts, f) = super::super::known(r, cx, id)?;
+            (
+                facts.map(|k| [k.known_zero().limbs()[0], k.known_one().limbs()[0]]),
+                f,
+            )
+        };
         fin = fin.and(f);
         let x = super::ARM_ATOMS[i];
         if let Some([zero, one]) = known {
@@ -228,6 +250,7 @@ pub(super) fn reduce(
     id: u32,
 ) -> Result<Option<Step>, Stop> {
     let n = cx.node(id);
+    let mut cancel = None;
     let (lhs, other, bits, full) = match n.op {
         OpCode::Extract if n.width == 1 && n.b != 0 => (n.a, None, n.b + 1, false),
         OpCode::Eq | OpCode::Ne => {
@@ -241,18 +264,34 @@ pub(super) fn reduce(
                 (a.a, Some(b.a), a.b + u32::from(a.width), false)
             } else {
                 let ops = cx.meta[id as usize].ops;
-                if ops & (bit(OpCode::RotL) | bit(OpCode::RotR)) == 0
-                    || ops & (bit(OpCode::LShr) | bit(OpCode::Shl)) == 0
+                let shifts = bit(OpCode::LShr) | bit(OpCode::Shl);
+                let rotations = bit(OpCode::RotL) | bit(OpCode::RotR);
+                if ops & bit(OpCode::Mul) == 0
+                    || ops & (shifts | bit(OpCode::Extract)) == 0
                     || r.hooks.is_some_and(|h| !h.fold_known(cx, cx.handle(id)))
                 {
                     return Ok(None);
                 }
-                let (x, y) = if matches!(b.op, OpCode::Add | OpCode::Sub) {
-                    (n.b, n.a)
+                if ops & (bit(OpCode::Extract) | bit(OpCode::LShr)) != 0
+                    && let Some(pair) = slices::pair(cx, n.a, n.b)
+                {
+                    let [x, y] = pair.sources;
+                    let bits = pair.bits;
+                    cancel = Some(pair);
+                    (x, Some(y), bits, true)
                 } else {
-                    (n.a, n.b)
-                };
-                (x, Some(y), u32::from(a.width), true)
+                    // Opposite shifts can also expose disjoint known bits
+                    // even when a rotation has already been eliminated.
+                    if ops & shifts == 0 || (ops & rotations == 0 && ops & shifts != shifts) {
+                        return Ok(None);
+                    }
+                    let (x, y) = if matches!(b.op, OpCode::Add | OpCode::Sub) {
+                        (n.b, n.a)
+                    } else {
+                        (n.a, n.b)
+                    };
+                    (x, Some(y), u32::from(a.width), true)
+                }
             }
         }
         _ => return Ok(None),
@@ -265,6 +304,11 @@ pub(super) fn reduce(
         || r.meter.left_in(|b| b.pass_work) < 8192
     {
         return Ok(None);
+    }
+    if n.op == OpCode::Extract
+        && let Some(step) = offsets::reduce(r, cx, id)?
+    {
+        return Ok(Some(step));
     }
     let roots = [(lhs, 1), (other.unwrap_or(lhs), u64::MAX)];
     let mut work = 0;
@@ -294,6 +338,14 @@ pub(super) fn reduce(
         (lo >> n.b) & 1 != 0
     };
     let before = cx.len() as u32;
+    if let Some(pair) = cancel {
+        let [u, v] = pair.rest;
+        let a = r.build(cx, |cx| cx.c_extract(u, 0, pair.width))?;
+        let b = r.build(cx, |cx| cx.c_extract(v, 0, pair.width))?;
+        let cmp = n.op.as_cmp().expect("equality or disequality");
+        let result = r.build(cx, |cx| cx.c_cmp(cmp, a, b))?;
+        return finish(r, cx, PassKind::Compares, id, result, before, &[u, v], fin).map(Some);
+    }
     let result = super::bool_const(r, cx, value)?;
     finish(r, cx, PassKind::Compares, id, result, before, &[], fin).map(Some)
 }

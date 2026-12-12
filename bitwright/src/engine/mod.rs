@@ -3506,17 +3506,41 @@ impl Runner<'_, '_> {
                 .position(|p| matches!(p, PhaseImpl::Pass(pass::PassKind::LinearMba))),
             false => None,
         };
-        // The opaque sweep and the local rules can both destroy the alignment of
-        // matching terms. Try the intact difference before either touches it.
-        if let Some(phase) = whole
-            && matches!(cx.node(root).op, OpCode::Eq | OpCode::Ne)
-            && cx.meta[root as usize].tree >= 32
-            // Branch specialization tends to expose much smaller signatures.
-            && cx.meta[root as usize].ops & dispatch::bit(OpCode::Select) == 0
-        {
+        // Preserve the alignment of the intact difference or of masked
+        // offsets of one word, before the sweep and local rewrites.
+        let node = cx.node(root);
+        let early = match node.op {
+            OpCode::Eq | OpCode::Ne
+                if cx.meta[root as usize].tree >= 32
+                // Branch specialization tends to expose smaller signatures.
+                && cx.meta[root as usize].ops & dispatch::bit(OpCode::Select) == 0 =>
+            {
+                whole
+            }
+            OpCode::Extract
+                if whole.is_some()
+                    && node.width == 1
+                    && (1..64).contains(&node.b)
+                    && self.hooks.is_none()
+                    && !self.quarantined_passes.contains(&pass::PassKind::Compares)
+                    && matches!(cx.node(node.a).op, OpCode::Add | OpCode::Sub)
+                    && cx.node(cx.node(node.a).a).op == OpCode::Xor =>
+            {
+                self.inner
+                    .phases
+                    .iter()
+                    .position(|p| matches!(p, PhaseImpl::Pass(pass::PassKind::Compares)))
+            }
+            _ => None,
+        };
+        if let Some(phase) = early {
             self.begin(cx, phase, root);
             let observer = self.observer.take();
-            let step = pass::linear_mba::comparison(self, cx, root);
+            let step = if node.op == OpCode::Extract {
+                pass::step(self, cx, pass::PassKind::Compares, root)
+            } else {
+                pass::linear_mba::comparison(self, cx, root)
+            };
             self.observer = observer;
             match step {
                 Ok(Step::To(e, f)) => {

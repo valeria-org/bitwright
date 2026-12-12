@@ -344,7 +344,7 @@ fn batched_corpus() {
 #[ignore = "replay every counterexample and retry only undecided predicates"]
 fn batched_predicates() {
     on_corpus_stack(|| {
-        use bitwright::batch::{Answer, Ask, Config, Session, Split};
+        use bitwright::batch::{Answer, Ask, Portfolio};
         let mut files = corpus_files();
         files.retain(|p| {
             p.file_stem()
@@ -353,83 +353,78 @@ fn batched_predicates() {
                 .unwrap()
                 .starts_with("predicate_")
         });
-        for fuel in [1 << 14, 1 << 16] {
-            if files.is_empty() {
-                break;
-            }
-            let session = Session::new(if fuel == 1 << 14 {
-                batch_config()
-            } else {
-                Config::default()
-                    .with_threads(6)
-                    .with_split(Split::none())
-                    .with_prove(
-                        corpus_limits(fuel)
-                            .with_max_propagations(1_600_000)
-                            .with_max_nodes(400_000)
-                            .with_max_conflicts(8_000),
-                    )
-            });
-            let mut contexts = Vec::new();
-            let mut inputs = Vec::new();
-            for path in &files {
-                let name = path.file_stem().unwrap().to_str().unwrap();
-                let mut cx = Context::new();
-                let (root, guards) = parse(&mut cx, &std::fs::read_to_string(path).unwrap(), name);
-                let (facts, _) = assume(&mut cx, &guards);
-                contexts.push(cx);
-                inputs.push((root, guards, facts));
-            }
-            let asks: Vec<_> = inputs
-                .iter()
-                .map(|(root, _, facts)| [Ask::valid(*root).under(facts)])
-                .collect();
-            let mut groups: Vec<_> = contexts
-                .iter_mut()
-                .zip(asks.iter().map(|a| a.as_slice()))
-                .collect();
-            let start = std::time::Instant::now();
-            let replies = session.run_contexts(&mut groups).unwrap();
-            let elapsed = start.elapsed();
-            assert_eq!(files.len(), replies.len());
-            let (mut proved, mut refuted) = (0, 0);
-            let mut retry = Vec::new();
-            for (i, path) in files.into_iter().enumerate() {
-                let name = path.file_stem().unwrap().to_str().unwrap();
-                let cx = &mut contexts[i];
-                let (root, guards, _) = &inputs[i];
-                match &replies[i][0].answer {
-                    Answer::Proved => {
-                        assert!(!REFUTABLE.contains(&name), "{name}");
-                        let yes = cx.one(Width::W1).unwrap();
-                        verify(
-                            cx,
-                            name,
-                            [*root, yes],
-                            guards,
-                            &vec![true; guards.len()],
-                            12,
-                        );
-                        proved += 1;
-                    }
-                    Answer::Refuted(model) => {
-                        assert!(!VALID.contains(&name), "{name}");
-                        let mut roots = vec![*root];
-                        roots.extend(guards);
-                        let vs = Canonical::new(cx, &roots).eval(model, &[]);
-                        assert!(!vs[0].bit(0) && vs[1..].iter().all(|v| v.bit(0)), "{name}");
-                        refuted += 1;
-                    }
-                    Answer::Unknown(_) => retry.push(path),
-                    other => panic!("{name}: {other:?}"),
-                }
-            }
-            println!(
-                "{fuel} fuel in {elapsed:?}, {proved} proved, {refuted} refuted, {} unknown",
-                retry.len()
-            );
-            files = retry;
+        let first = batch_config();
+        let retry = first.with_adaptive(false).with_prove(
+            corpus_limits(1 << 16)
+                .with_max_propagations(1_600_000)
+                .with_max_nodes(400_000)
+                .with_max_conflicts(8_000),
+        );
+        let session = Portfolio::new(first).with_retry(retry);
+        let mut contexts = Vec::new();
+        let mut inputs = Vec::new();
+        for path in &files {
+            let name = path.file_stem().unwrap().to_str().unwrap();
+            let mut cx = Context::new();
+            let (root, guards) = parse(&mut cx, &std::fs::read_to_string(path).unwrap(), name);
+            let (facts, _) = assume(&mut cx, &guards);
+            contexts.push(cx);
+            inputs.push((root, guards, facts));
         }
+        let asks: Vec<_> = inputs
+            .iter()
+            .map(|(root, _, facts)| [Ask::valid(*root).under(facts)])
+            .collect();
+        let mut groups: Vec<_> = contexts
+            .iter_mut()
+            .zip(asks.iter().map(|a| a.as_slice()))
+            .collect();
+        let start = std::time::Instant::now();
+        let replies = session.run_contexts(&mut groups).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(files.len(), replies.len());
+        let (mut proved, mut refuted) = (0, 0);
+        let retried = session.stages()[1].stats().asks;
+        let start = std::time::Instant::now();
+        let again = session.run_contexts(&mut groups).unwrap();
+        let repeat = start.elapsed();
+        assert_eq!(again.len(), replies.len());
+        let mut unknown = 0;
+        for (i, path) in files.into_iter().enumerate() {
+            let name = path.file_stem().unwrap().to_str().unwrap();
+            let cx = &mut contexts[i];
+            let (root, guards, _) = &inputs[i];
+            assert_eq!(replies[i][0].answer, again[i][0].answer, "{name}");
+            assert_eq!(replies[i][0].cost, again[i][0].cost, "{name}");
+            match &replies[i][0].answer {
+                Answer::Proved => {
+                    assert!(!REFUTABLE.contains(&name), "{name}");
+                    let yes = cx.one(Width::W1).unwrap();
+                    verify(
+                        cx,
+                        name,
+                        [*root, yes],
+                        guards,
+                        &vec![true; guards.len()],
+                        12,
+                    );
+                    proved += 1;
+                }
+                Answer::Refuted(model) => {
+                    assert!(!VALID.contains(&name), "{name}");
+                    let mut roots = vec![*root];
+                    roots.extend(guards);
+                    let vs = Canonical::new(cx, &roots).eval(model, &[]);
+                    assert!(!vs[0].bit(0) && vs[1..].iter().all(|v| v.bit(0)), "{name}");
+                    refuted += 1;
+                }
+                Answer::Unknown(_) => unknown += 1,
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+        println!(
+            "{proved} proved, {refuted} refuted, {unknown} unknown, {retried} retried, first {elapsed:?}, repeat {repeat:?}"
+        );
     });
 }
 

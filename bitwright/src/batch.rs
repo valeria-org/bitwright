@@ -22,6 +22,9 @@
 //! because the samples agreed. A hub is one task however many questions contain it, and its
 //! answer is kept in the store.
 //!
+//! A [`Portfolio`] can send just the unresolved questions to other sessions
+//! with different simplifiers or larger budgets.
+//!
 //! A question asked [under assumptions](Ask::under) is sampled where they hold. Where no
 //! point satisfies them (a symbol held below a bound, say) an assignment that does is
 //! searched for, and the question's value read there; the search only chooses where to
@@ -63,10 +66,13 @@ use crate::{BinOp, BitVec, CmpOp, SymbolKey, UnOp, Width};
 mod arms;
 mod factor;
 mod normalize;
+mod portfolio;
 mod refine;
 #[cfg(test)]
 mod tests;
 mod transfer;
+
+pub use portfolio::Portfolio;
 
 /// Where questions are cut ([`Config::split`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]

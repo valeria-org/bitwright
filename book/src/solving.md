@@ -251,7 +251,7 @@ at most one extra reduction. A word result or a formula with at least
 separately when you need a verdict or a witness.
 
 ```rust
-use bitwright::batch::{Config, Session, Split};
+use bitwright::batch::{Config, Portfolio, Split};
 use bitwright::{engine::Budget, prove};
 
 let mut budget = Budget::fuel(1 << 14);
@@ -262,14 +262,22 @@ let limits = prove::Config::default()
     .with_max_conflicts(2_000)
     .with_max_propagations(400_000)
     .with_escalation(false);
-let session = Session::new(Config::default()
+let first = Config::default()
     .with_threads(6)
     .with_split(Split::none())
     .with_prove(limits)
     .with_shared_normalization(true)
     .with_adaptive(true)
     .with_refinement(4)
-    .with_proof_feedback(true));
+    .with_proof_feedback(true);
+
+let retry = first.with_adaptive(false).with_prove(
+    limits.with_simplify_fuel(1 << 16)
+        .with_max_nodes(400_000)
+        .with_max_conflicts(8_000)
+        .with_max_propagations(1_600_000),
+);
+let portfolio = Portfolio::new(first).with_retry(retry);
 ```
 
 With adaptive proof feedback the session can split a shared multiplier
@@ -279,13 +287,24 @@ conjuncts. If one branch succeeds, the remaining branch retains the original
 guards. A counterexample to the stronger statement cannot refute the
 original question.
 
-If completeness matters more than latency, run a second session on
-`Answer::Unknown` entries only. Retain the original expressions and
-constraints. Disable adaptive limits and increase the proof budget for
-this small subset. The [corpus replay](https://github.com/valeria-org/bitwright/blob/main/bitwright/tests/obfuscated_corpus.rs)
-uses 65,536 simplification fuel, 400,000 circuit nodes, 8,000 conflicts
-and 1,600,000 propagations on the second attempt. A second unknown is
-still an undecided question.
+`Portfolio::run` and `Portfolio::run_contexts` accept the same batches
+as a session. The first stage sees every question. Only a search budget
+or circuit size limit sends a question to the next stage. This includes
+guarded unknowns with either reason. Each retry uses the original expression,
+constraints and cancellation token. A partial simplification is a result,
+so ask for validity when you want the portfolio to seek a proof.
+
+Stages run in order, and each can use all six workers. A second attempt
+in this example runs uniform refinement with a larger budget. A remaining
+unknown is still undecided. See the [corpus replay](https://github.com/valeria-org/bitwright/blob/main/bitwright/tests/obfuscated_corpus.rs)
+for an example that also checks every counterexample against the original
+expression and guards.
+
+Reuse the portfolio for similar batches. Each stage has its own cache and
+checks its retention threshold the next time it runs. Inspect per-stage
+work with `portfolio.stages()[i].stats()` and clear all the caches with
+`portfolio.forget()`. The reply cost includes every attempt. A stored
+reply means every attempted stage had the answer cached.
 
 ## A session that lasts
 
