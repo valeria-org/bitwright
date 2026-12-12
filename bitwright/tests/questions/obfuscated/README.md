@@ -60,10 +60,58 @@ duplicates. Expressions with address-like literals are excluded as whole cases
 to preserve the arithmetic. This heuristic can exclude ordinary constants or
 miss a distinctive value. Review any new fixtures before including them here.
 
-The initial local import read 3,891 records including copies. The literal filter
-excluded 2,725, and 202 of the remaining records were duplicates. The 964
-distinct questions included 923 predicates and 41 words. With 16,384 units of
-simplification fuel per question, the release replay passed 12 inputs per
-question. Of the resulting expression graphs, 932 shrank, 30 grew, and two
-kept their size. 533 results had one node. These counts describe the local
-snapshot and can change with the engine.
+## Local measurements for 0.32.50
+
+The importer read 3,891 records including copies. The literal filter excluded
+2,725, and 202 of the remaining records were duplicates. This left 923
+predicates and 41 words. The measurements below use the same questions and
+assumptions on Windows with Rust 1.100.1, release defaults and six logical
+cores on an Intel Core i5-9600KF. Timings are local observations. The baseline
+was the working tree captured in `c3fd8e9`, which already included changes
+since 0.32.49.
+
+| Simplification at 16,384 fuel | Smaller | Larger | Single node | Total output nodes |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline direct engine | 932 | 30 | 533 | 197,634 |
+| Direct engine | 932 | 30 | 599 | 180,940 |
+| Batch session | 959 | 0 | 709 | 90,582 |
+
+The 964 roots contained 410,384 reachable nodes, counting shared nodes once per
+question. The direct path uses `Engine::deobfuscate`. The session uses the prover’s
+simplifier with its sweep for opaque constants, so the two paths can produce
+different results at equal fuel. Four of the original 533 one-node
+results took more than one node in the direct engine and seven did in the
+session. Both paths passed a comparison with the bit-serial evaluator
+on 12 satisfying assignments per question. Sampling
+can expose an error but cannot establish universal equivalence.
+
+The direct engine used 82,697,805 pass-work units, down from 151,012,973.
+With six workers sharing an engine and handling one context per question,
+the median of three fresh runs went from 4.35 s to 2.23 s. This includes
+parsing and hashing outputs, with input text already in memory.
+
+With `Split::none()`, the session scheduled 952 distinct tasks across
+964 contexts. The median first call across three six-worker runs took
+2.23 s. A second call with new contexts and the same questions and assumptions
+took 85 ms at the median. These times exclude parsing and checking. Reusing
+the session is useful when questions recur.
+Changing an assumption creates a different request. Monitor
+`Session::stats()` and bound retention with `Config::store_nodes`.
+
+The ignored `batched_predicates` test starts with 16,384 simplification fuel,
+200,000 nodes, 2,000 conflicts and 200,000 propagations, with escalation off.
+It replays every counterexample against the original question and its guards.
+It retries only undecided predicates in a fresh session with 32,768 fuel,
+keeping the other limits fixed.
+
+| Predicate checks | Proved | Refuted | Unknown |
+| --- | ---: | ---: | ---: |
+| Baseline direct prover | 722 | 67 | 134 |
+| Direct prover | 723 | 73 | 127 |
+| Batch session | 727 | 86 | 110 |
+| Batch including one selective retry | 739 | 87 | 97 |
+
+The first batch retained all 789 original verdicts. Treat remaining unknowns
+as undecided. The retry trades additional time for coverage and is optional.
+Run ignored tests with `--test-threads=1` for timing so the two batches do
+not compete for CPU time.
