@@ -3873,7 +3873,7 @@ pub(in crate::engine) fn comparison(
 
 /// Charge direct constant proofs as they run. The caller charges any other signature work
 /// at the end of the candidate, excluding the units already paid here.
-fn bitpos_constant(
+pub(super) fn bitpos_constant(
     r: &mut Runner<'_, '_>,
     cx: &Context,
     n: u32,
