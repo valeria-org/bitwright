@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- The native prover checks a product for zero with a linear-size circuit. Low masks and slices of the same product share one narrower multiplication, preserving carries up to the highest observed bit.
+- Polynomial analysis uses smaller stack frames for sums, differences and products. This fixes a stack overflow when factoring long arithmetic chains in unoptimized builds.
+- Comparisons between extended words can discard redundant high bits or reduce to a sign test. Mixed signed and unsigned inputs keep the extra zero needed for signed order.
+- Incremental SAT models now omit symbols used only by earlier questions. The solver also skips their declarations and looks up active host calls directly.
+- Multi-output extension calls share work in construction, evaluation, fact analysis and circuit expansion. Only requested outputs consume circuit gates.
+- Finite-value analysis follows repeated arguments and shared guards through nonopaque host operations. The casts pass can factor matching calls across a selector when doing so saves nodes.
+- Incremental solving defers comparisons between unexpanded calls after a small initial group. It checks candidate models against the host and charges deferred comparisons to the circuit budget.
+- Synthesis can combine arithmetic, bit operations, comparisons, casts and concatenations across widths from 1 to 512 bits. Use `--synth-mixed` to search intermediate widths or `--synth-bit-work` to favor cheaper operations on narrower words. Equality saturation shares this width-aware cost model through `--bit-work`.
+- Fixed custom synthesis grammars for bit deposit and extract. A cheaper operator can now replace a more expensive one with identical samples. The CLI reports assumption dependencies when synthesis changes a result.
+- Fixed false proofs involving masked mixer inequalities and cancellation of mixed-width extension calls. Fixed assumption tracking for sliced products and comparisons of sign-extended two-bit population counts.
+- The engine shares proven bit equalities and XOR differences within a run. Rust host rewrites can query them through `Site::prove_eq_on` and `Site::xor_on`.
+- Narrowed shifts, remainders and guarded divisions on extended words. Multiplication can eliminate aligned rotation slices when the discarded bits cannot reach the product. Cast reuse now searches an index of reachable operations without interning speculative constants.
+- Incremental circuit construction respects the node limit and preserves safe progress for retries. Mixer reduction handles oversized key sets, shared expressions and bounded enumeration.
+- Fixed nested extension width inference, opaque argument preservation and equal-width argument permutations. Nonopaque calls with one common selector can fold via two concrete evaluations per output.
+- **Cache compatibility.** `HASH_VERSION` is now 2. Shape hashes account for commutative extension calls. Regenerate persisted version 1 simplification and solver caches.
+
 ## 0.32.49
 
 - Value-set analysis now propagates bounds through correlated guards in either nesting order. It follows scoped equalities and transitive orderings, and prunes a branch only when its guards prove it unreachable.

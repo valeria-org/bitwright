@@ -1,0 +1,27 @@
+## root 0
+let %0 = x0:64 & 0x7fffffff;
+let %1 = %0 * 0x723accd;
+let %2 = x0 >>u 31 & 0x7fffffff;
+let %3 = %0 * 0x5e99ae52;
+let %4 = %3 << 31;
+let %5 = %1 + %2 * 0x391d66680000000 + %4;
+let %6 = (%5 ^ x1:64) & 0x7ffffffff;
+let %7 = %5 + x1 & 0x7ffffffff;
+let %8 = %1 + %4 & 0x3fffffffffffffff;
+let %9 = %5 & 0x3fffffffffffffff;
+let %10 = zext<32>(%7 <u %5 & 0x7ffffffff) - zext<32>(%7 <u %6) + (trunc<32>(%2 * 0x5e99ae52 + %0 + (x0 >>u 62) * 0x723accd + zext<64>(%8 <u %1) + (%2 * 0x723accd >>u 31) + (%3 >>u 31) + zext<64>(%9 <u %8)) << 27 | trunc<32>(%9 >>u 35));
+let %11 = %6 | zext<64>(%10) << 35;
+let %12 = %11 & 0x7fffffff;
+let %13 = %12 * 0x723accd;
+let %14 = %11 >>u 31 & 0x7fffffff;
+let %15 = %14 * 0x723accd;
+let %16 = %15 << 31;
+let %17 = %12 * 0x5e99ae52;
+let %18 = %17 << 31;
+let %19 = %13 + %16 + %18;
+let %20 = (%19 ^ x0) & 0x7ffffffff;
+let %21 = %16 + x0 + %13 + %18 & 0x7ffffffff;
+let %22 = %13 + %18 & 0x3fffffffffffffff;
+let %23 = %19 & 0x3fffffffffffffff;
+let %24 = zext<32>(%22 <u %13) + extract<31, 32>(%17) + extract<31, 32>(%15) + (%10 >>u 27) * 0x723accd + trunc<32>(%14) * 0x5e99ae52 + trunc<32>(%12) + zext<32>(%23 <u %22);
+%20 | zext<64>(sext<32>(%21 <u %20) - ((%24 << 28 | trunc<32>(%23 >>u 34)) & trunc<32>(x0 >>u 34)) + (%24 << 27) + trunc<32>(%23 >>u 35) + trunc<32>(x0 >>u 35) + zext<32>(%21 <u x0 & 0x7ffffffff)) << 35

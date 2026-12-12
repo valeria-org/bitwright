@@ -101,18 +101,7 @@ pub unsafe extern "C" fn bw_synthesize(
     out: *mut u64,
     found: *mut bool,
 ) -> c_int {
-    run(|| {
-        let cx = &mut unsafe { get_mut(cx, "cx") }?.cx;
-        let (out, found) = (Out::new(out, "out")?, Out::new(found, "found")?);
-        let cfg = bw::synth::Config::default().with_max_size(max_size);
-        let x = expr(e)?;
-        let s = bw::synth::synthesize(cx, x, &cfg)?;
-        unsafe {
-            out.set(s.unwrap_or(x).to_bits());
-            found.set(s.is_some());
-        }
-        Ok(())
-    })
+    unsafe { bw_synthesize_ext(cx, e, max_size, false, false, out, found) }
 }
 
 /// # Safety
@@ -127,22 +116,18 @@ pub unsafe extern "C" fn bw_synthesize_ext(
     out: *mut u64,
     found: *mut bool,
 ) -> c_int {
-    run(|| {
-        let cx = &mut unsafe { get_mut(cx, "cx") }?.cx;
-        let (out, found) = (Out::new(out, "out")?, Out::new(found, "found")?);
-        let cfg = bw::synth::Config::default()
-            .with_max_size(max_size)
-            .with_rotations(rotations)
-            .with_bitops(bitops);
-        let x = expr(e)?;
-        let s = bw::synth::synthesize(cx, x, &cfg)?;
-        unsafe {
-            out.set(s.unwrap_or(x).to_bits());
-            found.set(s.is_some());
-        }
-        Ok(())
-    })
+    let cfg = BwSynthConfig {
+        max_size,
+        rotations,
+        bitops,
+        ..bw_synth_config_default()
+    };
+    unsafe { bw_synthesize_with(cx, e, &cfg, core::ptr::null(), out, found) }
 }
+
+const SYNTH_DEFAULT: c_int = 0;
+const SYNTH_MIXED: c_int = 1;
+const SYNTH_BIT_WORK: c_int = 2;
 
 /// `bw_synth_config`.
 #[repr(C)]
@@ -184,6 +169,21 @@ pub unsafe extern "C" fn bw_synthesize_with(
     out: *mut u64,
     found: *mut bool,
 ) -> c_int {
+    unsafe { bw_synthesize_mode(cx, e, SYNTH_DEFAULT, cfg, a, out, found) }
+}
+
+/// # Safety
+/// `cx` is live; `cfg` and `a` are NULL or valid; `out` and `found` are valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bw_synthesize_mode(
+    cx: *mut BwContext,
+    e: u64,
+    mode: c_int,
+    cfg: *const BwSynthConfig,
+    a: *const BwAssumptions,
+    out: *mut u64,
+    found: *mut bool,
+) -> c_int {
     run(|| {
         let cx = &mut unsafe { get_mut(cx, "cx") }?.cx;
         let (out, found) = (Out::new(out, "out")?, Out::new(found, "found")?);
@@ -198,6 +198,12 @@ pub unsafe extern "C" fn bw_synthesize_with(
                 .with_conflicts(c.conflicts)
                 .with_propagations(c.propagations),
             None => bw::synth::Config::default(),
+        };
+        let sc = match mode {
+            SYNTH_DEFAULT => sc,
+            SYNTH_MIXED => sc.with_mixed_widths(true),
+            SYNTH_BIT_WORK => sc.with_bit_work(),
+            other => return Err(invalid(format!("unknown synthesis mode {other}"))),
         };
         let x = expr(e)?;
         let s = match unsafe { a.as_ref() } {
@@ -217,6 +223,7 @@ pub unsafe extern "C" fn bw_synthesize_with(
 const EQSAT_TREE: c_int = 0;
 const EQSAT_DAG: c_int = 1;
 const EQSAT_LATENCY: c_int = 2;
+const EQSAT_BIT_WORK: c_int = 3;
 
 /// `bw_cost_node`.
 #[repr(C)]
@@ -388,7 +395,7 @@ pub unsafe extern "C" fn bw_saturate(
         let (mut sat, _) = Saturator::builtin_groups(&refs, scfg);
         let (mode, latency) = match c.mode {
             EQSAT_TREE => (ExtractionMode::Tree, false),
-            EQSAT_DAG => (ExtractionMode::Dag, false),
+            EQSAT_DAG | EQSAT_BIT_WORK => (ExtractionMode::Dag, false),
             EQSAT_LATENCY => (ExtractionMode::Tree, true),
             other => return Err(invalid(format!("unknown eqsat mode {other}"))),
         };
@@ -398,6 +405,8 @@ pub unsafe extern "C" fn bw_saturate(
                 let cn = c_cost_node(node);
                 unsafe { f(user.as_ptr(), &cn) }
             })
+        } else if c.mode == EQSAT_BIT_WORK {
+            CostModel::bit_work()
         } else {
             CostModel::ast_size()
         };

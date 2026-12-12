@@ -8,6 +8,7 @@
 
 mod backward;
 pub(crate) mod constraint;
+mod extensions;
 pub(crate) mod finite;
 pub(crate) mod fp;
 mod guarded;
@@ -1066,6 +1067,7 @@ impl BaseFacts {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FactCache {
     base: BaseFacts,
+    extensions: extensions::Transfers,
     overlay: FactMap,
     overlay_key: Option<Assumptions>,
     pending: PendingWalks,
@@ -1095,6 +1097,7 @@ impl FactCache {
 
     pub(crate) fn clear(&mut self) {
         self.base.clear();
+        self.extensions.clear();
         self.overlay.clear();
         self.overlay_key = None;
         self.pending.clear();
@@ -1104,6 +1107,7 @@ impl FactCache {
     /// assumptions, which may be about them.
     pub(crate) fn truncate(&mut self, len: usize, width_of: impl Fn(u32) -> Width) {
         self.base.truncate(len, width_of);
+        self.extensions.clear();
         self.overlay.clear();
         self.overlay_key = None;
         self.pending.clear();
@@ -1152,34 +1156,46 @@ impl Context {
         self.transfer_at(i, &op, args)
     }
 
-    /// Runs the transfer function of node `i` over facts of its children taken from `get`.
+    /// Runs the transfer function of node `i` over its cached base inputs.
     fn transfer_node_with_fp(
-        &self,
+        &mut self,
         i: u32,
-        get: impl Fn(u32) -> Facts,
-        get_fp: impl Fn(u32) -> Option<(crate::fp::FpFormat, fp::Floats)>,
     ) -> (Facts, Option<(crate::fp::FpFormat, fp::Floats)>) {
         let op = self.top_of(i);
         let n = self.node(i);
         let mut kids = [Facts::top(Width::W1); 3];
         let mut k = 0;
         for c in n.children() {
-            kids[k] = get(c);
+            kids[k] = self
+                .cached_facts(c)
+                .expect("operands' facts are computed first");
             k += 1;
         }
         let refs: [&Facts; 3] = [&kids[0], &kids[1], &kids[2]];
-        self.transfer_at_with_fp(i, &op, &refs[..k], &get_fp)
+        self.transfer_at_with_fp(i, &op, &refs[..k], Context::cached_fp)
     }
 
     /// [`Self::transfer_at`] augmented with non-lossy FP summary sidecar propagation.
     fn transfer_at_with_fp(
-        &self,
+        &mut self,
         i: u32,
         op: &TOp,
         args: &[&Facts],
-        get_fp: &dyn Fn(u32) -> Option<(crate::fp::FpFormat, fp::Floats)>,
+        get_fp: impl Fn(&Context, u32) -> Option<(crate::fp::FpFormat, fp::Floats)>,
     ) -> (Facts, Option<(crate::fp::FpFormat, fp::Floats)>) {
         let n = self.node(i);
+        if let Some((_, k)) = n.op.as_ext() {
+            let f = extensions::transfer(
+                self.registry.as_deref(),
+                n,
+                k,
+                self.width_of(i),
+                args,
+                Some(&mut self.facts.extensions),
+            );
+            return (f, None);
+        }
+        let get_fp = |c| get_fp(self, c);
         if let TOp::Fp(d) = *op {
             let mut fp_args = [None; 3];
             for (k, c) in n.children().enumerate() {
@@ -1398,33 +1414,17 @@ impl Context {
                 }
             }
         }
-        let Some((_, k)) = n.op.as_ext() else {
-            return transfer(op, args);
-        };
-        let w = self.width_of(i);
-        let Some(o) = self.registry.as_deref().and_then(|r| r.op_at(n.aux)) else {
-            return Facts::top(w);
-        };
-        // Exact when every argument is.
-        let vals: Option<Vec<BitVec>> = args.iter().map(|f| f.as_constant()).collect();
-        if let Some(vals) = vals {
-            return match crate::ext::run_eval(o, &vals) {
-                Ok(out) if out.get(k).is_some_and(|v| v.width() == w) => Facts::constant(&out[k]),
-                _ => Facts::top(w),
-            };
+        if let Some((_, k)) = n.op.as_ext() {
+            return extensions::transfer(
+                self.registry.as_deref(),
+                n,
+                k,
+                self.width_of(i),
+                args,
+                None,
+            );
         }
-        let widths: Vec<Width> = args.iter().map(|f| f.width()).collect();
-        let Ok(sig) = o.signature(&widths) else {
-            return Facts::top(w);
-        };
-        let kb: Vec<KnownBits> = args.iter().map(|f| f.known).collect();
-        match crate::ext::run_known_bits(o, &sig, &kb) {
-            Ok(out) => out
-                .get(k)
-                .filter(|kb| kb.width() == w)
-                .map_or(Facts::top(w), |kb| Facts::from_known(*kb)),
-            Err(_) => Facts::top(w),
-        }
+        transfer(op, args)
     }
 
     /// Match at most four logical shifts of exactly `source`, with at least
@@ -1975,14 +1975,7 @@ impl Context {
                 }
                 continue;
             }
-            let (f, fp_side) = self.transfer_node_with_fp(
-                i,
-                |c| {
-                    self.cached_facts(c)
-                        .expect("operands' facts are computed first")
-                },
-                |c| self.cached_fp(c),
-            );
+            let (f, fp_side) = self.transfer_node_with_fp(i);
             let inputs = if matches!(n.op, OpCode::Sym | OpCode::ArrSym) {
                 Inputs::symbol(i)
             } else {
@@ -2440,7 +2433,7 @@ impl Context {
         let child_ids = [n.a, n.b, n.c];
         let arity = n.op.arity();
         let (mut f, mut fp_side) =
-            self.transfer_at_with_fp(i, &self.top_of(i), &refs[..arity], &|c| {
+            self.transfer_at_with_fp(i, &self.top_of(i), &refs[..arity], |_, c| {
                 for idx in 0..arity {
                     if child_ids[idx] == c {
                         return kids_fp[idx].map(|(fmt, fl, _)| (fmt, fl));

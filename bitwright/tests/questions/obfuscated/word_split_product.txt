@@ -1,0 +1,12 @@
+## root 0
+let %0 = x0:64 * 0xa2d6369a5910ea15;
+let %1 = zext<32>(x0 & 0xfffffffff == 0);
+let %2 = trunc<32>(%0 >>u 36);
+let %3 = x1:64 * 0x1bbbd8138691df53;
+let %4 = %3 + x0 * 0x5d29c965a6ef15eb & 0xfffffffff;
+let %5 = trunc<32>(%3 >>u 36);
+let %6 = %1 - %2 + zext<32>(%4 <u %3 & 0xfffffffff) + %5 - 1;
+let %7 = %0 + (zext<64>(%6) << 35) + (%4 >>u 1);
+let %8 = %7 & 0xfffffffff;
+let %9 = trunc<32>(zext<64>(%8 <u %0 & 0xfffffffff) + zext<64>(((%6 & 0xfffffff) >>u 1) + %2));
+((%7 & 0x7fffffff) << 5) * 0x819c9a69facdc75f + x2:64 + ((%8 >>u 31 | zext<64>((%9 & 0x3ffff) << 5)) + zext<64>(%5 + 1 <u %1) + (zext<64>(%9 & 0xffc0000) << 5) << 36) * 0x819c9a69facdc75f

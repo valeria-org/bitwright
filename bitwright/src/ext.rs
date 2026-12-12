@@ -121,7 +121,8 @@ impl ExtSig {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ExtTraits {
-    /// The first two arguments may be swapped (they are put in canonical order).
+    /// When the first two arguments have equal widths, swapping them preserves every
+    /// output. The builder puts such pairs in canonical order.
     pub commutative: bool,
     /// The simplifier leaves the arguments as they are (the call is an atom, arguments
     /// included).
@@ -132,6 +133,13 @@ setters!(ExtTraits {
     with_commutative: commutative: bool,
     with_opaque: opaque: bool,
 });
+
+impl ExtTraits {
+    /// The same eligibility rule for checking the contract and using it on a call.
+    pub(crate) fn can_swap<T: Copy>(self, args: &[T], width: impl Fn(T) -> Width) -> bool {
+        self.commutative && matches!(args, [a, b, ..] if width(*a) == width(*b))
+    }
+}
 
 /// How an output of an extension operation depends on one argument when the others are fixed
 /// (see [`ExtOp::invertible`]).
@@ -467,21 +475,24 @@ fn check_round_trip(
 ) -> Result<(), String> {
     let mut rng = Rng(0x7e7e ^ u64::from(f.revision()));
     let mut tested = 0;
-    for tuple in width_tuples() {
+    for (arity, tuple) in width_tuples() {
         if tested >= TESTED_TUPLES {
             break;
         }
-        let widths: Vec<Width> = tuple
-            .iter()
-            .map(|&w| Width::new(w).map_err(|e| e.to_string()))
-            .collect::<Result<_, _>>()?;
-        let Ok(sig) = f.signature(&widths) else {
+        let widths = &tuple[..arity];
+        let Ok(sig) = f.signature(widths) else {
             continue;
         };
         if usize::from(output) >= sig.len() || usize::from(arg) >= widths.len() {
             continue;
         }
-        let at = || format!(" (inverse `{}`) at argument widths {tuple:?}", inv.op);
+        let at = || {
+            format!(
+                " (inverse `{}`) at argument widths {:?}",
+                inv.op,
+                &tuple.map(Width::bits)[..arity]
+            )
+        };
         let gw: Vec<Width> = inv
             .args
             .iter()
@@ -602,6 +613,16 @@ pub fn check(op: &dyn ExtOp) -> Result<(), ExtError> {
 pub(crate) fn run_eval(op: &dyn ExtOp, args: &[BitVec]) -> Result<Vec<BitVec>, String> {
     let widths: Vec<Width> = args.iter().map(|a| a.width()).collect();
     let sig = op.signature(&widths)?;
+    run_eval_at(op, &sig, args)
+}
+
+/// Runs `eval` with the signature already obtained for these argument widths.
+/// Check the entire tuple before any caller takes an output.
+pub(crate) fn run_eval_at(
+    op: &dyn ExtOp,
+    sig: &ExtSig,
+    args: &[BitVec],
+) -> Result<Vec<BitVec>, String> {
     if sig.is_empty() || sig.len() > MAX_OUTPUTS {
         return Err(format!(
             "{} outputs declared (1 to {MAX_OUTPUTS})",
@@ -620,6 +641,36 @@ pub(crate) fn run_eval(op: &dyn ExtOp, args: &[BitVec]) -> Result<Vec<BitVec>, S
         }
     }
     Ok(out)
+}
+
+/// A bounded cache of concrete multi-output tuples for a single finite search
+/// or solver model. BitVec keys include widths. Never cache failed callbacks.
+#[derive(Default)]
+pub(crate) struct Images {
+    rows: crate::hash::IdMap<(u8, usize, [BitVec; MAX_ARGS]), Vec<BitVec>>,
+}
+
+impl Images {
+    pub(crate) fn project(
+        &mut self,
+        op: u8,
+        args: &[BitVec],
+        output: usize,
+        eval: impl FnOnce() -> Result<Vec<BitVec>, String>,
+    ) -> Option<BitVec> {
+        let mut words = [BitVec::from_bool(false); MAX_ARGS];
+        words[..args.len()].copy_from_slice(args);
+        let key = (op, args.len(), words);
+        if let Some(row) = self.rows.get(&key) {
+            return row.get(output).copied();
+        }
+        let row = eval().ok()?;
+        let value = *row.get(output)?;
+        if row.len() > 1 && self.rows.len() < 256 {
+            self.rows.insert(key, row);
+        }
+        Some(value)
+    }
 }
 
 /// Runs `known_bits`, validating widths and consistency.
@@ -666,26 +717,33 @@ impl Rng {
     }
 }
 
-/// Argument widths the self-test tries: for one argument every width of the battery, for two
-/// every pair, for three every triple with at least two equal (a value, a count, a carry...).
-fn width_tuples() -> Vec<Vec<u16>> {
-    const W: [u16; 11] = [1, 3, 8, 13, 16, 32, 64, 65, 128, 256, 512];
-    let mut out: Vec<Vec<u16>> = W.iter().map(|&a| vec![a]).collect();
-    for &a in &W {
-        for &b in &W {
-            out.push(vec![a, b]);
-        }
-    }
-    for &a in &W {
-        for &b in &W {
-            for t in [vec![a, a, b], vec![a, b, a], vec![b, a, a]] {
-                if !out.contains(&t) {
-                    out.push(t);
-                }
-            }
-        }
-    }
-    out
+/// Every single, pair and triple in the battery. Keep the existing sample order for
+/// triples with repeated widths, then try distinct triples such as (value, count, carry).
+/// Only the first `arity` widths are used. No allocation per candidate signature.
+fn width_tuples() -> impl Iterator<Item = (usize, [Width; MAX_ARGS])> {
+    let widths = [1, 3, 8, 13, 16, 32, 64, 65, 128, 256, 512]
+        .map(|bits| Width::new(bits).expect("valid sample width"));
+    let singles = widths.into_iter().map(|a| (1, [a; 3]));
+    let pairs = widths
+        .into_iter()
+        .flat_map(move |a| widths.into_iter().map(move |b| (a, b)));
+    let repeated = pairs.clone().flat_map(|(a, b)| {
+        [[a, a, b], [a, b, a], [b, a, a]]
+            .into_iter()
+            .take(if a == b { 1 } else { 3 })
+    });
+    let distinct = pairs
+        .clone()
+        .filter(|(a, b)| a != b)
+        .flat_map(move |(a, b)| {
+            widths
+                .into_iter()
+                .filter(move |&c| c != a && c != b)
+                .map(move |c| [a, b, c])
+        });
+    singles
+        .chain(pairs.map(|(a, b)| (2, [a, b, b])))
+        .chain(repeated.chain(distinct).map(|t| (3, t)))
 }
 
 /// Checks the invertibility declarations at one sample: for every output and argument
@@ -765,17 +823,14 @@ const TESTED_TUPLES: usize = 64;
 fn self_test(op: &dyn ExtOp) -> Result<(), String> {
     use crate::facts::known::{bv_and, bv_not};
     let mut rng = Rng(0x5e1f_7e57 ^ u64::from(op.revision()));
-    let commutative = op.traits().commutative;
+    let traits = op.traits();
     let mut accepted = 0;
-    for tuple in width_tuples() {
+    for (arity, tuple) in width_tuples() {
         if accepted >= TESTED_TUPLES {
             break;
         }
-        let widths: Vec<Width> = tuple
-            .iter()
-            .map(|&w| Width::new(w).map_err(|e| e.to_string()))
-            .collect::<Result<_, _>>()?;
-        let Ok(sig) = op.signature(&widths) else {
+        let widths = &tuple[..arity];
+        let Ok(sig) = op.signature(widths) else {
             continue;
         };
         if sig.is_empty() || sig.len() > MAX_OUTPUTS {
@@ -785,14 +840,15 @@ fn self_test(op: &dyn ExtOp) -> Result<(), String> {
             ));
         }
         accepted += 1;
-        let at = || format!(" at argument widths {tuple:?}");
+        let at = || format!(" at argument widths {:?}", &tuple.map(Width::bits)[..arity]);
+        let swappable = traits.can_swap(widths, |w| w);
         for _ in 0..16 {
             let args: Vec<BitVec> = widths.iter().map(|&w| rng.value(w)).collect();
             let a = run_eval(op, &args).map_err(|e| e + &at())?;
             if run_eval(op, &args)? != a {
                 return Err(format!("eval is not deterministic{}", at()));
             }
-            if commutative && widths.len() >= 2 && widths[0] == widths[1] {
+            if swappable {
                 let mut swapped = args.clone();
                 swapped.swap(0, 1);
                 if run_eval(op, &swapped)? != a {
@@ -830,7 +886,7 @@ fn self_test(op: &dyn ExtOp) -> Result<(), String> {
                     }
                 }
             }
-            check_invertible(op, &sig, &widths, &args, &kb, &mut rng).map_err(|e| e + &at())?;
+            check_invertible(op, &sig, widths, &args, &kb, &mut rng).map_err(|e| e + &at())?;
         }
         // expand ≡ eval.
         let mut cx = Context::new();

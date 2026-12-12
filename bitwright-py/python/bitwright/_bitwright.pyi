@@ -346,6 +346,8 @@ class Expr:
         rotations: bool = False,
         bitops: bool = False,
         extended: bool = False,
+        mixed_widths: bool = False,
+        bit_work: bool = False,
         assumptions: Assumptions | None = None,
         cost_fn: Callable[[str, int], int] | None = None,
         allowed_un: Sequence[str] | None = None,
@@ -356,7 +358,7 @@ class Expr:
         conflicts: int | None = None,
         propagations: int | None = None,
     ) -> Expr | None:
-        """The smallest equal expression synthesis finds (proved), or None."""
+        """A proved cheaper expression, or None. Bit work enables mixed widths."""
     def saturate(
         self,
         *,
@@ -364,12 +366,13 @@ class Expr:
         dag: bool = False,
         extended: bool = False,
         latency: bool = False,
+        bit_work: bool = False,
         assumptions: Assumptions | None = None,
         cost_fn: Callable[[str, int], int] | None = None,
         cost_node_fn: Callable[[CostNode], int] | None = None,
         iterations: int | None = None,
     ) -> Expr | None:
-        """The equality-saturation search's smaller candidate, or None."""
+        """A cheaper candidate, or None. Bit work scores the shared DAG by width."""
     def decompose(
         self,
         *,
@@ -640,6 +643,8 @@ def synthesize(
     rotations: bool = False,
     bitops: bool = False,
     extended: bool = False,
+    mixed_widths: bool = False,
+    bit_work: bool = False,
     assumptions: Assumptions | None = None,
     cost_fn: Callable[[str, int], int] | None = None,
     allowed_un: Sequence[str] | None = None,
@@ -650,7 +655,7 @@ def synthesize(
     conflicts: int | None = None,
     propagations: int | None = None,
 ) -> Expr | None:
-    """The smallest expression equal to `e` that synthesis finds (proved), or None."""
+    """A proved cheaper expression, or None. Bit work enables mixed widths."""
 
 def saturate(
     e: Expr,
@@ -659,12 +664,13 @@ def saturate(
     dag: bool = False,
     extended: bool = False,
     latency: bool = False,
+    bit_work: bool = False,
     assumptions: Assumptions | None = None,
     cost_fn: Callable[[str, int], int] | None = None,
     cost_node_fn: Callable[[CostNode], int] | None = None,
     iterations: int | None = None,
 ) -> Expr | None:
-    """The equality-saturation search's candidate for `e`, or None."""
+    """A cheaper candidate, or None. Bit work scores the shared DAG by width."""
 
 def saturate_batch(
     exprs: Sequence[Expr],
@@ -673,12 +679,13 @@ def saturate_batch(
     dag: bool = True,
     extended: bool = False,
     latency: bool = False,
+    bit_work: bool = False,
     assumptions: Assumptions | None = None,
     cost_fn: Callable[[str, int], int] | None = None,
     cost_node_fn: Callable[[CostNode], int] | None = None,
     iterations: int | None = None,
 ) -> list[Expr | None]:
-    """Joint multi-root equality-saturation search over expressions of one context."""
+    """Joint equality saturation. Bit work scores the shared DAG by width."""
 
 def decompose(
     expr: Expr,

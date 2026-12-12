@@ -1,0 +1,23 @@
+## root 0
+let %0 = x0:64 ^ 0x28a315be1046097f;
+let %1 = %0 + 0x37968df046f88a45 ^ 0xb4ced5b4b02b1534;
+let %2 = select(trunc<8>(x0) & 63 == 1, %1, rotr(%1, urem(zext<64>(trunc<8>((trunc<32>(%0 + 19) ^ -22) + 0x856d8e05)) & 63, 64)));
+let %3 = (%2 ^ 0xb9985b65debc59a2) + 0xdc8a9ab28e4ed248 ^ 0x3b5482dad497c2db;
+let %4 = trunc<32>(%2) & 0x2143a65d;
+let %5 = %4 | trunc<32>(~%2) & 0xdebc59a2;
+let %6 = ~trunc<32>(%2 & 0xb9985b65debc59a2) * 0x8e4ed22c + (~%5 & 0x2143a65d) * 0x71b12dd5 + (%5 | 0x2143a65d) * 0x71b12dd5 + (%4 | 0xdebc59a2) * 0x71b12dd6;
+let %7 = ~%6 & -12;
+let %8 = %6 & 11;
+let %9 = (select(trunc<8>(%2) & 63 == 5, %3, rotl(%3, urem(zext<64>(trunc<8>(~(%6 ^ -12) * 27 + %7 + ~%7 * -54 + %8 + %8 * 27 + (%8 | -12) * -27 + %6 * 27)) & 63, 64))) + 0x1a75d4adcedcc820) * 0x1a885f24038b1fbc;
+let %10 = rotl(%9 + 0x95dbaccc4cf38cc4, 53);
+let %11 = (%10 + 0x3162b853c82ca002 ^ 0x65a53faad8c10f8c) * %10;
+let %12 = (%11 * 0xfe6f331a0c79cf48 + 0xbe80f14c426f20a8) * (%11 + 0x80bbd559772fdfe9 ^ 0xc31c1a8f3ac81ffc) + 0xa6780645a3a29158 ^ 0xf8c5177161403a35;
+let %13 = ~%12 * %12 ^ 0x1a1ed687e270b342;
+let %14 = %13 * (%13 + 0x608ca23657b91984 ^ 0x4ddc7158b48b7590) + 0xc17142341797f176;
+let %15 = rotr(%1, 4 - (18 - x0 ^ 21) & 63) ^ 0xb9985b65debc59a2;
+let %16 = (rotl(%15 + 0xdc8a9ab28e4ed248 ^ 0x3b5482dad497c2db, (%15 + 42 ^ 52) + 27 & 63) + 0x1a75d4adcedcc820) * 0x1a885f24038b1fbc;
+let %17 = rotl(%16 + 0x95dbaccc4cf38cc4, 53);
+let %18 = (%17 + 0x3162b853c82ca002 ^ 0x65a53faad8c10f8c) * %17;
+let %19 = (%18 * 0xfe6f331a0c79cf48 + 0xbe80f14c426f20a8) * (%18 + 0x80bbd559772fdfe9 ^ 0xc31c1a8f3ac81ffc) + 0xa6780645a3a29158 ^ 0x73ae88e9ebfc5ca;
+let %20 = ~%19 * %19 ^ 0x1a1ed687e270b342;
+((%9 + 0xc0db51d61cda9ffb) * (%14 + ~%14 * 0xaaaaaaaaaaaaaaab + %14 * 0xaaaaaaaaaaaaaaab + 0xaaaaaaaaaaaaaaab) ^ 0x3ecdcd0df394f500) + 0x510be4807163f790 == ((%20 * (%20 + 0x608ca23657b91984 ^ 0x4ddc7158b48b7590) + 0xc17142341797f176) * (%16 + 0xc0db51d61cda9ffb) ^ 0x3ecdcd0df394f500) + 0x510be4807163f790

@@ -1,4 +1,4 @@
-//! Bounded disjunctions for selectors and the scalar operations that decode their values.
+//! Bounded disjunctions for selectors and the native and host operations that decode them.
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -49,6 +49,7 @@ struct Search<'a> {
     speculative: Option<usize>,
     limit: usize,
     memo: IdMap<(u32, Path), Values>,
+    images: crate::ext::Images,
     bounds: IdMap<Path, super::guarded::Bounds<'a>>,
 }
 
@@ -263,6 +264,7 @@ impl<'a> Search<'a> {
             false
         };
         let structural = has_table_read(self.cx, id)
+            || has_ext(self.cx, id)
             || (below && has_division(self.cx, id))
             || has_scoped_division(self.cx, self.scoped, id);
         if below || scoped_product || structural {
@@ -314,6 +316,9 @@ impl<'a> Search<'a> {
         if n.op == OpCode::ArrSelect {
             return self.table_read(n.a, n.b, depth, path);
         }
+        if n.op.as_ext().is_some() {
+            return self.extension(id, depth, path, facts.as_ref());
+        }
         let mut out = BTreeSet::new();
         if n.op.as_un().is_some() || matches!(n.op, OpCode::Zext | OpCode::Sext | OpCode::Extract) {
             let a = self.values(n.a, depth, path)?;
@@ -328,6 +333,112 @@ impl<'a> Search<'a> {
             self.pairs(id, depth, path, facts.as_ref(), &mut out, MAX_GUARDS)?;
         } else {
             return None;
+        }
+        self.collect(out)
+    }
+
+    // Split on shared decisions before taking the product of the remaining
+    // argument covers. A product can add infeasible tuples, but it contains all
+    // feasible ones. Never publish a prefix after a cutoff or a bad callback.
+    fn extension(
+        &mut self,
+        id: u32,
+        depth: u8,
+        path: Path,
+        facts: Option<&Facts>,
+    ) -> Option<Values> {
+        let cx = self.cx;
+        let n = cx.node(id);
+        let (arity, output) = n.op.as_ext()?;
+        let op = cx.registry.as_deref()?.op_at(n.aux)?;
+        if op.traits().opaque {
+            return None;
+        }
+        self.spend(1)?;
+        let args = &[n.a, n.b, n.c][..arity];
+        let widths: Vec<_> = args.iter().map(|&a| cx.width_of(a)).collect();
+        let sig = op.signature(&widths).ok()?;
+        if sig.width(output)? != cx.width_of(id) {
+            return None;
+        }
+        let mut out = BTreeSet::new();
+        let mut pending = vec![(path, MAX_GUARDS)];
+        while let Some((path, splits)) = pending.pop() {
+            let mut selected = [0; 3];
+            for (i, &a) in args.iter().enumerate() {
+                selected[i] = self.selected(a, path);
+            }
+            if splits > 0
+                && let Some(g) = (1..arity).find_map(|i| {
+                    selected[..i]
+                        .iter()
+                        .find_map(|&a| self.shared_guard(a, selected[i], path))
+                })
+            {
+                self.spend(1)?;
+                for truth in [false, true] {
+                    let branch = path.with(g, truth);
+                    if self.feasible_arm(g, truth, branch) {
+                        pending.push((branch, splits - 1));
+                    }
+                }
+                continue;
+            }
+
+            // Repeated arguments, including arms known equal on this path,
+            // share one choice. The three arguments can have different widths.
+            enum Choice {
+                Repeat(usize),
+                Domain(Values),
+            }
+            let mut choices = Vec::with_capacity(arity);
+            let mut count = 1usize;
+            for (i, &arg) in args.iter().enumerate() {
+                let same = (0..i).find(|&j| {
+                    selected[i] == selected[j]
+                        || ((path.len != 0 || self.scoped)
+                            && widths[i] == widths[j]
+                            && self.path_bounds(path).decide(
+                                crate::CmpOp::Eq,
+                                selected[i],
+                                selected[j],
+                            ) == Some(true))
+                });
+                if let Some(j) = same {
+                    choices.push(Choice::Repeat(j));
+                } else {
+                    let domain = self.values(arg, depth, path)?;
+                    count = count.checked_mul(domain.len())?;
+                    choices.push(Choice::Domain(domain));
+                }
+            }
+            if count > self.left {
+                return None;
+            }
+            let mut tuple = [BitVec::from_bool(false); 3];
+            for mut index in 0..count {
+                self.spend(1)?;
+                for (i, choice) in choices.iter().enumerate() {
+                    tuple[i] = match choice {
+                        Choice::Repeat(j) => tuple[*j],
+                        Choice::Domain(domain) => {
+                            let v = domain[index % domain.len()];
+                            index /= domain.len();
+                            v
+                        }
+                    };
+                }
+                let args = &tuple[..arity];
+                let v = self.images.project(n.aux, args, output, || {
+                    crate::ext::run_eval_at(op, &sig, args)
+                })?;
+                if facts.is_none_or(|f| f.contains(&v)) {
+                    out.insert(v);
+                    if out.len() > self.limit {
+                        return None;
+                    }
+                }
+            }
         }
         self.collect(out)
     }
@@ -459,7 +570,7 @@ impl<'a> Search<'a> {
                 }
                 continue;
             }
-            if self.cx.is_const(id) || n.op.is_array_sort() {
+            if self.cx.is_const(id) || n.op.is_array_sort() || self.cx.is_opaque_call(id) {
                 return None;
             }
             let selects = has_select(self.cx, id);
@@ -700,6 +811,10 @@ fn has_table_read(cx: &Context, id: u32) -> bool {
     cx.meta[id as usize].ops & (1u128 << OpCode::ArrSelect as u8) != 0
 }
 
+fn has_ext(cx: &Context, id: u32) -> bool {
+    cx.meta[id as usize].ops & OpCode::EXT_OPS_MASK != 0
+}
+
 fn has_division(cx: &Context, id: u32) -> bool {
     const MASK: u128 = (1u128 << OpCode::UDiv as u8)
         | (1u128 << OpCode::URem as u8)
@@ -740,8 +855,10 @@ pub(super) fn candidates_with_work(
 ) -> Option<Vec<BitVec>> {
     let scope = cx.facts.overlay_key.as_ref().filter(|_| scoped);
     let mut preimage_inputs = scope.map_or(Inputs::EMPTY, |a| a.store.env.preimage_inputs);
-    let structural =
-        has_select(cx, id) || has_table_read(cx, id) || has_scoped_division(cx, scoped, id);
+    let structural = has_select(cx, id)
+        || has_table_read(cx, id)
+        || has_ext(cx, id)
+        || has_scoped_division(cx, scoped, id);
     if limit == 0 || (!structural && scope.is_none_or(|a| a.store.env.preimages.is_empty())) {
         return None;
     }
@@ -780,6 +897,7 @@ pub(super) fn candidates_with_work(
         preimage_inputs,
         limit: (limit as usize).clamp(16, MAX_VALUES),
         memo: IdMap::default(),
+        images: crate::ext::Images::default(),
         bounds: IdMap::default(),
     };
     let vals = search.values(id, 48, Path::default());

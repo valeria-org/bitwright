@@ -143,8 +143,10 @@ pub(crate) enum Map {
     Ext {
         /// The output.
         output: u8,
-        /// The argument position of `v`.
+        /// Position of `v` in the canonical call.
         arg: u8,
+        /// Position in the declaration, possibly exchanged with an equal-width operand.
+        slot: u8,
     },
     /// A region of several nodes, injective by the pivot analysis.
     Region(Box<Region>),
@@ -222,21 +224,21 @@ fn odd<O: Oracle>(cx: &mut Context, o: &mut O, k: u32) -> Result<bool, O::Err> {
     Ok(o.facts(cx, k)?.and_then(|f| f.known().bit(0)) == Some(true))
 }
 
-/// The declared invertibility of extension node `n` in argument `pos`, given the known bits of
-/// the other arguments (its own is always unknown: it is the value that varies).
+/// The declared invertibility of extension node `n` in argument `pos` and the slot
+/// declaring it. Keep the varying argument unknown in either permitted order.
 fn ext_kind<O: Oracle>(
     cx: &mut Context,
     o: &mut O,
     n: u32,
     pos: usize,
-) -> Result<Option<Kind>, O::Err> {
+) -> Result<Option<(Kind, u8)>, O::Err> {
     let node = cx.node(n);
     let Some((_, output)) = node.op.as_ext() else {
         return Ok(None);
     };
-    let args: Vec<u32> = node.children().collect();
-    let mut known = Vec::with_capacity(args.len());
-    for (k, &c) in args.iter().enumerate() {
+    let args = [node.a, node.b, node.c];
+    let mut known = Vec::with_capacity(node.op.arity());
+    for (k, c) in node.children().enumerate() {
         let w = cx.width_of(c);
         known.push(if k == pos {
             KnownBits::unknown(w)
@@ -249,11 +251,17 @@ fn ext_kind<O: Oracle>(
     let Some(op) = cx.registry.as_deref().and_then(|r| r.op_at(node.aux)) else {
         return Ok(None);
     };
-    Ok(match op.invertible(output as u8, pos as u8, &known) {
-        Invertible::Bijective if cx.width_of(n) == cx.width_of(args[pos]) => Some(Kind::Bijective),
-        Invertible::Injective => Some(Kind::Injective),
+    let declared = |slot: u8, fixed: &[KnownBits]| match op.invertible(output as u8, slot, fixed) {
+        Invertible::Bijective if cx.wid(n) == cx.wid(args[pos]) => Some((Kind::Bijective, slot)),
+        Invertible::Injective => Some((Kind::Injective, slot)),
         _ => None,
-    })
+    };
+    let direct = declared(pos as u8, &known);
+    if direct.is_none() && pos < 2 && cx.ext_can_swap(node) {
+        known.swap(0, 1);
+        return Ok(declared(1 - pos as u8, &known));
+    }
+    Ok(direct)
 }
 
 /// The multiplicative inverse of odd `k` modulo `2^W` (Newton's iteration: each step doubles
@@ -1170,7 +1178,7 @@ pub(crate) fn solve_layer<O: Oracle>(
             }));
         }
         if let Some((_, output)) = node.op.as_ext()
-            && let Some(kind) = ext_kind(cx, o, n, pos)?
+            && let Some((kind, slot)) = ext_kind(cx, o, n, pos)?
         {
             return Ok(Some(Layer {
                 inner: kids[pos],
@@ -1178,6 +1186,7 @@ pub(crate) fn solve_layer<O: Oracle>(
                 map: Map::Ext {
                     output: output as u8,
                     arg: pos as u8,
+                    slot,
                 },
             }));
         }
@@ -1247,7 +1256,7 @@ pub(crate) fn preimage<O: Oracle>(
             let (hi, lo) = (c.extract(wi.bits(), p.width()).ok()?, c.trunc(wi).ok()?);
             Some((hi == p).then_some(lo))
         }),
-        Map::Ext { output, arg } => {
+        Map::Ext { output, arg, slot } => {
             let node = cx.node(n);
             let Some(op) = cx.registry.as_deref().and_then(|r| r.op_at(node.aux)) else {
                 return Ok(None);
@@ -1263,7 +1272,11 @@ pub(crate) fn preimage<O: Oracle>(
                     }
                 });
             }
-            match op.invert(*output, *arg, &args, c) {
+            // Ask in the declared order, then check the original call.
+            args.swap(usize::from(*arg), usize::from(*slot));
+            let inverse = op.invert(*output, *slot, &args, c);
+            args.swap(usize::from(*arg), usize::from(*slot));
+            match inverse {
                 // Checked by evaluation: a wrong answer from the operation is never used.
                 Some(v) if v.width() == wi => {
                     args[usize::from(*arg)] = v;
@@ -1537,27 +1550,16 @@ pub(crate) fn cancel_layer<O: Oracle>(
         return Ok(None);
     }
     if a.op == b.op && a.aux == b.aux {
-        let (ka, kb): (Vec<u32>, Vec<u32>) = (a.children().collect(), b.children().collect());
-        if ka.len() == kb.len() && !ka.is_empty() {
+        let arity = a.op.arity();
+        if arity != 0 {
+            let (ka, kb) = ([a.a, a.b, a.c], [b.a, b.b, b.c]);
             // Pairings of positions: the direct one, and for a commutative operator the swapped one.
             let swappable = a.op.as_bin().is_some_and(BinOp::is_commutative)
-                || (a.op.as_ext().is_some()
-                    && ka.len() >= 2
-                    && cx
-                        .registry
-                        .as_deref()
-                        .and_then(|r| r.op_at(a.aux))
-                        .is_some_and(|op| op.traits().commutative));
-            let mut pairings = vec![(0..ka.len()).collect::<Vec<usize>>()];
-            if swappable {
-                let mut s: Vec<usize> = (0..ka.len()).collect();
-                s.swap(0, 1);
-                pairings.push(s);
-            }
-            for pairing in &pairings {
+                || (cx.ext_can_swap(a) && cx.ext_can_swap(b));
+            for pairing in core::iter::once([0, 1, 2]).chain(swappable.then_some([1, 0, 2])) {
                 // Positions where the operands differ (the rest must be shared parameters).
-                let diff: Vec<usize> = (0..ka.len()).filter(|&p| ka[p] != kb[pairing[p]]).collect();
-                let [p] = diff[..] else {
+                let mut diff = (0..arity).filter(|&p| ka[p] != kb[pairing[p]]);
+                let (Some(p), None) = (diff.next(), diff.next()) else {
                     continue;
                 };
                 let (x, y) = (ka[p], kb[pairing[p]]);
@@ -1574,7 +1576,7 @@ pub(crate) fn cancel_layer<O: Oracle>(
                     // for a swapped pairing the operator is commutative, so the map is the same.
                     return Ok(Some((x, y)));
                 }
-                if a.op.as_ext().is_some() && pairing[p] == p && ext_kind(cx, o, n1, p)?.is_some() {
+                if a.op.as_ext().is_some() && ext_kind(cx, o, n1, p)?.is_some() {
                     return Ok(Some((x, y)));
                 }
             }
@@ -1779,7 +1781,7 @@ fn chain_layer<O: Oracle>(
             return Ok(Some((kids[pos], kind)));
         }
         if node.op.as_ext().is_some()
-            && let Some(kind) = ext_kind(cx, o, n, pos)?
+            && let Some((kind, _)) = ext_kind(cx, o, n, pos)?
         {
             return Ok(Some((kids[pos], kind)));
         }

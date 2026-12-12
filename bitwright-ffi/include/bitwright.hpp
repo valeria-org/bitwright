@@ -1379,10 +1379,27 @@ inline std::optional<Expr> synthesize_with(Expr e, const SynthConfig &cfg = Synt
     return found ? std::optional<Expr>(Expr(e.context(), out)) : std::nullopt;
 }
 
+enum class SynthMode : int {
+    Default = BW_SYNTH_DEFAULT,
+    Mixed = BW_SYNTH_MIXED,
+    BitWork = BW_SYNTH_BIT_WORK,
+};
+
+inline std::optional<Expr> synthesize_mode(Expr e, SynthMode mode,
+                                           const SynthConfig &cfg = SynthConfig(),
+                                           const Assumptions *a = nullptr) {
+    bw_expr out = BW_NULL_EXPR;
+    bool found = false;
+    detail::check(bw_synthesize_mode(e.context(), e.raw(), static_cast<int>(mode), &cfg,
+                                     raw_of(a), &out, &found));
+    return found ? std::optional<Expr>(Expr(e.context(), out)) : std::nullopt;
+}
+
 enum class EqsatMode : int {
     Tree = BW_EQSAT_TREE,
     Dag = BW_EQSAT_DAG,
     Latency = BW_EQSAT_LATENCY,
+    BitWork = BW_EQSAT_BIT_WORK,
 };
 
 struct EqsatConfig {

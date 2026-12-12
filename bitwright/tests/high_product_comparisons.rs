@@ -48,7 +48,7 @@ fn high_product_comparisons_cover_every_small_word() -> Result<(), Error> {
                         &FnEnv(|_: &SymbolKey, _: Width| Some(BitVec::wrapping_from_u64(w, v))),
                     )?;
                     assert!(
-                        result.chunks_exact(2).all(|p| p[0] == p[1]),
+                        result.as_chunks::<2>().0.iter().all(|[a, b]| a == b),
                         "width {bits}, x={v}, k={k}"
                     );
                 }

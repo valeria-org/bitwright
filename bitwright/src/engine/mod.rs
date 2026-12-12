@@ -1480,7 +1480,6 @@ impl Scratch {
         self.first.clear();
         #[cfg(feature = "prove")]
         {
-            self.demanded.view_equal.clear();
             self.demanded.view_refuted.clear();
             self.demanded.view_sigs.clear();
             self.demanded.view_work = 0;
@@ -1584,6 +1583,8 @@ impl<'r, 'a> Runner<'r, 'a> {
             shuffle: core::mem::take(&mut scratch.shuffle),
             shuffle_full: core::mem::take(&mut scratch.shuffle_full),
             residues: IdMap::default(),
+            relations: pass::relations::Table::default(),
+            wide_index: pass::casts::WideIndex::default(),
             chains: core::mem::take(&mut scratch.chains),
             quarantined_passes: core::mem::take(&mut scratch.quarantined_passes),
             scratch: pass::Scratch::default(),
@@ -1796,6 +1797,9 @@ struct Runner<'r, 'a> {
     shuffle_full: IdMap<u32, pass::shuffle::Bits>,
     /// Residue tables, per node and number of low bits (see `pass::residue`).
     residues: IdMap<(u32, u32), Option<std::rc::Rc<pass::residue::Residues>>>,
+    /// Word and bit-slice proofs. Never pooled across calls or changes of assumptions.
+    relations: pass::relations::Table,
+    wide_index: pass::casts::WideIndex,
     /// The chains of `·`, `&` or `|` found in order, or of more operands than are put in
     /// order (see `pass::sort_chain`).
     chains: IdMap<u32, pass::Chain>,
@@ -2389,13 +2393,7 @@ impl Runner<'_, '_> {
                     self.meter.visit()?;
                     let node = cx.node(n);
                     // An opaque extension call is an atom, arguments included.
-                    if node.op.as_ext().is_some()
-                        && cx
-                            .registry
-                            .as_deref()
-                            .and_then(|r| r.op_at(node.aux))
-                            .is_some_and(|o| o.traits().opaque)
-                    {
+                    if cx.is_opaque_call(n) {
                         stack.pop();
                         self.set(cx, phase, n, n, Fin::FINAL);
                         continue;

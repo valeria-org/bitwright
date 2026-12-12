@@ -2360,10 +2360,104 @@ fn high_product_comparison(
     .map(Some)
 }
 
+/// Remove the common fill above two widened words. A sign extension preserves
+/// both orders. A zero extension preserves unsigned order and turns a signed
+/// comparison into an unsigned one when both sides are zero extended.
+fn extended_comparison(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+    cmp: CmpOp,
+) -> Result<Option<Step>, Stop> {
+    let node = cx.node(n);
+    let (a, b) = (cx.node(node.a), cx.node(node.b));
+    if !matches!(a.op, OpCode::Sext | OpCode::Zext) || !matches!(b.op, OpCode::Sext | OpCode::Zext)
+    {
+        return Ok(None);
+    }
+    let before = cx.len() as u32;
+    let e = if a.a == b.a && a.op != b.op {
+        // Clear sign bit means equal. Otherwise the sign extension is
+        // unsigned greater and signed less (relation 3), or 2 in reverse.
+        let set = pred_set(cmp);
+        let clear = set & 1 != 0;
+        let negative = set & (1 << if a.op == OpCode::Sext { 3 } else { 2 }) != 0;
+        if clear == negative {
+            bool_const(r, cx, clear)?
+        } else {
+            r.build(cx, |cx| {
+                let bit = cx.c_extract(a.a, cx.wid(a.a) - 1, 1)?;
+                if clear {
+                    cx.c_un(UnOp::Not, bit)
+                } else {
+                    Ok(bit)
+                }
+            })?
+        }
+    } else {
+        // Mixed inputs need a zero above the unsigned word. Both sides
+        // then sign-extend from this common width to the original width.
+        let both_zero = a.op == OpCode::Zext && b.op == OpCode::Zext;
+        let needed =
+            |e: crate::expr::Node| cx.wid(e.a) + u16::from(!both_zero && e.op == OpCode::Zext);
+        let width = needed(a).max(needed(b));
+        if width == a.width {
+            return Ok(None);
+        }
+        let cmp = match (both_zero, cmp) {
+            (true, CmpOp::Slt) => CmpOp::Ult,
+            (true, CmpOp::Sle) => CmpOp::Ule,
+            _ => cmp,
+        };
+        r.build(cx, |cx| {
+            let shrink = |cx: &mut Context, e: crate::expr::Node| {
+                if e.op == OpCode::Sext {
+                    cx.c_sext(e.a, width)
+                } else {
+                    cx.c_zext(e.a, width)
+                }
+            };
+            let x = shrink(cx, a)?;
+            let y = shrink(cx, b)?;
+            cx.c_cmp(cmp, x, y)
+        })?
+    };
+    // A cast can itself be another root. It has no extra incoming edge in
+    // that case, so protect it explicitly when counting the nodes freed.
+    let mut atoms = [a.a, b.a, 0, 0];
+    let mut count = 2;
+    let fin = if super::alone(r) || cx.is_const(e) {
+        Fin::FINAL
+    } else {
+        super::refresh_opaque(r, cx)?;
+        let live = &r.life.live;
+        for id in [node.a, node.b] {
+            if live.others.reach.contains(id) || live.opaque_reach.contains(id) {
+                atoms[count] = id;
+                count += 1;
+            }
+        }
+        Fin::PROVISIONAL
+    };
+    // A mixed comparison can keep both casts, but its width strictly falls.
+    super::finish_with(
+        r,
+        cx,
+        PassKind::Compares,
+        n,
+        e,
+        before,
+        &atoms[..count],
+        fin,
+        true,
+    )
+    .map(Some)
+}
+
 /// The compares pass at `n`.
 pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
     let node = cx.node(n);
-    let cut_fin = if let Some(cmp) = node.op.as_cmp()
+    let mut cut_fin = if let Some(cmp) = node.op.as_cmp()
         && let Some(step) = high_product_comparison(r, cx, n, cmp)?
     {
         match step {
@@ -2397,14 +2491,21 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         );
     }
 
-    #[cfg(feature = "prove")]
     if matches!(node.op, OpCode::Eq | OpCode::Ne)
-        && let Some(vfin) = super::views::known(r, node.a, node.b)
+        && let Some((equal, vfin)) = super::relations::compare(r, cx, node.a, node.b)?
         && r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(n)))
     {
         let before = cx.len() as u32;
-        let c = bool_const(r, cx, node.op == OpCode::Eq)?;
+        let c = bool_const(r, cx, equal == (node.op == OpCode::Eq))?;
         return finish(r, cx, PassKind::Compares, n, c, before, &[], vfin);
+    }
+    if let Some(cmp) = node.op.as_cmp()
+        && let Some(step) = extended_comparison(r, cx, n, cmp)?
+    {
+        match step {
+            Step::Normal(fin) => cut_fin = cut_fin.and(fin),
+            done => return Ok(done),
+        }
     }
     if node.op == OpCode::Select {
         let (c, t, f) = (node.a, node.b, node.c);
@@ -2594,7 +2695,8 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                 if pn.op == OpCode::Popcnt {
                     return Some(pn.a);
                 }
-                if pn.op == OpCode::Zext || (pn.op == OpCode::Sext && cx.wid(pn.a) > 1) {
+                // At widths 1 and 2, the maximum count sets the sign bit.
+                if pn.op == OpCode::Zext || (pn.op == OpCode::Sext && cx.wid(pn.a) > 2) {
                     cur = pn.a;
                 } else {
                     break;
@@ -4027,7 +4129,7 @@ fn reads(cx: &Context, e: u32, c: u32) -> bool {
         if v == c {
             return true;
         }
-        if v < c || seen.insert(v, ()).is_some() {
+        if v < c || seen.insert(v, ()).is_some() || cx.is_opaque_call(v) {
             continue;
         }
         if seen.len() > MAX_ARM {
@@ -4493,7 +4595,7 @@ fn one_value(
     let with = |r: &mut Runner<'_, '_>, cx: &mut Context, e: u32, from: u32, to: u32| {
         let mut repl = crate::hash::IdMap::default();
         repl.insert(from, to);
-        r.build(cx, |cx| Ok(cx.substitute_ids(&[e], &repl)?[0]))
+        r.build(cx, |cx| Ok(cx.substitute_visible_ids(&[e], &repl)?[0]))
     };
     if reads(cx, t, c) || reads(cx, f, c) {
         let one = bool_const(r, cx, true)?;
@@ -4536,7 +4638,8 @@ fn one_value(
         let mut todo = vec![other];
         let mut masks = Vec::new();
         while let Some(v) = todo.pop() {
-            if v < y || seen.insert(v, ()).is_some() || seen.len() > MAX_ARM {
+            if v < y || seen.insert(v, ()).is_some() || seen.len() > MAX_ARM || cx.is_opaque_call(v)
+            {
                 continue;
             }
             let vn = cx.node(v);
@@ -4557,7 +4660,7 @@ fn one_value(
     if repl.is_empty() {
         return Ok(None);
     }
-    let at = r.build(cx, |cx| Ok(cx.substitute_ids(&[other], &repl)?[0]))?;
+    let at = r.build(cx, |cx| Ok(cx.substitute_visible_ids(&[other], &repl)?[0]))?;
     Ok((at == held).then_some(other))
 }
 

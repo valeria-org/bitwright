@@ -313,9 +313,20 @@ int main() {
     auto syn = bitwright::synthesize_with(x & 15, scfg, &asmp);
     assert(syn.has_value() && *syn == x);
 
+    // Narrow arithmetic can be cheaper even when it needs an extra cast.
+    auto y = cx.symbol("y", 8);
+    auto wide = x.sext(64) & y.sext(64);
+    auto mixed = bitwright::synthesize_mode(wide, bitwright::SynthMode::Mixed);
+    assert(mixed.has_value() && *mixed == (x & y).sext(64));
+    auto product = bitwright::synthesize_mode(x.sext(64) * y.sext(64), bitwright::SynthMode::BitWork);
+    assert(product.has_value() && *product == (x.sext(16) * y.sext(16)).sext(64));
+    bcfg.mode = bitwright::EqsatMode::BitWork;
+    bcfg.groups = {"eqsat.casts"};
+    auto narrow = bitwright::saturate_batch({wide, x.sext(64), y.sext(64)}, bcfg);
+    assert(narrow.at(0) == mixed && !narrow.at(1) && !narrow.at(2));
+
     // Solver reset, depth, core, is_determined_by
     bitwright::Solver s(cx);
-    auto y = cx.symbol("y", 8);
     s.add(y.cmp(bitwright::CmpOp::Eq, x ^ 5));
     assert(s.is_determined_by(y, {x}) == bitwright::Truth::True);
     s.push();

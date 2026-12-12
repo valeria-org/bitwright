@@ -31,7 +31,7 @@ use crate::value::wide::nlimbs;
 use crate::{BitVec, Width};
 
 pub use eval::{ArrayModel, ConcreteArray, Env, FnEnv, Model, Substitution};
-pub(crate) use node::{AUX_POOLED, Node, OpCode};
+pub(crate) use node::{AUX_POOLED, ExtCallKey, Node, OpCode};
 pub(crate) use symbols::{ArrSymEntry, ArrSymbolTable, SymEntry, SymbolTable};
 pub use symbols::{ArraySymbolId, SymbolId, SymbolKey};
 
@@ -1313,6 +1313,18 @@ impl Context {
             .collect())
     }
 
+    /// Can this particular extension call exchange its first two operands?
+    pub(crate) fn ext_can_swap(&self, node: Node) -> bool {
+        let Some((arity, _)) = node.op.as_ext() else {
+            return false;
+        };
+        let args = [node.a, node.b, node.c];
+        self.registry
+            .as_deref()
+            .and_then(|r| r.op_at(node.aux))
+            .is_some_and(|op| op.traits().can_swap(&args[..arity], |i| self.width_of(i)))
+    }
+
     /// The shape hash of node `n` ([`shape_hashes`](Self::shape_hashes)), with `memo` holding
     /// the shapes of the nodes met: what a caller asks next of the same memo costs what is
     /// new below it.
@@ -1354,10 +1366,14 @@ impl Context {
                         }
                     }
                     let commutative = node.op.as_bin().is_some_and(BinOp::is_commutative)
-                        || matches!(node.op, OpCode::Eq | OpCode::Ne | OpCode::ArrEq);
+                        || matches!(node.op, OpCode::Eq | OpCode::Ne | OpCode::ArrEq)
+                        || self.ext_can_swap(node);
                     if commutative {
                         let (a, b) = (memo[&node.a], memo[&node.b]);
                         h = combine(combine(h, a.min(b)), a.max(b));
+                        if node.op.arity() == 3 {
+                            h = combine(h, memo[&node.c]);
+                        }
                     } else {
                         for c in node.children() {
                             h = combine(h, memo[&c]);
@@ -1737,6 +1753,33 @@ impl Context {
         self.post_order_ids_pruned(roots, |_| false)
     }
 
+    /// Opaque calls are atoms during simplification, including any shared arguments.
+    #[inline]
+    pub(crate) fn is_opaque_call(&self, id: u32) -> bool {
+        let node = self.node(id);
+        node.op.as_ext().is_some()
+            && self
+                .registry
+                .as_deref()
+                .and_then(|r| r.op_at(node.aux))
+                .is_some_and(|op| op.traits().opaque)
+    }
+
+    pub(crate) fn simplification_order(&mut self, roots: &[u32]) -> Vec<u32> {
+        self.try_simplification_order(roots, &mut || Ok::<_, core::convert::Infallible>(()))
+            .unwrap()
+    }
+
+    /// Like `post_order_ids`, emitting opaque calls as leaves. Their arguments can
+    /// still be reached through ordinary parents in the same graph.
+    pub(crate) fn try_simplification_order<E>(
+        &mut self,
+        roots: &[u32],
+        visit: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Vec<u32>, E> {
+        self.try_post_order_with_leaves(roots, |_| false, Self::is_opaque_call, visit)
+    }
+
     /// A post-order walk that omits nodes `skip` answers and their descendants, unless a
     /// descendant is also reached through another, unskipped path.
     pub(crate) fn post_order_ids_pruned(
@@ -1753,6 +1796,16 @@ impl Context {
         &mut self,
         roots: &[u32],
         skip: impl Fn(Expr) -> bool,
+        visit: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Vec<u32>, E> {
+        self.try_post_order_with_leaves(roots, skip, |_, _| false, visit)
+    }
+
+    fn try_post_order_with_leaves<E>(
+        &mut self,
+        roots: &[u32],
+        skip: impl Fn(Expr) -> bool,
+        leaf: impl Fn(&Self, u32) -> bool,
         visit: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Vec<u32>, E> {
         let mut out = Vec::new();
@@ -1774,7 +1827,7 @@ impl Context {
             while let Some(top) = stack.last_mut() {
                 let (i, k) = *top;
                 let n = self.nodes[i as usize];
-                if (k as usize) < n.op.arity() {
+                if (k as usize) < n.op.arity() && (k != 0 || !leaf(self, i)) {
                     top.1 += 1;
                     let c = [n.a, n.b, n.c][k as usize];
                     if !self.marks.test_and_set(c) && !skip(self.handle(c)) {

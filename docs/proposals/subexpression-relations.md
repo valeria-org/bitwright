@@ -11,10 +11,13 @@ often benefits only if the first one rewrote the DAG. Let a reader also publish 
 other readers can use, even when rewriting either piece alone saves nothing. Start with MBA atom
 selection and equality comparisons as the two consumers.
 
-The first implementation shares full-width proofs within one run and lets comparisons and
-demanded-bit queries consume them. The broader proposal below also covers conditional
-relations and atom offsets. The [regression suite](../../bitwright/tests/equivalence_audit.rs)
-checks the original misses.
+The [current implementation](../../bitwright/src/engine/pass/relations.rs) shares
+full-word and masked equalities, XOR differences and low bits preserved by modular
+offsets within a run. It tracks the assumptions used in each answer. Comparisons,
+casts, fact folding, demanded bits and Rust host rewrites can read this information.
+The [original regressions](../../bitwright/tests/equivalence_audit.rs) and
+[mask and reliance tests](../../bitwright/tests/word_relations.rs) cover these cases.
+General substitution of affine atoms in the MBA solver remains a proposal.
 
 ## A miss on 0.32.23
 

@@ -31,6 +31,7 @@ pub(super) mod mba;
 mod order;
 mod poly;
 pub(crate) mod predicate;
+pub(super) mod relations;
 pub(super) mod residue;
 pub(crate) mod shuffle;
 #[cfg(feature = "prove")]
@@ -1025,6 +1026,32 @@ fn query<T>(
     Ok((f, Fin::relying(rel)))
 }
 
+/// A call over constants and a single shared selector has just two possible argument
+/// tuples. Let the normal constant builder evaluate the selected output of each.
+fn constant_arms(cx: &Context, n: u32) -> Option<(u32, [u32; 3], [u32; 3])> {
+    let node = cx.node(n);
+    let mut yes = [node.a, node.b, node.c];
+    let mut no = yes;
+    let mut guard = None;
+    for (i, arg) in node.children().enumerate() {
+        let a = cx.node(arg);
+        if a.op == OpCode::Const {
+            continue;
+        }
+        if a.op != OpCode::Select
+            || !cx.is_const(a.b)
+            || !cx.is_const(a.c)
+            || guard.is_some_and(|g| g != a.a)
+        {
+            return None;
+        }
+        guard = Some(a.a);
+        yes[i] = a.b;
+        no[i] = a.c;
+    }
+    Some((guard?, yes, no))
+}
+
 /// Fact folding: a node whose facts pin one value becomes that constant, and a node equated to a
 /// canonical peer by the run's assumptions (full-width or under a projected mask) folds to that
 /// peer while recording its constraint reliance.
@@ -1051,9 +1078,49 @@ fn fold(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> 
         }
         return finish(r, cx, PassKind::FactFold, n, c, before, &[], fin);
     }
+    // Opaque calls are leaves of the phase walk and never enter this step.
+    if cx.node(n).op.as_ext().is_some()
+        && let Some((guard, yes, no)) = constant_arms(cx, n)
+        && r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(n)))
+    {
+        r.meter.charge(Counter::PassWork, 2)?;
+        let before = cx.len() as u32;
+        let candidate = r.build(cx, |cx| {
+            let t = cx.rebuild(n, yes)?;
+            let f = cx.rebuild(n, no)?;
+            cx.c_select(guard, t, f)
+        })?;
+        return finish(
+            r,
+            cx,
+            PassKind::FactFold,
+            n,
+            candidate,
+            before,
+            &[guard],
+            fin.unchanged(),
+        );
+    }
     if let Some(assump) = r.assumptions
         && r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(n)))
     {
+        if matches!(cx.node(n).op, OpCode::Xor | OpCode::Sub)
+            && let Some((value, proof)) =
+                relations::constant_on(r, cx, n, &crate::BitVec::ones(cx.width_of(n)))?
+        {
+            let before = cx.len() as u32;
+            let c = r.build(cx, |cx| cx.mk_const(&value))?;
+            return finish(
+                r,
+                cx,
+                PassKind::FactFold,
+                n,
+                c,
+                before,
+                &[],
+                fin.unchanged().and(proof),
+            );
+        }
         let env = &assump.store.env;
         let (rep, rel) = env.find(n);
         if rep != n
@@ -1175,6 +1242,9 @@ pub(super) fn refresh_uses(r: &mut Runner<'_, '_>, cx: &Context) -> Result<(), S
                 r.life.live.clear();
                 return Err(e.into());
             }
+            if cx.is_opaque_call(i) {
+                r.life.live.opaque.push(i);
+            }
             for c in cx.node(i).children() {
                 r.life.live.add(c);
                 stack.push(c);
@@ -1206,6 +1276,9 @@ pub(super) fn refresh_uses(r: &mut Runner<'_, '_>, cx: &Context) -> Result<(), S
         }
         r.life.dead.remove(i);
         r.meter.charge(Counter::PassWork, 1)?;
+        if cx.is_opaque_call(i) {
+            r.life.live.opaque.push(i);
+        }
         for c in cx.node(i).children() {
             r.life.live.add(c);
             if !r.life.live.counted(c) {
@@ -1214,6 +1287,23 @@ pub(super) fn refresh_uses(r: &mut Runner<'_, '_>, cx: &Context) -> Result<(), S
         }
     }
     r.life.uses_upto = len;
+    Ok(())
+}
+
+/// A cast or extension can survive a rewrite through a shared ancestor
+/// under an opaque reader. Visit those subgraphs once per phase run.
+fn refresh_opaque(r: &mut Runner<'_, '_>, cx: &Context) -> Result<(), Stop> {
+    const INTEREST: u128 =
+        OpCode::EXT_OPS_MASK | (1 << OpCode::Zext as u8) | (1 << OpCode::Sext as u8);
+    refresh_uses(r, cx)?;
+    let live = &mut r.life.live;
+    while let Some(id) = live.opaque.pop() {
+        if cx.meta[id as usize].ops & INTEREST == 0 || !live.opaque_reach.insert(id) {
+            continue;
+        }
+        r.meter.charge(Counter::PassWork, 1)?;
+        live.opaque.extend(cx.node(id).children());
+    }
     Ok(())
 }
 
@@ -1241,6 +1331,10 @@ pub(crate) struct Others {
 pub(crate) struct Live {
     others: Others,
     base: bool,
+    /// Opaque readers keep their entire original subgraph, even if the
+    /// active root reaches the same subgraph by an ordinary path too.
+    opaque: Vec<u32>,
+    opaque_reach: Marks,
     /// Counted nodes outside the base, and base nodes no longer counted.
     counted: Marks,
     uncounted: Marks,
@@ -1290,6 +1384,8 @@ impl Live {
     /// Empties it: nothing counted, no uses, the base off.
     pub(crate) fn clear(&mut self) {
         self.base = false;
+        self.opaque.clear();
+        self.opaque_reach.clear();
         self.counted.clear();
         self.uncounted.clear();
         self.delta.clear();

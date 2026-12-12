@@ -87,16 +87,26 @@ $ grep '"ev":"applied"' run.bwt
 
 ## Synthesis
 
-`--synth` (for `simplify` and `lift`) then searches for the smallest expression equal to each
-result, over its variables and constants (up to 7 nodes, at most 64 bits and 4 variables): a
-candidate that behaves like the result at every sample point is proved equal by the native
-prover, each proof within a budget of SAT conflicts (`--synth-conflicts`, 200000 by default)
-and of propagations (`--synth-propagations`, no limit by default). Both count work, not time,
-so the outcome is the same on every run; propagations bound the time a proof takes more closely,
-since a conflict costs more on a larger circuit. When nothing is found and a candidate's proof
-was left undecided, a note on standard error names the candidate (prefixed by the file and
-line with `--file`, by the file and the output with `lift`); the result printed is the
-simplifier's, and the exit code is unchanged:
+Both `simplify` and `lift` accept three synthesis modes. Each runs after simplification and
+requires a proof before replacing the result.
+
+| Option | Search |
+|---|---|
+| `--synth` | Find a smaller DAG over the result's inputs and constants. |
+| `--synth-mixed` | Also try operations at intermediate widths, including inside casts. |
+| `--synth-bit-work` | Search across widths and accept a lower [bit-work score](eqsat.md), even with more nodes. |
+
+For example, `bitwright simplify --standard --synth-bit-work 'sext<64>(x:8) * sext<64>(y:8)'`
+finds a signed 16-bit product and extends the result to 64 bits. Use
+`bitwright saturate --extended --bit-work` to apply the same weights during equality saturation.
+
+Synthesis supports widths from 1 to 512 bits and up to four variables by default.
+`--synth-max-size` sets the enumerated tree size (default 7). The native prover has a
+budget of SAT conflicts (`--synth-conflicts`, 200000 by default) and propagations
+(`--synth-propagations`, unlimited by default). If synthesis changes a result under
+assumptions, `simplify` lists all of them as possible dependencies. If the proof remains
+undecided, standard error names the candidate and the command keeps the simplifier's result
+and exit code.
 
 ```text
 $ bitwright simplify --width 8 --synth -- '((x << z) * y) ^ ((x * y) << z)'

@@ -1,0 +1,4 @@
+## root 0
+let %0 = zext<128>(x0:64);
+let %1 = udiv(zext<128>(x1:64), select(%0 == 0, 1, %0));
+%1 == zext<128>(trunc<64>(%1))

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use bitwright::engine::{Engine, Run};
+use bitwright::engine::{Engine, Remembered, Run};
 use bitwright::ext::{ExtError, ExtInverse, ExtOp, ExtSig, ExtTraits, InverseArg, Registry};
 use bitwright::{
     Assumptions, BinOp, BitVec, Context, ContextConfig, Error, Expr, KnownBits, ParseOptions,
@@ -114,6 +114,41 @@ fn context() -> (Context, Arc<Registry>) {
         Context::with_registry(ContextConfig::default(), r.clone()),
         r,
     )
+}
+
+#[test]
+fn common_guards_allow_two_constant_calls_per_output() {
+    let (mut cx, _) = context();
+    let engine = Engine::standard();
+    let opts = ParseOptions::width(Width::W8);
+    for (text, folded) in [
+        ("@t.addc[0](select(c:1, 200, 1), 100, 0:1)", true),
+        ("@t.addc[1](select(c:1, 200, 1), 100, 0:1)", true),
+        (
+            "@t.addc[0](select(c:1, 200, 1), select(c:1, 1, 200), 0:1)",
+            true,
+        ),
+        (
+            "@t.addc[0](select(c:1, 200, 1), select(d:1, 1, 200), 0:1)",
+            false,
+        ),
+        ("@t.mix(select(c:1, 200, 1))", false),
+    ] {
+        let e = cx.parse(text, &opts).unwrap();
+        let out = engine.simplify(&mut cx, e).unwrap();
+        assert_eq!(out.changed, folded, "{text} -> {}", cx.display(out.expr));
+        if folded {
+            assert!(!matches!(cx.view(out.expr).unwrap(), View::Ext { .. }));
+        }
+        for i in 0..4 {
+            let env = [
+                (SymbolKey::from("c"), BitVec::from_bool(i & 1 != 0)),
+                (SymbolKey::from("d"), BitVec::from_bool(i & 2 != 0)),
+            ];
+            let values = cx.eval(&[e, out.expr], &env[..]).unwrap();
+            assert_eq!(values[0], values[1]);
+        }
+    }
 }
 
 // ----- registration -------------------------------------------------------------------------
@@ -382,6 +417,84 @@ fn the_simplifier_rewrites_arguments_unless_the_call_is_opaque() {
         .unwrap();
     let out = strict.run(&mut cx, &[e, sum], Run::default()).unwrap();
     assert_eq!(out.stats.rejected, 0);
+}
+
+#[test]
+fn recalled_arguments_stay_unchanged_under_opaque_calls_even_when_shared() {
+    let engine = Engine::standard();
+    let opts = ParseOptions::width(Width::W8);
+    let mut memory = Remembered::new().with_min_tree(2);
+    let (mut original, _) = context();
+    let noisy = original.parse("x + y - y", &opts).unwrap();
+    let learned = engine
+        .run_remembering(&mut original, &[noisy], Run::default(), &mut memory)
+        .unwrap();
+    assert_eq!(learned.roots[0].expr, original.parse("x", &opts).unwrap());
+
+    let mut memory = Remembered::from_text(&memory.to_text())
+        .unwrap()
+        .with_min_tree(2);
+    let (mut cx, registry) = context();
+    let noisy = cx.parse("x + y - y", &opts).unwrap();
+    let x = cx.parse("x", &opts).unwrap();
+    let mix = registry.id("t.mix").unwrap();
+    let call = cx.ext(mix, &[noisy]).unwrap()[0];
+    let out = engine
+        .run_remembering(&mut cx, &[call], Run::default(), &mut memory)
+        .unwrap();
+    assert_eq!(out.roots[0].expr, call);
+    assert_eq!(memory.hits(), 0);
+    let out = engine
+        .run_remembering(&mut cx, &[call, noisy], Run::default(), &mut memory)
+        .unwrap();
+    assert_eq!(out.roots[0].expr, call);
+    assert_eq!(out.roots[1].expr, x);
+    assert_eq!(memory.hits(), 1);
+    // Explicit, caller-directed substitution still reaches the argument.
+    let replaced = cx.substitute(&[call], &[(noisy, x)]).unwrap();
+    assert_eq!(replaced[0], cx.ext(mix, &[x]).unwrap()[0]);
+}
+
+#[test]
+fn guard_specialization_respects_opaque_calls_and_shared_arguments() {
+    let engine = Engine::standard();
+    let (mut cx, registry) = context();
+    let w = Width::W8;
+    let x = cx.symbol("x", w).unwrap();
+    let y = cx.symbol("y", w).unwrap();
+    let one = cx.constant_u64(w, 1).unwrap();
+    let guard = cx.eq(x, one).unwrap();
+    let mix = registry.id("t.mix").unwrap();
+    let call = cx.ext(mix, &[x]).unwrap()[0];
+    let shared = cx.add(call, x).unwrap();
+    for arm in [call, shared] {
+        let expr = cx.select(guard, arm, y).unwrap();
+        let result = engine.simplify(&mut cx, expr).unwrap();
+        assert!(
+            cx.post_order(&[result.expr]).unwrap().contains(&call),
+            "{} became {}",
+            cx.display(expr),
+            cx.display(result.expr)
+        );
+    }
+
+    // Both arms would become mix(y + 1) if the condition were substituted inside calls.
+    let flag = cx.symbol("flag", Width::W1).unwrap();
+    let neg = cx.not(flag).unwrap();
+    let mut arm = |bit| {
+        let word = cx.zext(bit, w).unwrap();
+        let arg = cx.add(y, word).unwrap();
+        cx.ext(mix, &[arg]).unwrap()[0]
+    };
+    let (t, f) = (arm(flag), arm(neg));
+    let expr = cx.select(flag, t, f).unwrap();
+    let result = engine.simplify(&mut cx, expr).unwrap();
+    let order = cx.post_order(&[result.expr]).unwrap();
+    assert!(
+        order.contains(&t) && order.contains(&f),
+        "{}",
+        cx.display(result.expr)
+    );
 }
 
 // ----- text and SMT-LIB ---------------------------------------------------------------------

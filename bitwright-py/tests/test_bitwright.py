@@ -556,6 +556,45 @@ def test_proofs_synthesis_and_saturation(cx):
     assert f is not None and str(f) == "(y + z) * x"
 
 
+def test_mixed_width_synthesis(cx):
+    x, y = cx.symbols("x y", 4)
+    wide = x.sext(16) & y.sext(16)
+    narrow = (x & y).sext(16)
+    assert wide.synthesize(mixed_widths=True, max_size=4) == narrow
+    assert bw.synthesize(wide, mixed_widths=True, max_size=4) == narrow
+
+    # A full signed product needs eight bits. Its final extension adds one DAG node.
+    product = x.sext(16) * y.sext(16)
+    cheaper = (x.sext(8) * y.sext(8)).sext(16)
+    assert product.synthesize(bit_work=True) == cheaper
+    assert bw.synthesize(product, bit_work=True) == cheaper
+
+
+def test_bit_work_saturation(cx):
+    x, y = cx.symbols("x y", 8)
+    sx, sy = x.sext(64), y.sext(64)
+    wide, narrow = sx & sy, (x & y).sext(64)
+    groups = ["eqsat.casts"]
+    assert wide.saturate(groups=groups, bit_work=True) == narrow
+    assert bw.saturate(wide, groups=groups, bit_work=True) == narrow
+    # Two other roots keep both casts live, so narrowing only wins on bit work.
+    roots = [wide, sx, sy]
+    assert bw.saturate_batch(roots, groups=groups) == [None, None, None]
+    assert bw.saturate_batch(roots, groups=groups, bit_work=True) == [narrow, None, None]
+
+
+def test_bit_work_rejects_conflicting_costs(cx):
+    x = cx.symbol("x", 8)
+    with pytest.raises(ValueError, match="bit_work"):
+        x.synthesize(bit_work=True, cost_fn=lambda op, w: 1)
+    with pytest.raises(ValueError, match="bit_work"):
+        bw.saturate(x, bit_work=True, cost_fn=lambda op, w: 1)
+    with pytest.raises(ValueError, match="bit_work"):
+        x.saturate(bit_work=True, latency=True)
+    with pytest.raises(ValueError, match="bit_work"):
+        bw.saturate_batch([], bit_work=True, cost_node_fn=lambda node: 1)
+
+
 def test_engine_hooks(cx):
     x = cx.symbol("x", 8)
     e = x * 3 - x - x

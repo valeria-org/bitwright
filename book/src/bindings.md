@@ -467,6 +467,18 @@ int main() {
 
 ## Proofs, memory, lifted code and transformations
 
+The [mixed-width search](deobfuscation.md#choosing-intermediate-widths) can add casts
+inside a candidate. The bit-work option enables that search and accepts a lower estimated
+cost for the DAG, even when it contains more nodes. Equality saturation can use the same
+weights when extracting a result.
+
+| API | Mixed-width synthesis | Bit-work synthesis | Bit-work saturation |
+|---|---|---|---|
+| Python | `e.synthesize(mixed_widths=True)` | `e.synthesize(bit_work=True)` | `e.saturate(bit_work=True)` |
+| C | `bw_synthesize_mode` with `BW_SYNTH_MIXED` | `BW_SYNTH_BIT_WORK` | `BW_EQSAT_BIT_WORK` |
+| C++ | `synthesize_mode(e, SynthMode::Mixed)` | `SynthMode::BitWork` | `EqsatMode::BitWork` |
+| JavaScript | `synthesizeWith` with `mixedWidths: true` | `bitWork: true` | `mode: "bitWork"` |
+
 The same services from each language: an equivalence proved by bitwright's own SAT solver,
 synthesis, a spill reloaded through memory, a lifted VEX block, and a transformation refuted.
 

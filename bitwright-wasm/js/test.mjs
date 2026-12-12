@@ -271,6 +271,13 @@ const synRot = bw.synthesizeWith("(r << 5) | (r >>u 27)", 32, { maxSize: 5, rota
 assert.equal(synRot, "rotl(r, 5)");
 const synAsmp = bw.synthesizeWith("x & 15", 8, { assume: ["x <u 16"] });
 assert.equal(synAsmp, "x");
+const promotedAnd = "sext<64>(x) & sext<64>(y)";
+assert.equal(bw.saturate(promotedAnd, 8, { mode: "bitWork", groups: ["eqsat.casts"] }), "sext<64>(x & y)");
+assert.equal(bw.synthesizeWith(promotedAnd, 8, { mixedWidths: true, maxSize: 4 }), "sext<64>(x & y)");
+const product = "zext<64>(x) * zext<64>(y)";
+const cheaper = bw.synthesizeWith(product, 4, { bitWork: true, maxSize: 6 });
+assert.match(cheaper, /^zext<64>\(zext<8>\(\w\) \* zext<8>\(\w\)\)$/);
+assert.equal(bw.equivalent(product, cheaper, 4), "equivalent");
 
 const dec = bw.decompose("select(a <u 10, 1:32, 2:32)", 32);
 assert.equal(dec.depth, 1);

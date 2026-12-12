@@ -805,14 +805,7 @@ fn inv_value(
             let (_, out_idx) = op.as_ext().unwrap();
             let reg = cx.registry.as_ref()?;
             let ext_op = reg.op_at(n.aux)?;
-            let pre = ext_op.invert(out_idx as u8, pos as u8, s, t)?;
-            if pre.width() != s[pos].width() {
-                return None;
-            }
-            let mut check = s.to_vec();
-            check[pos] = pre;
-            let outs = crate::ext::run_eval(ext_op, &check).ok()?;
-            (outs.get(out_idx) == Some(t)).then_some(pre)
+            super::ext_preimage(ext_op, out_idx as u8, pos, s, t)
         }
         op if op.is_fp() => inv_fp(cx, id, pos, t, s, rng),
         _ => None,

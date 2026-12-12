@@ -149,9 +149,16 @@ impl Aig {
         (!refused).then_some(value)
     }
 
-    /// Bounds a disposable circuit. A caller that sees a refusal must discard it.
+    /// Bounds construction until the circuit is dropped or the limit released.
+    /// Never publish a result (including side effects) from a refused construction.
     pub(super) fn limit_nodes(&mut self, limit: usize) {
         self.gate_limit = limit;
+    }
+
+    /// End a bounded build after the caller has discarded any refused result.
+    pub(super) fn release_limit(&mut self) {
+        self.gate_limit = usize::MAX;
+        self.refused_gate = false;
     }
 
     pub(super) fn refused_gate(&self) -> bool {

@@ -152,7 +152,8 @@ fn circuit(
     r.meter.charge(Counter::PassWork, cost.min(left))?;
     match proof.verdict {
         EqualityVerdict::Proved => {
-            r.demanded.view_equal.insert(key, Fin::FINAL);
+            r.relations
+                .record(a, b, BitVec::ones(cx.width_of(a)), Fin::FINAL);
             Ok(true)
         }
         EqualityVerdict::Refuted => {
@@ -420,6 +421,18 @@ fn merge_within(
         };
         match proved {
             Some(f) => {
+                // The proof is of b == rel(base), even if the cost model later
+                // declines this representative. Publish only its certified bits.
+                use crate::facts::known::{low_mask, trailing_zeros};
+                let w = cx.width_of(b);
+                let (mask, delta) = match rel {
+                    Rel::Same => (BitVec::zero(w), BitVec::zero(w)), // already recorded
+                    Rel::Not => (BitVec::ones(w), BitVec::ones(w)),
+                    Rel::Xor(k) => (BitVec::ones(w), k),
+                    Rel::Add(k) => (low_mask(w, trailing_zeros(&k)), BitVec::zero(w)),
+                    Rel::Neg => (BitVec::one(w), BitVec::zero(w)),
+                };
+                r.relations.link(base, b, mask, delta, f);
                 fin = fin.and(f);
                 reps.insert(b, cand);
             }

@@ -143,8 +143,15 @@ pub(super) fn observed(cx: &Context, n: u32) -> Option<(u32, BitVec)> {
                     } else {
                         node.a
                     };
+                    let op = cx.node(x).op;
+                    if matches!(op, OpCode::Zext | OpCode::Sext) {
+                        // Only start a new walk through a cast if it can disappear.
+                        // Re-reading unrelated extensions can split shared bit tests.
+                        let mask = low_mask(w, wb - tz);
+                        return super::relations::aligned_source(cx, x, &mask).map(|_| (x, mask));
+                    }
                     matches!(
-                        cx.node(x).op,
+                        op,
                         OpCode::Add
                             | OpCode::Sub
                             | OpCode::Neg
@@ -644,6 +651,22 @@ fn simplify_in(
         let v = stop(cx, st)?;
         st.note(Key(x, *m), v);
         return Ok(v);
+    }
+    if let Some(src) = super::relations::aligned_source(cx, x, m) {
+        stop_at(cx, st, src);
+        st.note(Key(x, *m), src);
+        return Ok(src);
+    }
+    // The MBA sweep's private reduction cache doesn't carry reliance.
+    if st.whole.is_none()
+        && matches!(node.op, OpCode::Xor | OpCode::Sub)
+        && let Some((value, proof)) = super::relations::constant_on(r, cx, x, m)?
+        && r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(x)))
+    {
+        let c = r.build(cx, |cx| cx.mk_const(&value))?;
+        st.fin = st.fin.and(proof);
+        st.note(Key(x, *m), c);
+        return Ok(c);
     }
     // Known demanded bits make the operand a constant: the value on them, if all are known.
     let (fold, fin) = if w.bits() <= 64 {
@@ -3216,9 +3239,26 @@ fn prove_masked_equal(
     prefix_bits: Option<u16>,
     circuit_questions: &mut u8,
 ) -> Result<Option<Fin>, Stop> {
-    if let Some(vfin) = super::views::known(r, a, b) {
-        return Ok(Some(vfin));
+    if let Some((diff, proof)) = super::relations::xor_on(r, cx, a, b, m)? {
+        return Ok(diff.is_zero().then_some(proof));
     }
+    let proved = prove_fresh(r, cx, a, b, m, prefix_bits, circuit_questions)?;
+    if let Some(proof) = proved {
+        r.relations.record(a, b, *m, proof);
+    }
+    Ok(proved)
+}
+
+#[cfg(feature = "prove")]
+fn prove_fresh(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    a: u32,
+    b: u32,
+    m: &BitVec,
+    prefix_bits: Option<u16>,
+    circuit_questions: &mut u8,
+) -> Result<Option<Fin>, Stop> {
     if let Some(bits) = prefix_bits
         && bits > 1
     {
@@ -3684,9 +3724,6 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
 /// The pass's state for a call.
 #[derive(Default)]
 pub(crate) struct State {
-    /// Full-width equalities proved over the original words during this call, with reliance.
-    #[cfg(feature = "prove")]
-    pub(crate) view_equal: IdMap<(u32, u32), Fin>,
     /// Pairs refuted (or exhausted) during speculative view equality checks in this call.
     #[cfg(feature = "prove")]
     pub(crate) view_refuted: IdMap<(u32, u32), ()>,

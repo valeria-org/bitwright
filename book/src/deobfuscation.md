@@ -443,19 +443,18 @@ of its few path conditions finds a model.
 
 ## Synthesis (feature `prove`)
 
-What no normal form or rule reduces can still have a small equal: `synth::synthesize` searches
-for one, whatever its shape. It enumerates expressions over the input's variables, the
-constants it mentions and a few others (0, 1, all ones, the width less one, the sign bit), by
-size, keeping one expression per behavior on a set of sample points; one that behaves like the
-input everywhere sampled is proved equal by the native prover, and a counterexample becomes a
-sample and the search starts over. An answer is always proved, and always smaller (as a DAG)
-than the input. The search is bounded (7 nodes, 4 variables, 64 bits by default), so it suits
-the small residue a simplification leaves, not a whole function. Each proof has a budget of SAT
-conflicts (`Config::conflicts`) and of propagations (`Config::propagations`, unlimited by
-default; it bounds a proof's time more closely); `synth::synthesize_report` also returns the
-candidate, equal at every sample, whose proof it left undecided (`Report::unproved`).
-`bitwright simplify --synth` runs it on the simplifier's result (`--synth-conflicts`,
-`--synth-propagations`).
+`synth::synthesize` searches for a cheaper equivalent when simplification leaves a small
+expression. It builds candidates from the input variables, constants and operators. Terms
+with the same width and values at every sample share a representative. A candidate that
+matches the target still needs a proof. A counterexample adds a new sample and restarts the
+search. Use `synthesize_with` for results valid only under the supplied assumptions.
+
+The default objective counts distinct DAG nodes. The search supports widths from 1 to 512
+bits and defaults to four variables, seven nodes per enumerated tree and 400,000 retained
+behaviors. The single-width search also tries joining two trees. Each proof has a budget of
+SAT conflicts (`Config::conflicts`) and propagations (`Config::propagations`, unlimited by
+default). If a proof remains undecided, `synth::synthesize_report` puts the candidate and
+reason in `Report::unproved`. Only proved improvements appear in `Report::found`.
 
 ```rust
 use bitwright::engine::Engine;
@@ -468,5 +467,41 @@ let s = synthesize(&mut cx, e, &Config::default())?.unwrap();
 assert_eq!(cx.display(s).to_string(), "y & 1");
 // At bit zero, addition is XOR. The standard simplifier cancels the two x terms too.
 assert_eq!(Engine::standard().simplify(&mut cx, e)?.expr, s);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+### Choosing intermediate widths
+
+`Config::default().with_mixed_widths(true)` lets a cast occur anywhere in the tree. The
+search can operate on the original words, extract a slice after arithmetic, concatenate
+two pieces, or use a one-bit comparison to select wider values. It also tries a carry bit
+for promoted additions and subtractions, and the sum of the input widths for promoted
+products. Those widths are hints. The prover checks the actual extension, overflow and
+truncation semantics.
+
+The engine automatically uses this search when a symbol differs from the result width and
+either the inputs or result exceed 64 bits. It considers the input and result widths, up to
+12 additional widths and 32 explicit nonzero slices. Packed rows use one word per 64 bits
+per sample. Wide and mixed searches limit retained row data to 128 MiB per round. Search
+limits and sample pruning can miss improvements, so the first proved answer need not be
+globally optimal.
+
+`with_bit_work()` enables mixed widths and applies the same [binary operation
+weights](eqsat.md) as equality saturation. The extra cast below pays for itself by
+reducing the multiply from 64 bits to 16. The score counts each shared node once.
+
+```rust
+use bitwright::{Context, ParseOptions, Width};
+use bitwright::synth::{Config, CostFn, synthesize};
+
+let mut cx = Context::new();
+let opts = ParseOptions::width(Width::W64);
+let input = cx.parse("sext<64>(x:8) * sext<64>(y:8)", &opts)?;
+let result = synthesize(&mut cx, input, &Config::default().with_bit_work())?.unwrap();
+let want = cx.parse("sext<64>(sext<16>(x:8) * sext<16>(y:8))", &opts)?;
+assert_eq!(result, want);
+let cost = CostFn::bit_work();
+assert_eq!(cost.dag_cost(&mut cx, input)?, 4100);
+assert_eq!(cost.dag_cost(&mut cx, result)?, 261);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```

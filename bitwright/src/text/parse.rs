@@ -843,18 +843,17 @@ fn ext_pass(p: &mut Parser<'_>, i: usize) -> PResult<bool> {
     }
 }
 
-/// Resolves every width: concatenations, then the default for every still-unknown leaf at
-/// once, then concatenations again. Linear in the input apart from the (rare) alternation
-/// between nested concatenations.
+/// Propagate signatures and concatenations between a fixed number of defaulting stages.
 fn resolve(p: &mut Parser<'_>) -> PResult<Vec<u16>> {
     concat_fixpoint(p)?;
-    // Leaves take the default width in stages: first those below an extension call's arguments
-    // (a call's output width follows from them), then the other symbols, then literals, with the
-    // widths propagated after each stage. So a leaf next to a call's output takes that output's
-    // width, not the default.
+    // An inner call can supply the width of a leaf in an outer call's arguments,
+    // as in `@id(@flag(x, y) ^ 1)`. Unification is complete, so marking each call's
+    // width class once also covers reversed operands, shared symbols and let bindings.
     let mut under_ext = vec![false; p.nodes.len()];
+    let mut call_output = vec![false; p.nodes.len()];
     for i in (0..p.nodes.len()).rev() {
         if let Kind::Ext(_, _, args) = &p.nodes[i].kind {
+            call_output[p.widths.find(p.nodes[i].var)] = true;
             let mut stack = args.clone();
             while let Some(j) = stack.pop() {
                 if under_ext[j] {
@@ -872,13 +871,15 @@ fn resolve(p: &mut Parser<'_>) -> PResult<Vec<u16>> {
                 p.nodes[i].kind,
                 Kind::Sym(_) | Kind::Lit(_) | Kind::NegLit(_)
             );
+            let v = p.nodes[i].var;
+            // Default the independent inputs first. Unresolved symbols and literals
+            // still get their usual fallback, including cycles such as `@id(x) ^ x`.
             let leaf = is_leaf
                 && match stage {
-                    0 => under,
+                    0 => under && !call_output[p.widths.find(v)],
                     1 => matches!(p.nodes[i].kind, Kind::Sym(_)),
                     _ => true,
                 };
-            let v = p.nodes[i].var;
             if leaf && p.widths.get(v).is_none() {
                 match p.opts.default_width {
                     Some(w) => {

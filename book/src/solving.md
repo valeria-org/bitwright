@@ -75,6 +75,26 @@ says which:
 Most satisfiable path conditions end at 3, 5, 6 or 7, and most questions about obfuscated
 arithmetic at 8, in the simplifier.
 
+For a product used only in a zero test, the native prover checks where the first
+set bits of the two operands can meet. In a word of width `W`, a nonzero product
+requires two set bits whose positions sum to less than `W`. The lowest such
+pair always survives, so the test is exact. For example, 16 times 16 is zero
+in 8 bits and nonzero in 9 bits. The circuit grows linearly with the width.
+
+An extract from a product needs all columns up to its highest observed bit,
+including the lower columns that contribute carries. For example, testing
+`extract<0, 8>` and `extract<4, 8>` of the same product in one predicate
+uses a single 12-bit multiplication. Contiguous low masks participate in
+the same calculation. A zero test can inspect the factors independently.
+If another operation needs the entire product, the prover builds it once
+and reuses it. Later questions can always request the complete value.
+
+The lower-level `prove::Incremental` interface keeps its circuit between
+questions. Each successful model includes the symbols for the current
+question, including symbols reached during extension expansion. Bindings
+used only by earlier questions are omitted. Each solve uses the current
+declarations of the relevant symbols.
+
 Inside the prover (`prove::Config`), a question the first attempt leaves open (its search out
 of limits, or its circuit too large) is asked again, once (`escalation`): the first attempt is
 the prover as it was before these stages, so what it decides it decides as before, and the
