@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.32.51
+
+- Batch sessions can normalize shared subexpressions, retry on smaller results and use validity proofs to simplify predicates. An optional adaptive policy limits repeated work on wide formulas with many inputs. The default configuration retains the existing single-pass policy.
+- Repeated questions from fresh contexts use a structural lookup with exact verification of the full expression and its declarations. Cached guarded proof results now return a guard in the caller's context.
+- Sparse demands propagate through deep arithmetic. Truth tables can collapse weighted sums of Boolean terms, bound observed fields and detect cancellations while preserving carries. A caller can veto a masked product fold through `Hooks::fold_known`.
+- The engine recognizes carry and borrow conditions in low fields, conditional congruences, modular polynomial constraints and opposite rotations. Counterexample generation explores correlated word inputs and supplies values for eliminated symbols.
+- Packed addition and subtraction can combine irregular fields with different operations. Regression tests cover widths through 512 bits, mixed widths, near misses, budget stops and independent model replay.
+
 ## 0.32.50
 
 - `batch::Session::run_contexts` schedules questions from multiple contexts on the same workers. It shares matching questions and path constraints while separating incompatible symbol declarations, registries and context configurations. Whole simplifications use a single store entry.
