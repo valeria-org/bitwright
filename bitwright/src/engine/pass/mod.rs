@@ -1911,6 +1911,20 @@ pub(super) fn finish_within(
         discard(r, cx, before);
         return Ok(Step::Normal(fin.and(more)));
     }
+    accept_candidate(r, cx, kind, n, e, before, fin)
+}
+
+/// Check a candidate that paid for itself, either locally or in a whole-root stage.
+fn accept_candidate(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    kind: PassKind,
+    n: u32,
+    e: u32,
+    before: u32,
+    fin: Fin,
+) -> Result<Step, Stop> {
+    let name = kind.name();
     // The words pass replaces a whole root by what a chain of identities gives: its rewrites
     // are compared at the verification points as an unproven rule's are (zero, all ones and
     // seeded values; `Verify::unproven_points`), and a difference there quarantines it.

@@ -357,6 +357,10 @@ pub(super) struct XorLabels {
 }
 
 impl XorLabels {
+    pub(super) fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
     pub(super) fn collect(p: &Program, targets: impl Iterator<Item = Target>) -> Self {
         let mut labels = Self::default();
         let mut fuel = 192;

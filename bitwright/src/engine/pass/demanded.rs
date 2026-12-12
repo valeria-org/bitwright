@@ -26,6 +26,9 @@ use crate::facts::known::{bv_and, bv_not, bv_or, low_mask, rotate_all};
 use crate::ops::{BinOp, UnOp};
 use crate::{BitVec, Width};
 
+#[cfg(feature = "prove")]
+pub(crate) mod sparse;
+
 /// The most nodes one simplification visits.
 const MAX_VISITS: u32 = 256;
 
@@ -311,29 +314,20 @@ fn reads(cx: &Context, x: u32, m: &BitVec, out: &mut Vec<(u32, BitVec)>) {
         OpCode::Not => out.push((node.a, *m)),
         OpCode::Add | OpCode::Sub => {
             let p = low_prefix(m);
-            out.extend([(node.a, p), (node.b, p)]);
+            if let Some(k) = konst(node.b) {
+                out.push((node.a, offset_input(&k, m, &p)));
+            } else {
+                out.extend([(node.a, p), (node.b, p)]);
+            }
         }
         OpCode::Mul => {
             let p = low_prefix(m);
-            let b = crate::facts::known::count_ones(&p);
             match (konst(node.a), konst(node.b)) {
                 (Some(k), None) if !k.is_zero() => {
-                    let tz = crate::facts::known::trailing_zeros(&k);
-                    let pm = if tz > 0 && tz < b {
-                        low_mask(w, b - tz)
-                    } else {
-                        p
-                    };
-                    out.push((node.b, pm));
+                    out.push((node.b, scale_input(&k, m, &p)));
                 }
                 (None, Some(k)) if !k.is_zero() => {
-                    let tz = crate::facts::known::trailing_zeros(&k);
-                    let pm = if tz > 0 && tz < b {
-                        low_mask(w, b - tz)
-                    } else {
-                        p
-                    };
-                    out.push((node.a, pm));
+                    out.push((node.a, scale_input(&k, m, &p)));
                 }
                 _ => out.extend([(node.a, p), (node.b, p)]),
             }
@@ -468,6 +462,36 @@ fn low_prefix(m: &BitVec) -> BitVec {
         .and_then(|v| v.to_u64())
         .unwrap_or(0) as u32;
     low_mask(w, u32::from(w.bits()) - clz)
+}
+
+/// Below the first one of an offset, adding or subtracting it copies the
+/// input. There is no carry or borrow from that region into higher bits.
+fn offset_input(k: &BitVec, m: &BitVec, p: &BitVec) -> BitVec {
+    if p == m || k.bit(0) == Some(true) {
+        return *p;
+    }
+    let unchanged = low_mask(k.width(), crate::facts::known::trailing_zeros(k));
+    bv_or(m, &bv_and(p, &bv_not(&unchanged)))
+}
+
+/// If just one shifted copy reaches the observed prefix, map its bits
+/// individually. Multiple copies can carry, so retain every lower input
+/// through the highest contributing column of the least shifted copy.
+fn scale_input(k: &BitVec, m: &BitVec, p: &BitVec) -> BitVec {
+    use crate::facts::known::{count_ones, trailing_zeros};
+    let tz = trailing_zeros(k);
+    if p != m && count_ones(&bv_and(p, k)) == 1 {
+        return BitVec::bin_unchecked(
+            BinOp::LShr,
+            m,
+            &BitVec::wrapping_from_u64(m.width(), u64::from(tz)),
+        );
+    }
+    if tz == 0 {
+        *p
+    } else {
+        low_mask(m.width(), count_ones(p).saturating_sub(tz))
+    }
 }
 
 /// `x` on the bits of `m`, when they are among the lowest [`RESIDUE_BITS`] and `x`'s residues
@@ -696,14 +720,19 @@ fn simplify_in(
     };
     // What the facts relied on counts only if they fold the operand.
     st.fin = st.fin.and(fin.unchanged());
-    if let Some(fold) = fold {
-        let allowed = r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(x)));
-        if let Some(v) = fold.filter(|_| allowed) {
-            st.fin = st.fin.and(fin);
-            let c = r.build(cx, |cx| cx.mk_const(&v))?;
-            st.note(Key(x, *m), c);
-            return Ok(c);
+    if let Some(Some(v)) = fold {
+        // A veto must survive the descent. A scaled operand can have no
+        // live input bits, in which case replacing its child by zero would
+        // reconstruct the very same constant that the host just rejected.
+        if r.hooks.is_some_and(|h| !h.fold_known(cx, cx.handle(x))) {
+            let value = stop(cx, st)?;
+            st.note(Key(x, *m), value);
+            return Ok(value);
         }
+        st.fin = st.fin.and(fin);
+        let c = r.build(cx, |cx| cx.mk_const(&v))?;
+        st.note(Key(x, *m), c);
+        return Ok(c);
     }
     // 2-adic Euler-Fermat squaring tower (`base^(2^k) ≡ base & 1 (mod 2^(k+2))` for `k >= 2`,
     // and `base^2 ≡ base & 1 (mod 4)` for `k == 1`).
@@ -1036,28 +1065,13 @@ fn simplify_in(
                 }
                 _ => {
                     let (pa, pb) = if node.op == OpCode::Mul {
-                        let b = crate::facts::known::count_ones(&p);
                         match (&ka, &kb) {
-                            (Some(k), None) if !k.is_zero() => {
-                                let tz = crate::facts::known::trailing_zeros(k);
-                                let pm = if tz > 0 && tz < b {
-                                    low_mask(w, b - tz)
-                                } else {
-                                    p
-                                };
-                                (p, pm)
-                            }
-                            (None, Some(k)) if !k.is_zero() => {
-                                let tz = crate::facts::known::trailing_zeros(k);
-                                let pm = if tz > 0 && tz < b {
-                                    low_mask(w, b - tz)
-                                } else {
-                                    p
-                                };
-                                (pm, p)
-                            }
+                            (Some(k), None) if !k.is_zero() => (p, scale_input(k, m, &p)),
+                            (None, Some(k)) if !k.is_zero() => (scale_input(k, m, &p), p),
                             _ => (p, p),
                         }
+                    } else if let Some(k) = &kb {
+                        (offset_input(k, m, &p), p)
                     } else {
                         (p, p)
                     };
@@ -2065,6 +2079,17 @@ pub(super) fn demands(
     cx: &Context,
     root: u32,
 ) -> Result<Option<(Vec<u32>, IdMap<u32, BitVec>)>, Stop> {
+    demands_up_to(r, cx, root, MAX_WHOLE)
+}
+
+#[cfg(feature = "prove")]
+#[allow(clippy::type_complexity)]
+fn demands_up_to(
+    r: &mut Runner<'_, '_>,
+    cx: &Context,
+    root: u32,
+    cap: usize,
+) -> Result<Option<(Vec<u32>, IdMap<u32, BitVec>)>, Stop> {
     let mut order: Vec<u32> = Vec::new();
     let mut seen: IdMap<u32, ()> = IdMap::default();
     let mut stack = vec![(root, false)];
@@ -2076,7 +2101,8 @@ pub(super) fn demands(
         if seen.insert(i, ()).is_some() {
             continue;
         }
-        if seen.len() > MAX_WHOLE {
+        if seen.len() > cap {
+            r.meter.charge(Counter::PassWork, seen.len() as u64)?;
             return Ok(None);
         }
         stack.push((i, true));

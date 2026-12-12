@@ -1285,11 +1285,68 @@ pub(super) fn equal_mod(
     b: u32,
     bits: u16,
 ) -> Result<bool, Stop> {
+    Ok(compare_mod(r, cx, a, b, bits, false)? == Some(true))
+}
+
+/// A nonzero constant residue rules out equality even if both words
+/// depend on the same nonlinear terms. Factor out the largest common
+/// power of two and examine the remaining polynomial over GF(2). Each
+/// positive power of a variable contributes just its low bit. Equal
+/// supports cancel in pairs, so a lone constant proves disequality.
+/// Different polynomials alone give no answer.
+fn odd_residue(p: &Poly) -> bool {
+    use crate::facts::known::trailing_zeros;
+    let Some((m, k)) = p.first() else {
+        return false;
+    };
+    if *m != [0; MAX_LEAVES] {
+        return false;
+    }
+    let bit = trailing_zeros(k);
+    let mut parity = Vec::new();
+    for (m, c) in &p[1..] {
+        let tz = trailing_zeros(c);
+        if tz < bit {
+            return false;
+        }
+        if tz == bit {
+            let support = m
+                .iter()
+                .fold(0u32, |v, &power| (v << 1) | u32::from(power != 0));
+            if let Some(i) = parity.iter().position(|&s| s == support) {
+                parity.swap_remove(i);
+            } else {
+                parity.push(support);
+            }
+        }
+    }
+    parity.is_empty()
+}
+
+/// Return true for a polynomial identity, false for a proven obstruction
+/// to equality, or None if either answer may still be possible.
+pub(super) fn compare(
+    r: &mut Runner<'_, '_>,
+    cx: &Context,
+    a: u32,
+    b: u32,
+) -> Result<Option<bool>, Stop> {
+    compare_mod(r, cx, a, b, cx.wid(a), true)
+}
+
+fn compare_mod(
+    r: &mut Runner<'_, '_>,
+    cx: &Context,
+    a: u32,
+    b: u32,
+    bits: u16,
+    check_residue: bool,
+) -> Result<Option<bool>, Stop> {
     if bits == 0 {
-        return Ok(true);
+        return Ok(Some(true));
     }
     if cx.wid(a) != cx.wid(b) || bits > cx.wid(a) {
-        return Ok(false);
+        return Ok(None);
     }
     let has_mul = |x: u32| {
         let mut stack = vec![x];
@@ -1360,11 +1417,11 @@ pub(super) fn equal_mod(
             })
         };
         if !has_bit_view(a) && !has_bit_view(b) {
-            return Ok(false);
+            return Ok(None);
         }
     }
     let Ok(w) = Width::new(bits) else {
-        return Ok(false);
+        return Ok(None);
     };
     let mut tables = LeafTables::default();
     let mut memo = IdMap::default();
@@ -1373,16 +1430,29 @@ pub(super) fn equal_mod(
     let pb = poly_of(cx, b, w, &mut tables, &mut memo, &mut steps);
     r.meter.charge(Counter::PassWork, u64::from(steps))?;
     let (Some(pa), Some(pb)) = (pa, pb) else {
-        return Ok(false);
+        return Ok(None);
     };
     if pa == pb {
-        return Ok(true);
+        return Ok(Some(true));
+    }
+    if check_residue
+        && pa.len() + pb.len() <= 32
+        && [pa.first(), pb.first()]
+            .into_iter()
+            .flatten()
+            .any(|(m, _)| *m == [0; MAX_LEAVES])
+    {
+        r.meter
+            .charge(Counter::PassWork, (pa.len() + pb.len()) as u64)?;
+        if odd_residue(&add(&pa, &pb, true)) {
+            return Ok(Some(false));
+        }
     }
     if let Some(eq) = refine_equal(cx, w, &tables, &pa, &pb) {
         r.meter.charge(Counter::PassWork, 16)?;
-        return Ok(eq);
+        return Ok(eq.then_some(true));
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Whether `a` and `b` expand to the same polynomial (and at least one has a product, which is
