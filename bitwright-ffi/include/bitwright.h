@@ -851,7 +851,7 @@ bw_status bw_synthesize(bw_context *cx, bw_expr e, uint8_t max_size, bw_expr *ou
 bw_status bw_synthesize_ext(bw_context *cx, bw_expr e, uint8_t max_size, bool rotations,
                             bool bitops, bw_expr *out, bool *found);
 
-/* Full synthesis configuration (start from `bw_synth_config_default()`). */
+/* Synthesis limits and operators (start from `bw_synth_config_default()`). */
 typedef struct bw_synth_config {
     uint8_t max_size;
     bool rotations;
@@ -865,17 +865,31 @@ typedef struct bw_synth_config {
 
 bw_synth_config bw_synth_config_default(void);
 
-/* Synthesizes the smallest equivalent expression for `e` under optional `cfg` and assumptions `a`
- * (either may be NULL). */
+/* Searches for a smaller equivalent expression under optional `cfg` and assumptions `a`
+ * (either may be NULL). Equivalent to bw_synthesize_mode with BW_SYNTH_DEFAULT. */
 bw_status bw_synthesize_with(bw_context *cx, bw_expr e, const bw_synth_config *cfg,
                              const bw_assumptions *a, bw_expr *out, bool *found);
+
+typedef enum bw_synth_mode {
+    BW_SYNTH_DEFAULT = 0, /* default grammar and size objective */
+    BW_SYNTH_MIXED = 1,   /* allow casts on intermediate expressions */
+    BW_SYNTH_BIT_WORK = 2 /* mixed widths with a width-weighted DAG objective */
+} bw_synth_mode;
+
+/* Searches for a proved improvement under optional `cfg` and assumptions `a` (either may be
+ * NULL). Bit work may accept more nodes within max_size to reduce arithmetic width.
+ * If none is found, `*found` is false and `*out` is `e`. */
+bw_status bw_synthesize_mode(bw_context *cx, bw_expr e, int mode /* bw_synth_mode */,
+                             const bw_synth_config *cfg, const bw_assumptions *a,
+                             bw_expr *out, bool *found);
 
 /* ----- equality saturation ----------------------------------------------------------------- */
 
 typedef enum bw_eqsat_mode {
-    BW_EQSAT_TREE = 0,    /* minimize tree cost */
-    BW_EQSAT_DAG = 1,     /* minimize joint DAG cost across shared subterms/roots */
-    BW_EQSAT_LATENCY = 2  /* minimize critical-path depth */
+    BW_EQSAT_TREE = 0,     /* minimize tree cost */
+    BW_EQSAT_DAG = 1,      /* minimize joint DAG cost across shared subterms/roots */
+    BW_EQSAT_LATENCY = 2,  /* minimize critical-path depth */
+    BW_EQSAT_BIT_WORK = 3  /* width-weighted DAG cost as in BW_SYNTH_BIT_WORK */
 } bw_eqsat_mode;
 
 /* Operand-aware e-node description passed to `bw_cost_node_fn`. */
@@ -899,7 +913,7 @@ typedef struct bw_eqsat_config {
     uint8_t iterations; /* 0: default for fragment */
     const char *const *groups; /* NULL / n_groups == 0: built-in defaults */
     size_t n_groups;
-    bw_cost_node_fn cost_fn; /* NULL: structural cost */
+    bw_cost_node_fn cost_fn; /* optional override of the mode's node weights */
     void *cost_user;
 } bw_eqsat_config;
 

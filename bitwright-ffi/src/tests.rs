@@ -1280,6 +1280,76 @@ fn floating_point_errors() {
 }
 
 #[test]
+fn synthesis_modes_preserve_limits_and_only_publish_proved_improvements() {
+    use super::more::*;
+    let cx = Cx::new();
+    let product = cx.parse("sext<64>(x:8) * sext<64>(y:8)", 64);
+    let narrow = cx.parse("sext<64>(sext<16>(x:8) * sext<16>(y:8))", 64);
+    let mut cfg = bw_synth_config_default();
+    let (mut out, mut found) = (0, false);
+    unsafe {
+        cfg.max_size = 5;
+        assert_eq!(
+            bw_synthesize_mode(cx.0, product, 2, &cfg, null(), &mut out, &mut found),
+            BW_OK
+        );
+        assert_eq!((out, found), (product, false));
+        assert_eq!(
+            bw_synthesize_mode(cx.0, product, 2, null(), null(), &mut out, &mut found),
+            BW_OK
+        );
+        assert_eq!((out, found), (narrow, true));
+
+        assert_eq!(
+            bw_synthesize_mode(cx.0, product, 99, null(), null(), &mut out, &mut found),
+            BW_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!((out, found), (narrow, true));
+        let wide = cx.parse("sext<64>(x:8) & sext<64>(y:8)", 64);
+        assert_eq!(
+            bw_synthesize_mode(cx.0, wide, 1, &cfg, null(), &mut out, &mut found),
+            BW_OK
+        );
+        assert_eq!((out, found), (cx.parse("sext<64>(x:8 & y:8)", 64), true));
+    }
+}
+
+#[test]
+fn bit_work_saturation_trades_a_shared_cast_for_a_narrow_operation() {
+    use super::more::*;
+    let cx = Cx::new();
+    let x = cx.parse("sext<64>(x:8)", 64);
+    let y = cx.parse("sext<64>(y:8)", 64);
+    let roots = [cx.parse("sext<64>(x:8) & sext<64>(y:8)", 64), x, y];
+    let mut out = [0; 3];
+    let mut changed = [false; 3];
+    let casts = cstr("eqsat.casts");
+    let groups = [casts.as_ptr()];
+    let cfg = BwEqsatConfig {
+        mode: 3,
+        groups: groups.as_ptr(),
+        n_groups: groups.len(),
+        ..bw_eqsat_config_default()
+    };
+    assert_eq!(
+        unsafe {
+            bw_saturate(
+                cx.0,
+                roots.as_ptr(),
+                roots.len(),
+                &cfg,
+                null(),
+                out.as_mut_ptr(),
+                changed.as_mut_ptr(),
+            )
+        },
+        BW_OK
+    );
+    assert_eq!(changed, [true, false, false]);
+    assert_eq!(out, [cx.parse("sext<64>(x:8 & y:8)", 64), x, y]);
+}
+
+#[test]
 fn proofs_synthesis_memory_lifting_and_transformations() {
     use super::more::*;
     let cx = Cx::new();

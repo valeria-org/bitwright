@@ -75,6 +75,26 @@ says which:
 Most satisfiable path conditions end at 3, 5, 6 or 7, and most questions about obfuscated
 arithmetic at 8, in the simplifier.
 
+For a product used only in a zero test, the native prover checks where the first
+set bits of the two operands can meet. In a word of width `W`, a nonzero product
+requires two set bits whose positions sum to less than `W`. The lowest such
+pair always survives, so the test is exact. For example, 16 times 16 is zero
+in 8 bits and nonzero in 9 bits. The circuit grows linearly with the width.
+
+An extract from a product needs all columns up to its highest observed bit,
+including the lower columns that contribute carries. For example, testing
+`extract<0, 8>` and `extract<4, 8>` of the same product in one predicate
+uses a single 12-bit multiplication. Contiguous low masks participate in
+the same calculation. A zero test can inspect the factors independently.
+If another operation needs the entire product, the prover builds it once
+and reuses it. Later questions can always request the complete value.
+
+The lower-level `prove::Incremental` interface keeps its circuit between
+questions. Each successful model includes the symbols for the current
+question, including symbols reached during extension expansion. Bindings
+used only by earlier questions are omitted. Each solve uses the current
+declarations of the relevant symbols.
+
 Inside the prover (`prove::Config`), a question the first attempt leaves open (its search out
 of limits, or its circuit too large) is asked again, once (`escalation`): the first attempt is
 the prover as it was before these stages, so what it decides it decides as before, and the
@@ -160,9 +180,48 @@ s.pop(1)?;
 # Ok::<(), bitwright::Error>(())
 ```
 
-For large batches of candidate equivalences across a DAG, `bitwright::batch::Session` shares one
-incremental circuit across proofs, and `Split::with_equivalences` partitions candidate word
-equivalence and bitwise-complement classes by simulation before certifying star-to-hub pairs.
+## Batches across contexts
+
+Use `bitwright::batch::Session` to schedule independent simplifications, proofs and
+constant queries. A single call to `run_contexts` accepts borrowed contexts and a
+slice of questions for each. The two indices of the returned replies preserve the
+input order. Each simplified expression belongs to the context that asked for it.
+
+```rust
+use bitwright::{Assumptions, Context, Width};
+use bitwright::batch::{Ask, Config, Session, Split};
+
+let session = Session::new(Config::default().with_threads(4).with_split(Split::none()));
+let mut left = Context::new();
+let mut right = Context::new();
+let p = left.symbol("flag", Width::W1)?;
+let q = right.symbol("flag", Width::W1)?;
+let mut left_path = Assumptions::new();
+let mut right_path = Assumptions::new();
+left_path.assume_true(&mut left, p)?;
+right_path.assume_false(&mut right, q)?;
+let replies = session.run_contexts(&mut [
+    (&mut left, &[Ask::simplify(p).under(&left_path)]),
+    (&mut right, &[Ask::simplify(q).under(&right_path)]),
+])?;
+assert_eq!(replies.len(), 2);
+# Ok::<(), bitwright::Error>(())
+```
+
+For whole-expression requests, `Split::none()` skips planning shared
+subexpressions. For questions with many common subexpressions, try
+`Split::shared()` and compare the number of tasks and the total work.
+`Split::with_equivalences` uses simulation to propose equivalent or complementary
+words. The solver certifies the relations before substituting them.
+
+Keep the session across batches to reuse answers. Matching requires the
+same expression and ordered constraints. Symbol widths and declared bits,
+context configuration and extension registry identity must agree. Changing
+one path condition can produce a different answer even when the printed
+expression is identical. `Session::stats` reports hits, tasks, stored nodes
+and flushes. `Config::store_nodes` bounds retention between calls. It does
+not cap peak memory during a call. Split unusually large inputs into smaller
+batches to control that peak, or use `Session::forget` to drop all answers.
 
 ## A session that lasts
 

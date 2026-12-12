@@ -1,0 +1,36 @@
+bitwright 1;
+group audit.casts {
+    rule srem_sign<W,U>(x: W, y: W) where W < U {
+        srem(sext<U>(x), sext<U>(y)) => sext<U>(srem(x, y))
+    }
+    rule srem_zero<W,U>(x: W, y: W) where W < U {
+        srem(zext<U>(x), zext<U>(y)) => zext<U>(urem(x, y))
+    }
+    rule sh_zz<W,U>(x: W, y: W) where W < U {
+        zext<U>(x) >>u zext<U>(y) => zext<U>(x >>u y)
+    }
+    rule sh_zs<W,U>(x: W, y: W) where W < U {
+        zext<U>(x) >>u sext<U>(y) => zext<U>(x >>u y)
+    }
+    rule ash_zz<W,U>(x: W, y: W) where W < U {
+        zext<U>(x) >>s zext<U>(y) => zext<U>(x >>u y)
+    }
+    rule ash_zs<W,U>(x: W, y: W) where W < U {
+        zext<U>(x) >>s sext<U>(y) => zext<U>(x >>u y)
+    }
+    rule ash_sz<W,U>(x: W, y: W) where W < U {
+        sext<U>(x) >>s zext<U>(y) => sext<U>(x >>s y)
+    }
+    rule ash_ss<W,U>(x: W, y: W) where W < U {
+        sext<U>(x) >>s sext<U>(y) => sext<U>(x >>s y)
+    }
+    rule udiv_nonzero<W,U>(x: W, y: W) where W < U {
+        udiv(zext<U>(x), zext<U>(y)) => zext<U>(udiv(x, y)) if proves(0 <u y)
+    }
+    rule sdiv_nonzero<W,U>(x: W, y: W) where W < U {
+        sdiv(zext<U>(x), zext<U>(y)) => zext<U>(udiv(x, y)) if proves(0 <u y)
+    }
+    rule sdiv_safe<W,U>(x: W, y: W) where 1 < W, W < U {
+        sdiv(sext<U>(x), sext<U>(y)) => sext<U>(sdiv(x, y)) if proves(y != ones)
+    }
+}

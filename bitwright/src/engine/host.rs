@@ -128,6 +128,18 @@ pub(super) trait SiteRun {
     /// Evaluates `q` under the active assumptions, declared known bits, and fact budget.
     fn prove(&mut self, cx: &mut Context, q: Query<'_>) -> Result<(Truth, Fin), Stop>;
 
+    fn xor_on(
+        &mut self,
+        cx: &Context,
+        a: u32,
+        b: u32,
+        mask: &BitVec,
+    ) -> Result<Option<(BitVec, Fin)>, Stop> {
+        // Standalone rule checking has no run, assumptions or learned edges.
+        let src = |x| super::pass::relations::aligned_source(cx, x, mask).unwrap_or(x);
+        Ok((mask.is_zero() || src(a) == src(b)).then(|| (BitVec::zero(mask.width()), Fin::FINAL)))
+    }
+
     /// `Some(k)` when `a - b == k (mod 2^W)` follows from syntax, active assumptions, or pinned
     /// constant facts, with what that contributes to finality and reliance.
     fn const_diff(
@@ -279,6 +291,17 @@ impl SiteRun for Runner<'_, '_> {
         super::pass::facts(self, cx, n)
     }
 
+    fn xor_on(
+        &mut self,
+        cx: &Context,
+        a: u32,
+        b: u32,
+        mask: &BitVec,
+    ) -> Result<Option<(BitVec, Fin)>, Stop> {
+        self.meter.charge(Counter::PassWork, 1)?;
+        super::pass::relations::xor_on(self, cx, a, b, mask)
+    }
+
     fn prove(&mut self, cx: &mut Context, q: Query<'_>) -> Result<(Truth, Fin), Stop> {
         use super::pass::predicate::{Pred, constant as pred_const};
         let from_bool = |b: bool| if b { Truth::True } else { Truth::False };
@@ -360,6 +383,11 @@ impl SiteRun for Runner<'_, '_> {
                         !d.is_zero()
                     };
                     return Ok((from_bool(v), Fin::FINAL));
+                }
+                if matches!(op, CmpOp::Eq | CmpOp::Ne)
+                    && let Some((equal, proof)) = super::pass::relations::compare(self, cx, ix, iy)?
+                {
+                    return Ok((from_bool(equal == (op == CmpOp::Eq)), proof));
                 }
                 if let Some(a) = self.assumptions
                     && !a.is_infeasible()
@@ -745,6 +773,33 @@ impl Site<'_> {
     /// (shorthand for `self.prove(Query::Eq(a, b)) == Truth::True`).
     pub fn prove_eq(&mut self, a: Expr, b: Expr) -> bool {
         self.prove(Query::Eq(a, b)) == Truth::True
+    }
+
+    /// The proved value of `(a ^ b) & mask`, with zeros outside the mask. All three
+    /// widths must agree. Returns `None` if any requested bit is unknown or work stops.
+    /// A successful query records the supporting assumptions on this rewrite.
+    pub fn xor_on(&mut self, a: Expr, b: Expr, mask: &BitVec) -> Option<BitVec> {
+        if self.stop.is_some() || self.width(a)? != mask.width() || self.width(b)? != mask.width() {
+            return None;
+        }
+        let (a, b) = (self.cx.id(a).ok()?, self.cx.id(b).ok()?);
+        match self.run.xor_on(self.cx, a, b, mask) {
+            Ok(Some((value, proof))) => {
+                self.fin = self.fin.and(proof);
+                Some(value)
+            }
+            Ok(None) => None,
+            Err(stop) => {
+                self.stop = Some(stop);
+                None
+            }
+        }
+    }
+
+    /// Whether `a` and `b` provably agree on every set bit in `mask`. For subtraction
+    /// and other arithmetic, request the full low prefix up to the highest bit read.
+    pub fn prove_eq_on(&mut self, a: Expr, b: Expr, mask: &BitVec) -> bool {
+        self.xor_on(a, b, mask).is_some_and(|v| v.is_zero())
     }
 
     /// `Some(k)` when `a - b == k (mod 2^W)` is proved syntactically or under the run's active

@@ -45,8 +45,8 @@ fn unsigned_division_predicates_include_the_zero_divisor() {
             let out = cx
                 .eval(&[quotient_zero, unchanged_remainder], &env[..])
                 .unwrap();
-            let q = if y == 0 { 15 } else { x / y };
-            let r = if y == 0 { x } else { x % y };
+            let q = x.checked_div(y).unwrap_or(15);
+            let r = x.checked_rem(y).unwrap_or(x);
             assert_eq!(out, [BitVec::from_bool(q == 0), BitVec::from_bool(r == x)]);
         }
     }

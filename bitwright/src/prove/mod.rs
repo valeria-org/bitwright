@@ -47,6 +47,7 @@ mod lean;
 pub mod lrat;
 pub mod mixer;
 mod opaque;
+mod products;
 pub(crate) mod prop;
 mod relations;
 mod respelled;
@@ -60,9 +61,9 @@ mod sweep;
 mod tests;
 
 use crate::error::Error;
-use crate::expr::{Context, Expr, OpCode};
-use crate::facts::Assumptions;
-use crate::hash::IdMap;
+use crate::expr::{Context, Expr, ExtCallKey, OpCode};
+use crate::facts::{Assumptions, KnownBits};
+use crate::hash::{IdMap, IdSet};
 use crate::{BitVec, SymbolKey, Width};
 
 pub use crate::expr::Model;
@@ -1019,11 +1020,52 @@ pub(crate) struct ExtCall {
     pub(crate) out_bits: Bits,
 }
 
+/// Beyond a small initial group the incremental solver relates only calls
+/// whose active model violates congruence or a declared inverse property.
+const EAGER_EXT_CALLS: usize = 4;
+
+fn extension_bits(width: Width, bits: &[L]) -> KnownBits {
+    let mut zeros = [0; crate::value::wide::MAX_LIMBS];
+    let mut ones = [0; crate::value::wide::MAX_LIMBS];
+    for (j, &l) in bits.iter().enumerate() {
+        if l == aig::FALSE {
+            zeros[j / 64] |= 1 << (j % 64);
+        } else if l == aig::TRUE {
+            ones[j / 64] |= 1 << (j % 64);
+        }
+    }
+    KnownBits::from_masks(
+        BitVec::wrapping_from_limbs(width, &zeros),
+        BitVec::wrapping_from_limbs(width, &ones),
+    )
+}
+
+fn model_word(cnf: &Cnf, model: &[bool], width: Width, bits: &[L]) -> BitVec {
+    let mut limbs = [0; crate::value::wide::MAX_LIMBS];
+    for (j, &l) in bits.iter().enumerate() {
+        if cnf.value(l, model) {
+            limbs[j / 64] |= 1 << (j % 64);
+        }
+    }
+    BitVec::wrapping_from_limbs(width, &limbs)
+}
+
+/// One validated, multi-output application. Expanded expressions are lowered
+/// only when used, so an unused sibling adds no gates or theory obligations.
+#[derive(Debug)]
+enum LoweredCall {
+    Expanded(Box<[u32]>),
+    Abstract(Box<[KnownBits]>),
+}
+
 /// The bits of expressions, blasted on demand.
 pub(crate) struct Blaster<'c> {
     pub(crate) cx: &'c mut Context,
     pub(crate) g: Aig,
     bits: IdMap<u32, Bits>,
+    /// Valid input literals from interrupted nodes. They can be reused on retry but
+    /// are never visible to the encoder or to the completed expression cache.
+    pending_inputs: IdMap<u32, Bits>,
     /// Each symbol met, with its bits.
     pub(crate) symbols: Vec<(u32, Bits)>,
     /// Unexpanded extension outputs abstracted as uninterpreted functions.
@@ -1041,6 +1083,8 @@ pub(crate) struct Blaster<'c> {
     hardwire_declared: bool,
     /// Original extension node to its expansion in a reusable circuit.
     expansions: IdMap<u32, u32>,
+    lowered: IdMap<ExtCallKey, LoweredCall>,
+    expanding: IdSet<u32>,
     udivrem_cache: IdMap<(u32, u32), (Bits, Bits)>,
     max_nodes: usize,
     /// Blasting stopped at `max_nodes`.
@@ -1053,6 +1097,7 @@ impl<'c> Blaster<'c> {
             cx,
             g: Aig::new(),
             bits: IdMap::default(),
+            pending_inputs: IdMap::default(),
             symbols: Vec::new(),
             ext_calls: Vec::new(),
             ext_axioms: Vec::new(),
@@ -1065,6 +1110,8 @@ impl<'c> Blaster<'c> {
             compact_adders: false,
             hardwire_declared: true,
             expansions: IdMap::default(),
+            lowered: IdMap::default(),
+            expanding: IdSet::default(),
             udivrem_cache: IdMap::default(),
             max_nodes,
             too_large: false,
@@ -1076,13 +1123,16 @@ impl<'c> Blaster<'c> {
     /// inputs so [`Incremental`] can assume whatever known bits are declared at each check.
     pub(crate) fn resume(
         cx: &'c mut Context,
-        g: Aig,
+        mut g: Aig,
         bits: IdMap<u32, Bits>,
         symbols: Vec<(u32, Bits)>,
         ext_calls: Vec<ExtCall>,
         arrays: arrays::ArrayState,
         max_nodes: usize,
     ) -> Blaster<'c> {
+        // An expression (including an expansion) can itself exceed the remaining
+        // budget. The node loop checks refusal before caching each result.
+        g.limit_nodes(max_nodes);
         Blaster {
             g,
             bits,
@@ -1097,7 +1147,7 @@ impl<'c> Blaster<'c> {
     /// The circuit, to [`resume`](Self::resume) from.
     #[allow(clippy::type_complexity)]
     pub(crate) fn into_parts(
-        self,
+        mut self,
     ) -> (
         Aig,
         IdMap<u32, Bits>,
@@ -1106,6 +1156,7 @@ impl<'c> Blaster<'c> {
         Vec<L>,
         arrays::ArrayState,
     ) {
+        self.g.release_limit();
         (
             self.g,
             self.bits,
@@ -1255,8 +1306,10 @@ impl<'c> Blaster<'c> {
             };
         // Single-parent `Popcnt(x)` consumed exclusively by `Extract(0, 1)` blasts directly as a
         // carry-free `(W - 1)`-gate balanced XOR parity tree instead of a full adder tree.
-        let mut parity_skip: IdMap<u32, ()> = IdMap::default();
-        for &u in &order {
+        let mut skip = sum_interior;
+        let mut products = IdMap::default();
+        let mut shared_products = IdMap::default();
+        for &u in order.iter().rev() {
             let un = self.cx.node(u);
             if un.op == OpCode::Extract
                 && un.b == 0
@@ -1265,21 +1318,46 @@ impl<'c> Blaster<'c> {
                 && self.cx.node(un.a).op == OpCode::Popcnt
                 && fanout.get(&un.a).copied().unwrap_or(0) == 1
             {
-                parity_skip.insert(un.a, ());
+                skip.insert(un.a, ());
+            } else if matches!(
+                un.op,
+                OpCode::Eq | OpCode::Ne | OpCode::Ult | OpCode::Ule | OpCode::Extract | OpCode::And
+            ) && self.cx.meta[u as usize].ops & (1u128 << OpCode::Mul as u8) != 0
+                && !skip.contains_key(&u)
+                && let Some(plan) = products::Plan::find(
+                    self.cx,
+                    un,
+                    &fanout,
+                    &self.bits,
+                    &mut skip,
+                    &mut shared_products,
+                )
+            {
+                products.insert(u, plan);
             }
         }
         for i in order {
-            if self.bits.contains_key(&i)
-                || sum_interior.contains_key(&i)
-                || parity_skip.contains_key(&i)
-            {
+            if self.bits.contains_key(&i) || skip.contains_key(&i) {
                 continue;
             }
             if self.g.len() > self.max_nodes {
                 self.too_large = true;
                 return Err(Error::Unsupported("the circuit is too large".into()));
             }
-            let b = if let Some(items) = sum_plans.remove(&i) {
+            let b = if let Some(plan) = products.get(&i) {
+                let Some(bits) = self.g.bounded_gates(self.max_nodes, |g| {
+                    plan.lower(
+                        g,
+                        &self.bits,
+                        self.carry_save_multiplication,
+                        &mut shared_products,
+                    )
+                }) else {
+                    self.too_large = true;
+                    return Err(Error::Unsupported("the circuit is too large".into()));
+                };
+                bits
+            } else if let Some(items) = sum_plans.remove(&i) {
                 if self.compact_adders {
                     let mut shared = Vec::new();
                     let mut priv_items = Vec::new();
@@ -1323,6 +1401,36 @@ impl<'c> Blaster<'c> {
         Ok(self.bits[&root].clone())
     }
 
+    /// Allocate the unknown bits only. Unlike AND gates, inputs have no structural
+    /// hash, so preserve the valid prefix separately for incremental retries.
+    fn input_bits(&mut self, i: u32, w: usize, known: Option<KnownBits>) -> Result<Bits, Error> {
+        let mut bits = self
+            .pending_inputs
+            .remove(&i)
+            .unwrap_or_else(|| Vec::with_capacity(w));
+        let built = self.g.bounded_gates(self.max_nodes, |g| {
+            for j in bits.len()..w {
+                let bit = match known {
+                    Some(k) if k.known_one().bit(j as u16) == Some(true) => aig::TRUE,
+                    Some(k) if k.known_zero().bit(j as u16) == Some(true) => aig::FALSE,
+                    _ => g.input(),
+                };
+                if g.refused_gate() {
+                    break;
+                }
+                bits.push(bit);
+            }
+        });
+        if built.is_none() {
+            if !self.hardwire_declared && !bits.is_empty() {
+                self.pending_inputs.insert(i, bits);
+            }
+            self.too_large = true;
+            return Err(Error::Unsupported("the circuit is too large".into()));
+        }
+        Ok(bits)
+    }
+
     fn node(&mut self, i: u32) -> Result<Bits, Error> {
         use blast::*;
         let n = self.cx.node(i);
@@ -1339,13 +1447,7 @@ impl<'c> Blaster<'c> {
                     .hardwire_declared
                     .then(|| self.cx.declared_at(i))
                     .flatten();
-                let b: Bits = (0..w)
-                    .map(|j| match known {
-                        Some(k) if k.known_one().bit(j as u16) == Some(true) => aig::TRUE,
-                        Some(k) if k.known_zero().bit(j as u16) == Some(true) => aig::FALSE,
-                        _ => g.input(),
-                    })
-                    .collect();
+                let b = self.input_bits(i, w, known)?;
                 self.symbols.push((i, b.clone()));
                 b
             }
@@ -1421,8 +1523,7 @@ impl<'c> Blaster<'c> {
                     OpCode::Add => add(g, a, b),
                     OpCode::Sub if self.compact_adders => sub_compact(g, a, b),
                     OpCode::Sub => sub(g, a, b),
-                    OpCode::Mul if self.carry_save_multiplication => mul_carry_save(g, a, b),
-                    OpCode::Mul => mul(g, a, b),
+                    OpCode::Mul => products::multiply(g, a, b, self.carry_save_multiplication),
                     OpCode::UMulHi if self.carry_save_multiplication => {
                         mulhi_carry_save(g, a, b, false)
                     }
@@ -1510,7 +1611,7 @@ impl<'c> Blaster<'c> {
                 let idx_w = self.cx.width_of(n.b);
                 let elem_w = self.cx.width_of(i);
                 let idx_bits = self.bits[&n.b].clone();
-                let out_bits: Bits = (0..w).map(|_| g.input()).collect();
+                let out_bits = self.input_bits(i, w, None)?;
                 self.arrays
                     .record_select(i, n.a, n.b, idx_w, elem_w, idx_bits, out_bits.clone());
                 out_bits
@@ -1520,7 +1621,7 @@ impl<'c> Blaster<'c> {
                     .cx
                     .array_sort_of(n.a)
                     .ok_or_else(|| Error::Contract("array eq without sort".into()))?;
-                let eq_bit = g.input();
+                let eq_bit = self.input_bits(i, 1, None)?[0];
                 self.arrays.record_eq(i, n.a, n.b, idx_w, elem_w, eq_bit);
                 vec![eq_bit]
             }
@@ -1532,6 +1633,20 @@ impl<'c> Blaster<'c> {
         })
     }
 
+    /// Keep a projection's lowering edge only after its whole body succeeded.
+    fn blast_expansion(&mut self, i: u32, body: u32) -> Result<Bits, Error> {
+        if !self.expanding.insert(i) {
+            return Err(Error::Contract("recursive extension expansion".into()));
+        }
+        let bits = self.blast(body);
+        self.expanding.remove(&i);
+        let bits = bits?;
+        if !self.hardwire_declared {
+            self.expansions.insert(i, body);
+        }
+        Ok(bits)
+    }
+
     /// An extension output, through the operation's expansion when available, or via
     /// Ackermann functional-consistency and declared injectivity axioms.
     fn ext(&mut self, i: u32) -> Result<Bits, Error> {
@@ -1539,8 +1654,25 @@ impl<'c> Blaster<'c> {
         let Some((_, k)) = n.op.as_ext() else {
             return Err(Error::Unsupported("not an extension output".into()));
         };
+        let key = n.ext_key();
+        let changed = || Error::Contract("extension output missing or changed width".into());
+        let cached = match self.lowered.get(&key) {
+            Some(LoweredCall::Expanded(ids)) => {
+                let &body = ids
+                    .get(k)
+                    .filter(|&&id| self.cx.wid(id) == n.width)
+                    .ok_or_else(changed)?;
+                return self.blast_expansion(i, body);
+            }
+            Some(LoweredCall::Abstract(outs)) => Some(
+                *outs
+                    .get(k)
+                    .filter(|kb| kb.width().bits() == n.width)
+                    .ok_or_else(changed)?,
+            ),
+            None => None,
+        };
         let arg_ids: Vec<u32> = n.children().collect();
-        let args: Vec<Expr> = arg_ids.iter().map(|&c| self.cx.handle(c)).collect();
         let reg = self
             .cx
             .registry
@@ -1549,140 +1681,162 @@ impl<'c> Blaster<'c> {
         let op = reg
             .op_at(n.aux)
             .ok_or_else(|| Error::Unsupported("an extension without its operation".into()))?;
-        if let Some(ex) = op.expand(self.cx, &args) {
-            let outs = ex?;
-            let e = self.cx.id(outs[k])?;
-            let bits = self.blast(e)?;
-            if !self.hardwire_declared {
-                self.expansions.insert(i, e);
+        let arg_widths: Vec<_> = arg_ids.iter().map(|&c| self.cx.width_of(c)).collect();
+        let sig = if cached.is_some() {
+            None
+        } else {
+            let sig = op.signature(&arg_widths).map_err(Error::Contract)?;
+            if sig.len() > crate::ext::MAX_OUTPUTS || sig.width(k) != Some(self.cx.width_of(i)) {
+                return Err(Error::Contract(format!(
+                    "invalid signature for `{}`",
+                    op.name()
+                )));
             }
-            return Ok(bits);
-        }
+            let args: Vec<_> = arg_ids.iter().map(|&c| self.cx.handle(c)).collect();
+            if let Some(ex) = op.expand(self.cx, &args) {
+                let outs = ex?;
+                if outs.len() != sig.len() {
+                    return Err(Error::Contract(format!(
+                        "`{}` expanded to {} outputs, expected {}",
+                        op.name(),
+                        outs.len(),
+                        sig.len()
+                    )));
+                }
+                let ids = self.cx.ids(&outs)?;
+                for (j, &id) in ids.iter().enumerate() {
+                    if self.cx.array_sort_of(id).is_some()
+                        || sig.width(j) != Some(self.cx.width_of(id))
+                    {
+                        return Err(Error::Contract(format!(
+                            "`{}` expansion output {j} has the wrong width",
+                            op.name()
+                        )));
+                    }
+                }
+                let body = ids[k];
+                if ids.len() > 1 {
+                    self.lowered
+                        .insert(key, LoweredCall::Expanded(ids.into_boxed_slice()));
+                }
+                return self.blast_expansion(i, body);
+            }
+            Some(sig)
+        };
         let w = usize::from(n.width);
         let arg_bits: Vec<Bits> = arg_ids.iter().map(|&c| self.bits[&c].clone()).collect();
         // Hardwire any known output bits from `ExtOp::known_bits` directly to AIG constants.
-        let arg_kbs: Vec<crate::facts::KnownBits> = arg_ids
-            .iter()
-            .zip(&arg_bits)
-            .map(|(&cid, bits)| {
-                let cw = self.cx.width_of(cid);
-                let mut z_limbs = [0u64; 8];
-                let mut o_limbs = [0u64; 8];
-                for (j, &l) in bits.iter().enumerate() {
-                    if l == aig::FALSE {
-                        z_limbs[j / 64] |= 1 << (j % 64);
-                    } else if l == aig::TRUE {
-                        o_limbs[j / 64] |= 1 << (j % 64);
-                    }
-                }
-                let from_bits = crate::facts::KnownBits::from_masks(
-                    BitVec::wrapping_from_limbs(cw, &z_limbs),
-                    BitVec::wrapping_from_limbs(cw, &o_limbs),
-                );
-                if self.hardwire_declared
-                    && let Ok(f) = self.cx.facts(self.cx.handle(cid))
-                {
-                    from_bits.meet(&f.known()).unwrap_or(from_bits)
-                } else {
-                    from_bits
-                }
-            })
-            .collect();
-        let arg_widths: Vec<Width> = arg_kbs.iter().map(|kb| kb.width()).collect();
-        let out_kb = op.signature(&arg_widths).ok().and_then(|sig| {
-            let mut outs: Vec<crate::facts::KnownBits> = sig
-                .outputs()
-                .map(|(_, ow)| crate::facts::KnownBits::unknown(ow))
-                .collect();
-            op.known_bits(&arg_kbs, &mut outs);
-            outs.get(k).copied()
-        });
-        let out_bits: Bits = (0..w)
-            .map(|j| {
-                if let Some(kb) = out_kb {
-                    if kb.known_zero().bit(j as u16) == Some(true) {
-                        return aig::FALSE;
-                    }
-                    if kb.known_one().bit(j as u16) == Some(true) {
-                        return aig::TRUE;
-                    }
-                }
-                self.g.input()
-            })
-            .collect();
-        for idx in 0..self.ext_calls.len() {
-            let same_sig = self.ext_calls[idx].aux == n.aux
-                && usize::from(self.ext_calls[idx].output) == k
-                && self.ext_calls[idx].arg_bits.len() == arg_bits.len()
-                && self.ext_calls[idx]
-                    .arg_bits
-                    .iter()
-                    .zip(&arg_bits)
-                    .all(|(a, b)| a.len() == b.len());
-            if !same_sig {
-                continue;
-            }
-            let prev_args = self.ext_calls[idx].args.clone();
-            let prev_arg_bits = self.ext_calls[idx].arg_bits.clone();
-            let prev_out_bits = self.ext_calls[idx].out_bits.clone();
-            // Ackermann functional consistency: `(/\_m prev_arg[m] == arg[m]) => prev_out == out`.
-            let mut same_args = aig::TRUE;
-            for (ab1, ab2) in prev_arg_bits.iter().zip(&arg_bits) {
-                let eq_m = blast::eq(&mut self.g, ab1, ab2);
-                same_args = self.g.and(same_args, eq_m);
-            }
-            let same_out = blast::eq(&mut self.g, &prev_out_bits, &out_bits);
-            let cong = self.g.or(same_args ^ 1, same_out);
-            if cong != aig::TRUE {
-                self.ext_axioms.push(cong);
-            }
-            // Declared injectivity: `(other_args_eq /\ prev_out == out) => prev_arg[m] == arg[m]`.
-            for m in 0..arg_ids.len() {
-                let mut kbs = Vec::with_capacity(arg_ids.len());
-                for j in 0..arg_ids.len() {
-                    let jw = self.cx.width_of(arg_ids[j]);
-                    if j == m || prev_args[j] != arg_ids[j] {
-                        kbs.push(crate::facts::KnownBits::unknown(jw));
+        let eager = self.hardwire_declared || self.ext_calls.len() < EAGER_EXT_CALLS;
+        let arg_kbs: Vec<KnownBits> = if eager || cached.is_none() {
+            arg_ids
+                .iter()
+                .zip(&arg_bits)
+                .map(|(&cid, bits)| {
+                    let from_bits = extension_bits(self.cx.width_of(cid), bits);
+                    if self.hardwire_declared
+                        && let Ok(f) = self.cx.facts(self.cx.handle(cid))
+                    {
+                        from_bits.meet(&f.known()).unwrap_or(from_bits)
                     } else {
-                        let mut z_limbs = [0u64; 8];
-                        let mut o_limbs = [0u64; 8];
-                        for (bit_i, &l) in arg_bits[j].iter().enumerate() {
-                            if l == aig::FALSE {
-                                z_limbs[bit_i / 64] |= 1 << (bit_i % 64);
-                            } else if l == aig::TRUE {
-                                o_limbs[bit_i / 64] |= 1 << (bit_i % 64);
-                            }
-                        }
-                        let from_bits = crate::facts::KnownBits::from_masks(
-                            BitVec::wrapping_from_limbs(jw, &z_limbs),
-                            BitVec::wrapping_from_limbs(jw, &o_limbs),
-                        );
-                        let kb = if self.hardwire_declared
-                            && let Ok(f) = self.cx.facts(self.cx.handle(arg_ids[j]))
-                        {
-                            from_bits.meet(&f.known()).unwrap_or(from_bits)
-                        } else {
-                            from_bits
-                        };
-                        kbs.push(kb);
+                        from_bits
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let out_kb = if let Some(sig) = sig {
+            let outs = crate::ext::run_known_bits(op, &sig, &arg_kbs).map_err(Error::Contract)?;
+            let kb = outs[k];
+            if outs.len() > 1 {
+                self.lowered
+                    .insert(key, LoweredCall::Abstract(outs.into_boxed_slice()));
+            }
+            kb
+        } else {
+            cached.expect("signature checked for uncached calls")
+        };
+        let out_bits = self.input_bits(i, w, Some(out_kb))?;
+        // A refusal produces temporary false literals. Stage the axioms for this
+        // call so none of them reach the reusable SAT search unless all succeed.
+        let axioms = self.g.bounded_gates(self.max_nodes, |g| {
+            let mut axioms = Vec::new();
+            if !eager {
+                return axioms;
+            }
+            for prev in &self.ext_calls {
+                if prev.aux != n.aux
+                    || usize::from(prev.output) != k
+                    || prev.arg_bits.len() != arg_bits.len()
+                    || prev
+                        .arg_bits
+                        .iter()
+                        .zip(&arg_bits)
+                        .any(|(a, b)| a.len() != b.len())
+                {
+                    continue;
+                }
+                // Compare each argument only once, for both congruence and injectivity.
+                let mut equal = [aig::TRUE; crate::ext::MAX_ARGS];
+                let mut same_args = aig::TRUE;
+                for (j, (a, b)) in prev.arg_bits.iter().zip(&arg_bits).enumerate() {
+                    equal[j] = blast::eq(g, a, b);
+                    same_args = g.and(same_args, equal[j]);
+                    if g.refused_gate() {
+                        return axioms;
                     }
                 }
-                if op.invertible(k as u8, m as u8, &kbs) != crate::ext::Invertible::No {
+                let same_out = blast::eq(g, &prev.out_bits, &out_bits);
+                let cong = g.or(same_args ^ 1, same_out);
+                if g.refused_gate() {
+                    return axioms;
+                }
+                if cong != aig::TRUE {
+                    axioms.push(cong);
+                }
+                // A fixed sibling can use its known bits only if both calls share it.
+                let mut kbs = [KnownBits::unknown(Width::W1); crate::ext::MAX_ARGS];
+                let kbs = &mut kbs[..arg_ids.len()];
+                for (j, kb) in kbs.iter_mut().enumerate() {
+                    *kb = if prev.args[j] == arg_ids[j] {
+                        arg_kbs[j]
+                    } else {
+                        KnownBits::unknown(arg_widths[j])
+                    };
+                }
+                for m in 0..arg_ids.len() {
+                    let fixed = kbs[m];
+                    kbs[m] = KnownBits::unknown(arg_widths[m]);
+                    let inv = op.invertible(k as u8, m as u8, kbs);
+                    kbs[m] = fixed;
+                    if inv == crate::ext::Invertible::No {
+                        continue;
+                    }
                     let mut premise = same_out;
-                    for j in 0..arg_bits.len() {
+                    for (j, &eq) in equal[..arg_ids.len()].iter().enumerate() {
                         if j != m {
-                            let eq_j = blast::eq(&mut self.g, &prev_arg_bits[j], &arg_bits[j]);
-                            premise = self.g.and(premise, eq_j);
+                            premise = g.and(premise, eq);
                         }
                     }
-                    let eq_m = blast::eq(&mut self.g, &prev_arg_bits[m], &arg_bits[m]);
-                    let inj = self.g.or(premise ^ 1, eq_m);
+                    let inj = g.or(premise ^ 1, equal[m]);
+                    if g.refused_gate() {
+                        return axioms;
+                    }
                     if inj != aig::TRUE {
-                        self.ext_axioms.push(inj);
+                        axioms.push(inj);
                     }
                 }
             }
-        }
+            axioms
+        });
+        let Some(axioms) = axioms else {
+            if !self.hardwire_declared {
+                self.pending_inputs.insert(i, out_bits);
+            }
+            self.too_large = true;
+            return Err(Error::Unsupported("the circuit is too large".into()));
+        };
+        self.ext_axioms.extend(axioms);
         self.ext_calls.push(ExtCall {
             node: i,
             aux: n.aux,
@@ -4557,14 +4711,44 @@ impl Question {
     }
 }
 
+/// Ask for a concrete inverse only where it was declared for these siblings.
+/// Both local search and SAT refinement verify the proposed replacement.
+fn ext_preimage(
+    op: &dyn crate::ext::ExtOp,
+    output: u8,
+    pos: usize,
+    args: &[BitVec],
+    target: &BitVec,
+) -> Option<BitVec> {
+    let mut kbs = [KnownBits::unknown(Width::W1); crate::ext::MAX_ARGS];
+    for (j, value) in args.iter().enumerate() {
+        kbs[j] = if j == pos {
+            KnownBits::unknown(value.width())
+        } else {
+            KnownBits::constant(value)
+        };
+    }
+    if op.invertible(output, pos as u8, &kbs[..args.len()]) == crate::ext::Invertible::No {
+        return None;
+    }
+    let pre = op.invert(output, pos as u8, args, target)?;
+    if pre.width() != args[pos].width() {
+        return None;
+    }
+    let mut check = args.to_vec();
+    check[pos] = pre;
+    let outs = crate::ext::run_eval(op, &check).ok()?;
+    (outs.get(usize::from(output)) == Some(target)).then_some(pre)
+}
+
 /// Adds universally valid point-evaluation clauses `(args == model_args) => (out == eval(model_args))`
 /// (and backward preimage clauses via `ExtOp::invert` for injective/bijective ops) for every
 /// unexpanded extension output whose SAT assignment in `model` disagrees with evaluating the
 /// operation directly on `model_args`. Evaluating directly on `model_args` (rather than via
 /// `cx.eval` on the whole expression) keeps forward lemmas sound when unexpanded extension calls
 /// are nested inside one another. Returns whether at least one refining clause was added.
-pub(crate) fn refine_ext_calls<S: Backend + ?Sized>(
-    calls: &[ExtCall],
+pub(crate) fn refine_ext_calls<'a, S: Backend + ?Sized>(
+    calls: impl IntoIterator<Item = &'a ExtCall>,
     cnf: &Cnf,
     solver: &mut S,
     cx: &mut Context,
@@ -4573,6 +4757,7 @@ pub(crate) fn refine_ext_calls<S: Backend + ?Sized>(
     let Some(reg) = cx.registry.clone() else {
         return Ok(false);
     };
+    let mut images = crate::ext::Images::default();
     let mut added = false;
     for call in calls {
         let Some(ext_op) = reg.op_at(call.aux) else {
@@ -4582,31 +4767,16 @@ pub(crate) fn refine_ext_calls<S: Backend + ?Sized>(
             .args
             .iter()
             .zip(&call.arg_bits)
-            .map(|(&aid, ab)| {
-                let aw = cx.width_of(aid);
-                let mut limbs = [0u64; 8];
-                for (j, &al) in ab.iter().enumerate() {
-                    if cnf.value(al, model) {
-                        limbs[j / 64] |= 1 << (j % 64);
-                    }
-                }
-                BitVec::wrapping_from_limbs(aw, &limbs)
-            })
+            .map(|(&aid, ab)| model_word(cnf, model, cx.width_of(aid), ab))
             .collect();
-        let Ok(outs) = crate::ext::run_eval(ext_op, &model_args) else {
+        let Some(true_out) =
+            images.project(call.aux, &model_args, usize::from(call.output), || {
+                crate::ext::run_eval(ext_op, &model_args)
+            })
+        else {
             continue;
         };
-        let Some(&true_out) = outs.get(usize::from(call.output)) else {
-            continue;
-        };
-        let mut model_out_limbs = [0u64; 8];
-        for (j, &ol) in call.out_bits.iter().enumerate() {
-            if cnf.value(ol, model) {
-                model_out_limbs[j / 64] |= 1 << (j % 64);
-            }
-        }
-        let out_w = cx.width_of(call.node);
-        let model_out = BitVec::wrapping_from_limbs(out_w, &model_out_limbs);
+        let model_out = model_word(cnf, model, cx.width_of(call.node), &call.out_bits);
         if model_out == true_out {
             continue;
         }
@@ -4655,36 +4825,9 @@ pub(crate) fn refine_ext_calls<S: Backend + ?Sized>(
         // Also emit backward inversion lemmas via `ExtOp::invert` when the op is injective or
         // bijective in argument `m`: `(out == model_out /\ other_args == model_other) => arg[m] == inv`.
         for m in 0..call.args.len() {
-            let kbs: Vec<crate::facts::KnownBits> = call
-                .args
-                .iter()
-                .enumerate()
-                .map(|(j, &aid)| {
-                    let aw = cx.width_of(aid);
-                    if j == m {
-                        crate::facts::KnownBits::unknown(aw)
-                    } else {
-                        crate::facts::KnownBits::constant(&model_args[j])
-                    }
-                })
-                .collect();
-            if ext_op.invertible(call.output, m as u8, &kbs) == crate::ext::Invertible::No {
-                continue;
-            }
-            let Some(pre) = ext_op.invert(call.output, m as u8, &model_args, &model_out) else {
+            let Some(pre) = ext_preimage(ext_op, call.output, m, &model_args, &model_out) else {
                 continue;
             };
-            if pre.width() != cx.width_of(call.args[m]) {
-                continue;
-            }
-            // Verify the claimed preimage by evaluating `ext_op`.
-            let mut check_args = model_args.clone();
-            check_args[m] = pre;
-            let verified = crate::ext::run_eval(ext_op, &check_args)
-                .is_ok_and(|outs| outs.get(usize::from(call.output)) == Some(&model_out));
-            if !verified {
-                continue;
-            }
             // Build premise: `(out == model_out) /\ (other_args == model_other)`.
             let mut back_prefix: Vec<Lit> = Vec::new();
             let mut ok = true;

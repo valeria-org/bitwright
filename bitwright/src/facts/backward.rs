@@ -529,7 +529,15 @@ fn binary_left(op: BinOp, r: &Facts, x: &Facts, y: &Facts) -> Option<Option<Fact
                 let f = permute(&r.known, |m| BitVec::bin_unchecked(inverse, m, &c))?;
                 Some(bijection_extremes(r, f)?)
             }
-            None => Some(bijection_extremes(r, Facts::top(w))?),
+            None => {
+                let inverse = if op == BinOp::RotL {
+                    BinOp::RotR
+                } else {
+                    BinOp::RotL
+                };
+                let input = Facts::from_known(r.known.rotated(inverse, &y.known));
+                Some(bijection_extremes(r, input)?)
+            }
         },
         BinOp::Pdep => {
             if !bv_and(&r.known.known_one(), &y.known.known_zero()).is_zero() {

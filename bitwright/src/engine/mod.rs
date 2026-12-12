@@ -73,7 +73,7 @@ use budget::{Counter, Meter};
 use dispatch::DispatchNet;
 
 use crate::error::Error;
-use crate::expr::{Context, Expr};
+use crate::expr::{Context, Expr, OpCode};
 use crate::facts::{Assumptions, Reliance};
 use crate::hash::{IdMap, combine};
 use crate::rules::apply::{ApplyEnv, try_apply_with};
@@ -266,8 +266,8 @@ pub struct Strategy {
     pub words_proved: bool,
     /// Whether a root is read whole as a linear MBA before the first round, where the
     /// strategy has the linear-MBA pass ([`Stage::Whole`]): one question of the root's
-    /// signature in place of one of every sum below it. On by default; off, the pass finds
-    /// the same forms from the operands up, in its phase.
+    /// signature in place of one of every sum below it. Also tries to decide a whole
+    /// equality or disequality by proving its operands differ by a constant. On by default.
     pub whole_first: bool,
     /// Whether the linear-MBA pass may write a sum over the basis of small bitwise
     /// functions (CoBRA, `src/cobra.rs`) where that is the smallest form. On by default.
@@ -1480,7 +1480,6 @@ impl Scratch {
         self.first.clear();
         #[cfg(feature = "prove")]
         {
-            self.demanded.view_equal.clear();
             self.demanded.view_refuted.clear();
             self.demanded.view_sigs.clear();
             self.demanded.view_work = 0;
@@ -1584,6 +1583,8 @@ impl<'r, 'a> Runner<'r, 'a> {
             shuffle: core::mem::take(&mut scratch.shuffle),
             shuffle_full: core::mem::take(&mut scratch.shuffle_full),
             residues: IdMap::default(),
+            relations: pass::relations::Table::default(),
+            wide_index: pass::casts::WideIndex::default(),
             chains: core::mem::take(&mut scratch.chains),
             quarantined_passes: core::mem::take(&mut scratch.quarantined_passes),
             scratch: pass::Scratch::default(),
@@ -1796,6 +1797,9 @@ struct Runner<'r, 'a> {
     shuffle_full: IdMap<u32, pass::shuffle::Bits>,
     /// Residue tables, per node and number of low bits (see `pass::residue`).
     residues: IdMap<(u32, u32), Option<std::rc::Rc<pass::residue::Residues>>>,
+    /// Word and bit-slice proofs. Never pooled across calls or changes of assumptions.
+    relations: pass::relations::Table,
+    wide_index: pass::casts::WideIndex,
     /// The chains of `·`, `&` or `|` found in order, or of more operands than are put in
     /// order (see `pass::sort_chain`).
     chains: IdMap<u32, pass::Chain>,
@@ -2305,7 +2309,6 @@ impl Runner<'_, '_> {
     }
 
     fn phase_ops(&self, phase: usize) -> dispatch::Mask {
-        use crate::expr::OpCode;
         match &self.inner.phases[phase] {
             PhaseImpl::Local(net, host) if host.is_empty() => net.ops,
             PhaseImpl::Pass(pass::PassKind::Invert) => {
@@ -2389,13 +2392,7 @@ impl Runner<'_, '_> {
                     self.meter.visit()?;
                     let node = cx.node(n);
                     // An opaque extension call is an atom, arguments included.
-                    if node.op.as_ext().is_some()
-                        && cx
-                            .registry
-                            .as_deref()
-                            .and_then(|r| r.op_at(node.aux))
-                            .is_some_and(|o| o.traits().opaque)
-                    {
+                    if cx.is_opaque_call(n) {
                         stack.pop();
                         self.set(cx, phase, n, n, Fin::FINAL);
                         continue;
@@ -3500,6 +3497,38 @@ impl Runner<'_, '_> {
         self.mba.kept.clear();
         self.demanded.dedup_runs = 0;
         self.demanded.dedup_tried = None;
+        let whole = match self.inner.strategy.whole_first {
+            true => self
+                .inner
+                .phases
+                .iter()
+                .position(|p| matches!(p, PhaseImpl::Pass(pass::PassKind::LinearMba))),
+            false => None,
+        };
+        // The opaque sweep and the local rules can both destroy the alignment of
+        // matching terms. Try the intact difference before either touches it.
+        if let Some(phase) = whole
+            && matches!(cx.node(root).op, OpCode::Eq | OpCode::Ne)
+            && cx.meta[root as usize].tree >= 32
+            // Branch specialization tends to expose much smaller signatures.
+            && cx.meta[root as usize].ops & dispatch::bit(OpCode::Select) == 0
+        {
+            self.begin(cx, phase, root);
+            let observer = self.observer.take();
+            let step = pass::linear_mba::comparison(self, cx, root);
+            self.observer = observer;
+            match step {
+                Ok(Step::To(e, f)) => {
+                    self.rewritten.insert((root, e), ());
+                    self.emit_part(cx, Stage::Whole, root, e);
+                    self.emit_stage(cx, Stage::Whole, root, e);
+                    cur = e;
+                    fin = fin.and(f);
+                }
+                Ok(Step::Normal(_)) | Err(Stop::Exhausted(Exhausted::NewNodes)) => {}
+                Err(stop) => return Err((cur, fin, stop)),
+            }
+        }
         // Guarded branch specialization (`pass::push_context`): under MBA `noise_forms`, allow up
         // to doubling so case-table noise folds before MBA spends budget; otherwise, when
         // `strategy.context_push` (or `opaque_sweep`) is enabled, commit only when strictly smaller.
@@ -3550,11 +3579,6 @@ impl Runner<'_, '_> {
         // the same answer once the parts are in their forms. (A sum of twelve bitwise
         // functions of five variables: 9 ms by the walk.) The rewrite is the pass's own, by
         // its commit rule; where it declines, the phases run as they do.
-        let whole = match self.inner.strategy.whole_first {
-            true => (self.inner.phases.iter())
-                .position(|p| matches!(p, PhaseImpl::Pass(pass::PassKind::LinearMba))),
-            false => None,
-        };
         if let Some(phase) = whole {
             // (To an observer a stage, as the sweep is: the phases' events are of the
             // rounds, in their order.)

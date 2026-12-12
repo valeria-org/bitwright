@@ -13,7 +13,7 @@ use core::hash::{BuildHasher, Hasher};
 ///
 /// [`Context::structural_hash`]: crate::Context::structural_hash
 /// [`Context::shape_hashes`]: crate::Context::shape_hashes
-pub const HASH_VERSION: u32 = 1;
+pub const HASH_VERSION: u32 = 2;
 
 /// The SplitMix64 finalizer: a bijective avalanche mix of one word.
 #[inline]

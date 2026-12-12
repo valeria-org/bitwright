@@ -83,7 +83,9 @@ fn const_cone_cond(cx: &Context, n: u32) -> Option<(u32, usize)> {
                 stack.push(m.c);
             }
             OpCode::Sym => return None,
-            op if op.as_ext().is_some() => return None,
+            // A total host call on a constant tuple folds just like a native
+            // operator. Leave direct calls to FactFold and opaque inputs alone.
+            op if op.as_ext().is_some() && (i == n || cx.is_opaque_call(i)) => return None,
             _ => {
                 let mut any = false;
                 for ch in m.children() {
@@ -284,7 +286,7 @@ fn build_shallow_cone(
             {
                 matches.push((ch, flip));
             }
-            if is_target(ch, &matches) {
+            if is_target(ch, &matches) || cx.is_opaque_call(ch) {
                 continue;
             }
             if queue.len() < 64 && in_cone.insert(ch, ()).is_none() {
@@ -368,6 +370,16 @@ fn split_on(
 ) -> Result<(u32, Vec<u32>, Fin), Stop> {
     let mut fin = Fin::FINAL;
     let (cone, matches, mut stops) = build_shallow_cone(cx, n, key);
+    if cx.meta[n as usize].ops & OpCode::EXT_OPS_MASK != 0 {
+        let calls = cone
+            .iter()
+            .filter(|&&id| cx.node(id).op.as_ext().is_some())
+            .count();
+        if calls > 0 {
+            r.meter
+                .charge(crate::engine::budget::Counter::PassWork, 2 * calls as u64)?;
+        }
+    }
     let fold_known = r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(n)));
     let mut arm = |r: &mut Runner<'_, '_>,
                    cx: &mut Context,
@@ -514,7 +526,7 @@ fn related(cx: &Context, a: u32, b: u32) -> bool {
                 continue;
             }
             out.push(i);
-            if d < SIDE_DEPTH {
+            if d < SIDE_DEPTH && !cx.is_opaque_call(i) {
                 stack.extend(cx.node(i).children().map(|c| (c, d + 1)));
             }
         }
@@ -628,7 +640,7 @@ pub(super) fn by_cases(
                     repl.insert(s, if then ^ flipped { m.b } else { m.c });
                 }
             }
-            let e = r.build(cx, |cx| Ok(cx.substitute_ids(&[n], &repl)?[0]))?;
+            let e = r.build(cx, |cx| Ok(cx.substitute_visible_ids(&[n], &repl)?[0]))?;
             if cx.node(e).op == OpCode::Const {
                 return Ok(Some(e));
             }

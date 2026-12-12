@@ -92,6 +92,8 @@ pub mod cases;
 #[cfg(feature = "check")]
 pub mod check;
 mod cobra;
+#[cfg(any(feature = "eqsat", feature = "prove"))]
+mod cost;
 pub mod engine;
 #[cfg(feature = "eqsat")]
 pub mod eqsat;

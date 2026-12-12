@@ -1,0 +1,4 @@
+## root 0
+let %0 = rotl(x0:64, 62);
+let %1 = rotl(%0 + 0x2851be434e3e66d4, 27) | 0x779bfbeee35fffff;
+~((x1:64 == 0) & extract<32, 1>(%1 * 0x340c00102641992c + %0) & extract<62, 1>(%1 * 0xc0cb2e0cf66923b7 + rotl(%1 * 0xadf939cad9c93483 + x2:64, 51)) & extract<25, 1>((x3:64 ^ 0x33cae2ba3390ff2b) + 0x9db0be9bfab72b1d))

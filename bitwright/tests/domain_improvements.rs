@@ -697,8 +697,11 @@ fn workstream_e_crypto_gf2_and_hardware() {
     let vrot_xor = cx
         .parse("(a32 << (s32 & 31)) ^ (a32 >>u (32 - (s32 & 31)))", &o32)
         .unwrap();
-    let want_vrot = cx.parse("rotl(a32, s32 & 31)", &o32).unwrap();
-    assert_eq!(eng.simplify(&mut cx, vrot_xor).unwrap().expr, want_vrot);
+    // Rotation is modulo 32, so the count mask also disappears.
+    let masked = cx.parse("rotl(a32, s32 & 31)", &o32).unwrap();
+    let rot_s = cx.parse("rotl(a32, s32)", &o32).unwrap();
+    assert_eq!(eng.simplify(&mut cx, vrot_xor).unwrap().expr, rot_s);
+    assert_eq!(eng.simplify(&mut cx, masked).unwrap().expr, rot_s);
 
     // Unsound case: `(a32 << (s32 & 31)) ^ (a32 >>u ((-s32) & 31))` is `0 != a32` at `s32 == 0`,
     // so it MUST NOT become `rotl(a32, s32)`!
@@ -706,9 +709,23 @@ fn workstream_e_crypto_gf2_and_hardware() {
         .parse("(a32 << (s32 & 31)) ^ (a32 >>u ((-s32) & 31))", &o32)
         .unwrap();
     let sim_bad = eng.simplify(&mut cx, vrot_zero_bad).unwrap().expr;
-    let rot_s = cx.parse("rotl(a32, s32)", &o32).unwrap();
     assert_ne!(sim_bad, rot_s);
-    assert_ne!(sim_bad, want_vrot);
+    assert_ne!(sim_bad, masked);
+    for s in 0..64 {
+        let env = [
+            (SymbolKey::from("a32"), BitVec::one(Width::W32)),
+            (
+                SymbolKey::from("s32"),
+                BitVec::from_u64(Width::W32, s).unwrap(),
+            ),
+        ];
+        let vals = cx
+            .eval(&[vrot_xor, rot_s, vrot_zero_bad, sim_bad], &env[..])
+            .unwrap();
+        assert_eq!(vals[0], vals[1]);
+        assert_eq!(vals[2], vals[3]);
+        assert_eq!(vals[1] != vals[3], s % 32 == 0);
+    }
 
     // 6. 128-bit Granlund-Montgomery constant division recovery (`division.rs` lifted to 128 bits):
     //    For u128 / 3: M = ceil(2^129 / 3) = 0xaaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaab, shift 1!

@@ -15,7 +15,8 @@ rewrites of its own that the rule language cannot say. This chapter covers those
 - **`Context::declare_known`**: what the compiler knows of values defined elsewhere.
 - **`engine::Rewrite`**: rewrites written in Rust, linked into an engine at run time. `Site`
   exposes assumption-aware relational queries (`Site::prove`, `Site::prove_eq`,
-  `Site::const_diff`, automatically propagating `Reliance`) and floating-point builders.
+  `Site::prove_eq_on`, `Site::xor_on`, `Site::const_diff`) and floating-point builders.
+  Successful relational queries propagate `Reliance` automatically.
   `check::rewrite` tests them before they are trusted.
 
 C, C++, Python and JavaScript have these pieces too, with host values as 64-bit integers and
@@ -184,6 +185,37 @@ assert_eq!(cx.display(out.expr).to_string(), "zext<32>(b)");
 A host rewrite simplifies: its results must be smaller (below). Rewrites that make code
 larger for a target, such as expanding an instruction the target lacks, belong in the
 compiler's `Raise`.
+
+### Asking which bits agree
+
+A rewrite can ask `site.prove_eq_on(a, b, &mask)` when the consumer reads only the
+set bits of `mask`. To recover a constant difference under XOR, use
+`site.xor_on(a, b, &mask)`. The result is the value of `(a ^ b) & mask`, with zeros
+outside the mask. All three widths must match. A failed equality query or a
+missing value leaves the question open.
+
+For example, the following helper folds a masked XOR without building the two
+masked operands or comparing them at full width.
+
+```rust
+use bitwright::engine::Site;
+use bitwright::{BinOp, Expr, View};
+
+fn masked_xor(site: &mut Site<'_>, e: Expr) -> Option<Expr> {
+    let View::Bin(BinOp::And, word, k) = site.view(e)? else { return None };
+    let mask = site.as_const(k)?;
+    let View::Bin(BinOp::Xor, a, b) = site.view(word)? else { return None };
+    let value = site.xor_on(a, b, &mask)?;
+    site.constant(&value)
+}
+```
+
+For arithmetic, ask for **every bit through the highest bit read**. Equal high
+nibbles tell you that the high nibble of an XOR is zero. A subtraction can still
+borrow into that nibble. A multiply by a constant with five trailing zeros can
+discard the top five input bits at the product width.
+
+### How the engine checks a host rewrite
 
 Arbitrary code has no static proof, so the engine holds a host rewrite to more checks than a
 rule:

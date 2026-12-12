@@ -858,6 +858,37 @@ fn poly_of(
     if *steps > MAX_STEPS {
         return None;
     }
+    // Keep the common arithmetic recursion out of the large stack frame
+    // needed for bit masks and shuffles. A left-deep product can consume
+    // the whole step allowance before its first monomial is available.
+    let node = cx.node(x);
+    let mut p = match node.op {
+        OpCode::Add | OpCode::Sub | OpCode::Mul => {
+            let a = poly_of(cx, node.a, mod_w, tables, memo, steps)?;
+            let b = poly_of(cx, node.b, mod_w, tables, memo, steps)?;
+            if node.op == OpCode::Mul {
+                mul(&a, &b)?
+            } else {
+                let p = add(&a, &b, node.op == OpCode::Sub);
+                (p.len() <= MAX_TERMS).then_some(p)?
+            }
+        }
+        _ => word_poly(cx, x, mod_w, tables, memo, steps)?,
+    };
+    reduce_2adic(cx, tables, mod_w, &mut p);
+    memo.insert((x, bits), p.clone());
+    Some(p)
+}
+
+fn word_poly(
+    cx: &Context,
+    x: u32,
+    mod_w: Width,
+    tables: &mut LeafTables,
+    memo: &mut IdMap<(u32, u16), Poly>,
+    steps: &mut u32,
+) -> Option<Poly> {
+    let bits = mod_w.bits();
     let node = cx.node(x);
     let p = if let Some(v) = cx.const_val(x) {
         let v = resize_bv(&v, mod_w);
@@ -868,12 +899,6 @@ fn poly_of(
         }
     } else {
         match node.op {
-            OpCode::Add | OpCode::Sub => {
-                let a = poly_of(cx, node.a, mod_w, tables, memo, steps)?;
-                let b = poly_of(cx, node.b, mod_w, tables, memo, steps)?;
-                let p = add(&a, &b, node.op == OpCode::Sub);
-                (p.len() <= MAX_TERMS).then_some(p)?
-            }
             OpCode::Neg => {
                 let a = poly_of(cx, node.a, mod_w, tables, memo, steps)?;
                 add(&Vec::new(), &a, true)
@@ -885,11 +910,6 @@ fn poly_of(
                 let minus_one = vec![([0u8; MAX_LEAVES], BitVec::ones(mod_w))];
                 let p = add(&neg_a, &minus_one, false);
                 (p.len() <= MAX_TERMS).then_some(p)?
-            }
-            OpCode::Mul => {
-                let a = poly_of(cx, node.a, mod_w, tables, memo, steps)?;
-                let b = poly_of(cx, node.b, mod_w, tables, memo, steps)?;
-                mul(&a, &b)?
             }
             OpCode::Shl if cx.const_val(node.b).is_some() => {
                 let a = poly_of(cx, node.a, mod_w, tables, memo, steps)?;
@@ -1046,9 +1066,6 @@ fn poly_of(
             _ => leaf_poly(tables, mod_w, LeafKey::Node(x))?,
         }
     };
-    let mut p = p;
-    reduce_2adic(cx, tables, mod_w, &mut p);
-    memo.insert((x, bits), p.clone());
     Some(p)
 }
 

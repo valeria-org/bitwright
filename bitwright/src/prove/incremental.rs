@@ -1,14 +1,17 @@
 //! One circuit and one search for many questions.
 
+mod extensions;
+
 use super::aig::{self, Aig, Cnf, L};
 use super::arrays::{self, ArrayState};
 use super::blast::Bits;
 use super::sat::{self, Backend, Limits, Lit, Solver};
 use super::{
-    Blaster, Config, ExtCall, Model, Question, SampleMode, Simplifiers, Unknown, refine_ext_calls,
+    Blaster, Config, ExtCall, LoweredCall, Model, Question, SampleMode, Simplifiers, Unknown,
+    refine_ext_calls,
 };
 use crate::error::Error;
-use crate::expr::{Context, Expr};
+use crate::expr::{Context, Expr, ExtCallKey, OpCode};
 use crate::hash::IdMap;
 use crate::{BitVec, Checkpoint, SymbolKey, Width};
 
@@ -16,7 +19,8 @@ use crate::{BitVec, Checkpoint, SymbolKey, Width};
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Answer {
-    /// The predicates hold together at these values of their symbols.
+    /// The predicates hold together at these values of their symbols. Symbols
+    /// exclusive to other questions on the same circuit are omitted.
     Sat(Model),
     /// They do not: the positions (in the slice asked about) of predicates that conflict,
     /// in order. Not a smallest such set: the ones the last conflict went through.
@@ -66,17 +70,30 @@ pub struct Incremental<B = Solver> {
     arena: Option<core::num::NonZeroU32>,
     g: Aig,
     bits: IdMap<u32, Bits>,
+    pending_inputs: IdMap<u32, Bits>,
     symbols: Vec<(u32, Bits)>,
     ext_calls: Vec<ExtCall>,
+    /// Node to position in `symbols` or `ext_calls`, distinguished by opcode.
+    input_slots: IdMap<u32, usize>,
     expansions: IdMap<u32, u32>,
+    lowered: IdMap<ExtCallKey, LoweredCall>,
     arrays: ArrayState,
     last_array_model: Option<crate::ArrayModel>,
-    /// The gates each predicate added when it was first asked.
+    /// The gates each predicate added, including progress on refused attempts.
     added: IdMap<u32, u32>,
     cnf: Cnf,
     solver: B,
     max_nodes: usize,
     question_nodes: usize,
+}
+
+/// Positions in circuit order, reused across all attempts on one question.
+#[derive(Default)]
+struct Active {
+    symbols: Vec<usize>,
+    calls: Vec<usize>,
+    arrays: bool,
+    array_filter: IdMap<u32, ()>,
 }
 
 impl Incremental {
@@ -94,9 +111,12 @@ impl<B: Backend> Incremental<B> {
             arena: None,
             g: Aig::new(),
             bits: IdMap::default(),
+            pending_inputs: IdMap::default(),
             symbols: Vec::new(),
             ext_calls: Vec::new(),
+            input_slots: IdMap::default(),
             expansions: IdMap::default(),
+            lowered: IdMap::default(),
             arrays: ArrayState::default(),
             last_array_model: None,
             added: IdMap::default(),
@@ -112,12 +132,98 @@ impl<B: Backend> Incremental<B> {
         self.g = Aig::new();
         self.cnf = Cnf::empty(false);
         self.bits.clear();
+        self.pending_inputs.clear();
         self.symbols.clear();
         self.ext_calls.clear();
+        self.input_slots.clear();
         self.expansions.clear();
+        self.lowered.clear();
         self.arrays = ArrayState::default();
         self.added.clear();
         self.last_array_model = None;
+    }
+
+    fn index_inputs(&mut self, symbols_from: usize, calls_from: usize) {
+        for (i, (node, _)) in self.symbols.iter().enumerate().skip(symbols_from) {
+            self.input_slots.insert(*node, i);
+        }
+        for (i, call) in self.ext_calls.iter().enumerate().skip(calls_from) {
+            self.input_slots.insert(call.node, i);
+        }
+    }
+
+    // Collect the current symbols and theory terms together. The original operands
+    // provide values for replay, even when the lowering discarded some argument.
+    fn active_inputs(&self, cx: &mut Context, roots: &[u32], first: bool) -> Active {
+        const SYMBOL: u128 = 1u128 << OpCode::Sym as u8;
+        let ops = roots
+            .iter()
+            .fold(0, |ops, &i| ops | cx.meta[i as usize].ops);
+        let mut active = Active {
+            arrays: roots.iter().any(|&i| cx.has_arrays(i)),
+            ..Active::default()
+        };
+        let native = !active.arrays && ops & OpCode::EXT_OPS_MASK == 0;
+        if native {
+            if ops & SYMBOL == 0 {
+                return active;
+            }
+            if first || self.symbols.len() == 1 {
+                active.symbols.extend(0..self.symbols.len());
+                return active;
+            }
+        }
+        let filter_arrays = !native && !self.arrays.is_empty();
+        let mut stack = roots.to_vec();
+        cx.marks.begin(cx.nodes.len());
+        while let Some(node) = stack.pop() {
+            if cx.marks.test_and_set(node) {
+                continue;
+            }
+            if filter_arrays {
+                active.array_filter.insert(node, ());
+            }
+            let n = cx.node(node);
+            if n.op == OpCode::Sym {
+                active.symbols.push(self.input_slots[&node]);
+                if native && active.symbols.len() == self.symbols.len() {
+                    break;
+                }
+            } else if n.op.as_ext().is_some() {
+                // Expansion edges are absent from the source DAG. Follow them so
+                // nested calls and array operations participate in the same check.
+                if let Some(&body) = self.expansions.get(&node) {
+                    active.arrays |= cx.has_arrays(body);
+                    stack.push(body);
+                } else if let Some(&slot) = self.input_slots.get(&node) {
+                    active.calls.push(slot);
+                }
+            }
+            stack.extend(n.children());
+        }
+        active.symbols.sort_unstable();
+        active.calls.sort_unstable();
+        active
+    }
+
+    fn read_model(&self, cx: &Context, active: &Active, model: &[bool]) -> Model {
+        active
+            .symbols
+            .iter()
+            .map(|&slot| {
+                let (node, bits) = &self.symbols[slot];
+                let symbol = &cx.symbols.entries[cx.node(*node).a as usize];
+                let mut value = super::model_word(&self.cnf, model, symbol.width, bits);
+                if let Some(kb) = symbol.known {
+                    let keep = crate::facts::known::bv_not(&kb.known_zero());
+                    value = crate::facts::known::bv_or(
+                        &crate::facts::known::bv_and(&value, &keep),
+                        &kb.known_one(),
+                    );
+                }
+                (symbol.key.clone(), value)
+            })
+            .collect()
     }
 
     /// The gates a question may add to the circuit for each predicate it has not seen (any
@@ -136,10 +242,11 @@ impl<B: Backend> Incremental<B> {
         self.g.len()
     }
 
-    /// The gates that `predicates` added to the circuit, each when it was first asked (what
-    /// it shares with an earlier one is the earlier one's). The rest of
-    /// [`nodes`](Self::nodes) was added for predicates that are not among these: a circuit
-    /// that is mostly that is better started again.
+    /// The gates that `predicates` added to the circuit across all attempts (what
+    /// a predicate shares with an earlier one is the earlier one's). Deferred extension
+    /// comparisons are charged to the first predicate of the question that needed them.
+    /// If this number is small compared with [`nodes`](Self::nodes), consider starting
+    /// a fresh circuit to discard the cost of unrelated questions.
     pub fn nodes_of(&self, cx: &Context, predicates: &[Expr]) -> Result<usize, Error> {
         let mut n = 0usize;
         let mut ids = cx.ids(predicates)?;
@@ -179,6 +286,7 @@ impl<B: Backend> Incremental<B> {
         let growth = self.question_nodes.saturating_mul(unseen.max(1));
         // (Read before the circuit is handed over: its size is part of the allowance.)
         let allowed = (self.max_nodes).min(self.g.len().saturating_add(growth));
+        let prev_symbols = self.symbols.len();
         let prev_ext_len = self.ext_calls.len();
         let prev_arr_mark = self.arrays.mark();
         let new_axioms: Vec<L>;
@@ -193,20 +301,22 @@ impl<B: Backend> Incremental<B> {
                 core::mem::take(&mut self.arrays),
                 allowed,
             );
+            b.pending_inputs = core::mem::take(&mut self.pending_inputs);
+            b.lowered = core::mem::take(&mut self.lowered);
             for &i in &ids {
                 if b.cx.width_of(i) != crate::Width::W1 {
                     failure = Some(Err(Error::Unsupported("a predicate must be 1 bit".into())));
                     break;
                 }
                 let before = b.g.len();
-                match b.blast(i) {
-                    Ok(bits) => {
-                        let grew = (b.g.len() - before).min(u32::MAX as usize) as u32;
-                        if grew > 0 {
-                            *self.added.entry(i).or_insert(0) += grew;
-                        }
-                        roots.push(bits[0]);
-                    }
+                let result = b.blast(i);
+                let grew = (b.g.len() - before).min(u32::MAX as usize) as u32;
+                if grew > 0 {
+                    let total = self.added.entry(i).or_default();
+                    *total = total.saturating_add(grew);
+                }
+                match result {
+                    Ok(bits) => roots.push(bits[0]),
                     Err(e) => {
                         failure = Some(b.unknown(e).map(Answer::Unknown));
                         break;
@@ -214,6 +324,8 @@ impl<B: Backend> Incremental<B> {
                 }
             }
             self.expansions.extend(b.expansions.drain());
+            self.lowered = core::mem::take(&mut b.lowered);
+            self.pending_inputs = core::mem::take(&mut b.pending_inputs);
             (
                 self.g,
                 self.bits,
@@ -223,6 +335,7 @@ impl<B: Backend> Incremental<B> {
                 self.arrays,
             ) = b.into_parts();
         }
+        self.index_inputs(prev_symbols, prev_ext_len);
         let pred_count = roots.len();
         // Even a refused question may have cached complete theory terms from an
         // earlier predicate. Encode their axioms and observation bits before
@@ -261,49 +374,32 @@ impl<B: Backend> Incremental<B> {
             return failure;
         }
         let mut lits: Vec<Lit> = roots.iter().map(|&r| self.cnf.lit(r)).collect();
-        for (node, bits) in &self.symbols {
-            let Some(kb) = cx.declared_at(*node) else {
-                continue;
-            };
-            for (j, &b) in bits.iter().enumerate() {
-                let Some(lit) = self.cnf.mapped_lit(b) else {
+        // A query without declarations needs its inputs only when SAT finds
+        // a candidate. In particular a native UNSAT answer requires no extra walk.
+        let mut active =
+            (cx.declaration_revision != 0).then(|| self.active_inputs(cx, &ids, prev_symbols == 0));
+        if let Some(inputs) = &active {
+            for &slot in &inputs.symbols {
+                let (node, bits) = &self.symbols[slot];
+                let Some(kb) = cx.declared_at(*node) else {
                     continue;
                 };
-                if kb.known_one().bit(j as u16) == Some(true) {
-                    lits.push(lit);
-                } else if kb.known_zero().bit(j as u16) == Some(true) {
-                    lits.push(!lit);
+                for (j, &b) in bits.iter().enumerate() {
+                    let Some(lit) = self.cnf.mapped_lit(b) else {
+                        continue;
+                    };
+                    if kb.known_one().bit(j as u16) == Some(true) {
+                        lits.push(lit);
+                    } else if kb.known_zero().bit(j as u16) == Some(true) {
+                        lits.push(!lit);
+                    }
                 }
             }
         }
         let mut rem_limits = limits;
         let mut uf_refinements = 0u32;
         let mut arr_refinements = 0u32;
-        let mut query_has_arrays = ids.iter().any(|&i| cx.has_arrays(i));
-        let query_has_extensions = ids
-            .iter()
-            .any(|&i| cx.meta[i as usize].ops & crate::expr::OpCode::EXT_OPS_MASK != 0);
-        let may_need_theory = query_has_arrays
-            || (query_has_extensions
-                && (!self.ext_calls.is_empty()
-                    || !self.arrays.is_empty() && !self.expansions.is_empty()));
-        let active_nodes_opt = may_need_theory.then(|| {
-            // Expansion edges are absent from the source DAG. Follow them so arrays and
-            // opaque calls introduced by lowering participate in the same model check.
-            let mut active = IdMap::default();
-            let mut stack = ids.clone();
-            while let Some(node) = stack.pop() {
-                if active.insert(node, ()).is_some() {
-                    continue;
-                }
-                stack.extend(cx.node(node).children());
-                if let Some(&expansion) = self.expansions.get(&node) {
-                    query_has_arrays |= cx.has_arrays(expansion);
-                    stack.push(expansion);
-                }
-            }
-            active
-        });
+        let mut active_calls = None;
         loop {
             let step_before = (self.solver.conflicts(), self.solver.propagations());
             let ans = self.solver.solve_assuming(&lits, rem_limits);
@@ -313,62 +409,17 @@ impl<B: Backend> Incremental<B> {
             rem_limits.propagations = rem_limits.propagations.saturating_sub(dp);
             match ans {
                 sat::Answer::Sat(model) => {
-                    let needed: Option<IdMap<u32, ()>> =
-                        if !may_need_theory && self.symbols.len() > 32 {
-                            Some(
-                                cx.symbols_in(predicates)?
-                                    .into_iter()
-                                    .map(|id| (id.index(), ()))
-                                    .collect(),
-                            )
-                        } else {
-                            None
-                        };
-                    let mut out =
-                        Vec::with_capacity(needed.as_ref().map_or(self.symbols.len(), |s| s.len()));
-                    for (node, bits) in &self.symbols {
-                        let e = cx.handle(*node);
-                        let Some(id) = cx.symbol_id(e)? else {
-                            continue;
-                        };
-                        if let Some(ref need) = needed
-                            && !need.contains_key(&id.index())
-                        {
-                            continue;
-                        }
-                        let Some(key) = cx.symbol_key(id).cloned() else {
-                            continue;
-                        };
-                        let w = cx.width_of(*node);
-                        let mut limbs = [0u64; 8];
-                        let nlimbs = usize::from(w.bits()).div_ceil(64);
-                        for (j, &b) in bits.iter().enumerate() {
-                            if self.cnf.value(b, &model) {
-                                limbs[j / 64] |= 1 << (j % 64);
-                            }
-                        }
-                        let mut v = BitVec::wrapping_from_limbs(w, &limbs[..nlimbs]);
-                        if let Some(kb) = cx.declared_at(*node) {
-                            let keep = crate::facts::known::bv_not(&kb.known_zero());
-                            v = crate::facts::known::bv_or(
-                                &crate::facts::known::bv_and(&v, &keep),
-                                &kb.known_one(),
-                            );
-                        }
-                        out.push((key, v));
-                    }
-                    if !may_need_theory || (self.ext_calls.is_empty() && !query_has_arrays) {
-                        return Ok(Answer::Sat(out));
-                    }
+                    let inputs = active
+                        .get_or_insert_with(|| self.active_inputs(cx, &ids, prev_symbols == 0));
                     let mut arr_model: crate::ArrayModel = Vec::new();
-                    if query_has_arrays {
+                    if inputs.arrays {
                         match self.arrays.check_and_refine(
                             cx,
                             &mut self.g,
                             &mut self.cnf,
                             &mut self.solver,
                             &model,
-                            active_nodes_opt.as_ref(),
+                            Some(&inputs.array_filter),
                             allowed,
                         ) {
                             Err(why) => return Ok(Answer::Unknown(why)),
@@ -390,46 +441,71 @@ impl<B: Backend> Incremental<B> {
                             }
                         }
                     }
-                    let mut full_env = out.clone();
-                    super::complete_model_for_slice(cx, predicates, &mut full_env)?;
-                    let vals = cx.eval_with_arrays(predicates, &full_env[..], &arr_model)?;
+                    let out = self.read_model(cx, inputs, &model);
+                    if !inputs.arrays && inputs.calls.is_empty() {
+                        return Ok(Answer::Sat(out));
+                    }
+                    // Slices are cheap for small models. With many inputs a linear
+                    // key search per symbol would make replay quadratic.
+                    let vals = if out.len() <= 32 {
+                        cx.eval_with_arrays(predicates, &out[..], &arr_model)?
+                    } else {
+                        let map: std::collections::HashMap<_, _> =
+                            out.iter().map(|(key, value)| (key, value)).collect();
+                        let env = crate::FnEnv(|key: &SymbolKey, _| map.get(key).map(|&&v| v));
+                        cx.eval_with_arrays(predicates, &env, &arr_model)?
+                    };
                     if vals.iter().all(|v| !v.is_zero()) {
-                        if query_has_arrays {
+                        if inputs.arrays {
                             self.last_array_model = Some(arr_model);
                         }
-                        return Ok(Answer::Sat(full_env));
+                        return Ok(Answer::Sat(out));
                     }
-                    if self.ext_calls.is_empty() {
+                    if inputs.calls.is_empty() {
                         return Ok(Answer::Unknown(Unknown::Unsupported(
                             "array model verification disagreed with SAT assignment".into(),
                         )));
                     }
-                    // Prefer refining `ext_calls` reachable from `predicates`, falling back to
-                    // all tracked calls when an unexpanded op came from inside an expanded op.
-                    let active_nodes = active_nodes_opt.as_ref().expect("computed");
-                    let active_ext: Vec<ExtCall> = self
-                        .ext_calls
-                        .iter()
-                        .filter(|c| active_nodes.contains_key(&c.node))
-                        .cloned()
-                        .collect();
+                    let active_ext = active_calls.get_or_insert_with(|| {
+                        inputs
+                            .calls
+                            .iter()
+                            .map(|&i| &self.ext_calls[i])
+                            .collect::<Vec<_>>()
+                    });
                     let refined = if uf_refinements < 64 {
-                        let r = if !active_ext.is_empty() {
-                            refine_ext_calls(&active_ext, &self.cnf, &mut self.solver, cx, &model)?
+                        let pairs = if active_ext.len() > 1 {
+                            let before = self.g.len();
+                            let result = extensions::refine_pairs(
+                                cx,
+                                active_ext,
+                                &model,
+                                allowed,
+                                &mut self.g,
+                                &mut self.cnf,
+                                &mut self.solver,
+                            );
+                            let grew = self.g.len() - before;
+                            if grew > 0 {
+                                let total = self.added.entry(ids[0]).or_default();
+                                *total =
+                                    total.saturating_add(u32::try_from(grew).unwrap_or(u32::MAX));
+                            }
+                            match result {
+                                Ok(changed) => changed,
+                                Err(why) => return Ok(Answer::Unknown(why)),
+                            }
                         } else {
                             false
                         };
-                        if r {
-                            true
-                        } else {
-                            refine_ext_calls(
-                                &self.ext_calls,
+                        pairs
+                            || refine_ext_calls(
+                                active_ext.iter().copied(),
                                 &self.cnf,
                                 &mut self.solver,
                                 cx,
                                 &model,
                             )?
-                        }
                     } else {
                         false
                     };
@@ -481,6 +557,8 @@ impl<B: Backend> Incremental<B> {
     /// in the backend. If a surviving expression depends on a discarded extension expansion,
     /// the next question builds a fresh circuit.
     pub fn forget_since(&mut self, at: Checkpoint) {
+        // Even an unused sibling of a surviving projection can name a dropped node.
+        self.lowered.clear();
         // A kept predicate may reference an expansion generated during its first check.
         // Its cached bits cannot outlive theory records for the discarded expansion.
         if self
@@ -493,9 +571,12 @@ impl<B: Backend> Incremental<B> {
         }
         self.expansions.retain(|&node, _| node < at.nodes());
         self.bits.retain(|&i, _| i < at.nodes());
+        self.pending_inputs.retain(|&i, _| i < at.nodes());
         self.symbols.retain(|&(i, _)| i < at.nodes());
         self.ext_calls
             .retain(|c| c.node < at.nodes() && c.args.iter().all(|&a| a < at.nodes()));
+        self.input_slots.clear();
+        self.index_inputs(0, 0);
         self.arrays.forget_since(at.nodes());
         self.last_array_model = None;
         self.added.retain(|&i, _| i < at.nodes());

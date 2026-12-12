@@ -464,20 +464,20 @@ fn saturate_op(a: &str, b: &str, n: u32) -> Result<String, String> {
     let mut cx = Context::new();
     let o = ParseOptions::width(width(n)?);
     let root = cx.parse(a, &o).map_err(|e| e.to_string())?;
-    let mut mode = ExtractionMode::Tree;
-    let mut latency = false;
+    let mut model = CostModel::ast_size();
     let mut extended = false;
     let mut iterations: Option<u8> = None;
     let mut groups: Option<Vec<String>> = None;
     let mut assumptions = bw::Assumptions::new();
     for line in b.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if line == "dag" || line == "mode dag" {
-            mode = ExtractionMode::Dag;
+            model = model.with_mode(ExtractionMode::Dag);
         } else if line == "latency" || line == "mode latency" {
-            latency = true;
+            model = model.with_latency(true);
+        } else if line == "bit_work" || line == "mode bit_work" {
+            model = CostModel::bit_work();
         } else if line == "tree" || line == "mode tree" {
-            mode = ExtractionMode::Tree;
-            latency = false;
+            model = CostModel::ast_size();
         } else if line == "extended" {
             extended = true;
         } else if let Some(rest) = line.strip_prefix("iterations ") {
@@ -530,7 +530,7 @@ fn saturate_op(a: &str, b: &str, n: u32) -> Result<String, String> {
         cfg = cfg.with_iterations(iters);
     }
     let (mut sat, _) = Saturator::builtin_groups(&refs, cfg);
-    sat = sat.with_cost_model(CostModel::ast_size().with_mode(mode).with_latency(latency));
+    sat = sat.with_cost_model(model);
     let mut run = SearchRun::default();
     if !assumptions.is_empty() {
         run = run.with_assumptions(&assumptions);
@@ -557,6 +557,10 @@ fn synthesize_with_op(a: &str, b: &str, n: u32) -> Result<String, String> {
             cfg = cfg.with_rotations(true);
         } else if line == "bitops" {
             cfg = cfg.with_bitops(true);
+        } else if line == "mixed_widths" {
+            cfg = cfg.with_mixed_widths(true);
+        } else if line == "bit_work" {
+            cfg = cfg.with_bit_work();
         } else if let Some(rest) = line.strip_prefix("max_size ") {
             cfg = cfg.with_max_size(rest.trim().parse().map_err(|e| format!("max_size: {e}"))?);
         } else if let Some(rest) = line.strip_prefix("comparisons ") {
@@ -1019,6 +1023,24 @@ fn buffer(status: u8, s: &str) -> *mut u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_widths_and_bit_work() {
+        let both = "sext<64>(x:8) & sext<64>(y:8)";
+        for (op, opts) in [
+            (SYNTHESIZE_WITH, "mixed_widths\nmax_size 4"),
+            (SATURATE, "mode bit_work\ngroups eqsat.casts"),
+        ] {
+            assert_eq!(call(op, both, opts, 8).unwrap(), "sext<64>(x & y)");
+        }
+        let product = "zext<64>(x:4) * zext<64>(y:4)";
+        let cheaper = call(SYNTHESIZE_WITH, product, "bit_work\nmax_size 6", 4).unwrap();
+        assert_eq!(cheaper.matches("zext<8>(").count(), 2);
+        assert_eq!(
+            call(EQUIVALENT, product, &cheaper, 4).unwrap(),
+            "equivalent"
+        );
+    }
 
     #[test]
     fn track7_wasm_ops_and_lean_sync() {

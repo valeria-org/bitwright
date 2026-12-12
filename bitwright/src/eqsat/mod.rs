@@ -126,6 +126,7 @@ type CustomNodeCostFn = Arc<dyn Fn(&CostNode) -> u64 + Send + Sync>;
 #[derive(Clone)]
 enum CostKind {
     AstSize,
+    BitWork,
     Custom { id: u64, f: CustomCostFn },
     CustomNode { id: u64, f: CustomNodeCostFn },
 }
@@ -153,6 +154,7 @@ impl core::fmt::Debug for CostModel {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let kind = match &self.kind {
             CostKind::AstSize => "ast_size",
+            CostKind::BitWork => "bit_work",
             CostKind::Custom { .. } => "custom",
             CostKind::CustomNode { .. } => "custom_node",
         };
@@ -165,7 +167,8 @@ impl core::fmt::Debug for CostModel {
 }
 
 fn next_cost_id() -> u64 {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    // Tags 0 and 1 belong to the built-in weights in CostModel::epoch_mix.
+    static NEXT_ID: AtomicU64 = AtomicU64::new(2);
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -183,6 +186,20 @@ impl CostModel {
     pub fn dag_size() -> CostModel {
         CostModel {
             kind: CostKind::AstSize,
+            mode: ExtractionMode::Dag,
+            latency: false,
+        }
+    }
+
+    /// Estimates binary operation work by result width, counting shared nodes once
+    /// under [`ExtractionMode::Dag`]. At width `w`, addition, subtraction and bitwise
+    /// operations cost `w`, shifts and permutations cost `w * max(1, ceil(log2(w)))`,
+    /// multiplication costs `w²`, and division and remainder cost `2w²`. All remaining
+    /// nodes, including casts, cost one. These weights are a structural heuristic.
+    /// Use [`SaturateConfig::extended`] for equations spanning multiple widths.
+    pub fn bit_work() -> CostModel {
+        CostModel {
+            kind: CostKind::BitWork,
             mode: ExtractionMode::Dag,
             latency: false,
         }
@@ -254,6 +271,13 @@ impl CostModel {
     pub fn cost(&self, op: CostOp, width: Width) -> u64 {
         match &self.kind {
             CostKind::AstSize => 1,
+            CostKind::BitWork => crate::cost::bit_work(
+                match op {
+                    CostOp::Bin(b) => Some(b),
+                    _ => None,
+                },
+                width,
+            ),
             CostKind::Custom { f, .. } => f(op, width).max(1),
             CostKind::CustomNode { f, .. } => f(&CostNode {
                 op,
@@ -267,9 +291,8 @@ impl CostModel {
     /// The weight assigned to an operand-aware [`CostNode`] (may be `0` for `custom_node`).
     pub fn node_cost(&self, node: &CostNode) -> u64 {
         match &self.kind {
-            CostKind::AstSize => 1,
-            CostKind::Custom { f, .. } => f(node.op, node.width).max(1),
             CostKind::CustomNode { f, .. } => f(node),
+            _ => self.cost(node.op, node.width),
         }
     }
 
@@ -295,6 +318,7 @@ impl CostModel {
         };
         let kind_tag = match &self.kind {
             CostKind::AstSize => 0u64,
+            CostKind::BitWork => 1u64,
             CostKind::Custom { id, .. } | CostKind::CustomNode { id, .. } => *id,
         };
         combine(combine(base, mode_tag), kind_tag)

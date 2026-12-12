@@ -382,6 +382,66 @@ fn lift_synth_says_which_proof_ran_out_of_its_budget() {
 }
 
 #[test]
+fn synthesis_modes_enable_search_and_preserve_assumption_dependencies() {
+    // The target vanishes for exactly the permitted inputs. The proof uses the path.
+    let (code, out, err) = run(&[
+        "simplify",
+        "--standard",
+        "--width",
+        "8",
+        "--assume",
+        "(x == 0) | (x == -1)",
+        "--synth-mixed",
+        "--synth-extended",
+        "--synth-max-size",
+        "1",
+        "x * x + x",
+    ]);
+    assert_eq!((code, out.trim()), (0, "0:8    # relies on 0"), "{err}");
+
+    // A six-node DAG beats the five-node input only with width-aware costs.
+    let (code, out, err) = run(&[
+        "simplify",
+        "--standard",
+        "--synth-bit-work",
+        "zext<64>(x:4) * zext<64>(y:4)",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.starts_with("zext<64>(") && out.matches("zext<8>(").count() == 2,
+        "{out}"
+    );
+
+    let f = file(
+        "synth-mixed.ll",
+        "define i64 @f(i4 %x, i4 %y) {\n  %a = zext i4 %x to i64\n  %b = zext i4 %y to i64\n  \
+         %r = mul i64 %a, %b\n  ret i64 %r\n}\n",
+    );
+    let (code, lifted, err) = run(&[
+        "lift",
+        &f,
+        "--standard",
+        "--synth-mixed",
+        "--synth-bit-work",
+        "--synth-conflicts",
+        "200000",
+    ]);
+    assert_eq!((code, lifted), (0, format!("ret = {out}")), "{err}");
+}
+
+#[test]
+fn saturate_bit_work_is_an_exclusive_cost_model() {
+    let (code, out, err) = run(&["saturate", "--bit-work", "a * b + a * c"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("b + c"), "{out}");
+    for other in ["--dag", "--latency"] {
+        let (code, _, err) = run(&["saturate", "--bit-work", other, "x"]);
+        assert_eq!(code, 2);
+        assert!(err.contains("exclude each other"), "{err}");
+    }
+}
+
+#[test]
 fn synth_budgets_go_with_synth() {
     for (args, why) in [
         (

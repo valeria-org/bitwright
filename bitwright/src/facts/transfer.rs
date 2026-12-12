@@ -1782,7 +1782,7 @@ fn shift_symbolic(op: BinOp, a: &Facts, b: &Facts) -> Facts {
                 BitVec::ones(w)
             };
             let u = URange::new(lo, hi).unwrap_or(URange::full(w));
-            Facts::reduce(KnownBits::unknown(w), u, SRange::full(w))
+            Facts::reduce(a.known.rotated(op, &b.known), u, SRange::full(w))
                 .unwrap_or_else(|| Facts::top(w))
         }
         _ => Facts::top(w),

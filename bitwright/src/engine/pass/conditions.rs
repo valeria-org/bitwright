@@ -12,6 +12,9 @@
 //! `trunc_j(x) <u t` for some `j` and `t`, or its negation. When two terms of a form read one
 //! condition, every term reading it is replaced by its reading over one `zext(c)` of one
 //! polarity (`zext(¬c) = 1 − zext(c)`).
+//! Comparisons between different offsets of a word also meet at the endpoints of
+//! their wrapped intervals. A weighted sum can lose every endpoint even when all
+//! its comparisons are different (see [`merge_intervals`]).
 //!
 //! The nodes a reading builds (that `zext`, the field over `x`, the condition of a carry) are
 //! new: the leaves [`merge`] returns for the commit rule are nodes the form already read, so
@@ -377,6 +380,135 @@ fn spelling(cx: &Context, x: u32, y: u32) -> core::cmp::Ordering {
         .then_with(|| cx.order(x, y))
 }
 
+/// A comparison as membership of `x` in the half-open cyclic interval `[lo, hi)`,
+/// optionally complemented. Equal endpoints denote the empty interval. All
+/// offsets are computed in the *operand* width, independent of the sum's width.
+fn interval(cx: &Context, c: u32) -> Option<(u32, BitVec, BitVec, bool)> {
+    let mut n = cx.node(c);
+    let mut invert = n.op == OpCode::Not;
+    if invert {
+        n = cx.node(n.a);
+    }
+    let op = n.op.as_cmp()?;
+    let w = cx.width_of(n.a);
+    let zero = BitVec::zero(w);
+    let sub = |a: &BitVec, b: &BitVec| BitVec::bin_unchecked(BinOp::Sub, a, b);
+    let next = |a: &BitVec| BitVec::bin_unchecked(BinOp::Add, a, &BitVec::one(w));
+    let offset = |id| sum(cx, id).unwrap_or((id, zero));
+    // a <= b is !(b < a). Signed order is unsigned order after adding the
+    // sign bit on both sides, which is an offset like any other.
+    let (a, b) = if matches!(op, CmpOp::Ule | CmpOp::Sle) {
+        invert = !invert;
+        (n.b, n.a)
+    } else {
+        (n.a, n.b)
+    };
+    let bias = if matches!(op, CmpOp::Slt | CmpOp::Sle) {
+        BitVec::smin(w)
+    } else {
+        zero
+    };
+    match (cx.const_val(a), cx.const_val(b)) {
+        (None, Some(k)) | (Some(k), None) => {
+            let left = cx.is_const(a);
+            let (x, d) = offset(if left { b } else { a });
+            let at = sub(&k, &d);
+            if matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                return Some((x, at, next(&at), invert ^ (op == CmpOp::Ne)));
+            }
+            // x+d < k starts at the least value and ends just before k.
+            // k < x+d starts just after k and ends at the greatest value.
+            let start = sub(&bias, &d);
+            if left {
+                Some((x, next(&at), start, invert))
+            } else {
+                Some((x, start, at, invert))
+            }
+        }
+        (None, None) if !matches!(op, CmpOp::Eq | CmpOp::Ne) => {
+            // x+d < x+e from the wrap of the left side to the wrap of the right.
+            let (x, d) = offset(a);
+            let (y, e) = offset(b);
+            (x == y).then(|| (x, sub(&bias, &d), sub(&bias, &e), invert))
+        }
+        _ => None,
+    }
+}
+
+/// Collect weighted endpoint jumps using
+/// `[x in [lo, hi)] = [hi < lo] + [x < hi] - [x < lo]`.
+/// The bracketed comparisons are unsigned here. Compute the coefficients in
+/// the surrounding form's ring, so arbitrary scalings and polarities cancel.
+fn merge_intervals(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    form: &Form,
+    reads: &[Option<Reading>],
+) -> Result<Option<(Form, Vec<u32>)>, Stop> {
+    let (konst, terms, fin) = form.parts();
+    if terms.len() > 16 {
+        return Ok(None);
+    }
+    let w = konst.width();
+    let add = |a: &BitVec, b: &BitVec| BitVec::bin_unchecked(BinOp::Add, a, b);
+    let mul = |a: &BitVec, b: &BitVec| BitVec::bin_unchecked(BinOp::Mul, a, b);
+    let neg = |v: &BitVec| BitVec::un_unchecked(UnOp::Neg, v);
+    let mut cuts: Vec<(u32, BitVec, BitVec)> = Vec::new();
+    let mut constant = *konst;
+    let mut members = 0u16;
+    for (i, rd) in reads.iter().enumerate() {
+        let Some(rd) = rd else { continue };
+        let Some((x, lo, hi, invert)) = rd.cond.and_then(|c| interval(cx, c)) else {
+            continue;
+        };
+        r.meter.charge(Counter::PassWork, 1 + cuts.len() as u64)?;
+        members |= 1 << i;
+        let q = &terms[i].1;
+        constant = add(&constant, &mul(q, &rd.konst));
+        let mut scale = mul(q, &rd.coef);
+        if invert ^ BitVec::cmp_unchecked(CmpOp::Ult, &hi, &lo) {
+            constant = add(&constant, &scale);
+        }
+        if invert {
+            scale = neg(&scale);
+        }
+        for (t, k) in [(hi, scale), (lo, neg(&scale))] {
+            if t.is_zero() {
+                continue;
+            }
+            if let Some((_, _, v)) = cuts.iter_mut().find(|(y, b, _)| *y == x && *b == t) {
+                *v = add(v, &k);
+            } else {
+                cuts.push((x, t, k));
+            }
+        }
+    }
+    cuts.retain(|(_, _, v)| !v.is_zero());
+    if members.count_ones() < 2 || cuts.len() >= members.count_ones() as usize {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    let mut leaves = Vec::new();
+    for (i, &(a, q)) in terms.iter().enumerate() {
+        if members & (1 << i) == 0 {
+            out.push((a, q));
+            leaves.push(a);
+        }
+    }
+    for (x, t, k) in cuts {
+        leaves.push(x);
+        let z = r.build(cx, |cx| {
+            let bound = cx.mk_const(&t)?;
+            let flag = cx.c_cmp(CmpOp::Ult, x, bound)?;
+            cx.c_zext(flag, w.bits())
+        })?;
+        out.push((z, k));
+    }
+    let mut f = Form::of(constant, &out);
+    f.fin = fin;
+    Ok(Some((f, leaves)))
+}
+
 /// `form` with every condition that two of its terms read replaced by one `zext` of it, and
 /// the nodes the new form reads that existed (the leaves for the commit rule); `None` when no
 /// two terms read one condition.
@@ -401,7 +533,7 @@ pub(super) fn merge(
         }
     }
     if groups.is_empty() {
-        return Ok(None);
+        return merge_intervals(r, cx, form, &reads);
     }
     r.meter.charge(Counter::PassWork, terms.len() as u64)?;
     let (terms, fin) = (terms.to_vec(), fin);

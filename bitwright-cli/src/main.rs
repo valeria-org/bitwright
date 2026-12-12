@@ -87,11 +87,10 @@ commands:
         verifies. Exit 1 unless every transformation gets a verified precondition (or needs
         none).
   lift <file> [--from pcode|vex|llvm] [--function <name>] [--standard | --decompile]
-       [--synth [--synth-conflicts <n>] [--synth-propagations <n>]]
+       [--synth | --synth-mixed | --synth-bit-work] [synthesis options as for simplify]
         read lifted code (Ghidra p-code, pyvex's VEX IR, or an LLVM IR function; guessed from
         the file's extension, .pcode, .vex, .ll, without --from) and print each register it
-        writes, each store and each exit, deobfuscated as `simplify` does (`--synth` and its
-        budgets as there).
+        writes, each store and each exit, deobfuscated as `simplify` does.
   tv <src.ll> [<tgt.ll>] [--conflicts <n>] [--max-types <n>] [--certify] [--smt]
         translation validation: that each function of the second file refines the function of
         the same name in the first (or @tgt refines @src of one file), for a subset of LLVM
@@ -104,8 +103,9 @@ commands:
         what a diagnostic code means, e.g. `bitwright explain BW0302`.
   simplify <expr> [--width <n>] [--standard | --decompile | --compile] [--classes]
            [--no-context-push] [--assume <predicate>]... [--rules <file.bwr>]...
-           [--float-values] [--synth [--synth-max-size <n>] [--synth-rotations] [--synth-bitops]
-           [--synth-extended] [--synth-conflicts <n>] [--synth-propagations <n>]]
+           [--float-values] [--synth | --synth-mixed | --synth-bit-work]
+           [--synth-max-size <n>] [--synth-rotations] [--synth-bitops] [--synth-extended]
+           [--synth-conflicts <n>] [--synth-propagations <n>]
            [--trace <out>]
   simplify --file <path> [--jobs <n>] [options as above]
         simplify an expression (symbols default to --width, 64 if not given), assuming each
@@ -124,24 +124,28 @@ commands:
         `<file.bwr>.proof` if there is one (as `check --ledger` writes it), else checked now:
         exit 1 unless every rule is sound. `--float-values` also applies the rules that hold
         for floats as values, every NaN one value (`x · 1` is `x`): the result may then differ
-        from the input in a NaN's payload or sign. `--synth` then searches for a smaller
-        equal expression over the result's variables and constants (up to `--synth-max-size`,
-        default 7 nodes, 1..=512 bits and up to 4 variables), proved equal: each proof within
-        `--synth-conflicts` SAT conflicts (200000 by default) and `--synth-propagations`
-        propagations (no limit by default; it bounds the time more closely); `--synth-rotations`,
-        `--synth-bitops`, and `--synth-extended` extend the grammar. When nothing is found and a
-        candidate equal at every sample was left unproved (by that budget, say), a note on stderr
-        names it. `--trace` writes the engine's run as a trace to <out>: JSON Lines with the
+        from the input in a NaN's payload or sign. `--synth` searches for a smaller equivalent
+        expression over the result's variables and constants. `--synth-mixed` also searches
+        across intermediate widths. `--synth-bit-work` enables that search and accepts lower
+        estimated bit work even with more nodes. Each mode proves its answers and accepts
+        `--synth-max-size` (default 7 nodes, 1..=512 bits and up to 4 variables),
+        `--synth-conflicts` (200000 SAT conflicts per proof by default) and
+        `--synth-propagations` (unlimited by default). `--synth-rotations`, `--synth-bitops`
+        and `--synth-extended` extend the grammar. A synthesis result under assumptions lists
+        all of them as possible dependencies. When synthesis finds no answer, a note on stderr
+        names any candidate that matched every sample but remained unproved.
+        `--trace` writes the engine's run as a trace to <out>: JSON Lines with the
         strategy's phases, the rules and nodes the run names, every event in order (each phase's
         begin and end with the work it spent, each rule tried and how it ended, each rewrite
         with the pass's reasoning and the assumptions it relies on, each candidate dropped as
-        not smaller) and the result; `--synth` runs after it, outside it. With `--file` each
+        not smaller) and the result. Synthesis runs after the trace. With `--file` each
         line runs alone, one after the other, and its trace follows the one before (each
         begins with its header line).
-  saturate <expr> [--width <n>] [--dag | --latency] [--extended] [--iterations <n>]
+  saturate <expr> [--width <n>] [--dag | --latency | --bit-work] [--extended] [--iterations <n>]
            [--groups <g1,g2,...>] [--assume <predicate>]...
         run equality saturation over the built-in equations and print the best candidate (or the
-        original expression if unchanged).
+        original expression if unchanged). `--bit-work` estimates work by operator and width,
+        counting shared nodes once.
   cases <expr> [--width <n>] [--standard | --decompile | --compile] [--assume <predicate>]...
         [--max-depth <n>] [--max-leaves <n>]
         decompose an expression into guarded cases and print each path and leaf.
@@ -192,6 +196,33 @@ struct Args {
 }
 
 impl Args {
+    /// Keep the synthesis options identical for `simplify` and `lift`.
+    fn parse_with_synthesis(
+        args: &[String],
+        values: &[&str],
+        flags: &[&str],
+    ) -> Result<Args, Fail> {
+        let flags = [
+            flags,
+            &[
+                "synth",
+                "synth-mixed",
+                "synth-bit-work",
+                "synth-rotations",
+                "synth-bitops",
+                "synth-extended",
+            ],
+        ]
+        .concat();
+        let known = [
+            values,
+            &flags,
+            &["synth-max-size", "synth-conflicts", "synth-propagations"],
+        ]
+        .concat();
+        Self::parse(args, &known, &flags)
+    }
+
     fn parse(args: &[String], known: &[&str], flags: &[&str]) -> Result<Args, Fail> {
         let mut pos = Vec::new();
         let mut opts = Vec::new();
@@ -948,30 +979,7 @@ fn smt_scripts(
 }
 
 fn lift(rest: &[String]) -> Result<String, Fail> {
-    let a = Args::parse(
-        rest,
-        &[
-            "from",
-            "function",
-            "standard",
-            "decompile",
-            "synth",
-            "synth-max-size",
-            "synth-rotations",
-            "synth-bitops",
-            "synth-extended",
-            "synth-conflicts",
-            "synth-propagations",
-        ],
-        &[
-            "standard",
-            "decompile",
-            "synth",
-            "synth-rotations",
-            "synth-bitops",
-            "synth-extended",
-        ],
-    )?;
+    let a = Args::parse_with_synthesis(rest, &["from", "function"], &["standard", "decompile"])?;
     if a.flag("standard") && a.flag("decompile") {
         return Err(usage("--standard and --decompile exclude each other"));
     }
@@ -1263,30 +1271,9 @@ fn dedent(lines: &[&str]) -> String {
 }
 
 fn simplify(rest: &[String]) -> Result<String, Fail> {
-    let a = Args::parse(
+    let a = Args::parse_with_synthesis(
         rest,
-        &[
-            "width",
-            "deobfuscate",
-            "standard",
-            "decompile",
-            "compile",
-            "classes",
-            "no-context-push",
-            "assume",
-            "rules",
-            "float-values",
-            "synth",
-            "synth-max-size",
-            "synth-rotations",
-            "synth-bitops",
-            "synth-extended",
-            "synth-conflicts",
-            "synth-propagations",
-            "file",
-            "jobs",
-            "trace",
-        ],
+        &["width", "assume", "rules", "file", "jobs", "trace"],
         &[
             "deobfuscate",
             "standard",
@@ -1295,10 +1282,6 @@ fn simplify(rest: &[String]) -> Result<String, Fail> {
             "classes",
             "no-context-push",
             "float-values",
-            "synth",
-            "synth-rotations",
-            "synth-bitops",
-            "synth-extended",
         ],
     )?;
     let synth = synth_config(&a)?;
@@ -1466,7 +1449,7 @@ fn simplify(rest: &[String]) -> Result<String, Fail> {
         let Some(out) = outs.next() else {
             break;
         };
-        // Then, on request, the smallest equal expression the synthesizer finds (proved equal).
+        // Then, on request, a proved improvement under the selected synthesis objective.
         let mut result = out.expr;
         if let Some(cfg) = &synth {
             result = match file {
@@ -1485,7 +1468,14 @@ fn simplify(rest: &[String]) -> Result<String, Fail> {
             // One line per line read (`let` bindings end in `;`).
             text = text.replace('\n', " ");
         }
-        if !out.relies_on.is_none() {
+        if result != out.expr && !assumptions.is_empty() {
+            // Synthesis proves under the whole set and does not report a smaller proof core.
+            let ids = assumptions
+                .constraints()
+                .map(|(id, _, _)| id.index().to_string())
+                .collect::<Vec<_>>();
+            text.push_str(&format!("    # relies on {}", ids.join(", ")));
+        } else if !out.relies_on.is_none() {
             text.push_str(&format!(
                 "    # relies on {}",
                 constraint_ids(out.relies_on)
@@ -1529,14 +1519,20 @@ fn traced(
     Ok((out, text))
 }
 
-/// The synthesis configuration for `--synth` with its options, or `None` without `--synth`.
+/// The synthesis configuration, or `None` without a synthesis mode.
 fn synth_config(a: &Args) -> Result<Option<bitwright::synth::Config>, Fail> {
+    let enabled = a.flag("synth") || a.flag("synth-mixed") || a.flag("synth-bit-work");
+    let needs_mode = |name: &str| {
+        usage(format!(
+            "--{name} goes with --synth, --synth-mixed or --synth-bit-work"
+        ))
+    };
     let budget = |name: &str| -> Result<Option<u64>, Fail> {
         let Some(v) = a.value(name) else {
             return Ok(None);
         };
-        if !a.flag("synth") {
-            return Err(usage(format!("--{name} goes with --synth")));
+        if !enabled {
+            return Err(needs_mode(name));
         }
         v.parse()
             .map(Some)
@@ -1548,11 +1544,11 @@ fn synth_config(a: &Args) -> Result<Option<bitwright::synth::Config>, Fail> {
         budget("synth-max-size")?,
     );
     for flag in ["synth-rotations", "synth-bitops", "synth-extended"] {
-        if a.flag(flag) && !a.flag("synth") {
-            return Err(usage(format!("--{flag} goes with --synth")));
+        if a.flag(flag) && !enabled {
+            return Err(needs_mode(flag));
         }
     }
-    if !a.flag("synth") {
+    if !enabled {
         return Ok(None);
     }
     let mut cfg = if a.flag("synth-extended") {
@@ -1560,6 +1556,11 @@ fn synth_config(a: &Args) -> Result<Option<bitwright::synth::Config>, Fail> {
     } else {
         bitwright::synth::Config::default()
     };
+    if a.flag("synth-bit-work") {
+        cfg = cfg.with_bit_work();
+    } else if a.flag("synth-mixed") {
+        cfg = cfg.with_mixed_widths(true);
+    }
     if let Some(n) = max_size {
         let n = u8::try_from(n).map_err(|_| usage(format!("bad --synth-max-size {n}")))?;
         cfg = cfg.with_max_size(n);
@@ -1603,15 +1604,21 @@ fn saturate_cmd(rest: &[String]) -> Result<String, Fail> {
             "width",
             "dag",
             "latency",
+            "bit-work",
             "extended",
             "iterations",
             "groups",
             "assume",
         ],
-        &["dag", "latency", "extended"],
+        &["dag", "latency", "bit-work", "extended"],
     )?;
-    if a.flag("dag") && a.flag("latency") {
-        return Err(usage("--dag and --latency exclude each other"));
+    if ["dag", "latency", "bit-work"]
+        .iter()
+        .filter(|name| a.flag(name))
+        .count()
+        > 1
+    {
+        return Err(usage("--dag, --latency and --bit-work exclude each other"));
     }
     let expr_text = a.one("expression")?;
     let w: u16 = match a.value("width") {
@@ -1673,6 +1680,8 @@ fn saturate_cmd(rest: &[String]) -> Result<String, Fail> {
         CostModel::dag_size()
     } else if a.flag("latency") {
         CostModel::latency()
+    } else if a.flag("bit-work") {
+        CostModel::bit_work()
     } else {
         CostModel::ast_size().with_mode(ExtractionMode::Tree)
     };
@@ -1791,7 +1800,7 @@ fn cases_cmd(rest: &[String]) -> Result<String, Fail> {
     Ok(out)
 }
 
-/// The smaller equal expression synthesis finds for `e` (proved), else `e`. When it finds none
+/// The proved improvement synthesis finds for `e`, else `e`. When it finds none
 /// and a candidate equal at every sample was left unproved, a note on stderr names it (`at`:
 /// where `e` comes from, as a prefix).
 fn synthesized(

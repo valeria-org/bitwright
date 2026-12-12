@@ -317,16 +317,19 @@ impl Engine {
         // What is remembered of the roots' subexpressions, outermost first: below a hit
         // nothing is looked up.
         let ids = cx.ids(roots)?;
-        let mut replace: Vec<(Expr, Expr)> = Vec::new();
+        let mut replace = IdMap::default();
         if !memory.entries.is_empty() {
             let mut seen: IdMap<u32, ()> = IdMap::default();
             let mut stack = ids.clone();
             while let Some(n) = stack.pop() {
-                if seen.insert(n, ()).is_some() || cx.meta[n as usize].tree < memory.min_tree {
+                if seen.insert(n, ()).is_some()
+                    || cx.meta[n as usize].tree < memory.min_tree
+                    || cx.is_opaque_call(n)
+                {
                     continue;
                 }
                 if let Some(to) = memory.recall(cx, n)? {
-                    replace.push((cx.handle(n), to));
+                    replace.insert(n, cx.id(to)?);
                     continue;
                 }
                 stack.extend(cx.node(n).children());
@@ -336,7 +339,10 @@ impl Engine {
         let start = if replace.is_empty() {
             roots.to_vec()
         } else {
-            cx.substitute(roots, &replace)?
+            cx.substitute_visible_ids(&ids, &replace)?
+                .into_iter()
+                .map(|n| cx.handle(n))
+                .collect()
         };
         let ran = self.run(cx, &start, run);
         // The outcomes of the sweep's questions, by shape (the run's notes are dropped
@@ -363,7 +369,7 @@ impl Engine {
             .map(|(&n, o)| Ok((n, cx.id(o.expr)?)))
             .collect::<Result<_, Error>>()?;
         let mut inner: Vec<(u32, u32)> = Vec::new();
-        for n in cx.post_order_ids(&cx.ids(&start)?) {
+        for n in cx.simplification_order(&cx.ids(&start)?) {
             if cx.meta[n as usize].tree < memory.min_tree {
                 continue;
             }

@@ -146,6 +146,34 @@ Results are memoized in the context: simplifying the same node again (or a large
 containing it) is answered from the memo, as long as the engine, the host hooks and the
 assumptions are the same.
 
+### Comparing extended words
+
+The comparisons pass removes redundant sign and zero extension from both
+operands. For an 8-bit `x`, `sext<32>(x) != zext<32>(x)` is just bit 7 of
+`x`. When the bit is clear the words agree. When it is set the sign-extended
+word is smaller in signed order and larger in unsigned order.
+
+Different source widths can also simplify. With an 8-bit signed input
+`x` and a 16-bit unsigned input `y`, the pass can compare
+`sext<17>(x) <s zext<17>(y)` in place of the same comparison at 64 bits.
+The extra zero above `y` keeps values such as 65,535 positive. Two
+zero-extended operands can instead use unsigned order at the larger
+source width. The pass accounts for other readers that keep wide casts live.
+
+### Sharing bit relations
+
+During a run the engine can combine proofs of equality on different bits of
+the same words. If `x` and `y` agree on bits 0 through 11, and `y` and `z` agree
+on bits 0 through 7, then `trunc<8>(x - z)` is zero. Bit 8 remains unknown.
+The result records both assumptions in `relies_on`.
+
+The same mechanism can track known XOR differences, transport a mask through
+matching extracts and extensions, and use the trailing zeros of an additive
+offset. Casts, demanded bits, comparisons, fact folding and
+[Rust rewrites](compilers.md#asking-which-bits-agree) can reuse these proofs.
+The search is bounded and charged to pass work. Each new run starts with an
+empty relation table, including when you reuse `Scratch`.
+
 ## Many expressions at once
 
 `Engine::run` takes several roots and processes them one after another, in one context: work

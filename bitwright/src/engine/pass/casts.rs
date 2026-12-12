@@ -481,6 +481,121 @@ pub(super) fn live_word(r: &mut Runner<'_, '_>, cx: &Context, x: u32) -> Result<
     Ok(is_live(r, e).then_some(e))
 }
 
+/// A constant mask and the other operand of a bitwise operation.
+fn masked_word(cx: &Context, x: u32, op: OpCode) -> Option<(u32, BitVec)> {
+    let node = cx.node(x);
+    if node.op != op {
+        return None;
+    }
+    cx.const_val(node.b)
+        .map(|k| (node.a, k))
+        .or_else(|| cx.const_val(node.a).map(|k| (node.b, k)))
+}
+
+/// Recover a lane of a packed add/subtract. It suffices to check this lane
+/// and the single bit immediately below it. A pair of zeroes kills carry
+/// into the lane, and 1 minus 0 kills borrow. The correction at the high
+/// bit restores the two omitted input bits (and removes the forced 1 for
+/// subtraction). This works with irregularly spaced barriers too.
+fn packed_lane(cx: &Context, root: u32, lo: u16, len: u16) -> Option<(BinOp, u32, u32)> {
+    use crate::facts::known::{bv_and, bv_not, bv_shl, low_mask};
+    let top = cx.node(root);
+    if top.op != OpCode::Xor || len < 2 {
+        return None;
+    }
+    let (sum, fix) = if matches!(cx.node(top.a).op, OpCode::Add | OpCode::Sub) {
+        (cx.node(top.a), top.b)
+    } else {
+        (cx.node(top.b), top.a)
+    };
+    let sub = sum.op == OpCode::Sub;
+    if !sub && sum.op != OpCode::Add {
+        return None;
+    }
+    let (x, mx) = masked_word(cx, sum.a, if sub { OpCode::Or } else { OpCode::And })?;
+    let (y, my) = masked_word(cx, sum.b, OpCode::And)?;
+    let (xy, high) = masked_word(cx, fix, OpCode::And)?;
+    let width = cx.width_of(root);
+    let lane = bv_shl(&low_mask(width, len.into()), lo.into());
+    let body = bv_shl(&low_mask(width, u32::from(len - 1)), lo.into());
+    let sign = bv_and(&lane, &bv_not(&body));
+    if bv_and(&high, &lane) != sign
+        || bv_and(&my, &lane) != body
+        || bv_and(&mx, &lane) != if sub { sign } else { body }
+        || (lo > 0 && (mx.bit(lo - 1) != Some(sub) || my.bit(lo - 1) != Some(false)))
+    {
+        return None;
+    }
+    let unnot = |v| {
+        let p = cx.node(v);
+        if p.op == OpCode::Not {
+            (p.a, true)
+        } else {
+            (v, false)
+        }
+    };
+    let (v, inv) = unnot(xy);
+    let xor = cx.node(v);
+    if xor.op != OpCode::Xor {
+        return None;
+    }
+    let (a, ia) = unnot(xor.a);
+    let (b, ib) = unnot(xor.b);
+    let (px, ix) = unnot(x);
+    let (py, iy) = unnot(y);
+    if (inv ^ ia ^ ib ^ ix ^ iy) != sub || !((a == px && b == py) || (a == py && b == px)) {
+        return None;
+    }
+    Some((if sub { BinOp::Sub } else { BinOp::Add }, x, y))
+}
+
+/// A multiplication by a sparse constant copies a short word into
+/// disjoint fields. A slice contained in one copy reads that word directly.
+/// Check every earlier copy too, since an overlap there could carry in.
+fn broadcast_slice(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    st: &mut Narrow,
+    x: u32,
+    lo: u16,
+    n: u16,
+) -> Result<Option<u32>, Stop> {
+    let Some((src, k)) = masked_word(cx, x, OpCode::Mul) else {
+        return Ok(None);
+    };
+    if lo == 0 || !k.bit(0).unwrap_or(false) {
+        return Ok(None);
+    }
+    let (bits, proof) = super::known(r, cx, src)?;
+    st.fin = st.fin.and(proof.unchanged());
+    let Some(bits) = bits else { return Ok(None) };
+    let used = cx.wid(src) - bits.leading_known_zeros() as u16;
+    if used == 0 || used > lo {
+        return Ok(None);
+    }
+    let mut last = 0u16;
+    for (i, &limb) in k.limbs().iter().enumerate() {
+        let mut set = if i == 0 { limb & !1 } else { limb };
+        while set != 0 {
+            r.meter.charge(Counter::PassWork, 1)?;
+            let pos = i as u16 * 64 + set.trailing_zeros() as u16;
+            if pos >= lo + n {
+                break;
+            }
+            if pos < last + used || pos > lo {
+                return Ok(None);
+            }
+            last = pos;
+            set &= set - 1;
+        }
+    }
+    if last == 0 {
+        return Ok(None);
+    }
+    st.fin = st.fin.and(proof);
+    Ok(Some(narrow(r, cx, st, src, lo - last, n)?))
+}
+
 /// `extract<lo, n>(x)`, narrowed as far as the rules above allow.
 fn narrow(
     r: &mut Runner<'_, '_>,
@@ -519,6 +634,22 @@ fn narrow(
         r.build(cx, |cx| cx.c_extract(x, lo, n))
     };
     st.pushes += 1;
+    if st.pushes <= MAX_PUSHES && matches!(node.op, OpCode::Sub | OpCode::Xor) {
+        use crate::facts::known::{bv_shl, low_mask};
+        let mask = bv_shl(&low_mask(cx.width_of(x), u32::from(n)), u32::from(lo));
+        if let Some((value, proof)) = super::relations::constant_on(r, cx, x, &mask)?
+            && r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(x)))
+        {
+            let width = crate::Width::new(n).map_err(|e| Stop::Error(e.into()))?;
+            let bits = value
+                .extract(lo, width)
+                .map_err(|e| Stop::Error(e.into()))?;
+            let c = r.build(cx, |cx| cx.mk_const(&bits))?;
+            st.fin = st.fin.and(proof);
+            st.memo.insert((x, lo, n), c);
+            return Ok(c);
+        }
+    }
     let v = if st.pushes > MAX_PUSHES {
         stop(r, cx, st)?
     } else if let Some(c) = cx.const_val(x) {
@@ -526,6 +657,14 @@ fn narrow(
             .extract(lo, crate::Width::new(n).map_err(|e| Stop::Error(e.into()))?)
             .map_err(|e| Stop::Error(e.into()))?;
         r.build(cx, |cx| cx.mk_const(&v))?
+    } else if let Some((op, x, y)) = packed_lane(cx, x, lo, n) {
+        let a = narrow(r, cx, st, x, lo, n)?;
+        let b = narrow(r, cx, st, y, lo, n)?;
+        r.build(cx, |cx| cx.c_bin(op, a, b))?
+    } else if node.op == OpCode::Mul
+        && let Some(lane) = broadcast_slice(r, cx, st, x, lo, n)?
+    {
+        lane
     } else {
         match node.op {
             OpCode::Add | OpCode::Sub | OpCode::Mul if lo == 0 => {
@@ -587,16 +726,18 @@ fn narrow(
                     st.fin = st.fin.and(fa.unchanged()).and(fb.unchanged());
                     stop(r, cx, st)?
                 } else {
-                    st.fin = st.fin.and(if za { fa } else { fb });
                     // The operand with zero low bits is read from `lo`, the other below.
-                    let (z, o) = if zb {
-                        (node.b, node.a)
+                    // If both qualify, only the proof for the chosen factor justifies the cut.
+                    let take_b = zb && (!za || fb.rel.is_none() || !fa.rel.is_none());
+                    let (z, o, proof) = if take_b {
+                        (node.b, node.a, fb)
                     } else {
-                        (node.a, node.b)
+                        (node.a, node.b, fa)
                     };
+                    st.fin = st.fin.and(proof);
                     let zz = narrow(r, cx, st, z, lo, n)?;
                     let oo = narrow(r, cx, st, o, 0, n)?;
-                    let (a, b) = if zb { (oo, zz) } else { (zz, oo) };
+                    let (a, b) = if take_b { (oo, zz) } else { (zz, oo) };
                     r.build(cx, |cx| cx.c_bin(BinOp::Mul, a, b))?
                 }
             }
@@ -1372,6 +1513,78 @@ impl Hoist {
     }
 }
 
+/// Factor just the outer projection of a total, nonopaque call. The opcode encodes
+/// arity and output, while the registry slot identifies the operation. Matching all
+/// fixed operands and the varying width preserves the entire input signature.
+fn hoist_ext(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
+    let node = cx.node(n);
+    let (c, a, b) = (node.a, node.b, node.c);
+    let (na, nb) = (cx.node(a), cx.node(b));
+    if na.op != nb.op || na.aux != nb.aux || na.width != nb.width || cx.is_opaque_call(a) {
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+    r.meter.charge(Counter::PassWork, 1)?;
+    let arity = na.op.arity();
+    let ka = [na.a, na.b, na.c];
+    let mut kb = [nb.a, nb.b, nb.c];
+    let varying = |args: [u32; 3]| {
+        let mut diff = (0..arity).filter(|&i| ka[i] != args[i]);
+        let i = diff.next()?;
+        (diff.next().is_none() && cx.wid(ka[i]) == cx.wid(args[i])).then_some((i, args[i]))
+    };
+    // Canonical ordering can put the common operand on opposite sides.
+    let Some((i, y)) = varying(kb).or_else(|| {
+        if !cx.ext_can_swap(na) || !cx.ext_can_swap(nb) {
+            return None;
+        }
+        kb.swap(0, 1);
+        varying(kb)
+    }) else {
+        return Ok(Step::Normal(Fin::FINAL));
+    };
+    // Concrete arms normally folded at construction. If evaluation declined,
+    // don't recreate the synchronized selector that fact folding splits.
+    if cx.is_const(y) && ka[..arity].iter().all(|&arg| cx.is_const(arg)) {
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+    let fin = if super::alone(r) {
+        Fin::FINAL
+    } else {
+        super::refresh_opaque(r, cx)?;
+        let live = &r.life.live;
+        // Recheck even a successful match when the live roots change.
+        if live.uses(n).is_some_and(|uses| uses > 1)
+            || [a, b].iter().any(|&id| {
+                live.uses(id) != Some(1)
+                    || live.others.reach.contains(id)
+                    || live.opaque_reach.contains(id)
+            })
+        {
+            return Ok(Step::Normal(Fin::PROVISIONAL));
+        }
+        Fin::PROVISIONAL
+    };
+    let before = cx.len() as u32;
+    let e = r.build(cx, |cx| {
+        let mut kids = ka;
+        kids[i] = cx.c_select(c, ka[i], y)?;
+        cx.rebuild(a, kids)
+    })?;
+    // The tree loses one projection and the repeated fixed arguments. Require
+    // a strict DAG reduction too, even if an inner select already exists.
+    let atoms = [c, y, na.a, na.b, na.c];
+    finish(
+        r,
+        cx,
+        PassKind::Casts,
+        n,
+        e,
+        before,
+        &atoms[..2 + arity],
+        fin,
+    )
+}
+
 /// `select(c, F(a), F(b))` as `F(select(c, a, b))`: the two arms are read side by side, and
 /// where they are the same operations over operands that differ only in a few pairs (at most
 /// [`MAX_BASES`], a pair that is the same slice of both values of another counting with it),
@@ -1385,6 +1598,9 @@ impl Hoist {
 fn hoisted(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
     let node = cx.node(n);
     let (c, a, b) = (node.a, node.b, node.c);
+    if cx.node(a).op.as_ext().is_some() && cx.node(b).op.as_ext().is_some() {
+        return hoist_ext(r, cx, n);
+    }
     let start = cx.len() as u32;
     let mut fin = Fin::FINAL;
     // What the first reading ended at: the second is tried where it ends elsewhere.
@@ -1601,6 +1817,57 @@ fn hoisted(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Sto
     Ok(Step::Normal(fin))
 }
 
+/// Index wide operations by the operand they share with a narrow expression.
+/// Reversing the constant's bits places every low-prefix match in one sorted range.
+/// Built lazily once from the run's roots. Candidates still need a current use check.
+#[derive(Default)]
+pub(in crate::engine) struct WideIndex {
+    ready: bool,
+    entries: Vec<(u32, OpCode, bool, u64, u32)>,
+}
+
+fn index_wide(r: &mut Runner<'_, '_>, cx: &mut Context) -> Result<(), Stop> {
+    if r.wide_index.ready {
+        return Ok(());
+    }
+    r.wide_index.ready = true;
+    // Leave room for normal simplification when the first query is on a huge DAG.
+    let cap = (r.meter.left_in(|b| b.pass_work) / 8).min(1 << 15);
+    let mut visits = 0;
+    let order = cx.try_simplification_order(&r.life.live_roots, &mut || {
+        if visits >= cap {
+            return Err(());
+        }
+        visits += 1;
+        Ok(())
+    });
+    r.meter.charge(Counter::PassWork, visits)?;
+    r.meter.check()?;
+    let Ok(order) = order else { return Ok(()) };
+    let entries = &mut r.wide_index.entries;
+    for id in order {
+        let n = cx.node(id);
+        if n.width > 64
+            || !matches!(
+                n.op,
+                OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::And | OpCode::Or | OpCode::Xor
+            )
+        {
+            continue;
+        }
+        let (x, reversed, k) = if let Some(k) = cx.const_val(n.b) {
+            (n.a, false, k)
+        } else if let Some(k) = cx.const_val(n.a) {
+            (n.b, n.op == OpCode::Sub, k)
+        } else {
+            continue;
+        };
+        entries.push((x, n.op, reversed, k.limbs()[0].reverse_bits(), id));
+    }
+    entries.sort_unstable();
+    Ok(())
+}
+
 /// Rewrite `trunc<nw>(X) op C` (for `op ∈ {Add, Sub, Mul, And, Or, Xor, Shl}`) to `trunc<nw>(wide)`
 /// whenever a live `wide = X op C_w` (with `trunc<nw>(C_w) == C`) already exists in `cx`.
 fn narrow_to_live_wide(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
@@ -1652,17 +1919,16 @@ fn narrow_to_live_wide(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Resu
         return Ok(Step::Normal(Fin::FINAL));
     };
     let before = cx.len() as u32;
-    let mut cands = vec![zc];
-    if node.op != OpCode::Shl && sc != zc {
-        cands.push(sc);
-    }
-    for cw in cands {
-        let mark = cx.len() as u32;
-        let k = r.build(cx, |cx| cx.mk_const(&cw))?;
-        if k >= mark {
-            super::discard(r, cx, mark);
+    // Direct hits, including operations built since indexing. Never intern a constant
+    // just to ask whether a wide operation using it already exists.
+    let mut candidates = Vec::new();
+    for cw in [zc, sc] {
+        if node.op == OpCode::Shl && cw != zc {
             continue;
         }
+        let Some(k) = cx.find_const_u64(w, cw.limbs()[0]) else {
+            continue;
+        };
         let (a1, b1) = if tr_is_lhs { (x, k) } else { (k, x) };
         let wide = cx
             .find(&crate::expr::Node::new(node.op, w, a1, b1, 0))
@@ -1670,65 +1936,46 @@ fn narrow_to_live_wide(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Resu
                 comm.then(|| cx.find(&crate::expr::Node::new(node.op, w, b1, a1, 0)))
                     .flatten()
             });
-        if let Some(wide) = wide {
-            super::refresh_uses(r, cx)?;
-            if is_live(r, wide) {
-                let e = r.build(cx, |cx| cx.c_extract(wide, 0, nw))?;
-                let mut stops = vec![wide];
-                if e < before {
-                    stops.push(e);
-                }
-                match finish(r, cx, PassKind::Casts, n, e, before, &stops, Fin::FINAL)? {
-                    Step::Normal(_) => {}
-                    step => return Ok(step),
-                }
+        if let Some(wide) = wide
+            && !candidates.contains(&wide)
+        {
+            candidates.push(wide);
+        }
+    }
+    if node.op != OpCode::Shl {
+        index_wide(r, cx)?;
+        let key = (x, node.op, !comm && !tr_is_lhs);
+        let prefix = cval.limbs()[0].reverse_bits();
+        let mask = u64::MAX << (64 - nw);
+        let index = &r.wide_index.entries;
+        let start = index.partition_point(|&(base, op, rev, k, _)| {
+            (base, op, rev, k) < (key.0, key.1, key.2, prefix)
+        });
+        for &(base, op, rev, k, id) in index[start..].iter().take(16) {
+            if (base, op, rev) != key || k & mask != prefix {
+                break;
+            }
+            if !candidates.contains(&id) {
+                candidates.push(id);
             }
         }
     }
-    if node.op != OpCode::Shl
-        && cx.len() <= 4096
-        && let Ok(nwt) = crate::Width::new(nw)
-    {
-        super::refresh_uses(r, cx)?;
-        r.meter
-            .charge(Counter::PassWork, (cx.len() as u64) / 64 + 1)?;
-        let len = cx.len() as u32;
-        for wide in 0..len {
-            let wn = cx.node(wide);
-            if wn.op != node.op || wn.width != w || !is_live(r, wide) {
-                continue;
-            }
-            let k_id = if tr_is_lhs {
-                if wn.a == x {
-                    Some(wn.b)
-                } else if comm && wn.b == x {
-                    Some(wn.a)
-                } else {
-                    None
-                }
-            } else if wn.b == x {
-                Some(wn.a)
-            } else if comm && wn.a == x {
-                Some(wn.b)
-            } else {
-                None
-            };
-            if let Some(k_id) = k_id
-                && cx
-                    .const_val(k_id)
-                    .and_then(|kv| kv.trunc(nwt).ok())
-                    .is_some_and(|t| t == cval)
-            {
-                let e = r.build(cx, |cx| cx.c_extract(wide, 0, nw))?;
-                let mut stops = vec![wide];
-                if e < before {
-                    stops.push(e);
-                }
-                match finish(r, cx, PassKind::Casts, n, e, before, &stops, Fin::FINAL)? {
-                    Step::Normal(_) => {}
-                    step => return Ok(step),
-                }
-            }
+    if candidates.is_empty() {
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+    super::refresh_uses(r, cx)?;
+    for wide in candidates {
+        if !is_live(r, wide) {
+            continue;
+        }
+        let e = r.build(cx, |cx| cx.c_extract(wide, 0, nw))?;
+        let mut stops = vec![wide];
+        if e < before {
+            stops.push(e);
+        }
+        match finish(r, cx, PassKind::Casts, n, e, before, &stops, Fin::FINAL)? {
+            Step::Normal(_) => {}
+            step => return Ok(step),
         }
     }
     super::discard(r, cx, before);
@@ -2010,6 +2257,53 @@ fn zext_to_live_wide(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result
     Ok(Step::Normal(fin))
 }
 
+/// Narrow a binary operation when its result is itself an extension of a narrow
+/// result. The quotient cases require an explicit proof at the source width.
+fn narrow_extended_pair(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
+    use OpCode::{AShr, LShr, SDiv, SRem, Sext, UDiv, URem, Zext};
+    let node = cx.node(n);
+    let (a, b) = (cx.node(node.a), cx.node(node.b));
+    let skip = Step::Normal(Fin::FINAL);
+    if !matches!(a.op, Sext | Zext) || !matches!(b.op, Sext | Zext) || cx.wid(a.a) != cx.wid(b.a) {
+        return Ok(skip);
+    }
+    let w = cx.width_of(a.a);
+    let (op, exclude) = match (node.op, a.op, b.op) {
+        // A negative shift count already saturates the narrow shift. Extending
+        // the count either way leaves it at least as large as the narrow width.
+        (LShr | AShr, Zext, _) => (BinOp::LShr, None),
+        (AShr, Sext, _) => (BinOp::AShr, None),
+        // Both remainders return the dividend at zero. MIN % -1 is zero too.
+        (URem | SRem, Zext, Zext) => (BinOp::URem, None),
+        (SRem, Sext, Sext) => (BinOp::SRem, None),
+        // The all-ones quotient at zero depends on the division width.
+        (UDiv | SDiv, Zext, Zext) => (BinOp::UDiv, Some(BitVec::zero(w))),
+        // MIN / -1 overflows only at the narrow width. At one bit even the +1
+        // result for a negative dividend divided by zero cannot be sign extended.
+        (SDiv, Sext, Sext) if w.bits() > 1 => (BinOp::SDiv, Some(BitVec::ones(w))),
+        _ => return Ok(skip),
+    };
+    let proof = if let Some(bad) = exclude {
+        let (facts, fin) = super::facts(r, cx, b.a)?;
+        if facts.is_none_or(|f| f.contains(&bad)) {
+            return Ok(Step::Normal(fin.unchanged()));
+        }
+        fin
+    } else {
+        Fin::FINAL
+    };
+    let before = cx.len() as u32;
+    let e = r.build(cx, |cx| {
+        let low = cx.c_bin(op, a.a, b.a)?;
+        if a.op == Sext {
+            cx.c_sext(low, node.width)
+        } else {
+            cx.c_zext(low, node.width)
+        }
+    })?;
+    finish(r, cx, PassKind::Casts, n, e, before, &[a.a, b.a], proof)
+}
+
 pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
     let node = cx.node(n);
     let mut declined = Fin::FINAL;
@@ -2026,28 +2320,13 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             }
         }
     }
-    if matches!(node.op, OpCode::UDiv | OpCode::URem) {
-        let (a, b) = (cx.node(node.a), cx.node(node.b));
-        if a.op == OpCode::Zext && b.op == OpCode::Zext && cx.wid(a.a) == cx.wid(b.a) {
-            // At zero, remainder returns its dividend. The all-ones quotient,
-            // however, depends on the width at which division takes place.
-            let (safe, fin) = if node.op == OpCode::URem {
-                (true, Fin::FINAL)
-            } else {
-                let (bits, f) = super::known(r, cx, b.a)?;
-                (bits.is_some_and(|bits| !bits.known_one().is_zero()), f)
-            };
-            if safe {
-                let before = cx.len() as u32;
-                let low = r.build(cx, |cx| cx.c_bin(node.op.as_bin().unwrap(), a.a, b.a))?;
-                let e = r.build(cx, |cx| cx.c_zext(low, node.width))?;
-                match finish(r, cx, PassKind::Casts, n, e, before, &[a.a, b.a], fin)? {
-                    Step::Normal(f) => declined = declined.and(f),
-                    step => return Ok(step),
-                }
-            } else {
-                declined = declined.and(fin.unchanged());
-            }
+    if matches!(
+        node.op,
+        OpCode::UDiv | OpCode::URem | OpCode::SDiv | OpCode::SRem | OpCode::LShr | OpCode::AShr
+    ) {
+        match narrow_extended_pair(r, cx, n)? {
+            Step::Normal(f) => declined = declined.and(f),
+            step => return Ok(step),
         }
     }
     if matches!(

@@ -1,0 +1,5 @@
+## root 0
+let %0 = zext<64>(x0:64 ^ x1:64 ^ 0x8f68522ad8380c9b != 0) | zext<64>(zext<32>(x2:64 ^ x3:64 ^ 0xb4ae4e2ec1b7435f | x2 ^ x4:64 ^ 0x2ad5efd14d72db99 == 0) & zext<32>(x2 ^ x5:64 ^ 0xb7189ce4ee41ef8b == 0)) | (zext<64>(x6:64 ^ x0 ^ 0x7397972f4920c5f != 0) | zext<64>((x0 ^ x7:64) + 0xe4f7e093a6bb80f3 != 0));
+let %1 = %0 * 0xee71a9f8d7d9459e;
+let %2 = %1 + 0x118e56072826ba63;
+(%0 * 0xebb57881da244c6d + zext<64>(%2 <u %1) + trunc<64>(concat(umulhi(%0, 0xee71a9f8d7d9459e), %1) >>u 64) + 0x144a877e25dbb392) * x8:64 + %2 * x9:64 + trunc<64>(concat(umulhi(%2, x8), %2 * x8) >>u 64) == x9

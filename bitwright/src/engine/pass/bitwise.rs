@@ -1911,6 +1911,77 @@ pub(super) fn merge_complementary_arms(
     finish(r, cx, kind, n, e, before, &stops, Fin::FINAL).map(Some)
 }
 
+/// Read a candidate broadcast `B(x) = (x & mask) * scale`. For example,
+/// multiplying the low bits of bytes by 255 fills each corresponding byte.
+fn broadcast(cx: &Context, i: u32) -> Option<(u32, u32, u32)> {
+    let split = |i, op| {
+        let a = cx.node(i);
+        if a.op != op {
+            return None;
+        }
+        match (cx.is_const(a.a), cx.is_const(a.b)) {
+            (false, true) => Some((a.a, a.b)),
+            (true, false) => Some((a.b, a.a)),
+            _ => None,
+        }
+    };
+    let (field, scale) = split(i, OpCode::Mul)?;
+    let (value, mask) = split(field, OpCode::And)?;
+    Some((value, mask, scale))
+}
+
+/// The full product of mask and scale starts with one unit per pair of set
+/// bits. Each carry reduces their total count by one, and truncation can only
+/// decrease it. Equality therefore certifies that *every* output bit is either
+/// zero or a copy of exactly one input bit, even on a subset of the mask.
+/// Return the number of copies per retained input bit.
+fn broadcast_copies(
+    r: &mut Runner<'_, '_>,
+    cx: &Context,
+    mask: u32,
+    scale: u32,
+) -> Result<Option<u32>, Stop> {
+    use crate::facts::known::count_ones;
+
+    let m = cx.const_val(mask).unwrap();
+    let k = cx.const_val(scale).unwrap();
+    let limbs = m.limbs().len() as u64;
+    r.meter.charge(Counter::PassWork, limbs * (limbs + 3))?;
+    let copies = count_ones(&k);
+    let pairs = count_ones(&m) * copies;
+    if copies < 2
+        || pairs > u32::from(m.width().bits())
+        || count_ones(&BitVec::bin_unchecked(BinOp::Mul, &m, &k)) != pairs
+    {
+        return Ok(None);
+    }
+    Ok(Some(copies))
+}
+
+/// A bitwise copy map commutes with AND, OR and XOR.
+fn factor_broadcast(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+    op: BinOp,
+) -> Result<Option<Step>, Stop> {
+    let node = cx.node(n);
+    let (Some((x, mask, scale)), Some((y, m, k))) = (broadcast(cx, node.a), broadcast(cx, node.b))
+    else {
+        return Ok(None);
+    };
+    if mask != m || scale != k || broadcast_copies(r, cx, mask, scale)?.is_none() {
+        return Ok(None);
+    }
+    let before = cx.len() as u32;
+    let e = r.build(cx, |cx| {
+        let joined = cx.c_bin(op, x, y)?;
+        let field = cx.c_bin(BinOp::And, joined, mask)?;
+        cx.c_bin(BinOp::Mul, field, scale)
+    })?;
+    finish(r, cx, PassKind::Bitwise, n, e, before, &[x, y], Fin::FINAL).map(Some)
+}
+
 /// The bitwise pass at `n`. What a candidate it declines contributes stays in the result (see
 /// the linear pass's `step`).
 pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
@@ -2295,6 +2366,34 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
     }
     if op == OpCode::Extract && cx.wid(n) == 1 && cx.node(n).b == 0 {
         return observed_low_bit(r, cx, n, cx.node(n).a);
+    }
+    if op == OpCode::Popcnt
+        && let Some((x, mask, scale)) = broadcast(cx, cx.node(n).a)
+        && let Some(copies) = broadcast_copies(r, cx, mask, scale)?
+    {
+        // Count before multiplying. Keeping a size tie exposes the original
+        // field to popcount algebra, and a power-of-two count becomes a shift.
+        let before = cx.len() as u32;
+        let e = r.build(cx, |cx| {
+            let field = cx.c_bin(BinOp::And, x, mask)?;
+            let pop = cx.c_un(UnOp::Popcnt, field)?;
+            let factor = cx.mk_const(&BitVec::wrapping_from_u64(
+                cx.width_of(n),
+                u64::from(copies),
+            ))?;
+            cx.c_bin(BinOp::Mul, pop, factor)
+        })?;
+        return super::finish_with(
+            r,
+            cx,
+            PassKind::Bitwise,
+            n,
+            e,
+            before,
+            &[x],
+            Fin::FINAL,
+            true,
+        );
     }
     if !bitwise_op(op) {
         return Ok(Step::Normal(Fin::FINAL));
@@ -3080,6 +3179,15 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         let node = cx.node(n);
         let (na, nb) = (cx.node(node.a), cx.node(node.b));
         let bin_op = op.as_bin().unwrap_or(BinOp::Or);
+        if na.op == OpCode::Mul
+            && nb.op == OpCode::Mul
+            && let Some(step) = factor_broadcast(r, cx, n, bin_op)?
+        {
+            match step {
+                Step::Normal(f) => pre_fin = pre_fin.and(f),
+                done => return Ok(done),
+            }
+        }
         let cond_match = if na.op == OpCode::Select && nb.op == OpCode::Select {
             if na.a == nb.a {
                 Some((nb.b, nb.c))

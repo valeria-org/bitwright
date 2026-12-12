@@ -58,10 +58,23 @@ and the rest of the batch is not searched (those roots are reported as stopped, 
 A deadline already passed when the search starts withholds the batch even where the memo has the
 answer. Spent allowance stays spent.
 
-Extraction chooses the lowest-cost equivalent term using a `CostModel`: `CostModel::ast_size()`
-(tree size, the default), `CostModel::dag_size()` (`ExtractionMode::Dag`, which accounts for
-shared subexpressions), or `CostModel::custom(...)` for a host-supplied per-operator cost
-function. A candidate must agree with its input at sampled points.
+Extraction ranks equivalent terms with a `CostModel`. The default `CostModel::ast_size()`
+counts tree nodes. `CostModel::dag_size()` accounts for shared subexpressions.
+`CostModel::custom(...)` accepts a host-supplied operator cost. A candidate must agree with
+its input at sampled points.
+
+`CostModel::bit_work()` estimates the work of binary operations and counts shared nodes
+once across the roots. Use `SaturateConfig::extended()` to include equations over multiple
+widths. The same weights are available in [synthesis](deobfuscation.md#choosing-intermediate-widths).
+They give a structural estimate. Actual gate counts and execution time depend on the target.
+
+| Operation at result width `w` | Weight |
+|---|---:|
+| Addition, subtraction, binary bitwise operations | `w` |
+| Shifts, rotations, bit deposit and extract | `w * max(1, ceil(log2(w)))` |
+| Multiplication, including the high half | `w²` |
+| Division and remainder | `2w²` |
+| Every other node, including each cast or leaf | 1 |
 
 Stable outcomes (saturated searches, admission declines) are memoized in the context, so asking
 again is free; incomplete searches are not, so more budget can succeed later.

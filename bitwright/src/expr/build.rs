@@ -20,11 +20,27 @@
 
 use super::{Context, Expr, Node, OpCode};
 use crate::error::{Error, WidthError};
+use crate::ext::{ExtId, ExtSig, Registry};
 use crate::ops::{BinOp, CmpOp, CmpOpExt, UnOp};
 use crate::{BitVec, Width};
 
 /// Maximum constant-offset steps inspected per native array address.
 const ARRAY_OFFSET_STEPS: usize = 8;
+
+/// The possible argument orders of an extension call before canonicalization.
+fn ext_orders(args: [u32; 3], swappable: bool) -> impl Iterator<Item = [u32; 3]> {
+    core::iter::once(args).chain(swappable.then_some([args[1], args[0], args[2]]))
+}
+
+/// Work shared by every requested projection of one extension call.
+struct ExtCall<'a> {
+    reg: &'a Registry,
+    op: ExtId,
+    arity: usize,
+    kids: [u32; crate::ext::MAX_ARGS],
+    swappable: bool,
+    folded: Option<Vec<BitVec>>,
+}
 
 impl Context {
     // ----- predicates on stored nodes -------------------------------------------------------
@@ -661,9 +677,9 @@ impl Context {
     /// The registry operation `op` and its signature at the widths of `args`.
     fn ext_sig(
         &self,
-        op: crate::ext::ExtId,
+        op: ExtId,
         args: &[u32],
-    ) -> Result<(std::sync::Arc<crate::ext::Registry>, crate::ext::ExtSig), Error> {
+    ) -> Result<(std::sync::Arc<Registry>, ExtSig), Error> {
         let reg = self
             .registry
             .clone()
@@ -679,8 +695,12 @@ impl Context {
                 crate::ext::MAX_ARGS
             )));
         }
-        let widths: Vec<Width> = args.iter().map(|&a| self.width_of(a)).collect();
-        let sig = o.signature(&widths).map_err(|why| {
+        let mut widths = [Width::W1; crate::ext::MAX_ARGS];
+        for (slot, &arg) in widths.iter_mut().zip(args) {
+            *slot = self.width_of(arg);
+        }
+        let widths = &widths[..args.len()];
+        let sig = o.signature(widths).map_err(|why| {
             Error::Unsupported(format!(
                 "`{}` at widths {:?}: {why}",
                 o.name(),
@@ -697,18 +717,13 @@ impl Context {
         Ok((reg, sig))
     }
 
-    /// Output `k` of the extension call `op(args)`: folded to a constant when every argument
-    /// is one (and the operation keeps its contract on them).
-    pub(crate) fn c_ext(
-        &mut self,
-        op: crate::ext::ExtId,
-        k: usize,
+    fn prepare_ext<'a>(
+        &self,
+        reg: &'a Registry,
+        op: ExtId,
+        sig: &ExtSig,
         args: &[u32],
-    ) -> Result<u32, Error> {
-        let (reg, sig) = self.ext_sig(op, args)?;
-        let w = sig
-            .width(k)
-            .ok_or_else(|| Error::Unsupported(format!("no output {k}")))?;
+    ) -> Result<ExtCall<'a>, Error> {
         let o = reg
             .op(op)
             .ok_or_else(|| Error::Contract("no such operation".into()))?;
@@ -717,23 +732,35 @@ impl Context {
         kids[..arity].copy_from_slice(args);
         // Commutative operations take their first two arguments in canonical order (only
         // arguments of one width can trade places).
-        if o.traits().commutative
-            && arity >= 2
-            && self.wid(kids[0]) == self.wid(kids[1])
-            && self.order(kids[0], kids[1]).is_gt()
-        {
+        let swappable = o.traits().can_swap(args, |i| self.width_of(i));
+        if swappable && self.order(kids[0], kids[1]).is_gt() {
             kids.swap(0, 1);
         }
-        let consts: Option<Vec<BitVec>> =
-            kids[..arity].iter().map(|&a| self.const_val(a)).collect();
-        if let Some(vals) = consts
-            && let Ok(out) = crate::ext::run_eval(o, &vals)
-            && out.get(k).is_some_and(|v| v.width() == w)
-        {
+        // A host returning an invalid tuple cannot justify folding any output.
+        let folded = self.const_val(kids[0]).and_then(|first| {
+            let mut vals = [first; crate::ext::MAX_ARGS];
+            for i in 1..arity {
+                vals[i] = self.const_val(kids[i])?;
+            }
+            crate::ext::run_eval_at(o, sig, &vals[..arity]).ok()
+        });
+        Ok(ExtCall {
+            reg,
+            op,
+            arity,
+            kids,
+            swappable,
+            folded,
+        })
+    }
+
+    fn ext_projection(&mut self, call: &ExtCall<'_>, k: usize, w: Width) -> Result<u32, Error> {
+        if let Some(out) = &call.folded {
             return self.mk_const(&out[k]);
         }
-        // A round trip: the call undoes an output of another call over it.
-        for rt in reg.round_trips(op.raw()) {
+        let (op, arity, kids) = (call.op, call.arity, call.kids);
+        // A round trip may name either call's arguments in their pre-canonical order.
+        for rt in call.reg.round_trips(op.raw()) {
             if usize::from(rt.g_output) != k || rt.args.len() != arity {
                 continue;
             }
@@ -744,23 +771,27 @@ impl Context {
             else {
                 continue;
             };
-            let inner = self.node(kids[pos]);
-            let Some((f_arity, f_out)) = inner.op.as_ext() else {
-                continue;
-            };
-            if inner.aux != rt.f || f_out != usize::from(rt.f_output) {
-                continue;
-            }
-            let fargs = [inner.a, inner.b, inner.c];
-            let fits = rt.args.iter().zip(&kids[..arity]).all(|(a, &x)| match *a {
-                crate::ext::InverseArg::Output => x == kids[pos],
-                crate::ext::InverseArg::Arg(i) => {
-                    usize::from(i) < f_arity && fargs[usize::from(i)] == x
+            for outer in ext_orders(kids, call.swappable) {
+                let inner = self.node(outer[pos]);
+                let Some((f_arity, f_out)) = inner.op.as_ext() else {
+                    continue;
+                };
+                let arg = usize::from(rt.f_arg);
+                if inner.aux != rt.f || f_out != usize::from(rt.f_output) || arg >= f_arity {
+                    continue;
                 }
-            });
-            let back = fargs[usize::from(rt.f_arg)];
-            if fits && usize::from(rt.f_arg) < f_arity && self.wid(back) == w.bits() {
-                return Ok(back);
+                let args = [inner.a, inner.b, inner.c];
+                for fargs in ext_orders(args, self.ext_can_swap(inner)) {
+                    let fits = rt.args.iter().zip(outer).all(|(a, x)| match *a {
+                        crate::ext::InverseArg::Output => x == outer[pos],
+                        crate::ext::InverseArg::Arg(i) => {
+                            fargs[..f_arity].get(usize::from(i)) == Some(&x)
+                        }
+                    });
+                    if fits && self.wid(fargs[arg]) == w.bits() {
+                        return Ok(fargs[arg]);
+                    }
+                }
             }
         }
         let code = OpCode::ext(arity, k)
@@ -768,6 +799,16 @@ impl Context {
         let mut n = Node::new(code, w.bits(), kids[0], kids[1], kids[2]);
         n.aux = op.raw();
         self.mk(n)
+    }
+
+    /// Validate the requested output before evaluating, and intern only that projection.
+    pub(crate) fn c_ext(&mut self, op: ExtId, k: usize, args: &[u32]) -> Result<u32, Error> {
+        let (reg, sig) = self.ext_sig(op, args)?;
+        let w = sig
+            .width(k)
+            .ok_or_else(|| Error::Unsupported(format!("no output {k}")))?;
+        let call = self.prepare_ext(&reg, op, &sig, args)?;
+        self.ext_projection(&call, k, w)
     }
 
     /// [`Context::c_ext`] for the operation at registry position `index` (from a node).
@@ -956,22 +997,20 @@ impl Context {
     /// Every output of the extension call `op(args)` (1 to 3 arguments), in order. Needs a
     /// context built with a registry holding `op`
     /// ([`with_registry`](Context::with_registry)); outputs of calls on constants are
-    /// constants.
-    pub fn ext(&mut self, op: crate::ext::ExtId, args: &[Expr]) -> Result<Vec<Expr>, Error> {
+    /// constants. Construction checks one signature and evaluates constant inputs once
+    /// for the whole tuple.
+    pub fn ext(&mut self, op: ExtId, args: &[Expr]) -> Result<Vec<Expr>, Error> {
         let ids = self.ids(args)?;
-        let (_, sig) = self.ext_sig(op, &ids)?;
-        (0..sig.len())
-            .map(|k| self.c_ext(op, k, &ids).map(|i| self.handle(i)))
+        let (reg, sig) = self.ext_sig(op, &ids)?;
+        let call = self.prepare_ext(&reg, op, &sig, &ids)?;
+        sig.outputs()
+            .enumerate()
+            .map(|(k, (_, w))| self.ext_projection(&call, k, w).map(|i| self.handle(i)))
             .collect()
     }
 
     /// Output `k` of the extension call `op(args)`.
-    pub fn ext_output(
-        &mut self,
-        op: crate::ext::ExtId,
-        k: usize,
-        args: &[Expr],
-    ) -> Result<Expr, Error> {
+    pub fn ext_output(&mut self, op: ExtId, k: usize, args: &[Expr]) -> Result<Expr, Error> {
         let ids = self.ids(args)?;
         let i = self.c_ext(op, k, &ids)?;
         Ok(self.handle(i))

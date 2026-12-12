@@ -2,9 +2,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
+use std::num::NonZeroU32;
 use std::rc::Rc;
 
-use super::{Context, Expr, Node, OpCode};
+use super::{Context, Expr, ExtCallKey, Node, OpCode};
 use crate::error::Error;
 use crate::hash::IdMap;
 use crate::value::narrow;
@@ -21,6 +22,7 @@ pub(super) struct Plan {
     has_native: bool,
     /// Needed only by mixed plans; homogeneous plans keep their simpler loops.
     routes: Vec<Route>,
+    projections: Projections,
     words: Vec<u128>,
     values: Vec<BitVec>,
 }
@@ -39,12 +41,71 @@ struct Instruction {
     node: Node,
 }
 
+/// One entry per reachable extension output, in evaluation order. The first
+/// output encountered computes the entire tuple and writes its siblings' slots.
+/// Only links are cached, so a warm plan never reuses a previous environment.
+#[derive(Default)]
+struct Projections(Vec<Projection>);
+
+struct Projection {
+    slot: u32,
+    width: u16,
+    output: u8,
+    first: bool,
+    // At most one entry per node. A successor always has a larger index.
+    next: Option<NonZeroU32>,
+}
+
+impl Projections {
+    fn record(&mut self, tails: &mut IdMap<ExtCallKey, usize>, slot: u32, n: Node) {
+        let Some((_, output)) = n.op.as_ext() else {
+            return;
+        };
+        let at = self.0.len();
+        let previous = tails.insert(n.ext_key(), at);
+        if let Some(i) = previous {
+            self.0[i].next = NonZeroU32::new(at as u32);
+        }
+        self.0.push(Projection {
+            slot,
+            width: n.width,
+            output: output as u8,
+            first: previous.is_none(),
+            next: None,
+        });
+    }
+
+    fn write(
+        &self,
+        first: &Projection,
+        out: &[BitVec],
+        mut put: impl FnMut(u32, BitVec),
+    ) -> Result<(), Error> {
+        let mut current = Some(first);
+        while let Some(p) = current {
+            let k = usize::from(p.output);
+            let v = out
+                .get(k)
+                .filter(|v| v.width().bits() == p.width)
+                .ok_or_else(|| {
+                    Error::Contract(format!(
+                        "extension output {k} changed its declared width or is missing"
+                    ))
+                })?;
+            put(p.slot, *v);
+            current = p.next.map(|i| &self.0[i.get() as usize]);
+        }
+        Ok(())
+    }
+}
+
 impl Plan {
     pub(super) fn clear(&mut self) {
         self.roots.clear();
         self.outputs.clear();
         self.instructions.clear();
         self.routes.clear();
+        self.projections.0.clear();
         self.words.clear();
         self.values.clear();
     }
@@ -65,12 +126,15 @@ impl Plan {
         self.clear();
         let order = cx.post_order_ids(roots);
         let mut slots = IdMap::default();
+        let mut tails = IdMap::default();
         slots.reserve(order.len());
         self.instructions.reserve(order.len());
         self.narrow = true;
         self.has_native = false;
         for id in order {
             let mut node = cx.node(id);
+            self.projections
+                .record(&mut tails, self.instructions.len() as u32, node);
             let native = Self::native_supported(node, |child| cx.wid(child));
             self.narrow &= native;
             self.has_native |= native;
@@ -196,18 +260,50 @@ impl Plan {
             })
             .collect())
     }
+}
 
+impl Projections {
+    /// Both mixed and all-wide plans use BitVec registers for extension outputs.
+    /// Later projections only read their prefilled register, even if unrelated
+    /// instructions or another invocation of the operation intervened.
+    fn fallback(
+        &self,
+        cx: &Context,
+        inst: &Instruction,
+        projections: &mut std::slice::Iter<'_, Projection>,
+        values: &mut [BitVec],
+        register: impl Fn(u32) -> usize,
+        env: &(impl Env + ?Sized),
+    ) -> Result<BitVec, Error> {
+        let get = |r| values[register(r)];
+        if inst.node.op.as_ext().is_some() {
+            let p = projections.next().expect("scheduled extension output");
+            if p.first {
+                let out = cx.eval_ext_outputs(inst.node, get)?;
+                self.write(p, &out, |slot, v| values[register(slot)] = v)?;
+            }
+            Ok(values[register(p.slot)])
+        } else {
+            cx.eval_node_mapped(inst.id, inst.node, get, |key, width| env.value(key, width))
+        }
+    }
+}
+
+impl Plan {
     fn run(&mut self, cx: &Context, env: &(impl Env + ?Sized)) -> Result<Vec<BitVec>, Error> {
         if self.narrow {
             return self.run_narrow(cx, env);
         }
+        let mut projections = self.projections.0.iter();
         if !self.has_native {
             for (slot, inst) in self.instructions.iter().enumerate() {
-                let v = cx.eval_node_mapped(
-                    inst.id,
-                    inst.node,
-                    |r| self.values[r as usize],
-                    |key, width| env.value(key, width),
+                let v = self.projections.fallback(
+                    cx,
+                    inst,
+                    &mut projections,
+                    &mut self.values,
+                    |r| r as usize,
+                    env,
                 )?;
                 self.values[slot] = v;
             }
@@ -227,11 +323,13 @@ impl Plan {
                             BitVec::wrapping_from_u128(cx.width_of(inst.id), v);
                     }
                 } else {
-                    let v = cx.eval_node_mapped(
-                        inst.id,
-                        inst.node,
-                        |r| self.values[self.routes[r as usize].value as usize],
-                        |key, width| env.value(key, width),
+                    let v = self.projections.fallback(
+                        cx,
+                        inst,
+                        &mut projections,
+                        &mut self.values,
+                        |r| self.routes[r as usize].value as usize,
+                        env,
                     )?;
                     self.values[route.value as usize] = v;
                     if route.word {
@@ -834,11 +932,16 @@ impl Context {
     ) -> Result<ArrayEvaluation, Error> {
         let order = self.post_order_ids(roots);
         let mut last_use = IdMap::default();
+        let mut projections = Projections::default();
+        let mut tails = IdMap::default();
         for &id in &order {
-            for input in array_inputs(self.node(id)) {
+            let n = self.node(id);
+            projections.record(&mut tails, id, n);
+            for input in array_inputs(n) {
                 last_use.insert(input, id);
             }
         }
+        let mut outputs = projections.0.iter();
         let mut values = ArrayEvaluation::default();
         let ArrayEvaluation {
             words,
@@ -898,6 +1001,15 @@ impl Context {
                     let eq = versions[&n.a].extensional_eq(&versions[&n.b]);
                     words.insert(id, BitVec::from_bool(eq));
                 }
+                op if op.as_ext().is_some() => {
+                    let p = outputs.next().expect("scheduled extension output");
+                    if p.first {
+                        let out = self.eval_ext_outputs(n, |c| words[&c])?;
+                        projections.write(p, &out, |slot, v| {
+                            words.insert(slot, v);
+                        })?;
+                    }
+                }
                 _ => {
                     let v = self.eval_node(id, |c| words[&c], |k, w| env.value(k, w))?;
                     words.insert(id, v);
@@ -913,7 +1025,8 @@ impl Context {
     }
 
     /// Evaluates `roots` under `env`. Iterative and memoized per call: a shared node is
-    /// evaluated once. Repeating the same root set reuses its evaluation schedule and
+    /// evaluated once. Outputs of the same host call share one evaluation, even when
+    /// requested through separate roots. Repeating the same root set reuses its schedule and
     /// register storage; symbol values are read from `env` on every call.
     pub fn eval(
         &mut self,
@@ -997,8 +1110,8 @@ impl Context {
             OpCode::Concat => BitVec::concat(&get(n.a), &get(n.b))?,
             OpCode::Select => BitVec::select(&get(n.a), &get(n.b), &get(n.c))?,
             op if op.as_ext().is_some() => {
-                let args: Vec<BitVec> = n.children().map(&get).collect();
-                self.eval_ext(i, &args)?
+                let (_, k) = op.as_ext().unwrap();
+                self.eval_ext_outputs(n, get)?[k]
             }
             op => {
                 if let Some(u) = op.as_un() {
@@ -1021,21 +1134,26 @@ impl Context {
         })
     }
 
-    /// The value of extension node `i` for argument values `args` (validated against the
-    /// operation's declared widths).
-    pub(crate) fn eval_ext(&self, i: u32, args: &[BitVec]) -> Result<BitVec, Error> {
-        let n = self.node(i);
-        let (_, k) = n.op.as_ext().unwrap_or((1, 0));
+    fn eval_ext_outputs(&self, n: Node, get: impl Fn(u32) -> BitVec) -> Result<Vec<BitVec>, Error> {
+        let mut args = [BitVec::zero(Width::W1); crate::ext::MAX_ARGS];
+        for (dst, child) in args.iter_mut().zip(n.children()) {
+            *dst = get(child);
+        }
+        let (arity, k) = n.op.as_ext().expect("extension output");
         let op = self
             .registry
             .as_deref()
             .and_then(|r| r.op_at(n.aux))
             .ok_or_else(|| Error::Contract("an extension node without its operation".into()))?;
-        let out = crate::ext::run_eval(op, args)
+        let out = crate::ext::run_eval(op, &args[..arity])
             .map_err(|why| Error::Contract(format!("`{}`: {why}", op.name())))?;
-        out.get(k)
-            .copied()
-            .ok_or_else(|| Error::Contract(format!("`{}` has no output {k}", op.name())))
+        if k >= out.len() {
+            return Err(Error::Contract(format!(
+                "`{}` has no output {k}",
+                op.name()
+            )));
+        }
+        Ok(out)
     }
 
     /// Simultaneously replaces every occurrence of each `from` by its `to` in `roots`
@@ -1143,19 +1261,44 @@ impl Context {
         roots: &[u32],
         repl: &IdMap<u32, u32>,
     ) -> Result<Vec<u32>, Error> {
-        self.try_substitute_ids(roots, repl, &mut || Ok(()))
+        self.try_substitute_ids(roots, repl, |_, _| false, &mut || Ok(()))
     }
 
-    pub(crate) fn try_substitute_ids<E: From<Error>>(
+    /// Simultaneous substitution during simplification. Opaque extension calls can be
+    /// replaced as a whole, but substitutions in other branches never touch their inputs.
+    pub(crate) fn substitute_visible_ids(
+        &mut self,
+        roots: &[u32],
+        repl: &IdMap<u32, u32>,
+    ) -> Result<Vec<u32>, Error> {
+        self.try_substitute_visible_ids(roots, repl, &mut || Ok(()))
+    }
+
+    pub(crate) fn try_substitute_visible_ids<E: From<Error>>(
         &mut self,
         roots: &[u32],
         repl: &IdMap<u32, u32>,
         visit: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Vec<u32>, E> {
+        self.try_substitute_ids(roots, repl, Self::is_opaque_call, visit)
+    }
+
+    fn try_substitute_ids<E: From<Error>>(
+        &mut self,
+        roots: &[u32],
+        repl: &IdMap<u32, u32>,
+        leaf: impl Fn(&Self, u32) -> bool,
+        visit: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Vec<u32>, E> {
         if repl.is_empty() {
             return Ok(roots.to_vec());
         }
-        let order = self.try_post_order_ids(roots, |e| repl.contains_key(&e.index()), visit)?;
+        let order = self.try_post_order_with_leaves(
+            roots,
+            |e| repl.contains_key(&e.index()),
+            &leaf,
+            visit,
+        )?;
         // What each node becomes: a replaced node what `repl` says, a node walked what it was
         // rebuilt into (itself where no operand changed), in a leased table. (The walk is of
         // everything below the roots, and a copy of `repl` grown to that was a hash map of
@@ -1167,6 +1310,11 @@ impl Context {
         };
         for i in order {
             visit()?;
+            // Even if an argument was rewritten via another path, keep this leaf intact.
+            if leaf(self, i) {
+                new.insert(i, i);
+                continue;
+            }
             let n = self.node(i);
             let mut kids = [n.a, n.b, n.c];
             let mut changed = false;

@@ -340,7 +340,6 @@ impl OpCode {
     ];
 
     /// Bitmask of all extension opcodes in `Meta::ops`.
-    #[cfg(feature = "prove")]
     pub(crate) const EXT_OPS_MASK: u128 = ((1u128 << EXT.len()) - 1) << (OpCode::Ext1o0 as u8);
 
     /// Bitmask of all array opcodes in `Meta::ops`.
@@ -445,7 +444,25 @@ pub(crate) const AUX_POOLED: u8 = 1;
 
 const _: () = assert!(core::mem::size_of::<Node>() == 16);
 
+/// One application in this arena, independent of the output being read. The
+/// arity distinguishes a missing argument from a genuine operand at index 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ExtCallKey {
+    op: u8,
+    arity: u8,
+    args: [u32; 3],
+}
+
 impl Node {
+    pub(crate) fn ext_key(self) -> ExtCallKey {
+        debug_assert!(self.op.as_ext().is_some());
+        ExtCallKey {
+            op: self.aux,
+            arity: self.op.arity() as u8,
+            args: [self.a, self.b, self.c],
+        }
+    }
+
     pub(crate) const fn new(op: OpCode, width: u16, a: u32, b: u32, c: u32) -> Node {
         Node {
             op,

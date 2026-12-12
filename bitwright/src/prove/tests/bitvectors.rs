@@ -313,6 +313,247 @@ fn boundary_values(w: Width) -> Vec<BitVec> {
     ]
 }
 
+fn reference_product(x: BitVec, y: BitVec) -> reference::Bits {
+    reference::bin(
+        reference::BinOp::Mul,
+        &reference_value(x),
+        &reference_value(y),
+    )
+}
+
+// Build each predicate in a fresh circuit so no previous use of the full product
+// can mask a mistake in lowering a zero test or a slice on its own.
+fn check_product_predicates(
+    cx: &mut Context,
+    word: Expr,
+    inputs: &[(SymbolKey, Vec<BitVec>)],
+    values: &[reference::Bits],
+) {
+    use CmpOpExt::{Eq, Ne, Uge, Ugt, Ule, Ult};
+    let w = cx.width(word).unwrap();
+    for (op, k) in [(Eq, 0), (Ne, 0), (Ule, 0), (Ugt, 0), (Ult, 1), (Uge, 1)] {
+        let constant = cx.constant_u64(w, k).unwrap();
+        let predicate = cx.cmp(op, word, constant).unwrap();
+        let rhs = reference::Bits::from_u128(w.bits(), u128::from(k));
+        let expected: Vec<_> = values
+            .iter()
+            .map(|v| {
+                reference::Bits::from_u128(1, u128::from(reference::cmp(ref_cmp(op), v, &rhs)))
+            })
+            .collect();
+        Circuit::new(cx, predicate).check(inputs, &expected);
+    }
+}
+
+#[test]
+fn all_small_product_windows_and_unsigned_zero_tests_match_reference() {
+    for bits in 1..=5 {
+        let w = Width::new(bits).unwrap();
+        let mut cx = Context::new();
+        let x = cx.symbol("x", w).unwrap();
+        let y = cx.symbol("y", w).unwrap();
+        let p = cx.mul(x, y).unwrap();
+        let count = 1u64 << (2 * bits);
+        for start in (0..count).step_by(64) {
+            let mut xs = Vec::new();
+            let mut ys = Vec::new();
+            let mut products = Vec::new();
+            for i in start..(start + 64).min(count) {
+                let a = BitVec::wrapping_from_u64(w, i);
+                let b = BitVec::wrapping_from_u64(w, i >> bits);
+                xs.push(a);
+                ys.push(b);
+                products.push(reference_product(a, b));
+            }
+            let inputs = [(SymbolKey::from("x"), xs), (SymbolKey::from("y"), ys)];
+            for lo in 0..bits {
+                for len in 1..=bits - lo {
+                    let slice = cx.extract(p, lo, Width::new(len).unwrap()).unwrap();
+                    let values: Vec<_> = products
+                        .iter()
+                        .map(|p| reference::extract(p, lo, len))
+                        .collect();
+                    Circuit::new(&mut cx, slice).check(&inputs, &values);
+                    check_product_predicates(&mut cx, slice, &inputs, &values);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn joint_product_views_preserve_each_observation_and_optional_full_word() {
+    let mut cx = Context::new();
+    let w = Width::new(37).unwrap();
+    let x = cx.symbol("x", w).unwrap();
+    let y = cx.symbol("y", w).unwrap();
+    let p = cx.mul(x, y).unwrap();
+    let low = cx.trunc(p, Width::W4).unwrap();
+    let overlap = cx.extract(p, 2, Width::new(7).unwrap()).unwrap();
+    let distant = cx.extract(p, 11, Width::new(5).unwrap()).unwrap();
+    let mask = cx.constant_u64(w, 0x3f).unwrap();
+    let padded = cx.bin(BinOp::And, p, mask).unwrap();
+    let prefix = cx.trunc(p, Width::new(19).unwrap()).unwrap();
+    let signed = cx.sext(prefix, w).unwrap();
+    let neg = cx.un(UnOp::Neg, signed).unwrap();
+    let zero = cx.zero(w).unwrap();
+    let clear = cx.eq(neg, zero).unwrap();
+    let mut joint = low;
+    for next in [overlap, distant, padded, clear] {
+        joint = cx.concat(joint, next).unwrap();
+    }
+
+    // Distinguish the zero test's cutoff from the last demanded slice and
+    // exercise carries from bits below that slice.
+    let mut xs = boundary_values(w);
+    for bit in [16, 18, 19] {
+        xs.push(BitVec::from_u64(w, 1 << bit).unwrap());
+    }
+    let mut rng = Rng(0x6719_580d);
+    let mut ys = vec![BitVec::one(w); xs.len()];
+    for _ in xs.len()..64 {
+        xs.push(BitVec::wrapping_from_u64(w, rng.next()));
+        ys.push(BitVec::wrapping_from_u64(w, rng.next()));
+    }
+    let products: Vec<_> = xs
+        .iter()
+        .zip(&ys)
+        .map(|(&x, &y)| reference_product(x, y))
+        .collect();
+    let inputs = [(SymbolKey::from("x"), xs), (SymbolKey::from("y"), ys)];
+    let expected: Vec<_> = products
+        .iter()
+        .map(|p| {
+            let mut view = reference::extract(p, 0, 4);
+            for (lo, len) in [(2, 7), (11, 5)] {
+                view = reference::concat(&view, &reference::extract(p, lo, len));
+            }
+            let padded = reference::zext(&reference::extract(p, 0, 6), w.bits());
+            let clear = reference::extract(p, 0, 19) == reference::Bits::zero(19);
+            let flag = reference::Bits::from_u128(1, u128::from(clear));
+            reference::concat(&reference::concat(&view, &padded), &flag)
+        })
+        .collect();
+    Circuit::new(&mut cx, joint).check(&inputs, &expected);
+    let full = cx.concat(joint, p).unwrap();
+    let mixed: Vec<_> = expected
+        .iter()
+        .zip(&products)
+        .map(|(v, p)| reference::concat(v, p))
+        .collect();
+    Circuit::new(&mut cx, full).check(&inputs, &mixed);
+}
+
+#[test]
+fn product_zero_for_squares_and_constant_factors() {
+    for bits in [5, 6] {
+        let w = Width::new(bits).unwrap();
+        let mut cx = Context::new();
+        let x = cx.symbol("x", w).unwrap();
+        let values = (0..1u64 << bits)
+            .map(|i| BitVec::from_u64(w, i).unwrap())
+            .collect::<Vec<_>>();
+        let inputs = [(SymbolKey::from("x"), values)];
+        for k in [None, Some(3), Some(6), Some(12), Some(24)] {
+            let factor = k.map(|v| BitVec::from_u64(w, v).unwrap());
+            let y = factor.map_or(x, |v| cx.constant(&v).unwrap());
+            let p = cx.mul(x, y).unwrap();
+            let expected: Vec<_> = inputs[0]
+                .1
+                .iter()
+                .map(|&v| reference_product(v, factor.unwrap_or(v)))
+                .collect();
+            check_product_predicates(&mut cx, p, &inputs, &expected);
+        }
+    }
+}
+
+#[test]
+fn widening_a_wrapped_product_cannot_restore_discarded_bits() {
+    // At k = m+n-2, two sign bits alone multiply to zero modulo 2^k.
+    // The next larger width keeps that bit, even for signed inputs.
+    for (m, n) in [(1, 3), (3, 5), (8, 8), (31, 35), (65, 66)] {
+        let (a, b) = (Width::new(m).unwrap(), Width::new(n).unwrap());
+        let mut cx = Context::new();
+        let x = cx.symbol("x", a).unwrap();
+        let y = cx.symbol("y", b).unwrap();
+        let xs = boundary_values(a);
+        let ys = boundary_values(b);
+        let pairs: Vec<_> = xs
+            .iter()
+            .flat_map(|&x| ys.iter().map(move |&y| (x, y)))
+            .collect();
+        let inputs = [
+            (
+                SymbolKey::from("x"),
+                pairs.iter().map(|&(x, _)| x).collect(),
+            ),
+            (
+                SymbolKey::from("y"),
+                pairs.iter().map(|&(_, y)| y).collect(),
+            ),
+        ];
+        let wide = Width::new(m + n + 3).unwrap();
+        let sx = cx.sext(x, wide).unwrap();
+        let zy = cx.zext(y, wide).unwrap();
+        let p = cx.mul(sx, zy).unwrap();
+        let products: Vec<_> = pairs
+            .iter()
+            .map(|&(x, y)| {
+                let x = reference::sext(&reference_value(x), wide.bits());
+                let y = reference::zext(&reference_value(y), wide.bits());
+                reference::bin(reference::BinOp::Mul, &x, &y)
+            })
+            .collect();
+        for k in [m + n - 2, m + n - 1] {
+            let low = cx.trunc(p, Width::new(k).unwrap()).unwrap();
+            let signed = cx.sext(low, wide).unwrap();
+            let wrapped = cx.zext(signed, Width::W512).unwrap();
+            let expected: Vec<_> = products
+                .iter()
+                .map(|v| {
+                    let low = reference::extract(v, 0, k);
+                    reference::zext(&reference::sext(&low, wide.bits()), 512)
+                })
+                .collect();
+            check_product_predicates(&mut cx, wrapped, &inputs, &expected);
+        }
+    }
+}
+
+#[test]
+fn wide_product_prefixes_keep_carries_and_high_limb_zero_divisors() {
+    let w = Width::W512;
+    let mut cx = Context::new();
+    let x = cx.symbol("x", w).unwrap();
+    let y = cx.symbol("y", w).unwrap();
+    let p = cx.mul(x, y).unwrap();
+    let mut xs = boundary_values(w);
+    let mut ys = xs.clone();
+    let power = |bit: u16| BitVec::smin(Width::new(bit + 1).unwrap()).zext(w).unwrap();
+    for i in [1, 63, 64, 127, 255, 256, 511] {
+        for j in [511 - i, 512 - i] {
+            xs.push(power(i));
+            ys.push(power(j));
+        }
+    }
+    let products: Vec<_> = xs
+        .iter()
+        .zip(&ys)
+        .map(|(&x, &y)| reference_product(x, y))
+        .collect();
+    let inputs = [(SymbolKey::from("x"), xs), (SymbolKey::from("y"), ys)];
+    check_product_predicates(&mut cx, p, &inputs, &products);
+    for (lo, len) in [(0, 1), (0, 13), (5, 11), (60, 9), (127, 3)] {
+        let slice = cx.extract(p, lo, Width::new(len).unwrap()).unwrap();
+        let expected: Vec<_> = products
+            .iter()
+            .map(|v| reference::extract(v, lo, len))
+            .collect();
+        Circuit::new(&mut cx, slice).check(&inputs, &expected);
+    }
+}
+
 fn check_pairs(w: Width, pairs: &[(BitVec, BitVec)]) {
     let mut cx = Context::new();
     let x = cx.symbol("x", w).unwrap();

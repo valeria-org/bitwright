@@ -246,6 +246,36 @@ fn low_even_product_repair_does_not_constrain_the_free_high_bits() {
 }
 
 #[test]
+fn xor_labels_share_their_anchor_in_a_single_sample() {
+    let mut cx = Context::new();
+    let claim = cx
+        .parse(
+            "~(((a:64 ^ b:64) + 77 == 0) & (c:64 ^ d:64 == 29) & (b ^ d == 123) \
+                & ((u:64 ^ v:64 ^ 97 | u ^ w:64 ^ 81) == 0) & (v ^ q:64 == 35))",
+            &crate::ParseOptions::default(),
+        )
+        .unwrap();
+    let (tested, model) = guard_samples(&mut cx, claim.index(), 64).unwrap();
+    assert!(tested <= 64);
+    let witness = model.expect("both XOR components should be satisfied");
+    assert!(cx.eval(&[claim], &witness[..]).unwrap()[0].is_zero());
+}
+
+#[test]
+fn contradictory_xor_cycle_cannot_be_a_counterexample() {
+    let mut cx = Context::new();
+    let claim = cx
+        .parse(
+            "~((x:64 ^ y:64 == 10) & (y ^ z:64 == 15) & (x ^ z == 4))",
+            &crate::ParseOptions::default(),
+        )
+        .unwrap();
+    let (tested, model) = guard_samples(&mut cx, claim.index(), 64).unwrap();
+    assert_eq!(tested, 64);
+    assert!(model.is_none());
+}
+
+#[test]
 fn unreachable_product_residue_is_only_a_sampling_miss() {
     let mut cx = Context::new();
     let claim = cx

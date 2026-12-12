@@ -369,11 +369,14 @@ export async function instantiate(bytes) {
       const out = call(OPS.functionalDef, asrt, [target, ...inputs].join("\0"), width);
       return out === "" ? null : out;
     },
-    // Equality saturation over built-in equations (`mode`: "tree" | "dag" | "latency", `extended`,
-    // `iterations`, `groups`, `assume`): returns a cheaper expression or null.
+    // Equality saturation over built-in equations (`mode`: "tree" | "dag" | "latency" | "bitWork",
+    // `extended`, `iterations`, `groups`, `assume`). "bitWork" scores shared nodes once by
+    // operator and width. Returns a cheaper expression or null.
     saturate: (text, width = 64, opts = {}) => {
       const lines = [];
-      if (opts.mode) lines.push(`mode ${word(opts.mode, "mode")}`);
+      if (opts.mode === "bitWork") lines.push("mode bit_work");
+      else if (opts.mode) lines.push(`mode ${word(opts.mode, "mode")}`);
+      else if (opts.bitWork) lines.push("bit_work");
       else if (opts.latency) lines.push("latency");
       else if (opts.dag) lines.push("dag");
       if (opts.extended) lines.push("extended");
@@ -384,12 +387,16 @@ export async function instantiate(bytes) {
       return out === "" ? null : out;
     },
     // Synthesis with explicit options (`maxSize`, `rotations`, `bitops`, `extended`, `comparisons`,
-    // `selects`, `maxConsts`, `conflicts`, `propagations`, `assume`): returns candidate or null.
+    // `selects`, `maxConsts`, `conflicts`, `propagations`, `assume`). `mixedWidths` searches across
+    // intermediate widths. `bitWork` enables that search and accepts lower estimated work even
+    // with more nodes. Returns a proved candidate or null.
     synthesizeWith: (text, width = 64, opts = {}) => {
       const lines = [];
       if (opts.extended) lines.push("extended");
       if (opts.rotations) lines.push("rotations");
       if (opts.bitops) lines.push("bitops");
+      if (opts.mixedWidths) lines.push("mixed_widths");
+      if (opts.bitWork) lines.push("bit_work");
       if (opts.maxSize !== undefined) lines.push(`max_size ${Number(opts.maxSize)}`);
       if (opts.comparisons !== undefined) lines.push(`comparisons ${opts.comparisons ? 1 : 0}`);
       if (opts.selects !== undefined) lines.push(`selects ${opts.selects ? 1 : 0}`);

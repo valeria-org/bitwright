@@ -26,6 +26,55 @@ pub(crate) fn bv_xor(a: &BitVec, b: &BitVec) -> BitVec {
 pub(crate) fn bv_not(a: &BitVec) -> BitVec {
     BitVec::un_unchecked(UnOp::Not, a)
 }
+
+/// Intersection of the rotations of a mask over the count's bit cube.
+/// Each unknown bit doubles the possible counts. Rotation distributes over
+/// intersection, so one extra rotation per bit suffices. If a rotation by
+/// 2^i fixes the mask, every higher bit fixes it as well. In particular, do
+/// not truncate a wide count to a machine word for non-power-of-two widths.
+pub(crate) fn rotate_all(op: BinOp, mask: BitVec, count: &KnownBits) -> BitVec {
+    debug_assert!(matches!(op, BinOp::RotL | BinOp::RotR));
+    if mask.is_zero() || mask.is_ones() {
+        return mask;
+    }
+    let w = mask.width();
+    let fixed = count.known();
+    if trailing_zeros(&fixed) >= w.bits().next_power_of_two().ilog2() {
+        // Every position is possible and the mask has a zero.
+        return BitVec::zero(w);
+    }
+    let mut result = BitVec::bin_unchecked(op, &mask, &count.one);
+    let mut delta = 1u16;
+    for bit in 0..w.bits() {
+        if delta == 0 {
+            break;
+        }
+        if fixed.bit(bit) == Some(false) {
+            let amount = BitVec::wrapping_from_u64(w, u64::from(delta));
+            let rotated = BitVec::bin_unchecked(op, &result, &amount);
+            if rotated == result {
+                break;
+            }
+            result = bv_and(&result, &rotated);
+            if result.is_zero() {
+                break;
+            }
+        }
+        delta = (delta * 2) % w.bits();
+    }
+    result
+}
+
+impl KnownBits {
+    /// Bits common to every possible rotation. Unknown count bits may be
+    /// correlated, so treating them independently can only lose precision.
+    pub(crate) fn rotated(&self, op: BinOp, count: &KnownBits) -> Self {
+        Self::from_masks(
+            rotate_all(op, self.zero, count),
+            rotate_all(op, self.one, count),
+        )
+    }
+}
 pub(crate) fn bv_add(a: &BitVec, b: &BitVec) -> BitVec {
     BitVec::bin_unchecked(BinOp::Add, a, b)
 }

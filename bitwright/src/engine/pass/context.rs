@@ -1258,7 +1258,7 @@ fn put_in<E: From<Error>>(
     let cone = match cache {
         Some(cone) => cone,
         None => {
-            let order = cx.try_post_order_ids(&[e], |_| false, visit)?;
+            let order = cx.try_simplification_order(&[e], visit)?;
             let mut members = IdMap::default();
             for &id in &order {
                 visit()?;
@@ -1406,7 +1406,8 @@ fn put_in<E: From<Error>>(
         }
         let nd = cx.node(u);
         let arity = nd.op.arity();
-        if arity == 0 {
+        // A shared argument may have been specialized through another consumer.
+        if arity == 0 || cx.is_opaque_call(u) {
             continue;
         }
         let mut kids = [nd.a, nd.b, nd.c];
@@ -1593,7 +1594,7 @@ pub(super) fn push(
 ) -> Result<Option<u32>, super::Stop> {
     const MAX_SPINE: usize = 128;
     let start = cx.len() as u32;
-    let order = cx.try_post_order_ids(&[root], |_| false, visit)?;
+    let order = cx.try_simplification_order(&[root], visit)?;
     if !order.iter().any(|&id| {
         let nd = cx.node(id);
         nd.op == OpCode::Select || (nd.op == OpCode::And && nd.width == 1) || nd.op == OpCode::Mul
@@ -1607,6 +1608,9 @@ pub(super) fn push(
     }
     for &id in &order {
         visit()?;
+        if cx.is_opaque_call(id) {
+            continue;
+        }
         let nd = cx.node(id);
         let parent_is_and1 = nd.op == OpCode::And && nd.width == 1;
         for c in nd.children() {
@@ -1652,7 +1656,7 @@ pub(super) fn push(
                 let mut leaves = Vec::with_capacity(raw_leaves.len());
                 let mut folded_zero = false;
                 for raw in raw_leaves {
-                    let cur = cx.try_substitute_ids(&[raw], &pushed, visit)?[0];
+                    let cur = cx.try_substitute_visible_ids(&[raw], &pushed, visit)?[0];
                     if let Some(cv) = cx.const_val(cur) {
                         if cv.is_zero() {
                             folded_zero = true;
@@ -1799,10 +1803,10 @@ pub(super) fn push(
                 if ft.is_empty() && ff.is_empty() {
                     continue;
                 }
-                let c = cx.try_substitute_ids(&[n.a], &pushed, visit)?[0];
+                let c = cx.try_substitute_visible_ids(&[n.a], &pushed, visit)?[0];
                 let (t, f) = (
-                    cx.try_substitute_ids(&[n.b], &pushed, visit)?[0],
-                    cx.try_substitute_ids(&[n.c], &pushed, visit)?[0],
+                    cx.try_substitute_visible_ids(&[n.b], &pushed, visit)?[0],
+                    cx.try_substitute_visible_ids(&[n.c], &pushed, visit)?[0],
                 );
                 let (mut t_cone, mut f_cone) = (None, None);
                 let t2 = put_in(cx, t, &ft, false, &mut t_cone, visit)?;
@@ -1842,13 +1846,13 @@ pub(super) fn push(
                 if fc.is_empty() {
                     continue;
                 }
-                let t1 = cx.try_substitute_ids(&[t], &pushed, visit)?[0];
+                let t1 = cx.try_substitute_visible_ids(&[t], &pushed, visit)?[0];
                 let t2 = put_in(cx, t1, &fc, false, &mut None, visit)?;
                 if t2 == t1 {
                     continue;
                 }
                 let z = if t == n.b { n.a } else { n.b };
-                let z = cx.try_substitute_ids(&[z], &pushed, visit)?[0];
+                let z = cx.try_substitute_visible_ids(&[z], &pushed, visit)?[0];
                 cx.c_bin(BinOp::Mul, z, t2)?
             }
             _ => continue,
@@ -1862,7 +1866,7 @@ pub(super) fn push(
     if pushed.is_empty() {
         return Ok(None);
     }
-    let r = cx.try_substitute_ids(&[root], &pushed, visit)?[0];
+    let r = cx.try_substitute_visible_ids(&[root], &pushed, visit)?[0];
     Ok((r != root).then_some(r))
 }
 
@@ -1870,12 +1874,15 @@ pub(super) fn push(
 /// factors) test, a condition and its complement counted as one, when one is tested twice.
 #[cfg_attr(not(feature = "mba"), allow(dead_code))]
 pub(super) fn most_tested(cx: &mut Context, root: u32) -> Result<Option<u32>, Error> {
-    let order = cx.post_order_ids(&[root]);
+    let order = cx.simplification_order(&[root]);
     let is_bool_root = cx.wid(root) == 1;
     let mut node_uses: IdMap<u32, u32> = IdMap::default();
     if is_bool_root {
         *node_uses.entry(root).or_default() += 1;
         for &id in &order {
+            if cx.is_opaque_call(id) {
+                continue;
+            }
             for ch in cx.node(id).children() {
                 *node_uses.entry(ch).or_default() += 1;
             }
@@ -1938,10 +1945,13 @@ pub(super) fn most_tested(cx: &mut Context, root: u32) -> Result<Option<u32>, Er
 /// input symbol (`OpCode::Sym`).
 #[cfg_attr(not(feature = "mba"), allow(dead_code))]
 pub(super) fn has_sym_select_guard(cx: &mut Context, root: u32) -> bool {
-    let order = cx.post_order_ids(&[root]);
+    let order = cx.simplification_order(&[root]);
     let mut node_uses: IdMap<u32, u32> = IdMap::default();
     *node_uses.entry(root).or_default() += 1;
     for &id in &order {
+        if cx.is_opaque_call(id) {
+            continue;
+        }
         for ch in cx.node(id).children() {
             *node_uses.entry(ch).or_default() += 1;
         }
@@ -2047,7 +2057,7 @@ impl Dep {
 /// the context folds to a constant for each case: the table is exact, at every input.
 #[cfg_attr(not(feature = "mba"), allow(dead_code))]
 pub(super) fn cut(cx: &mut Context, root: u32, fuel: u64) -> Result<Option<u32>, Error> {
-    let order = cx.post_order_ids(&[root]);
+    let order = cx.simplification_order(&[root]);
     let mut dep: IdMap<u32, Dep> = IdMap::default();
     // Each variable's complement spelling, and the variable such a spelling negates.
     let mut other: IdMap<u32, u32> = IdMap::default();
@@ -2056,6 +2066,17 @@ pub(super) fn cut(cx: &mut Context, root: u32, fuel: u64) -> Result<Option<u32>,
         let n = cx.node(i);
         if cx.is_const(i) {
             dep.insert(i, Dep::Of(Vec::new()));
+            continue;
+        }
+        if cx.is_opaque_call(i) {
+            dep.insert(
+                i,
+                if n.width == 1 {
+                    Dep::Cond(i)
+                } else {
+                    Dep::Open
+                },
+            );
             continue;
         }
         // Inputs, extension calls and floating point are not folded on constants: open.
@@ -2102,7 +2123,7 @@ pub(super) fn cut(cx: &mut Context, root: u32, fuel: u64) -> Result<Option<u32>,
     let piece = |dep: &IdMap<u32, Dep>, i: u32| matches!(&dep[&i], Dep::Of(s) if !s.is_empty());
     let mut outer: Vec<u32> = Vec::new();
     for &i in &order {
-        if piece(&dep, i) {
+        if piece(&dep, i) || cx.is_opaque_call(i) {
             continue;
         }
         for c in cx.node(i).children() {
@@ -2155,7 +2176,7 @@ pub(super) fn cut(cx: &mut Context, root: u32, fuel: u64) -> Result<Option<u32>,
                     at.insert(o, if set { zero } else { one });
                 }
             }
-            values.push(cx.substitute_ids(&pieces, &at)?);
+            values.push(cx.substitute_visible_ids(&pieces, &at)?);
         }
         for (k, &p) in pieces.iter().enumerate() {
             if values.iter().any(|vs| !cx.is_const(vs[k])) {
@@ -2175,7 +2196,7 @@ pub(super) fn cut(cx: &mut Context, root: u32, fuel: u64) -> Result<Option<u32>,
     if repl.is_empty() {
         return Ok(None);
     }
-    let r = cx.substitute_ids(&[root], &repl)?[0];
+    let r = cx.substitute_visible_ids(&[root], &repl)?[0];
     Ok((r != root).then_some(r))
 }
 

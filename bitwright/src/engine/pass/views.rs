@@ -21,15 +21,6 @@ use crate::expr::{Context, OpCode};
 use crate::hash::{IdMap, combine};
 use crate::ops::{CmpOp, UnOp};
 
-/// A full-width proof from this run can also answer comparisons and masked queries on the same
-/// words, preserving any assumption reliance `Fin`.
-pub(super) fn known(r: &Runner<'_, '_>, a: u32, b: u32) -> Option<Fin> {
-    if a == b {
-        return Some(Fin::FINAL);
-    }
-    r.demanded.view_equal.get(&(a.min(b), a.max(b))).copied()
-}
-
 const VIEWS: u128 =
     bit(OpCode::Extract) | bit(OpCode::Zext) | bit(OpCode::Sext) | bit(OpCode::Concat);
 const MIN_CAP: u64 = 256;
@@ -140,8 +131,9 @@ pub(super) fn prove_pair(
         return Ok(None);
     }
     let key = (a.min(b), a.max(b));
-    if let Some(&fin) = r.demanded.view_equal.get(&key) {
-        return Ok(Some(fin));
+    let all = BitVec::ones(cx.width_of(a));
+    if let Some((diff, fin)) = super::relations::xor_on(r, cx, a, b, &all)? {
+        return Ok(diff.is_zero().then_some(fin));
     }
     if r.demanded.view_refuted.contains_key(&key) {
         return Ok(None);
@@ -155,7 +147,7 @@ pub(super) fn prove_pair(
     // Tier 1: Bit-provenance (`1..=512`).
     match super::shuffle::decide_cmp_by_bits(r, cx, CmpOp::Eq, a, b)? {
         Some(true) => {
-            r.demanded.view_equal.insert(key, Fin::FINAL);
+            r.relations.record(a, b, all, Fin::FINAL);
             return Ok(Some(Fin::FINAL));
         }
         Some(false) => {
@@ -167,14 +159,14 @@ pub(super) fn prove_pair(
 
     // Tier 2: Ring polynomials + slice/mask basis refinement (`1..=512`).
     if super::poly::equal(r, cx, a, b)? {
-        r.demanded.view_equal.insert(key, Fin::FINAL);
+        r.relations.record(a, b, all, Fin::FINAL);
         return Ok(Some(Fin::FINAL));
     }
 
     // Tier 3: Bitwise truth tables (`1..=512`).
     match super::bitwise::equal(r, cx, a, b)? {
         (Some(true), fin) => {
-            r.demanded.view_equal.insert(key, fin);
+            r.relations.record(a, b, all, fin);
             return Ok(Some(fin));
         }
         (Some(false), fin) if fin.rel.is_none() => {
@@ -186,13 +178,13 @@ pub(super) fn prove_pair(
 
     // Tier 4: Linear MBA corner signatures (`1..=512`).
     if super::linear_mba::equal(r, cx, a, b)? {
-        r.demanded.view_equal.insert(key, Fin::FINAL);
+        r.relations.record(a, b, all, Fin::FINAL);
         return Ok(Some(Fin::FINAL));
     }
 
     // Tier 5: Non-destructive Z-floor (`words`) lens (`1..=128`).
     if let Some(fin) = super::words::prove_equal(r, cx, a, b, cx.wid(a))? {
-        r.demanded.view_equal.insert(key, fin);
+        r.relations.record(a, b, all, fin);
         return Ok(Some(fin));
     }
 
@@ -225,7 +217,7 @@ pub(super) fn prove_pair(
     r.meter.charge(Counter::PassWork, cost.min(left))?;
     match proof.verdict {
         EqualityVerdict::Proved => {
-            r.demanded.view_equal.insert(key, Fin::FINAL);
+            r.relations.record(a, b, all, Fin::FINAL);
             Ok(Some(Fin::FINAL))
         }
         EqualityVerdict::Refuted | EqualityVerdict::Budget => {
@@ -361,6 +353,10 @@ pub(super) fn merge(
             a
         };
         if let Some(pf) = prove_pair(r, cx, cand_a, b, remaining)? {
+            if is_comp {
+                let all = BitVec::ones(cx.width_of(a));
+                r.relations.link(a, b, all, all, pf);
+            }
             merge_fin = merge_fin.and(pf);
             reps.insert(b, cand_a);
             if b == root {

@@ -2585,12 +2585,11 @@ impl Solver {
         if inputs.contains(&target) {
             return Ok(Some(target));
         }
-        if built_from_inputs(cx, target, inputs) {
-            if let CheckCand::Verified(out) =
+        if built_from_inputs(cx, target, inputs)
+            && let CheckCand::Verified(out) =
                 self.verify_functional_cand(cx, target, target, inputs, assumptions, deadline)?
-            {
-                return Ok(Some(out));
-            }
+        {
+            return Ok(Some(out));
         }
 
         // 4. Implicit functional dependency gate.

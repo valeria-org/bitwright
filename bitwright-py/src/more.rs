@@ -174,8 +174,10 @@ impl PyCostNode {
     }
 }
 
-/// The smallest expression equal to `e` that synthesis finds over its variables and constants
-/// (proved equal), or None.
+/// A proved cheaper expression over the variables and constants of `e`, or None.
+///
+/// `mixed_widths=True` allows intermediate casts. `bit_work=True` also enables
+/// mixed widths and scores binary operations by width. It excludes `cost_fn`.
 #[pyfunction]
 #[pyo3(signature = (
     e,
@@ -184,6 +186,8 @@ impl PyCostNode {
     rotations = false,
     bitops = false,
     extended = false,
+    mixed_widths = false,
+    bit_work = false,
     assumptions = None,
     cost_fn = None,
     allowed_un = None,
@@ -202,6 +206,8 @@ pub(super) fn synthesize(
     rotations: bool,
     bitops: bool,
     extended: bool,
+    mixed_widths: bool,
+    bit_work: bool,
     assumptions: Option<&PyAssumptions>,
     cost_fn: Option<Py<PyAny>>,
     allowed_un: Option<Vec<String>>,
@@ -217,7 +223,16 @@ pub(super) fn synthesize(
     } else {
         synth::Config::default()
     }
-    .with_max_size(max_size);
+    .with_max_size(max_size)
+    .with_mixed_widths(mixed_widths);
+    if bit_work {
+        if cost_fn.is_some() {
+            return Err(PyValueError::new_err(
+                "`bit_work` and `cost_fn` are mutually exclusive",
+            ));
+        }
+        cfg = cfg.with_bit_work();
+    }
     if rotations {
         cfg = cfg.with_rotations(true);
     }
@@ -290,6 +305,7 @@ fn build_saturator(
     dag: bool,
     extended: bool,
     latency: bool,
+    bit_work: bool,
     cost_fn: Option<Py<PyAny>>,
     cost_node_fn: Option<Py<PyAny>>,
     iterations: Option<u8>,
@@ -310,6 +326,11 @@ fn build_saturator(
         "eqsat.bitops",
         "eqsat.facts",
     ];
+    if bit_work && (latency || cost_fn.is_some() || cost_node_fn.is_some()) {
+        return Err(PyValueError::new_err(
+            "`bit_work` cannot be combined with `latency`, `cost_fn` or `cost_node_fn`",
+        ));
+    }
     if cost_fn.is_some() && cost_node_fn.is_some() {
         return Err(PyValueError::new_err(
             "pass at most one of `cost_fn` and `cost_node_fn`",
@@ -344,6 +365,9 @@ fn build_saturator(
         cfg = cfg.with_iterations(iters);
     }
     let (mut sat, _) = Saturator::builtin_groups(&refs, cfg);
+    if bit_work {
+        return Ok(sat.with_cost_model(CostModel::bit_work()));
+    }
     let mode = if dag {
         ExtractionMode::Dag
     } else {
@@ -405,6 +429,8 @@ fn build_saturator(
 
 /// The equality-saturation search's candidate for `e` over the built-in equations (every
 /// group of `eqsat.bwr`, or the ones named), or None when it finds nothing cheaper.
+/// `bit_work=True` scores binary operations by width and counts shared nodes once.
+/// It excludes latency and custom cost callbacks.
 #[pyfunction]
 #[pyo3(signature = (
     e,
@@ -413,6 +439,7 @@ fn build_saturator(
     dag = false,
     extended = false,
     latency = false,
+    bit_work = false,
     assumptions = None,
     cost_fn = None,
     cost_node_fn = None,
@@ -426,6 +453,7 @@ pub(super) fn saturate(
     dag: bool,
     extended: bool,
     latency: bool,
+    bit_work: bool,
     assumptions: Option<&PyAssumptions>,
     cost_fn: Option<Py<PyAny>>,
     cost_node_fn: Option<Py<PyAny>>,
@@ -437,6 +465,7 @@ pub(super) fn saturate(
         dag,
         extended,
         latency,
+        bit_work,
         cost_fn,
         cost_node_fn,
         iterations,
@@ -461,6 +490,8 @@ pub(super) fn saturate(
 
 /// Joint multi-root equality saturation over expressions of one context (with `dag=True` by
 /// default so shared subterms across roots are factored once).
+/// `bit_work=True` scores binary operations by width and counts shared nodes once.
+/// It excludes latency and custom cost callbacks.
 #[pyfunction]
 #[pyo3(signature = (
     exprs,
@@ -469,6 +500,7 @@ pub(super) fn saturate(
     dag = true,
     extended = false,
     latency = false,
+    bit_work = false,
     assumptions = None,
     cost_fn = None,
     cost_node_fn = None,
@@ -482,11 +514,23 @@ pub(super) fn saturate_batch(
     dag: bool,
     extended: bool,
     latency: bool,
+    bit_work: bool,
     assumptions: Option<&PyAssumptions>,
     cost_fn: Option<Py<PyAny>>,
     cost_node_fn: Option<Py<PyAny>>,
     iterations: Option<u8>,
 ) -> PyResult<Vec<Option<PyExpr>>> {
+    let sat = build_saturator(
+        py,
+        groups,
+        dag,
+        extended,
+        latency,
+        bit_work,
+        cost_fn,
+        cost_node_fn,
+        iterations,
+    )?;
     let Some(first) = exprs.first() else {
         return Ok(Vec::new());
     };
@@ -495,16 +539,6 @@ pub(super) fn saturate_batch(
             return Err(PyValueError::new_err("expressions of two contexts"));
         }
     }
-    let sat = build_saturator(
-        py,
-        groups,
-        dag,
-        extended,
-        latency,
-        cost_fn,
-        cost_node_fn,
-        iterations,
-    )?;
     let cxb = first.cx.bind(py);
     let cx = cxb.get();
     let roots: Vec<Expr> = exprs.iter().map(|e| e.e).collect();

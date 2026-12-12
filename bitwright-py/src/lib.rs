@@ -1433,13 +1433,17 @@ impl PyExpr {
         more::equivalent(py, slf, other, conflicts)
     }
 
-    /// The smallest equal expression synthesis finds (proved), or None.
+    /// A proved cheaper expression, or None. `mixed_widths=True` allows intermediate
+    /// casts. `bit_work=True` enables them and scores binary operations by width.
+    /// It excludes `cost_fn`.
     #[pyo3(signature = (
         *,
         max_size = 7,
         rotations = false,
         bitops = false,
         extended = false,
+        mixed_widths = false,
+        bit_work = false,
         assumptions = None,
         cost_fn = None,
         allowed_un = None,
@@ -1457,6 +1461,8 @@ impl PyExpr {
         rotations: bool,
         bitops: bool,
         extended: bool,
+        mixed_widths: bool,
+        bit_work: bool,
         assumptions: Option<&PyAssumptions>,
         cost_fn: Option<Py<PyAny>>,
         allowed_un: Option<Vec<String>>,
@@ -1475,6 +1481,8 @@ impl PyExpr {
             rotations,
             bitops,
             extended,
+            mixed_widths,
+            bit_work,
             assumptions,
             cost_fn,
             allowed_un,
@@ -1487,13 +1495,16 @@ impl PyExpr {
         )
     }
 
-    /// The equality-saturation search's smaller candidate, or None.
+    /// A cheaper candidate from equality saturation, or None. `bit_work=True` scores
+    /// binary operations by width and counts shared nodes once. It excludes latency
+    /// and custom cost callbacks.
     #[pyo3(signature = (
         *,
         groups = None,
         dag = false,
         extended = false,
         latency = false,
+        bit_work = false,
         assumptions = None,
         cost_fn = None,
         cost_node_fn = None,
@@ -1506,6 +1517,7 @@ impl PyExpr {
         dag: bool,
         extended: bool,
         latency: bool,
+        bit_work: bool,
         assumptions: Option<&PyAssumptions>,
         cost_fn: Option<Py<PyAny>>,
         cost_node_fn: Option<Py<PyAny>>,
@@ -1519,6 +1531,7 @@ impl PyExpr {
             dag,
             extended,
             latency,
+            bit_work,
             assumptions,
             cost_fn,
             cost_node_fn,

@@ -21,6 +21,13 @@ that a commutative operation really is, that `known_bits` and `expand` agree wit
 that `invert` undoes `eval` wherever invertibility is declared. The test samples inputs, so it
 catches most broken operations, not all of them.
 
+`ExtTraits::commutative` allows the first two arguments to trade places when
+their widths match. A third argument stays in its original slot. For a call
+with different first and second widths, argument order remains significant
+through construction, inverse matching and shape hashing. Checked registration
+also samples signatures whose three argument widths are all distinct, subject
+to the accepted-signature limit.
+
 ```rust
 use std::sync::Arc;
 use bitwright::ext::{ExtOp, ExtSig, Registry};
@@ -66,14 +73,56 @@ assert!(v[0].is_zero() && v[1].is_ones());
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-The simplifier treats an extension node as an atom: no rule or pass looks inside it (an
-invertibility declaration is the one thing it uses, at equalities). It still
-simplifies the arguments and rebuilds the call, unless the operation's `traits()` mark it
-`opaque`. Facts come from `known_bits`, and are exact when every argument is known. Constraints
-work through extension nodes like any other. With feature `smtlib`, an operation without an
-`smtlib` term exports as an uninterpreted function, and the script declares `QF_UFBV`. A solver's
-`unsat` still proves equality, but a `sat` model may rely on values the real operation never
-produces.
+## Using several outputs
+
+Use `cx.ext(op, args)` to build all outputs together. The builder checks one signature
+and evaluates constant arguments once. Use `cx.ext_output(op, k, args)` when only one
+projection is needed. Passing related expressions to one `cx.eval` lets the evaluator
+compute each distinct call once, even if its outputs feed different roots. Each
+evaluation uses the current environment.
+
+Fact analysis shares the raw `known_bits` tuple when the operation, operands and input
+masks agree. Each output retains its own constraints and assumption dependencies.
+When all arguments are known, facts use `eval`. The prover checks every output of an
+`expand` callback against its signature. Only requested projections enter the circuit.
+As with `eval`, the result of `expand` must be deterministic.
+
+## Simplifying calls
+
+The simplifier can use a declared inverse at equalities. It simplifies the arguments
+and rebuilds the call unless the operation's `traits()` mark it `opaque`. Opaque calls
+keep their arguments during guard specialization and replay of remembered results.
+The host can still provide `known_bits` for an opaque call.
+
+For a nonopaque call, fact folding can evaluate two concrete argument tuples
+when all varying arguments are selects over constants with the same condition.
+For example, a byte XOR of `select(t, 85, 170)` and `select(t, 170, 85)` is
+always 255. This works even if the operation has no expansion.
+
+The casts pass can also factor `select(t, F(k, x), F(k, y))` into
+`F(k, select(t, x, y))`. The calls must have the same operation, output and argument
+widths, with only one argument changing. By default the pass checks that releasing
+the old calls actually saves nodes across the live roots.
+
+`enumerate_values` and `enumerate_values_under` propagate small input sets through
+nonopaque calls. Repeated inputs share one choice. Shared or complementary guards
+keep their branch decisions together. For independent choices the search takes
+the Cartesian product if it fits the work budget. A cover can include infeasible
+values. If the search runs out of work, it can use a coarser cover or return
+`None`. It never reports a partially evaluated product as complete.
+
+## Solving without an expansion
+
+The native incremental solver first relates a small number of unexpanded calls
+directly. For larger sets, it checks candidate answers by evaluating the original
+predicates and adds missing equalities between relevant calls on demand. A
+comparison can consume circuit nodes even when both calls were built earlier.
+If a limit interrupts that work, the solver can return `Unknown`. A later call can
+reuse completed gates with a larger allowance.
+
+With feature `smtlib`, an operation without an `smtlib` term exports as an
+uninterpreted function, and the script declares `QF_UFBV`. A solver's `unsat` still
+proves equality, but a `sat` model may rely on values the real operation never produces.
 
 An operation that must never be merged with another call on the same arguments (for example a
 read of a volatile resource) takes a fresh symbol as one of its arguments.

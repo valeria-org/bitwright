@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::expr::OpCode;
 use crate::ext::{ExtInverse, ExtOp, ExtSig, InverseArg, Invertible, Registry};
-use crate::hash::IdMap;
+use crate::hash::{IdMap, IdSet};
 use crate::{
     Assumptions, BinOp, BitVec, CmpOp, Context, Error, Expr, Facts, KnownBits, UnOp, Width,
 };
@@ -607,8 +607,8 @@ pub enum ReducedSystem {
     Unsatisfiable,
     /// Uniquely solved over all `2^64` 64-bit values via an odd-key single-round pivot.
     Unique(u64),
-    /// Reduced to linearly independent equations (each remaining equation has `>= 2` keys or an
-    /// even single key / partial mask).
+    /// Remaining equations, or the original system if the full-width rows exceed the
+    /// 128-distinct-key reduction limit.
     Open(Vec<Equation>),
 }
 
@@ -659,6 +659,7 @@ impl System {
 
     /// Performs exact GF(2) row reduction over the full-width (`mask == u64::MAX`) equations
     /// and applies closed-form [`invert_round`] whenever a 1-key row with an odd key is exposed.
+    /// More than 128 distinct full-width keys leave the original equations open for enumeration.
     #[must_use]
     pub fn reduce_gf2(&self) -> ReducedSystem {
         let mut full_rows: Vec<(u128, u64)> = Vec::new();
@@ -675,9 +676,12 @@ impl System {
                 }
                 continue;
             }
-            if eq.mask == u64::MAX && all_keys.len() + eq.keys.len() <= 128 {
+            if eq.mask == u64::MAX {
                 for &k in &eq.keys {
                     if !all_keys.contains(&k) {
+                        if all_keys.len() == u128::BITS as usize {
+                            return ReducedSystem::Open(self.equations.clone());
+                        }
                         all_keys.push(k);
                     }
                 }
@@ -686,9 +690,6 @@ impl System {
             }
         }
         all_keys.sort_unstable();
-        if all_keys.len() > 128 {
-            return ReducedSystem::Open(self.equations.clone());
-        }
         for eq in &self.equations {
             if eq.mask != u64::MAX || eq.keys.is_empty() {
                 continue;
@@ -774,7 +775,7 @@ impl System {
     }
 
     /// Returns the exact 64-bit value of `⊕_{k ∈ keys} H(input, k)` whenever that XOR lies in the
-    /// GF(2) row span of this system's full-width equations (`None` if independent of the span).
+    /// GF(2) row span of this system's full-width equations and reduction fits in 128 keys.
     #[must_use]
     pub fn implied_rhs(&self, keys: &[u64]) -> Option<u64> {
         let probe = Equation::new(keys.to_vec(), 0);
@@ -924,10 +925,33 @@ fn parse_xor_term(
     Some((src, eq))
 }
 
+/// Parse a comparison with an optional constant AND on the observed side.
+fn parse_observation(
+    cx: &Context,
+    subject: u32,
+    target: u64,
+    mask: u64,
+) -> Option<(u32, Equation)> {
+    let node = cx.node(subject);
+    let (term, observed) = if node.op == OpCode::And {
+        const_side_64(cx, node.a, node.b)?
+    } else {
+        (subject, u64::MAX)
+    };
+    let mask = mask & observed;
+    // (term & mask) != target is tautological if target has any unobservable bit set.
+    // Truncating target here would turn it into a constraint on term.
+    if target & !mask != 0 {
+        return None;
+    }
+    parse_xor_term(cx, term, target, mask)
+}
+
 /// Extracts `(input_id, Equation)` atoms implied when `id` evaluates to `want` (`true` or `false`).
 fn collect_implied_equations(cx: &Context, root: u32, want: bool, out: &mut Vec<(u32, Equation)>) {
     let mut stack = vec![(root, want)];
     let mut seen: IdMap<(u32, bool), ()> = IdMap::default();
+    let mut or_seen = IdSet::default();
     while let Some((id, w)) = stack.pop() {
         if seen.len() > 2048 || seen.insert((id, w), ()).is_some() {
             continue;
@@ -1000,36 +1024,23 @@ fn collect_implied_equations(cx: &Context, root: u32, want: bool, out: &mut Vec<
                         if clear_mask != 0 {
                             let mut or_stack = vec![subject];
                             while let Some(leaf) = or_stack.pop() {
+                                // Shared subtrees imply the same constraint for each clear mask.
+                                if !or_seen.insert((leaf, clear_mask)) {
+                                    continue;
+                                }
                                 let ln = cx.node(leaf);
                                 if ln.op == OpCode::Or {
                                     or_stack.push(ln.a);
                                     or_stack.push(ln.b);
-                                } else {
-                                    let (term, obs) = if ln.op == OpCode::And {
-                                        const_side_64(cx, ln.a, ln.b).unwrap_or((leaf, u64::MAX))
-                                    } else {
-                                        (leaf, u64::MAX)
-                                    };
-                                    if let Some(item) =
-                                        parse_xor_term(cx, term, 0, obs & clear_mask)
-                                    {
-                                        out.push(item);
-                                    }
+                                } else if let Some(item) =
+                                    parse_observation(cx, leaf, 0, clear_mask)
+                                {
+                                    out.push(item);
                                 }
                             }
                         }
-                    } else {
-                        let (term, obs) = if cx.node(subject).op == OpCode::And {
-                            let an = cx.node(subject);
-                            const_side_64(cx, an.a, an.b).unwrap_or((subject, u64::MAX))
-                        } else {
-                            (subject, u64::MAX)
-                        };
-                        if target & !obs == 0
-                            && let Some(item) = parse_xor_term(cx, term, target, obs)
-                        {
-                            out.push(item);
-                        }
+                    } else if let Some(item) = parse_observation(cx, subject, target, u64::MAX) {
+                        out.push(item);
                     }
                 } else {
                     // Two non-constant 64-bit sides `lhs == rhs` <-> `(lhs ^ rhs) == 0`
@@ -1958,6 +1969,25 @@ fn domain_contains_exact(domain: &Domain, target: u64) -> Option<bool> {
     }
 }
 
+/// When the domain may repeat values, only distinct hits count against the solution limit.
+fn collect_distinct_solutions(
+    hits: impl Iterator<Item = u64>,
+    evaluated: u64,
+    limit: usize,
+) -> SolveOutcome {
+    let mut solutions = std::collections::BTreeSet::new();
+    for x in hits {
+        solutions.insert(x);
+        if solutions.len() > limit {
+            return SolveOutcome::Unknown(Incomplete::TooManySolutions { limit });
+        }
+    }
+    SolveOutcome::Complete {
+        solutions: solutions.into_iter().collect(),
+        evaluated,
+    }
+}
+
 /// Solves `system` completely over `domain` within deterministic `limits`.
 ///
 /// First applies exact GF(2) reduction and closed-form single-round inversion (which can prove
@@ -1974,7 +2004,7 @@ pub fn solve_bounded(system: &System, domain: &Domain, limits: &Limits) -> Solve
         };
     }
 
-    match system.reduce_gf2() {
+    let reduced_eqs = match system.reduce_gf2() {
         ReducedSystem::Unsatisfiable => {
             return SolveOutcome::Complete {
                 solutions: Vec::new(),
@@ -1994,6 +2024,7 @@ pub fn solve_bounded(system: &System, domain: &Domain, limits: &Limits) -> Solve
                     evaluated: 1,
                 };
             }
+            vec![Equation::new(vec![1], eval_round(x0, 1))]
         }
         ReducedSystem::Tautology => {
             if total_128 > u128::from(limits.max_inputs) {
@@ -2003,24 +2034,34 @@ pub fn solve_bounded(system: &System, domain: &Domain, limits: &Limits) -> Solve
                 });
             }
             let total = total_128 as u64;
-            let mut sols = Vec::with_capacity((total as usize).min(limits.max_solutions + 1));
-            for i in 0..total {
-                sols.push(domain.nth(i));
+            let inputs = (0..total).map(|i| domain.nth(i));
+            if total_128 > limits.max_solutions as u128 {
+                let distinct = match domain {
+                    Domain::Range { stride, .. } => *stride != 0,
+                    Domain::SignedRange { .. } => true,
+                    Domain::Masked {
+                        free_mask,
+                        fixed_ones,
+                    } => free_mask & fixed_ones == 0,
+                    _ => false,
+                };
+                if distinct {
+                    return SolveOutcome::Unknown(Incomplete::TooManySolutions {
+                        limit: limits.max_solutions,
+                    });
+                }
+                return collect_distinct_solutions(inputs, total, limits.max_solutions);
             }
+            let mut sols: Vec<_> = inputs.collect();
             sols.sort_unstable();
             sols.dedup();
-            if sols.len() > limits.max_solutions {
-                return SolveOutcome::Unknown(Incomplete::TooManySolutions {
-                    limit: limits.max_solutions,
-                });
-            }
             return SolveOutcome::Complete {
                 solutions: sols,
                 evaluated: total,
             };
         }
-        ReducedSystem::Open(_) => {}
-    }
+        ReducedSystem::Open(eqs) => eqs,
+    };
 
     if total_128 > u128::from(limits.max_inputs) {
         return SolveOutcome::Unknown(Incomplete::FuelExhausted {
@@ -2029,11 +2070,6 @@ pub fn solve_bounded(system: &System, domain: &Domain, limits: &Limits) -> Solve
         });
     }
     let total = total_128 as u64;
-    let reduced_eqs = match system.reduce_gf2() {
-        ReducedSystem::Open(eqs) => eqs,
-        ReducedSystem::Unique(x0) => vec![Equation::new(vec![1], eval_round(x0, 1))],
-        _ => unreachable!(),
-    };
     let fast = FastEvaluator::new(&reduced_eqs);
 
     const STRIPE: u64 = 1 << 16;
@@ -2094,12 +2130,6 @@ pub fn solve_bounded(system: &System, domain: &Domain, limits: &Limits) -> Solve
     });
 
     // Deterministic merge in canonical stripe order, then sort & deduplicate.
-    // Note: if `overflow` triggered in an early stripe, re-checking after merging or only
-    // triggering `overflow` when a single stripe alone already has `> cap` unique values:
-    // for injective `Range`/`SignedRange`/`Masked`/`Values`, all elements in a stripe are distinct,
-    // so `local.len() > cap` guarantees total unique solutions `> cap`! For `Mapped`, `ops` might
-    // not be injective, so deduplicate `local` before setting `overflow`? Even simpler: deduplicate
-    // all collected hits if `!overflow`, and in `Mapped` deduplicate `local` before checking `> cap`!
     let mut solutions = Vec::new();
     for slot in stripe_hits {
         let v = slot.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -2108,25 +2138,12 @@ pub fn solve_bounded(system: &System, domain: &Domain, limits: &Limits) -> Solve
     solutions.sort_unstable();
     solutions.dedup();
     if overflow.load(Ordering::Relaxed) || solutions.len() > limits.max_solutions {
-        // For non-injective `Mapped`, verify if `overflow` was a duplicate mirage (only when `Mapped`).
+        // A non-injective mapping can overflow a stripe with duplicate hits.
         if matches!(domain, Domain::Mapped { .. }) && solutions.len() <= limits.max_solutions {
-            let mut exact_sols = Vec::new();
-            for idx in 0..total {
-                let x = domain.nth(idx);
-                if fast.holds(x) && !exact_sols.contains(&x) {
-                    exact_sols.push(x);
-                    if exact_sols.len() > limits.max_solutions {
-                        return SolveOutcome::Unknown(Incomplete::TooManySolutions {
-                            limit: limits.max_solutions,
-                        });
-                    }
-                }
-            }
-            exact_sols.sort_unstable();
-            return SolveOutcome::Complete {
-                solutions: exact_sols,
-                evaluated: total,
-            };
+            let hits = (0..total)
+                .map(|idx| domain.nth(idx))
+                .filter(|&x| fast.holds(x));
+            return collect_distinct_solutions(hits, total, limits.max_solutions);
         }
         return SolveOutcome::Unknown(Incomplete::TooManySolutions {
             limit: limits.max_solutions,
@@ -2297,7 +2314,7 @@ fn propose_witness_filtered(
     limits: &WitnessLimits,
     mut accept: impl FnMut(u64) -> bool,
 ) -> WitnessOutcome {
-    match system.reduce_gf2() {
+    let reduced_eqs = match system.reduce_gf2() {
         ReducedSystem::Unsatisfiable => return WitnessOutcome::Unsatisfiable { checked: 0 },
         ReducedSystem::Unique(x0) => {
             return if accept(x0) {
@@ -2316,19 +2333,15 @@ fn propose_witness_filtered(
                     checked: 1,
                 };
             }
+            Vec::new()
         }
-        ReducedSystem::Open(_) => {}
-    }
+        ReducedSystem::Open(eqs) => eqs,
+    };
 
     let budget = limits.max_inputs;
     if budget == 0 {
         return WitnessOutcome::Unknown { checked: 0 };
     }
-    let reduced_eqs = match system.reduce_gf2() {
-        ReducedSystem::Open(eqs) => eqs,
-        ReducedSystem::Tautology => Vec::new(),
-        _ => unreachable!(),
-    };
     let fast = FastEvaluator::new(&reduced_eqs);
     let mut checked = 0u64;
 
@@ -2924,13 +2937,7 @@ fn collect_implied_inequalities(
             }
             OpCode::Eq | OpCode::Ne if (n.op == OpCode::Ne) == w && cx.wid(n.a) == 64 => {
                 if let Some((subject, target)) = const_side_64(cx, n.a, n.b) {
-                    let (term, obs) = if cx.node(subject).op == OpCode::And {
-                        let an = cx.node(subject);
-                        const_side_64(cx, an.a, an.b).unwrap_or((subject, u64::MAX))
-                    } else {
-                        (subject, u64::MAX)
-                    };
-                    if let Some(item) = parse_xor_term(cx, term, target, obs) {
+                    if let Some(item) = parse_observation(cx, subject, target, u64::MAX) {
                         out.push(item);
                     }
                 } else {
@@ -3187,6 +3194,126 @@ mod tests {
     use super::*;
     use crate::{ContextConfig, ParseOptions};
     use std::sync::Arc;
+
+    #[test]
+    fn masked_disequality_requires_an_observable_target() {
+        let registered = Context::with_registry(ContextConfig::default(), Arc::new(registry()));
+        for mut cx in [registered, Context::new()] {
+            let w = Width::W64;
+            let x = cx.symbol("x", w).unwrap();
+            let a = mk_round(&mut cx, x, 3).unwrap();
+            let b = mk_round(&mut cx, x, 5).unwrap();
+            let term = cx.xor(a, b).unwrap();
+            let val = eval_round(0, 3) ^ eval_round(0, 5);
+            let target = cx.constant_u64(w, val).unwrap();
+            let goal = cx.ne(term, target).unwrap();
+            let mask = cx.constant_u64(w, 255).unwrap();
+            let observed = cx.and(term, mask).unwrap();
+            let env = [(crate::SymbolKey::from("x"), BitVec::zero(w))];
+            for outside in [256, 0] {
+                let rhs = cx.constant_u64(w, (val & 255) | outside).unwrap();
+                let guard = cx.ne(observed, rhs).unwrap();
+                let mut assumptions = Assumptions::new();
+                assumptions.assume_true(&mut cx, guard).unwrap();
+                let simplified = simplify_predicate(&mut cx, goal, Some(&assumptions), 0).unwrap();
+                if outside == 0 {
+                    // A mismatch in the low byte really does imply a full-width mismatch.
+                    assert!(cx.const_val(cx.id(simplified).unwrap()).unwrap().is_ones());
+                } else {
+                    let values = cx.eval(&[guard, goal, simplified], &env[..]).unwrap();
+                    assert!(values[0].is_ones());
+                    assert!(values[1].is_zero());
+                    assert_eq!(values[1], values[2]);
+                    let cfg = crate::prove::Config::default()
+                        .with_strict(true)
+                        .with_max_conflicts(8);
+                    let result =
+                        crate::prove::valid_under(&mut cx, goal, Some(&assumptions), &cfg).unwrap();
+                    assert!(!matches!(result, crate::prove::Outcome::Proved(_)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_or_subtrees_are_extracted_once_per_clear_mask() {
+        let mut cx = Context::new();
+        let w = Width::W64;
+        let x = cx.symbol("x", w).unwrap();
+        let a = cx.symbol("a", w).unwrap();
+        let b = cx.symbol("b", w).unwrap();
+        let mut v = mk_round(&mut cx, x, 3).unwrap();
+        for _ in 0..12 {
+            let left = cx.or(v, a).unwrap();
+            let right = cx.or(v, b).unwrap();
+            v = cx.or(left, right).unwrap();
+        }
+        let zero = cx.zero(w).unwrap();
+        let one = cx.constant_u64(w, 1).unwrap();
+        let first = cx.eq(v, zero).unwrap();
+        let other = cx.or(v, one).unwrap();
+        let second = cx.eq(other, one).unwrap();
+        let both = cx.and(first, second).unwrap();
+        let mut raw = Vec::new();
+        collect_implied_equations(&cx, cx.id(both).unwrap(), true, &mut raw);
+        let mut masks = raw.iter().map(|(_, eq)| eq.mask()).collect::<Vec<_>>();
+        masks.sort_unstable();
+        assert_eq!(masks, [!1u64, u64::MAX]);
+    }
+
+    #[test]
+    fn gf2_key_limit_counts_distinct_keys_and_preserves_oversized_systems() {
+        let x = 42;
+        let row = |n| {
+            let keys = (1..=n).map(|k| 2 * k + 1).collect::<Vec<u64>>();
+            let rhs = keys.iter().fold(0, |acc, &key| acc ^ eval_round(x, key));
+            Equation::new(keys, rhs)
+        };
+        let overlap = System::new(vec![row(127), row(128)]);
+        assert_eq!(overlap.reduce_gf2(), ReducedSystem::Unique(x));
+        let large = System::new(vec![row(129)]);
+        assert_eq!(
+            large.reduce_gf2(),
+            ReducedSystem::Open(large.equations().to_vec())
+        );
+        let result = solve_bounded(&large, &Domain::unsigned_range(x, x), &Limits::default());
+        assert_eq!(result.solutions(), Some(&[x][..]));
+    }
+
+    #[test]
+    fn tautology_respects_input_and_distinct_solution_limits() {
+        let system = System::new(Vec::new());
+        let limits = Limits::default().with_max_solutions(2);
+        let overflow = SolveOutcome::Unknown(Incomplete::TooManySolutions { limit: 2 });
+        assert_eq!(
+            solve_bounded(&system, &Domain::low_bits(20), &limits),
+            overflow
+        );
+        assert!(matches!(
+            solve_bounded(&system, &Domain::full(), &limits),
+            SolveOutcome::Unknown(Incomplete::FuelExhausted { .. })
+        ));
+        let mapped = Domain::Mapped {
+            base: Box::new(Domain::low_bits(8)),
+            ops: vec![ForwardOp::And { bits: 64, k: 1 }],
+        };
+        assert_eq!(
+            solve_bounded(&system, &mapped, &limits),
+            SolveOutcome::Complete {
+                solutions: vec![0, 1],
+                evaluated: 256
+            }
+        );
+        assert_eq!(
+            solve_bounded(&system, &mapped, &limits.with_max_solutions(1)),
+            SolveOutcome::Unknown(Incomplete::TooManySolutions { limit: 1 })
+        );
+        let unlimited = limits.with_max_solutions(usize::MAX);
+        assert_eq!(
+            solve_bounded(&system, &Domain::signed_range(-1, 0), &unlimited).solutions(),
+            Some(&[0, u64::MAX][..])
+        );
+    }
 
     #[test]
     fn host_operations_named_like_mixers_keep_their_own_semantics() {

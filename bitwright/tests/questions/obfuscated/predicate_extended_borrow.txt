@@ -1,0 +1,6 @@
+## root 0
+let %0 = zext<64>(zext<32>((x0:64 ^ x1:64) + 0x4909e3731e650617 == 0) & zext<32>(zext<8>((x1 ^ x2:64) + 0xcf030fda0c1da4f4 == 0) & zext<8>((x1 ^ x3:64) + 0xd1fd5f2f56b1630a == 0))) * x4:64;
+let %1 = zext<128>(x5:64) << 64 | zext<128>(x6:64);
+let %2 = trunc<64>(zext<128>(trunc<64>(%1 >>u 64)) << 64 | zext<128>(trunc<64>(%1)));
+let %3 = %2 * -1 + %0;
+zext<64>(%0 <u %2) * -1 + trunc<64>(zext<128>(%3) >>u 64) + zext<64>(%0 <u %3) + x7:64 == x7

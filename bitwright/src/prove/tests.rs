@@ -64,7 +64,8 @@ fn division_gate_budget_stops_all_four_word_operations() {
                     v | (u32::from(aig::Aig::value(&values, l)) << i)
                 })
             };
-            let (q, r) = if y == 0 { (15, x) } else { (x / y, x % y) };
+            let q = u32::checked_div(x, y).unwrap_or(15);
+            let r = x.checked_rem(y).unwrap_or(x);
             assert_eq!((read(&full.0), read(&full.1)), (q, r));
         }
     }
