@@ -245,15 +245,20 @@ fn extended_corpus() {
 }
 
 #[cfg(all(feature = "prove", feature = "mba"))]
+fn corpus_files() -> Vec<std::path::PathBuf> {
+    let dir = std::env::var_os("BITWRIGHT_EXPRESSION_CORPUS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| FIXTURES.into());
+    questions(&dir)
+}
+
+#[cfg(all(feature = "prove", feature = "mba"))]
 #[test]
 #[ignore = "parallel cold and stored batches, with independent evaluation"]
 fn batched_corpus() {
     on_corpus_stack(|| {
         use bitwright::batch::{Answer, Ask, Config, Session, Source, Split};
-        let dir = std::env::var_os("BITWRIGHT_EXPRESSION_CORPUS")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| FIXTURES.into());
-        let files = questions(&dir);
+        let files = corpus_files();
         let session = Session::new(
             Config::default()
                 .with_split(Split::none())
@@ -319,6 +324,92 @@ fn batched_corpus() {
     });
 }
 
+#[cfg(all(feature = "prove", feature = "mba"))]
+#[test]
+#[ignore = "replay every counterexample and retry only undecided predicates"]
+fn batched_predicates() {
+    on_corpus_stack(|| {
+        use bitwright::batch::{Answer, Ask, Config, Session, Split};
+        let mut files = corpus_files();
+        files.retain(|p| {
+            p.file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("predicate_")
+        });
+        for fuel in [1 << 14, 1 << 15] {
+            if files.is_empty() {
+                break;
+            }
+            let session = Session::new(
+                Config::default()
+                    .with_split(Split::none())
+                    .with_prove(corpus_limits(fuel)),
+            );
+            let mut contexts = Vec::new();
+            let mut inputs = Vec::new();
+            for path in &files {
+                let name = path.file_stem().unwrap().to_str().unwrap();
+                let mut cx = Context::new();
+                let (root, guards) = parse(&mut cx, &std::fs::read_to_string(path).unwrap(), name);
+                let (facts, _) = assume(&mut cx, &guards);
+                contexts.push(cx);
+                inputs.push((root, guards, facts));
+            }
+            let asks: Vec<_> = inputs
+                .iter()
+                .map(|(root, _, facts)| [Ask::valid(*root).under(facts)])
+                .collect();
+            let mut groups: Vec<_> = contexts
+                .iter_mut()
+                .zip(asks.iter().map(|a| a.as_slice()))
+                .collect();
+            let start = std::time::Instant::now();
+            let replies = session.run_contexts(&mut groups).unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(files.len(), replies.len());
+            let (mut proved, mut refuted) = (0, 0);
+            let mut retry = Vec::new();
+            for (i, path) in files.into_iter().enumerate() {
+                let name = path.file_stem().unwrap().to_str().unwrap();
+                let cx = &mut contexts[i];
+                let (root, guards, _) = &inputs[i];
+                match &replies[i][0].answer {
+                    Answer::Proved => {
+                        assert!(!REFUTABLE.contains(&name), "{name}");
+                        let yes = cx.one(Width::W1).unwrap();
+                        verify(
+                            cx,
+                            name,
+                            [*root, yes],
+                            guards,
+                            &vec![true; guards.len()],
+                            12,
+                        );
+                        proved += 1;
+                    }
+                    Answer::Refuted(model) => {
+                        assert!(!VALID.contains(&name), "{name}");
+                        let mut roots = vec![*root];
+                        roots.extend(guards);
+                        let vs = Canonical::new(cx, &roots).eval(model, &[]);
+                        assert!(!vs[0].bit(0) && vs[1..].iter().all(|v| v.bit(0)), "{name}");
+                        refuted += 1;
+                    }
+                    Answer::Unknown(_) => retry.push(path),
+                    other => panic!("{name}: {other:?}"),
+                }
+            }
+            println!(
+                "{fuel} fuel in {elapsed:?}, {proved} proved, {refuted} refuted, {} unknown",
+                retry.len()
+            );
+            files = retry;
+        }
+    });
+}
+
 // The two rotation formulas depend on the low six bits. Check all counts
 // with two different upper words independently of the proof.
 #[test]
@@ -343,16 +434,21 @@ fn variable_rotations_agree_at_every_count() {
 }
 
 #[cfg(all(feature = "prove", feature = "mba"))]
+fn corpus_limits(fuel: u64) -> bitwright::prove::Config {
+    bitwright::prove::Config::default()
+        .with_simplify_fuel(fuel)
+        .with_max_nodes(200_000)
+        .with_max_conflicts(2_000)
+        .with_max_propagations(200_000)
+        .with_escalation(false)
+}
+
+#[cfg(all(feature = "prove", feature = "mba"))]
 #[test]
 fn proofs_and_counterexamples_at_small_limits() {
     on_corpus_stack(|| {
-        use bitwright::prove::{self, Config, Outcome};
-        let cfg = Config::default()
-            .with_simplify_fuel(1 << 14)
-            .with_max_nodes(200_000)
-            .with_max_conflicts(2_000)
-            .with_max_propagations(200_000)
-            .with_escalation(false);
+        use bitwright::prove::{self, Outcome};
+        let cfg = corpus_limits(1 << 14);
         for (cases, expected) in [(VALID, true), (REFUTABLE, false)] {
             for &name in cases {
                 let text = std::fs::read_to_string(Path::new(FIXTURES).join(format!("{name}.txt")))

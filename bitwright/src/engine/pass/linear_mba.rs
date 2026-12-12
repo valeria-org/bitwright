@@ -32,6 +32,7 @@ use super::{
 };
 use crate::BitVec;
 use crate::engine::budget::Counter;
+use crate::engine::dispatch::bit;
 use crate::expr::{Context, OpCode};
 use crate::hash::IdMap;
 use crate::ops::{BinOp, UnOp};
@@ -3836,15 +3837,25 @@ pub(in crate::engine) fn comparison(
     if !(2..=64).contains(&cx.wid(a)) || cap < 128 || r.quarantined_passes.contains(&kind) {
         return Ok(Step::Normal(Fin::FINAL));
     }
-    count(r).calls += 1;
     let before = cx.len() as u32;
     // Avoid allocating a synthetic subtraction against a literal. In
     // particular, peeling an outer mask works directly on the original DAG.
     let (term, expected) = match (cx.const_val(a), cx.const_val(b)) {
         (Some(c), _) => (b, c.limbs()[0]),
         (_, Some(c)) => (a, c.limbs()[0]),
-        _ => (r.build(cx, |cx| cx.c_bin(BinOp::Sub, a, b))?, 0),
+        _ => {
+            // Unsigned comparisons on just one side often encode limb carries.
+            // The signature treats them as independent atoms with no matching
+            // terms to cancel. Let the word pass recover the product first.
+            let carries =
+                |id: u32| cx.meta[id as usize].ops & (bit(OpCode::Ult) | bit(OpCode::Ule)) != 0;
+            if carries(a) != carries(b) {
+                return Ok(Step::Normal(Fin::FINAL));
+            }
+            (r.build(cx, |cx| cx.c_bin(BinOp::Sub, a, b))?, 0)
+        }
     };
+    count(r).calls += 1;
     let cfg = super::bitpos_mba::LinearConfig::default()
         .with_max_work(cap)
         .with_max_nodes(1024);
