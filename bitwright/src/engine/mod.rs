@@ -255,7 +255,8 @@ pub struct Strategy {
     /// The most nodes the passes' commit rule examines below a node and in a candidate, and
     /// (up to 256) the demanded-bits pass visits for one operand: the per-node work of the
     /// passes. A region cut short counts fewer nodes freed, so fewer rewrites commit; never a
-    /// wrong one. 1024 by default.
+    /// wrong one. 1024 by default. The one-time sparse arithmetic stage can
+    /// examine up to eight such regions (8192 nodes at most) per root.
     pub max_region: u32,
     /// Whether the limb-arithmetic pass ([`Phase::Words`]) writes a result only once a
     /// circuit and a search have proved it equal to what it replaces (with the feature
@@ -3522,6 +3523,33 @@ impl Runner<'_, '_> {
                     self.rewritten.insert((root, e), ());
                     self.emit_part(cx, Stage::Whole, root, e);
                     self.emit_stage(cx, Stage::Whole, root, e);
+                    cur = e;
+                    fin = fin.and(f);
+                }
+                Ok(Step::Normal(_)) | Err(Stop::Exhausted(Exhausted::NewNodes)) => {}
+                Err(stop) => return Err((cur, fin, stop)),
+            }
+        }
+        // A deep arithmetic circuit can be read on just a few bits. Propagate
+        // these demands before branch specialization and per-node normalization.
+        #[cfg(feature = "prove")]
+        if whole.is_some()
+            && pass::demanded::sparse::worth_trying(self, cx, cur)
+            && let Some(phase) = self
+                .inner
+                .phases
+                .iter()
+                .position(|p| matches!(p, PhaseImpl::Pass(pass::PassKind::Demanded)))
+        {
+            self.begin(cx, phase, cur);
+            let observer = self.observer.take();
+            let step = pass::demanded::sparse::reduce(self, cx, cur);
+            self.observer = observer;
+            match step {
+                Ok(Step::To(e, f)) => {
+                    self.rewritten.insert((cur, e), ());
+                    self.emit_part(cx, Stage::Whole, cur, e);
+                    self.emit_stage(cx, Stage::Whole, cur, e);
                     cur = e;
                     fin = fin.and(f);
                 }

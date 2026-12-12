@@ -61,28 +61,31 @@ pub(crate) enum BitRun {
 /// for its users).
 pub(crate) type Bits = Option<Vec<Prov>>;
 
-enum CowBits<'a> {
-    Borrowed(&'a [Prov]),
-    Owned(Vec<Prov>),
+/// A traced operand, or an untraced node whose bits are its own. In
+/// particular extracting one bit of a wide source needs no source vector.
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    Traced(&'a [Prov]),
+    Source(u32),
 }
 
-impl core::ops::Deref for CowBits<'_> {
-    type Target = [Prov];
-
+impl Input<'_> {
     #[inline]
-    fn deref(&self) -> &[Prov] {
+    fn at(self, bit: usize) -> Prov {
         match self {
-            CowBits::Borrowed(s) => s,
-            CowBits::Owned(v) => v,
+            Self::Traced(bits) => bits[bit],
+            Self::Source(id) => Prov::Bit(id, bit as u16, false),
         }
     }
-}
 
-impl CowBits<'_> {
-    fn into_vec(self) -> Vec<Prov> {
+    fn copy_to(self, dst: &mut [Prov], offset: usize) {
         match self {
-            CowBits::Borrowed(s) => s.to_vec(),
-            CowBits::Owned(v) => v,
+            Self::Traced(bits) => dst.copy_from_slice(&bits[offset..offset + dst.len()]),
+            Self::Source(id) => {
+                for (j, p) in dst.iter_mut().enumerate() {
+                    *p = Prov::Bit(id, (j + offset) as u16, false);
+                }
+            }
         }
     }
 }
@@ -117,20 +120,6 @@ fn traced_op_full(op: OpCode) -> bool {
 
 fn source(i: u32, w: u16) -> Vec<Prov> {
     (0..w).map(|j| Prov::Bit(i, j, false)).collect()
-}
-
-fn const_bits(v: &BitVec) -> Vec<Prov> {
-    let limbs = v.limbs();
-    (0..v.width().bits())
-        .map(|j| {
-            let word = limbs.get((j / 64) as usize).copied().unwrap_or(0);
-            if (word >> (j % 64)) & 1 == 0 {
-                Prov::Zero
-            } else {
-                Prov::One
-            }
-        })
-        .collect()
 }
 
 fn and_prov(x: Prov, y: Prov) -> Option<Prov> {
@@ -194,194 +183,161 @@ fn small_const(cx: &Context, i: u32) -> Option<u64> {
     cx.const_val(i).and_then(|v| v.to_u64())
 }
 
-/// The bits of `i` from its operands' (already traced) bits.
-/// When `full` is `false` (`Phase::Shuffle`'s node rewriter), only non-complementing bit movement
-/// and constant masks are traced so slice extraction preserves complement boundaries for
-/// `Phase::Demanded` / `Phase::Mba`. When `full` is `true` (`bit_runs_of` / `decide_cmp_by_bits`),
-/// complements, XOR bit flips, and single-bit borrow-free subtractions are traced as well.
-fn trace(cx: &Context, bits: &crate::hash::IdMap<u32, Bits>, i: u32, full: bool) -> Bits {
+/// The bits of `i` from its operands' (already traced) bits. Full traces
+/// also admit complements, XOR bit flips and borrow-free subtractions.
+/// The caller discards the entire row when any bit is untraceable.
+fn trace_into<'a>(
+    cx: &Context,
+    get: impl Fn(u32) -> Input<'a>,
+    i: u32,
+    full: bool,
+    out: &mut [Prov],
+) -> Option<()> {
     let n = cx.node(i);
-    let w = n.width;
-    let get = |j: u32| -> CowBits<'_> {
-        match bits.get(&j) {
-            Some(Some(b)) => CowBits::Borrowed(b.as_slice()),
-            _ => CowBits::Owned(source(j, cx.node(j).width)),
+    let w = out.len();
+    match n.op {
+        OpCode::Const => {
+            let k = cx.const_val(i)?;
+            let limbs = k.limbs();
+            for (j, p) in out.iter_mut().enumerate() {
+                *p = if (limbs.get(j / 64).copied().unwrap_or(0) >> (j % 64)) & 1 == 0 {
+                    Prov::Zero
+                } else {
+                    Prov::One
+                };
+            }
         }
-    };
-    Some(match n.op {
-        OpCode::Const => const_bits(&cx.const_val(i)?),
-        OpCode::Not if full => get(n.a).iter().copied().map(Prov::invert).collect(),
-        OpCode::And => {
+        OpCode::Not if full => {
+            let a = get(n.a);
+            for (j, p) in out.iter_mut().enumerate() {
+                *p = a.at(j).invert();
+            }
+        }
+        OpCode::And if !full => {
+            let (x, m) = match (cx.is_const(n.a), cx.is_const(n.b)) {
+                (true, false) => (get(n.b), get(n.a)),
+                (false, true) => (get(n.a), get(n.b)),
+                _ => return None,
+            };
+            for (j, p) in out.iter_mut().enumerate() {
+                *p = if m.at(j) == Prov::One {
+                    x.at(j)
+                } else {
+                    Prov::Zero
+                };
+            }
+        }
+        OpCode::Add if n.a == n.b => {
+            out[0] = Prov::Zero;
+            get(n.a).copy_to(&mut out[1..], 0);
+        }
+        OpCode::Sub if full && n.a == n.b => out.fill(Prov::Zero),
+        OpCode::And | OpCode::Or | OpCode::Xor | OpCode::Add | OpCode::Sub if full => {
             let (a, b) = (get(n.a), get(n.b));
-            if full {
-                a.iter()
-                    .copied()
-                    .zip(b.iter().copied())
-                    .map(|(x, y)| and_prov(x, y))
-                    .collect::<Option<Vec<_>>>()?
-            } else {
-                let (x, m) = match (cx.const_val(n.a), cx.const_val(n.b)) {
-                    (Some(_), None) => (b, a),
-                    (None, Some(_)) => (a, b),
+            let f = match n.op {
+                OpCode::And => and_prov,
+                OpCode::Or => or_prov,
+                OpCode::Xor => xor_prov,
+                OpCode::Add => add_prov,
+                _ => sub_prov,
+            };
+            for (j, p) in out.iter_mut().enumerate() {
+                *p = f(a.at(j), b.at(j))?;
+            }
+        }
+        OpCode::Or | OpCode::Xor | OpCode::Add => {
+            let (a, b) = (get(n.a), get(n.b));
+            for (j, p) in out.iter_mut().enumerate() {
+                *p = match (a.at(j), b.at(j)) {
+                    (Prov::One, _) | (_, Prov::One) if n.op == OpCode::Or => Prov::One,
+                    (Prov::Zero, v) | (v, Prov::Zero) => v,
                     _ => return None,
                 };
-                x.iter()
-                    .zip(m.iter())
-                    .map(|(&p, &k)| if k == Prov::One { p } else { Prov::Zero })
-                    .collect()
-            }
-        }
-        // `a + a` is `a << 1` (the linear pass writes it so).
-        OpCode::Add if n.a == n.b => {
-            let a = get(n.a);
-            core::iter::once(Prov::Zero)
-                .chain(a.iter().copied())
-                .take(w as usize)
-                .collect()
-        }
-        OpCode::Sub if full && n.a == n.b => vec![Prov::Zero; w as usize],
-        OpCode::Or | OpCode::Xor | OpCode::Add | OpCode::Sub => {
-            if n.op == OpCode::Sub && !full {
-                return None;
-            }
-            let (a, b) = (get(n.a), get(n.b));
-            if full {
-                let f = match n.op {
-                    OpCode::Or => or_prov,
-                    OpCode::Xor => xor_prov,
-                    OpCode::Add => add_prov,
-                    _ => sub_prov,
-                };
-                a.iter()
-                    .copied()
-                    .zip(b.iter().copied())
-                    .map(|(x, y)| f(x, y))
-                    .collect::<Option<Vec<_>>>()?
-            } else if n.op == OpCode::Or {
-                a.iter()
-                    .zip(b.iter())
-                    .map(|(&x, &y)| match (x, y) {
-                        (Prov::One, _) | (_, Prov::One) => Some(Prov::One),
-                        (Prov::Zero, v) | (v, Prov::Zero) => Some(v),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()?
-            } else {
-                a.iter()
-                    .zip(b.iter())
-                    .map(|(&x, &y)| match (x, y) {
-                        (Prov::Zero, v) | (v, Prov::Zero) => Some(v),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()?
             }
         }
         OpCode::Shl | OpCode::LShr | OpCode::AShr => {
-            let k = small_const(cx, n.b)?.min(u64::from(w)) as usize;
+            let k = small_const(cx, n.b)?.min(w as u64) as usize;
             let a = get(n.a);
-            let w = w as usize;
-            (0..w)
-                .map(|i| match n.op {
-                    OpCode::Shl => {
-                        if i >= k {
-                            a[i - k]
-                        } else {
-                            Prov::Zero
-                        }
-                    }
-                    OpCode::LShr => {
-                        if i + k < w {
-                            a[i + k]
-                        } else {
-                            Prov::Zero
-                        }
-                    }
-                    _ => a[(i + k).min(w - 1)],
-                })
-                .collect()
+            if n.op == OpCode::Shl {
+                out[..k].fill(Prov::Zero);
+                a.copy_to(&mut out[k..], 0);
+            } else {
+                a.copy_to(&mut out[..w - k], k);
+                out[w - k..].fill(if n.op == OpCode::AShr {
+                    a.at(w - 1)
+                } else {
+                    Prov::Zero
+                });
+            }
         }
         OpCode::RotL | OpCode::RotR => {
             let c = cx.const_val(n.b)?;
-            let wv = BitVec::wrapping_from_u64(c.width(), u64::from(w));
+            let wv = BitVec::wrapping_from_u64(c.width(), w as u64);
             let k = BitVec::bin_unchecked(BinOp::URem, &c, &wv)
                 .to_u64()
                 .unwrap_or(0) as usize;
+            let split = if n.op == OpCode::RotL { k } else { w - k };
             let a = get(n.a);
-            let w = w as usize;
-            (0..w)
-                .map(|i| {
-                    if n.op == OpCode::RotL {
-                        a[(i + w - k) % w]
-                    } else {
-                        a[(i + k) % w]
-                    }
-                })
-                .collect()
+            a.copy_to(&mut out[..split], w - split);
+            a.copy_to(&mut out[split..], 0);
         }
         OpCode::Zext | OpCode::Sext => {
             let a = get(n.a);
-            let top = if n.op == OpCode::Zext {
-                Prov::Zero
+            let len = cx.wid(n.a) as usize;
+            a.copy_to(&mut out[..len], 0);
+            out[len..].fill(if n.op == OpCode::Sext {
+                a.at(len - 1)
             } else {
-                *a.last()?
-            };
-            let mut v = a.into_vec();
-            v.resize(w as usize, top);
-            v
+                Prov::Zero
+            });
         }
-        OpCode::Extract => {
-            let a = get(n.a);
-            let lo = n.b as usize;
-            a.get(lo..lo + w as usize)?.to_vec()
-        }
+        OpCode::Extract => get(n.a).copy_to(out, n.b as usize),
         OpCode::Concat => {
-            let mut v = get(n.b).into_vec();
-            v.extend_from_slice(&get(n.a));
-            v
+            let len = cx.wid(n.b) as usize;
+            get(n.b).copy_to(&mut out[..len], 0);
+            get(n.a).copy_to(&mut out[len..], 0);
         }
         OpCode::Bswap => {
             let a = get(n.a);
-            let bytes = (w / 8) as usize;
-            (0..w as usize)
-                .map(|i| a[(bytes - 1 - i / 8) * 8 + i % 8])
-                .collect()
+            for (j, chunk) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                a.copy_to(chunk, w - 8 * (j + 1));
+            }
         }
         OpCode::BitRev => {
             let a = get(n.a);
-            let wu = w as usize;
-            (0..wu).map(|i| a[wu - 1 - i]).collect()
+            for (j, p) in out.iter_mut().enumerate() {
+                *p = a.at(w - 1 - j);
+            }
         }
-        OpCode::Pdep => {
+        OpCode::Pdep | OpCode::Pext => {
             let m = cx.const_val(n.b)?;
             let a = get(n.a);
-            let mut k = 0usize;
-            (0..w as usize)
-                .map(|i| {
-                    if m.bit(i as u16) == Some(true) {
-                        let v = a[k];
-                        k += 1;
-                        v
+            let mut k = 0;
+            out.fill(Prov::Zero);
+            for j in 0..w {
+                if m.bit(j as u16) == Some(true) {
+                    if n.op == OpCode::Pdep {
+                        out[j] = a.at(k);
                     } else {
-                        Prov::Zero
+                        out[k] = a.at(j);
                     }
-                })
-                .collect()
-        }
-        OpCode::Pext => {
-            let m = cx.const_val(n.b)?;
-            let a = get(n.a);
-            let mut out = vec![Prov::Zero; w as usize];
-            let mut k = 0usize;
-            for i in 0..w as usize {
-                if m.bit(i as u16) == Some(true) {
-                    out[k] = a[i];
                     k += 1;
                 }
             }
-            out
         }
         _ => return None,
-    })
+    }
+    Some(())
+}
+
+fn trace(cx: &Context, bits: &crate::hash::IdMap<u32, Bits>, i: u32, full: bool) -> Bits {
+    let get = |j| match bits.get(&j) {
+        Some(Some(b)) => Input::Traced(b),
+        _ => Input::Source(j),
+    };
+    let mut out = vec![Prov::Zero; cx.wid(i) as usize];
+    trace_into(cx, get, i, full, &mut out)?;
+    Some(out)
 }
 
 pub(super) fn bits_of(r: &mut Runner<'_, '_>, cx: &Context, root: u32) -> Result<Bits, Stop> {
@@ -411,15 +367,18 @@ pub(super) fn bits_of(r: &mut Runner<'_, '_>, cx: &Context, root: u32) -> Result
     Ok(r.shuffle[&root].clone())
 }
 
-fn full_bits_bounded(cx: &Context, root: u32, max_nodes: usize) -> (Option<Vec<Prov>>, u64) {
+/// Keep the traced rows of this one bounded walk in a single buffer.
+/// No row may be reused across roots because the traversal limit can
+/// turn an otherwise traced ancestor into an opaque source.
+fn runs_bounded(cx: &Context, root: u32, max_nodes: usize) -> Option<Vec<BitRun>> {
     let w = cx.wid(root);
     if w == 0 || w > MAX_WIDTH || !traced_op_full(cx.node(root).op) {
-        return (None, 0);
+        return None;
     }
-    let mut memo: crate::hash::IdMap<u32, Bits> = crate::hash::IdMap::default();
+    let mut memo: crate::hash::IdMap<u32, Option<usize>> = crate::hash::IdMap::default();
     let mut stack: Vec<(u32, bool)> = vec![(root, false)];
     let mut visited = 0usize;
-    let mut work = 0u64;
+    let mut rows = Vec::new();
     while let Some((i, expanded)) = stack.pop() {
         if memo.contains_key(&i) {
             continue;
@@ -443,11 +402,24 @@ fn full_bits_bounded(cx: &Context, root: u32, max_nodes: usize) -> (Option<Vec<P
             }
             continue;
         }
-        work += u64::from(node.width);
-        let b = trace(cx, &memo, i, true);
-        memo.insert(i, b);
+        let start = rows.len();
+        rows.resize(start + node.width as usize, Prov::Zero);
+        let (old, out) = rows.split_at_mut(start);
+        let old = &*old;
+        let get = |j| match memo.get(&j) {
+            Some(Some(offset)) => Input::Traced(&old[*offset..*offset + cx.wid(j) as usize]),
+            _ => Input::Source(j),
+        };
+        let row = if trace_into(cx, get, i, true, out).is_some() {
+            Some(start)
+        } else {
+            rows.truncate(start);
+            None
+        };
+        memo.insert(i, row);
     }
-    (memo.remove(&root).flatten(), work)
+    let start = memo.get(&root).copied().flatten()?;
+    Some(bit_runs(&rows[start..]))
 }
 
 /// Coalesces per-bit provenance into maximal contiguous runs, low bits first.
@@ -487,8 +459,8 @@ pub(crate) fn bit_runs_of(cx: &Context, root: u32, max_nodes: usize) -> Option<V
     if w == 0 || w > MAX_WIDTH {
         return None;
     }
-    match full_bits_bounded(cx, root, max_nodes).0 {
-        Some(bits) => Some(bit_runs(&bits)),
+    match runs_bounded(cx, root, max_nodes) {
+        Some(runs) => Some(runs),
         None => Some(vec![BitRun::Slice {
             src: root,
             lo: 0,
@@ -1790,5 +1762,60 @@ mod extra_tests {
             matches!(out, crate::prove::Outcome::Refuted(_)),
             "expected Refuted for {text}, got {out:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod provenance_tests {
+    use super::{BitRun, bit_runs_of};
+    use crate::{BitVec, Context, Error, Width};
+
+    fn slice(src: u32, lo: u16, len: u16, inv: bool) -> BitRun {
+        BitRun::Slice { src, lo, len, inv }
+    }
+
+    #[test]
+    fn bounded_rotations_respect_each_walks_limit() -> Result<(), Error> {
+        let mut cx = Context::new();
+        let w = Width::new(129)?;
+        let x = cx.symbol("x", w)?;
+        let k = cx.constant(&BitVec::wrapping_from_u64(w, 7))?;
+        let moved = cx.rotl(x, k)?;
+        let root = cx.not(moved)?.index();
+        for limit in [1, 24, 0, 24] {
+            let expected = match limit {
+                0 => vec![slice(root, 0, 129, false)],
+                1 => vec![slice(moved.index(), 0, 129, true)],
+                _ => vec![
+                    slice(x.index(), 122, 7, true),
+                    slice(x.index(), 0, 122, true),
+                ],
+            };
+            assert_eq!(bit_runs_of(&cx, root, limit), Some(expected));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn discard_a_partial_trace_before_reading_the_next_field() -> Result<(), Error> {
+        let mut cx = Context::new();
+        let w = Width::new(129)?;
+        let x = cx.symbol("x", w)?;
+        let y = cx.symbol("y", w)?;
+        let k = cx.constant(&BitVec::wrapping_from_u64(w, 64))?;
+        let a = cx.shl(x, k)?;
+        let b = cx.shl(y, k)?;
+        // The first 64 bits agree on zero. At bit 64 the OR has two sources.
+        let mixed = cx.or(a, b)?;
+        let high = cx.extract(x, 65, Width::W64)?;
+        let root = cx.concat(high, mixed)?;
+        assert_eq!(
+            bit_runs_of(&cx, root.index(), 24),
+            Some(vec![
+                slice(mixed.index(), 0, 129, false),
+                slice(x.index(), 65, 64, false)
+            ])
+        );
+        Ok(())
     }
 }

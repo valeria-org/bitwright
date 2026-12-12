@@ -36,6 +36,8 @@ use crate::ops::{BinOp, CmpOp, UnOp};
 use crate::{BitVec, Width};
 
 mod byte_tests;
+mod columns;
+mod modular;
 
 /// The most intervals an interval set keeps before its node is treated as opaque.
 const MAX_INTERVALS: usize = 8;
@@ -2477,6 +2479,18 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
     } else {
         Fin::FINAL
     };
+    if let Some(step) = modular::reduce(r, cx, n)? {
+        match step {
+            Step::Normal(fin) => cut_fin = cut_fin.and(fin),
+            done => return Ok(done),
+        }
+    }
+    if let Some(step) = columns::reduce(r, cx, n)? {
+        match step {
+            Step::Normal(fin) => cut_fin = cut_fin.and(fin),
+            done => return Ok(done),
+        }
+    }
     if node.width == 1
         && matches!(node.op, OpCode::And | OpCode::Or)
         && let Some(y) = subtraction_partition(cx, node.a, node.b, node.op == OpCode::And)
@@ -3161,10 +3175,10 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             }
             if matches!(node.op, OpCode::Eq | OpCode::Ne)
                 && cx.wid(node.a) > 1
-                && super::poly::equal(r, cx, node.a, node.b)?
+                && let Some(equal) = super::poly::compare(r, cx, node.a, node.b)?
             {
                 let before = cx.len() as u32;
-                let c = bool_const(r, cx, node.op == OpCode::Eq)?;
+                let c = bool_const(r, cx, equal == (node.op == OpCode::Eq))?;
                 return finish(r, cx, PassKind::Compares, n, c, before, &[], Fin::FINAL);
             }
             if matches!(node.op, OpCode::Eq | OpCode::Ne)

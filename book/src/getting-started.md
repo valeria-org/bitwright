@@ -4,7 +4,7 @@ Add bitwright to `Cargo.toml`:
 
 ```toml
 [dependencies]
-bitwright = "0.32"
+bitwright = "0.33"
 ```
 
 ## Values

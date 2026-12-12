@@ -223,6 +223,70 @@ and flushes. `Config::store_nodes` bounds retention between calls. It does
 not cap peak memory during a call. Split unusually large inputs into smaller
 batches to control that peak, or use `Session::forget` to drop all answers.
 
+### Retrying complex batches
+
+Enable shared normalization to reuse unconditional rewrites on common
+subexpressions, even under different assumptions. A hash lookup for a repeated
+question only proposes a match. The session checks every operation, immediate
+operand, constant and input declaration before using the stored node.
+
+Each refinement pass works on a strictly smaller expression and has its
+own simplification budget. The session stops at a constant, a stalled pass or
+the retry limit. With proof feedback enabled it can also prove a remaining
+predicate and replace it by true. A single counterexample only refutes
+validity. Returning false as the simplification would require knowing that
+the predicate is false on **every** permitted input.
+
+The adaptive policy spends less on word results and predicates with many
+inputs. It can leave larger expressions than a uniform search. The proof
+budget applies to each attempt. Check `Reply::cost` for the aggregate work,
+including cached dependencies counted once per question. Independent calls
+with the same settings return the same logical cost.
+
+The following settings give a starting point for batches of mixed
+Boolean and arithmetic expressions. They are opt-in. The session runs up
+to four extra reductions on deep expressions. Small predicates receive
+at most one extra reduction. A word result or a formula with at least
+32 distinct inputs gets a single bounded simplification. Ask for validity
+separately when you need a verdict or a witness.
+
+```rust
+use bitwright::batch::{Config, Session, Split};
+use bitwright::{engine::Budget, prove};
+
+let mut budget = Budget::fuel(1 << 14);
+budget.pass_work = 1 << 17;
+let limits = prove::Config::default()
+    .with_simplify_budget(budget)
+    .with_max_nodes(200_000)
+    .with_max_conflicts(2_000)
+    .with_max_propagations(400_000)
+    .with_escalation(false);
+let session = Session::new(Config::default()
+    .with_threads(6)
+    .with_split(Split::none())
+    .with_prove(limits)
+    .with_shared_normalization(true)
+    .with_adaptive(true)
+    .with_refinement(4)
+    .with_proof_feedback(true));
+```
+
+With adaptive proof feedback the session can split a shared multiplier
+whose only possible values are zero and one. For a negated conjunction,
+each branch can first try a stronger statement that omits unrelated
+conjuncts. If one branch succeeds, the remaining branch retains the original
+guards. A counterexample to the stronger statement cannot refute the
+original question.
+
+If completeness matters more than latency, run a second session on
+`Answer::Unknown` entries only. Retain the original expressions and
+constraints. Disable adaptive limits and increase the proof budget for
+this small subset. The [corpus replay](https://github.com/valeria-org/bitwright/blob/main/bitwright/tests/obfuscated_corpus.rs)
+uses 65,536 simplification fuel, 400,000 circuit nodes, 8,000 conflicts
+and 1,600,000 propagations on the second attempt. A second unknown is
+still an undecided question.
+
 ## A session that lasts
 
 A context grows with every expression built in it. A tool that asks millions of small

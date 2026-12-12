@@ -2214,7 +2214,9 @@ impl Question {
             q.stats.samples += tested;
             remaining_samples = remaining_samples.saturating_sub(tested);
             guard_sampled = true;
-            if let Some(model) = model {
+            if let Some(mut model) = model {
+                // A narrow slice of a wide word can omit whole input symbols.
+                complete_model(cx, q.root, &mut model)?;
                 let outcome = q.refuted(cx, model)?;
                 return decided(q, outcome);
             }

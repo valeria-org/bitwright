@@ -330,6 +330,41 @@ fn a_hash_check_no_search_decides_is_reported_as_the_guard() {
 }
 
 #[test]
+fn batch_guards_are_replayable_in_each_callers_context() -> Result<(), Error> {
+    use crate::batch::{Answer, Ask, Session, Source, Split};
+
+    let src = format!(
+        "select({} == {:#x}, 0x20:64, 0x10)",
+        fnv_src(),
+        fnv(0xc0ffee)
+    );
+    for refinement in [0, 1] {
+        let session = Session::new(
+            crate::batch::Config::default()
+                .with_prove(small())
+                .with_split(Split::none())
+                .with_refinement(refinement),
+        );
+        for source in [Source::Solved, Source::Stored] {
+            let mut cx = Context::new();
+            if source == Source::Stored {
+                cx.symbol("unrelated", Width::W128)?;
+            }
+            let e = cx.parse(&src, &ParseOptions::width(Width::W64))?;
+            let k = cx.constant_u64(Width::W64, 0x10)?;
+            let p = cx.eq(e, k)?;
+            let reply = session.run(&mut cx, &[Ask::valid(p)])?.remove(0);
+            assert_eq!(reply.source, source);
+            let Answer::Unknown(why) = reply.answer else {
+                panic!("expected an undecided hash check")
+            };
+            guarded_by_the_hash(&mut cx, &Outcome::Unknown(why));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_side_of_a_hash_check_that_fails_refutes_the_question() {
     // Where the hash does not match, the value is 0x10 but at one y: a counterexample of
     // that side, with any x the hash does not match at, is one of the question.

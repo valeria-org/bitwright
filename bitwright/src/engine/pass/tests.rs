@@ -3016,21 +3016,27 @@ fn demanded_obeys_fold_known() {
         }
     }
     let eng = engine(vec![Phase::Demanded]);
-    let mut cx = Context::new();
-    let e = cx
-        .parse("(x * 16) & 0x0f", &ParseOptions::width(Width::W8))
-        .unwrap();
-    let out = eng
-        .run(
-            &mut cx,
-            &[e],
-            Run {
-                hooks: Some(&NoFold),
-                ..Run::default()
-            },
-        )
-        .unwrap();
-    assert!(!out.roots[0].changed, "{}", cx.display(out.roots[0].expr));
+    for (width, src) in [
+        (8, "(x * 16) & 0x0f"),
+        (128, "(x * 16) & 0x0a"),
+        (257, "(x * (1 << 129)) & 0x80000000000000000000000000000001"),
+    ] {
+        let mut cx = Context::new();
+        let e = cx
+            .parse(src, &ParseOptions::width(Width::new(width).unwrap()))
+            .unwrap();
+        let out = eng
+            .run(
+                &mut cx,
+                &[e],
+                Run {
+                    hooks: Some(&NoFold),
+                    ..Run::default()
+                },
+            )
+            .unwrap();
+        assert!(!out.roots[0].changed, "{}", cx.display(out.roots[0].expr));
+    }
     // Without the hook it folds.
     assert_eq!(simplify(&eng, "(x * 16) & 0x0f", 8), "0:8");
 }

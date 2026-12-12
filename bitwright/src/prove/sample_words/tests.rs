@@ -760,6 +760,38 @@ fn compiled_shared_integer_programs_match_generic_evaluation() {
 }
 
 #[test]
+fn wide_shifted_slices_preserve_both_word_boundaries() {
+    let mut cx = Context::new();
+    let opts = crate::ParseOptions::width(Width::W64);
+    let x = 0x2468ace09bdef135_1098765432abcdefu128;
+    let hi_key = SymbolKey::from("hi");
+    for sh in [0u32, 1, 23, 63, 64, 65, 93, 127, 128, 129] {
+        for (op, shifted) in [
+            ("<<", x.checked_shl(sh).unwrap_or(0)),
+            (">>u", x.checked_shr(sh).unwrap_or(0)),
+        ] {
+            for (off, len) in [(0, 64), (5, 37), (31, 64), (63, 9), (64, 64), (126, 2)] {
+                let src = format!("extract<{off},{len}>(concat(hi, lo) {op} {sh})");
+                let goal = cx.parse(&src, &opts).unwrap();
+                let (p, _) = Program::lower(&mut cx, goal.index(), &[], MAX_NODES).unwrap();
+                let mut values = vec![0; p.ops.len()];
+                p.evaluate_with(
+                    |s| {
+                        if p.symbols[s].key == hi_key {
+                            (x >> 64) as u64
+                        } else {
+                            x as u64
+                        }
+                    },
+                    &mut values,
+                );
+                assert_eq!(values[p.goal], (shifted >> off) as u64 & mask(len), "{src}");
+            }
+        }
+    }
+}
+
+#[test]
 fn compiler_bounds_deep_dags_and_skips_wide_and_float_operations() {
     let mut cx = Context::new();
     let x = cx.symbol("x", Width::W64).unwrap();

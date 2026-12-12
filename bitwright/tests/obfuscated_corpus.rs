@@ -253,17 +253,31 @@ fn corpus_files() -> Vec<std::path::PathBuf> {
 }
 
 #[cfg(all(feature = "prove", feature = "mba"))]
+fn batch_config() -> bitwright::batch::Config {
+    let mut budget = Budget::fuel(1 << 14);
+    budget.pass_work = 1 << 17;
+    bitwright::batch::Config::default()
+        .with_threads(6)
+        .with_split(bitwright::batch::Split::none())
+        .with_prove(
+            corpus_limits(1 << 14)
+                .with_simplify_budget(budget)
+                .with_max_propagations(400_000),
+        )
+        .with_shared_normalization(true)
+        .with_adaptive(true)
+        .with_refinement(4)
+        .with_proof_feedback(true)
+}
+
+#[cfg(all(feature = "prove", feature = "mba"))]
 #[test]
 #[ignore = "parallel cold and stored batches, with independent evaluation"]
 fn batched_corpus() {
     on_corpus_stack(|| {
-        use bitwright::batch::{Answer, Ask, Config, Session, Source, Split};
+        use bitwright::batch::{Answer, Ask, Session, Source};
         let files = corpus_files();
-        let session = Session::new(
-            Config::default()
-                .with_split(Split::none())
-                .with_prove(bitwright::prove::Config::default().with_simplify_fuel(1 << 14)),
-        );
+        let session = Session::new(batch_config());
         let mut contexts = Vec::new();
         let mut inputs = Vec::new();
         for path in &files {
@@ -316,6 +330,7 @@ fn batched_corpus() {
             larger += usize::from(new > old);
             nodes += new;
         }
+        assert_eq!(larger, 0);
         println!(
             "{} cases, {smaller} smaller, {larger} larger, {single} single-node results, {nodes} nodes, first {cold:?}, repeat {warm:?}, {:?}",
             files.len(),
@@ -338,15 +353,23 @@ fn batched_predicates() {
                 .unwrap()
                 .starts_with("predicate_")
         });
-        for fuel in [1 << 14, 1 << 15] {
+        for fuel in [1 << 14, 1 << 16] {
             if files.is_empty() {
                 break;
             }
-            let session = Session::new(
+            let session = Session::new(if fuel == 1 << 14 {
+                batch_config()
+            } else {
                 Config::default()
+                    .with_threads(6)
                     .with_split(Split::none())
-                    .with_prove(corpus_limits(fuel)),
-            );
+                    .with_prove(
+                        corpus_limits(fuel)
+                            .with_max_propagations(1_600_000)
+                            .with_max_nodes(400_000)
+                            .with_max_conflicts(8_000),
+                    )
+            });
             let mut contexts = Vec::new();
             let mut inputs = Vec::new();
             for path in &files {

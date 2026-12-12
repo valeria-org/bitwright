@@ -37,6 +37,8 @@ use crate::engine::budget::Counter;
 use crate::expr::{Context, OpCode};
 use crate::ops::{BinOp, UnOp};
 
+mod lanes;
+
 /// The truth tables of the three atoms: bit `i` is the atom's value in combination `i`, where
 /// atom `k` is 1 exactly when bit `k` of `i` is.
 const VARS: [u8; 3] = [0xAA, 0xCC, 0xF0];
@@ -3391,14 +3393,14 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
 /// Fold an `Or` or `Concat` of disjoint contiguous bit-lanes adding constants to one word `x`
 /// (`((x + C_1) & M_1) | ((x + C_2) & M_2) | … | (x & M_0)` or slice `concat` equivalents where
 /// each `C_i` has zero bits below `M_i`) into SWAR carry-barrier form
-/// `((x & L) + K_L) ^ ((x & H) ^ K_H)` (or for 2-variable uniform SWAR `concat(x_i ± y_i)`:
-/// `((x & ~H) + (y & ~H)) ^ ((x ^ y) & H)` and `((x | H) - (y & ~H)) ^ ((x ^ ~y) & H)`),
-/// supporting full widths up to 512 bits.
+/// `((x & L) + K_L) ^ ((x & H) ^ K_H)`. Two-source assemblies, including
+/// irregular fields and mixed add/subtract, are handled by [`lanes`].
 pub(super) fn packed_lane_add(
     r: &mut Runner<'_, '_>,
     cx: &mut Context,
     n: u32,
 ) -> Result<Option<Step>, Stop> {
+    use crate::engine::dispatch::bit;
     let wb = cx.wid(n);
     if !(4..=512).contains(&wb) {
         return Ok(None);
@@ -3409,10 +3411,20 @@ pub(super) fn packed_lane_add(
     {
         return Ok(None);
     }
-    if cx.node(n).op == OpCode::Concat
-        && let Some(step) = packed_lane_bin(r, cx, n)?
-    {
+    let ops = cx.meta[n as usize].ops;
+    let arithmetic = ops & (bit(OpCode::Add) | bit(OpCode::Sub)) != 0;
+    // Concatenated fields require source extracts. A masked OR of two
+    // variable operands needs arithmetic and at least one mask.
+    let candidate = match cx.node(n).op {
+        OpCode::Concat => ops & bit(OpCode::Extract) != 0,
+        OpCode::Or => arithmetic && ops & bit(OpCode::And) != 0,
+        _ => false,
+    };
+    if candidate && let Some(step) = lanes::pack(r, cx, n)? {
         return Ok(Some(step));
+    }
+    if !arithmetic {
+        return Ok(None);
     }
     let w = cx.width_of(n);
     let mask_of = |w_cur: crate::Width, bits: u16| -> BitVec {
@@ -3717,140 +3729,6 @@ pub(super) fn packed_lane_add(
     } else {
         Vec::new()
     };
-    finish(r, cx, PassKind::Bitwise, n, e, before, &stops, Fin::FINAL).map(Some)
-}
-
-/// Folds 2-variable uniform SWAR lane arithmetic `concat(extract_i(x) ± extract_i(y), ...)`
-/// across `N >= 3` uniform lanes of width `L >= 2` (up to 512 bits) into carry-barrier form:
-/// - Add: `((x & ~H) + (y & ~H)) ^ ((x ^ y) & H)`
-/// - Sub: `((x | H) - (y & ~H)) ^ ((x ^ ~y) & H)`
-fn packed_lane_bin(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Option<Step>, Stop> {
-    let wb = cx.wid(n);
-    let w = cx.width_of(n);
-    // Flatten `Concat` chain LSB-first.
-    let mut lanes: Vec<(u32, u16, u16)> = Vec::new();
-    let mut stack: Vec<(u32, u16)> = vec![(n, 0)];
-    while let Some((cur, off)) = stack.pop() {
-        let cn = cx.node(cur);
-        if cn.op == OpCode::Concat {
-            let lw = cx.wid(cn.b);
-            stack.push((cn.a, off + lw));
-            stack.push((cn.b, off));
-        } else {
-            lanes.push((cur, off, cx.wid(cur)));
-            if lanes.len() > 64 {
-                return Ok(None);
-            }
-        }
-    }
-    if lanes.len() < 3 {
-        return Ok(None);
-    }
-    let lane_w = lanes[0].2;
-    if lane_w < 2 || lanes.iter().any(|&(_, _, lw)| lw != lane_w) {
-        return Ok(None);
-    }
-    // Unwrap `trunc<L>(x ± y)` (`Extract(Add|Sub(x, y), 0, L)`) at lane 0, which rules/casts fold
-    // `extract<0, L>(x) ± extract<0, L>(y)` into.
-    let unwrap_lane = |cx: &Context,
-                       lane_node: u32,
-                       off: u16,
-                       lw: u16|
-     -> Option<(OpCode, u32, u32)> {
-        let ln = cx.node(lane_node);
-        if off == 0 && ln.op == OpCode::Extract && ln.b == 0 && ln.width == lw && cx.wid(ln.a) == wb
-        {
-            let inner = cx.node(ln.a);
-            if matches!(inner.op, OpCode::Add | OpCode::Sub) {
-                return Some((inner.op, inner.a, inner.b));
-            }
-        }
-        if !matches!(ln.op, OpCode::Add | OpCode::Sub) {
-            return None;
-        }
-        let extract_src = |id: u32| -> Option<u32> {
-            let en = cx.node(id);
-            if en.op == OpCode::Extract
-                && en.width == lw
-                && en.b == u32::from(off)
-                && cx.wid(en.a) == wb
-            {
-                Some(en.a)
-            } else {
-                None
-            }
-        };
-        Some((ln.op, extract_src(ln.a)?, extract_src(ln.b)?))
-    };
-    let Some((first_op, _, _)) = unwrap_lane(cx, lanes[0].0, lanes[0].1, lanes[0].2) else {
-        return Ok(None);
-    };
-    let is_sub = first_op == OpCode::Sub;
-    let mut x_id: Option<u32> = None;
-    let mut y_id: Option<u32> = None;
-    for &(lane_node, off, lw) in &lanes {
-        let Some((op, sa, sb)) = unwrap_lane(cx, lane_node, off, lw) else {
-            return Ok(None);
-        };
-        if op != first_op {
-            return Ok(None);
-        }
-        match (x_id, y_id) {
-            (None, None) => {
-                x_id = Some(sa);
-                y_id = Some(sb);
-            }
-            (Some(x), Some(y)) => {
-                if (sa == x && sb == y) || (!is_sub && sa == y && sb == x) {
-                    continue;
-                }
-                return Ok(None);
-            }
-            _ => return Ok(None),
-        }
-    }
-    let (Some(x), Some(y)) = (x_id, y_id) else {
-        return Ok(None);
-    };
-    if x == y {
-        return Ok(None);
-    }
-    // Build lane-MSB mask `H`.
-    let mut h_mask = BitVec::zero(w);
-    let mut bit = u32::from(lane_w) - 1;
-    while bit < u32::from(wb) {
-        h_mask =
-            crate::facts::known::bv_or(&h_mask, &crate::facts::known::bv_shl(&BitVec::one(w), bit));
-        bit += u32::from(lane_w);
-    }
-    let l_mask = crate::facts::known::bv_not(&h_mask);
-    let before = cx.len() as u32;
-    let e = r.build(cx, |cx| {
-        let h = cx.mk_const(&h_mask)?;
-        let l = cx.mk_const(&l_mask)?;
-        let yl = cx.c_bin(BinOp::And, y, l)?;
-        if !is_sub {
-            let xl = cx.c_bin(BinOp::And, x, l)?;
-            let sum_l = cx.c_bin(BinOp::Add, xl, yl)?;
-            let xy = cx.c_bin(BinOp::Xor, x, y)?;
-            let hi = cx.c_bin(BinOp::And, xy, h)?;
-            cx.c_bin(BinOp::Xor, sum_l, hi)
-        } else {
-            let xh = cx.c_bin(BinOp::Or, x, h)?;
-            let diff_l = cx.c_bin(BinOp::Sub, xh, yl)?;
-            let not_y = cx.c_un(UnOp::Not, y)?;
-            let xny = cx.c_bin(BinOp::Xor, x, not_y)?;
-            let hi = cx.c_bin(BinOp::And, xny, h)?;
-            cx.c_bin(BinOp::Xor, diff_l, hi)
-        }
-    })?;
-    let mut stops = Vec::with_capacity(2);
-    if x < before && !cx.is_const(x) {
-        stops.push(x);
-    }
-    if y < before && !cx.is_const(y) && !stops.contains(&y) {
-        stops.push(y);
-    }
     finish(r, cx, PassKind::Bitwise, n, e, before, &stops, Fin::FINAL).map(Some)
 }
 

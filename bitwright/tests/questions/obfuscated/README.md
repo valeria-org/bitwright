@@ -60,6 +60,60 @@ duplicates. Expressions with address-like literals are excluded as whole cases
 to preserve the arithmetic. This heuristic can exclude ordinary constants or
 miss a distinctive value. Review any new fixtures before including them here.
 
+## Adaptive batches in 0.33.0
+
+The [corpus test](../../obfuscated_corpus.rs) uses one session, six workers,
+and the original ordered constraints. The batch settings are in
+[the solving guide](../../../../book/src/solving.md#retrying-complex-batches).
+The simplifier starts with 16,384 fuel and 131,072 pass-work units per pass.
+It can stop early or retry on smaller results. A proof attempt gets at most
+200,000 circuit nodes, 2,000 conflicts and 400,000 propagations, with escalation
+off. A counterexample alone never makes a predicate simplify to false.
+
+These are the same 964 anonymized questions as in the 0.32.50 comparison
+below. We used them to choose the thresholds. Measure on representative new
+batches before choosing a policy for a different workload. The unchanged
+settings preserve the old single pass. Uniform retries use the same settings
+as adaptive with `with_adaptive(false)`.
+
+| Batch simplification | Single node | Total nodes | First call | Repeat |
+| --- | ---: | ---: | ---: | ---: |
+| 0.32.50 | 709 | 90,582 | 938.8 ms | 54.3 ms |
+| 0.33.0, unchanged settings | 717 | 72,133 | 891.8 ms | 16.7 ms |
+| 0.33.0, adaptive | 784 | 45,466 | 718.0 ms | 14.0 ms |
+| 0.33.0, uniform retries | 789 | 35,770 | 1,843.2 ms | 13.1 ms |
+
+The machine ran Linux on a Ryzen 9 7950X3D. Both revisions used Rust 1.100.0
+and standard release builds, with six workers pinned to the same six physical
+cores. We alternated the order of the old and adaptive configurations.
+Each timed call used freshly parsed contexts. The repeat call used the
+same session. Times are medians of five runs of each build, excluding
+parsing, file access and independent evaluation. Explicit validity queries are a
+separate workload. The ignored test also exercises a reverse-order repeat
+in the original contexts.
+
+All 709 previous single-node answers stayed single. The adaptive policy
+reduced 951 original inputs and grew none. Compared with 0.32.50, 108
+results were smaller and 94 were larger. The latter include 37 of the 41
+word expressions. Their total rose from 7,599 to 8,720 nodes.
+Disable adaptive limits when the size of the remaining
+word expressions matters more than throughput. Uniform retries reduced the
+word total to 7,333 nodes. Across the 964 questions they left
+nine larger results than 0.32.50, all word expressions.
+
+| Validity check | Proved | Refuted | Unknown |
+| --- | ---: | ---: | ---: |
+| Adaptive | 784 | 115 | 24 |
+| Including selective retry | 788 | 127 | 8 |
+| Uniform retries | 789 | 122 | 12 |
+
+The second row retries only the 24 adaptive unknowns, with 65,536 fuel, 400,000
+nodes, 8,000 conflicts and 1,600,000 propagations. It recovered all six
+0.32.50 refutations missed on the first attempt. The independent evaluator
+checked each counterexample on its original predicate and guards. It also
+compared original and simplified values on 12 satisfying assignments per
+question. Samples can detect mistakes but cannot prove equivalence.
+
 ## Local measurements for 0.32.50
 
 The importer read 3,891 records including copies. The literal filter excluded
@@ -98,10 +152,10 @@ the session is useful when questions recur.
 Changing an assumption creates a different request. Monitor
 `Session::stats()` and bound retention with `Config::store_nodes`.
 
-The ignored `batched_predicates` test starts with 16,384 simplification fuel,
+In 0.32.50 the ignored `batched_predicates` test started with 16,384 fuel,
 200,000 nodes, 2,000 conflicts and 200,000 propagations, with escalation off.
-It replays every counterexample against the original question and its guards.
-It retries only undecided predicates in a fresh session with 32,768 fuel,
+It replayed every counterexample against the original question and its guards.
+It retried only undecided predicates in a fresh session with 32,768 fuel,
 keeping the other limits fixed.
 
 | Predicate checks | Proved | Refuted | Unknown |

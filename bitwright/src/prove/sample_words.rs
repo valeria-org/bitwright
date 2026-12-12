@@ -50,6 +50,39 @@ fn collect_wide_slice(
             }
         }
         OpCode::Extract => collect_wide_slice(cx, sn.a, sn.b + lo, len, depth - 1, pieces),
+        OpCode::LShr | OpCode::Shl => {
+            // A word extracted across a shifted concatenation can straddle
+            // either end. Emit pieces in order from low to high bits.
+            let Some(amount) = cx.const_val(sn.b) else {
+                return false;
+            };
+            let width = u32::from(sn.width);
+            let shift = amount.to_u64().unwrap_or(u64::MAX).min(u64::from(width)) as u32;
+            if sn.op == OpCode::Shl {
+                let zeros = shift.saturating_sub(lo).min(u32::from(len)) as u16;
+                if zeros != 0 {
+                    pieces.push(SlicePiece::Zero(zeros));
+                }
+                collect_wide_slice(
+                    cx,
+                    sn.a,
+                    lo.saturating_sub(shift),
+                    len - zeros,
+                    depth - 1,
+                    pieces,
+                )
+            } else {
+                let start = lo + shift;
+                let used = width.saturating_sub(start).min(u32::from(len)) as u16;
+                if !collect_wide_slice(cx, sn.a, start, used, depth - 1, pieces) {
+                    return false;
+                }
+                if used != len {
+                    pieces.push(SlicePiece::Zero(len - used));
+                }
+                true
+            }
+        }
         OpCode::Zext => {
             let w_in = u32::from(cx.wid(sn.a));
             if lo >= w_in {
@@ -1791,7 +1824,15 @@ pub(super) fn guard_samples(
         matches!(n.op, OpCode::Eq | OpCode::Ne) && n.op == OpCode::Ne && cx.wid(n.a) >= 8;
     let conjunctive = n.op == OpCode::Or || (n.op == OpCode::Not && cx.node(n.a).op == OpCode::And);
     let tall = cx.height(cx.handle(root)).ok()? >= 32;
-    if !selected_equality && !single_word_target && !conjunctive && !tall {
+    // A compact equality can hide a payload behind a product of wide
+    // XOR tests. The root is neither a select nor an implication. Try
+    // targeted lanes only if lowering finds an actual correlated label.
+    let switches_in_word = n.op == OpCode::Eq && cx.wid(n.a) >= 8 && {
+        let ops = cx.meta[n.a as usize].ops | cx.meta[n.b as usize].ops;
+        let has = |op| ops & (1u128 << op as u8) != 0;
+        has(OpCode::Xor) && (has(OpCode::Eq) || has(OpCode::Ne))
+    };
+    if !selected_equality && !single_word_target && !conjunctive && !tall && !switches_in_word {
         return None;
     }
     // A short implication can contain a full-width equality whose required
@@ -1835,11 +1876,13 @@ pub(super) fn guard_samples(
         }
     }
     let guarded = (word_guard && (terms.len() > 1 || single_word_target)) || offset_bits.len() >= 2;
-    if !selected_equality && !guarded && bounds < 2 && !tall {
+    if !selected_equality && !guarded && bounds < 2 && !tall && !switches_in_word {
         return None;
     }
     let limit = if tall || selected_equality {
         32_768
+    } else if switches_in_word {
+        256
     } else {
         127
     };
@@ -1853,7 +1896,8 @@ pub(super) fn guard_samples(
     }
     let compact_guard =
         (guarded || bounds >= 2) && p.ops.len() < 128 && (terms.len() > 1 || p.ops.len() >= 12);
-    if !selected_equality && !compact_guard && p.ops.len() < 128 {
+    let needs_switch = !selected_equality && !compact_guard && (!tall || p.ops.len() < 128);
+    if needs_switch && !switches_in_word {
         return None;
     }
     let mut labels = vec![Vec::new(); p.symbols.len()];
@@ -1887,6 +1931,10 @@ pub(super) fn guard_samples(
         {
             cases.push(target);
         }
+    }
+    let switches = guard::XorLabels::collect(&p, cases.iter().copied());
+    if needs_switch && switches.is_empty() {
+        return None;
     }
     let mut mixer_seed: Vec<(usize, u64)> = Vec::new();
     if super::mixer::may_contain_mixer(cx, root) {
@@ -1924,7 +1972,8 @@ pub(super) fn guard_samples(
             && fields.len() < 8
             && let Some(f) = crate::expr::field::field(cx, node)
             && (1..=64).contains(&f.mask.count_ones())
-            && let Op::Symbol(s) = p.ops[slots[&f.base]].op
+            && let Some(&slot) = slots.get(&f.base)
+            && let Op::Symbol(s) = p.ops[slot].op
         {
             fields.push((s, f));
         } else if bit_pins.len() < 16 {
@@ -1993,7 +2042,6 @@ pub(super) fn guard_samples(
             guard::Requirement::Equal(..) => None,
         }),
     );
-    let switches = guard::XorLabels::collect(&p, cases.iter().copied());
     let (_, cone_pins) = analyze_small_cones(&p, &terms, u64::MAX);
     let mut best = assignment.clone();
     let mut distance = u32::MAX;
@@ -2124,7 +2172,8 @@ pub(super) fn guard_samples(
             }
         }
         if (8..62).contains(&lane) {
-            switches.seed(&p, &mut assignment, Some(lane as usize - 8));
+            let one_group = !(needs_switch && lane >= 48);
+            switches.seed(&p, &mut assignment, one_group.then_some(lane as usize - 8));
             pins.seed(&p, &mut assignment, None);
         }
         p.evaluate_with(|s| assignment[s], &mut values);
