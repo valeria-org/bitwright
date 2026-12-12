@@ -60,6 +60,14 @@ use crate::hash::IdMap;
 use crate::prove::{self, Env, Limits, Model, Outcome, Question, Simplifiers, Unknown};
 use crate::{BinOp, BitVec, CmpOp, SymbolKey, UnOp, Width};
 
+mod arms;
+mod factor;
+mod normalize;
+mod refine;
+#[cfg(test)]
+mod tests;
+mod transfer;
+
 /// Where questions are cut ([`Config::split`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -216,6 +224,24 @@ pub struct Config {
     pub hub: Option<prove::Config>,
     /// Where questions are cut.
     pub split: Split,
+    /// Extra simplification passes on successively smaller results, off by
+    /// default. Each pass has its own simplification budget. Undecided validity
+    /// questions may also retry on each reduced predicate, with the original
+    /// assumptions and per-proof limits. All attempts contribute to [`Reply::cost`].
+    pub refinement: u8,
+    /// Try a validity proof on a remaining Boolean simplification and replace
+    /// it with true only if proved. Off by default. This is a separate proof
+    /// with the configured proof limits. A counterexample leaves the result
+    /// unchanged. Both directions of reuse require identical constraints.
+    pub proof_feedback: bool,
+    /// Normalize shared Boolean and arithmetic subgraphs before simplification.
+    /// Uses only unconditional identities, even for requests with assumptions.
+    /// The extra, bounded walk is charged at the same cost on cache hits.
+    pub shared_normalization: bool,
+    /// Reserve retries and proof feedback for predicates with few independent
+    /// inputs. Cap pass work for small DAGs and word-valued simplifications.
+    /// This can trade simplification quality for throughput. Off by default.
+    pub adaptive: bool,
     /// The most nodes the store's context may hold when a call begins; past it the store
     /// is emptied first (its context and every answer). It bounds memory between calls, and
     /// changes how long a call takes and nothing else.
@@ -231,6 +257,10 @@ impl Default for Config {
             mba: None,
             hub: None,
             split: Split::default(),
+            refinement: 0,
+            proof_feedback: false,
+            shared_normalization: false,
+            adaptive: false,
             store_nodes: 1 << 20,
         }
     }
@@ -241,6 +271,10 @@ setters!(Config {
     with_prove: prove: prove::Config,
     with_hub: hub ? prove::Config,
     with_split: split: Split,
+    with_refinement: refinement: u8,
+    with_proof_feedback: proof_feedback: bool,
+    with_shared_normalization: shared_normalization: bool,
+    with_adaptive: adaptive: bool,
     with_store_nodes: store_nodes: usize,
 });
 
@@ -495,6 +529,11 @@ pub struct Stats {
 /// What a task is, with its root and assumptions: its identity in the store.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 enum What {
+    FactorValid,
+    LightSimplify,
+    Normalize,
+    RefineSimplify,
+    RefineValid,
     /// The engine on the root.
     LeafSimplify,
     /// A proof of the root.
@@ -548,6 +587,17 @@ enum Res {
     Proved,
     Refuted(Model),
     Unknown(Unknown),
+}
+
+/// A guarded reason contains a predicate in the producing context. Move
+/// each guard with the answer, both into the store and out to the caller.
+fn import_unknown(dst: &mut Context, src: &Context, mut reason: Unknown) -> Result<Unknown, Error> {
+    let mut at = &mut reason;
+    while let Unknown::Guarded { unless, why, .. } = at {
+        *unless = dst.import(src, &[*unless])?[0];
+        at = why;
+    }
+    Ok(reason)
 }
 
 #[derive(Debug)]
@@ -628,6 +678,7 @@ struct EqEdge {
 #[derive(Debug)]
 enum Plan {
     Leaf,
+    Refine(refine::Stage),
     Hub {
         /// Its value at the samples.
         k: BitVec,
@@ -781,6 +832,14 @@ impl Stores {
 
 struct Store {
     cx: Context,
+    /// A structural hash suggests an existing root. Always compare the DAG
+    /// before reusing its index, including on hits across fresh contexts.
+    roots: IdMap<u64, u32>,
+    transfer: transfer::Transfer,
+    sizes: IdMap<u32, usize>,
+    fan_in: IdMap<u32, usize>,
+    /// Unconditional rewrites only, keyed by exact interned node identity.
+    normal: IdMap<u32, u32>,
     done: HashMap<Key, Arc<Entry>>,
     /// What the samples say of the context's nodes.
     sampled: Sampled,
@@ -799,6 +858,11 @@ impl Store {
         cx.registry = src.registry.clone();
         Store {
             cx,
+            roots: IdMap::default(),
+            transfer: transfer::Transfer::default(),
+            sizes: IdMap::default(),
+            fan_in: IdMap::default(),
+            normal: IdMap::default(),
             done: HashMap::new(),
             sampled: Sampled::default(),
             eq_sampled: EqSampled::default(),
@@ -809,7 +873,7 @@ impl Store {
         }
     }
 
-    fn compatible(&self, src: &Context, symbols: &[u32]) -> bool {
+    fn compatible(&self, src: &Context, mut symbols: impl Iterator<Item = u32>) -> bool {
         if self.cx.config() != src.config()
             || !match (&self.cx.registry, &src.registry) {
                 (None, None) => true,
@@ -819,7 +883,7 @@ impl Store {
         {
             return false;
         }
-        symbols.iter().all(|&id| {
+        symbols.all(|id| {
             let n = src.node(id);
             if n.op == OpCode::Sym {
                 let key = &src.symbols.entries[n.a as usize].key;
@@ -835,6 +899,83 @@ impl Store {
                 })
             }
         })
+    }
+
+    /// Match a whole question by walking the two DAGs together. The old
+    /// node numbers are only hints. Checking the actual edges (including
+    /// repeated uses), leaves and non-operand fields makes hash collisions
+    /// harmless. Registry and symbol compatibility are checked before import.
+    fn existing(&self, src: &Context, root: u32) -> Option<u32> {
+        let &stored = self.roots.get(&src.meta[root as usize].shash)?;
+        let &count = self.sizes.get(&stored)?;
+        // Avoid a dense map when the caller uses a long-lived arena for a
+        // small query. The normal import is sparse.
+        if src.len() > count.saturating_mul(4).saturating_add(128) {
+            return None;
+        }
+        let mut mapped = vec![u32::MAX; src.len()];
+        let mut stack = vec![(root, stored)];
+        while let Some((a, b)) = stack.pop() {
+            let seen = &mut mapped[a as usize];
+            if *seen == b {
+                continue;
+            }
+            if *seen != u32::MAX {
+                return None;
+            }
+            *seen = b;
+            let mut x = src.node(a);
+            let y = self.cx.node(b);
+            if x.op != y.op || x.width != y.width || x.aux != y.aux {
+                return None;
+            }
+            match x.op {
+                OpCode::Const => {
+                    if src.const_val(a) != self.cx.const_val(b) {
+                        return None;
+                    }
+                }
+                OpCode::Sym => {
+                    let left = &src.symbols.entries[x.a as usize];
+                    let right = &self.cx.symbols.entries[y.a as usize];
+                    if left.key != right.key || left.known != right.known {
+                        return None;
+                    }
+                }
+                // Leave the special sorts and registry operations to import.
+                op if op.is_arr() || op.is_fp() || op.as_ext().is_some() => return None,
+                _ => {
+                    stack.extend(x.children().zip(y.children()));
+                    x.a = y.a;
+                    if x.op.arity() >= 2 {
+                        x.b = y.b;
+                    }
+                    if x.op.arity() == 3 {
+                        x.c = y.c;
+                    }
+                    if x != y {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(stored)
+    }
+
+    fn input(&mut self, src: &Context, e: Expr) -> Result<u32, Error> {
+        let root = src.id(e)?;
+        if let Some(id) = self.existing(src, root) {
+            return Ok(id);
+        }
+        let id = self.transfer.copy(&mut self.cx, src, root)?;
+        self.roots.insert(src.meta[root as usize].shash, id);
+        Ok(id)
+    }
+
+    fn size(cx: &mut Context, sizes: &mut IdMap<u32, usize>, root: u32) -> usize {
+        *sizes
+            .entry(root)
+            .or_insert_with(|| cx.post_order_ids(&[root]).len())
     }
 
     fn entry(&mut self, res: Res, own: Cost, parts: Vec<Arc<Entry>>) -> Entry {
@@ -1930,6 +2071,8 @@ fn condition(cx: &mut Context, root: u32) -> Option<u32> {
 struct Spec {
     job: usize,
     simplify: bool,
+    light: bool,
+    factor: bool,
     hub: bool,
     /// Whether the root is this constant: the engine on the root first.
     constant: Option<BitVec>,
@@ -2076,11 +2219,29 @@ impl Session {
                     planned.push(None);
                     continue;
                 }
-                let symbols = Self::declarations(cx, asks)?;
+                // In short-lived contexts it is cheaper to check every
+                // declaration than to walk the DAG just to find its inputs.
+                // A conflict may be unrelated to these roots, so in that
+                // case fall back to the exact reachable set.
+                let first = stores.slots.first().is_some_and(|st| {
+                    cx.symbols.entries.len() <= 64
+                        && cx.arr_symbols.entries.is_empty()
+                        && st.compatible(cx, cx.symbols.entries.iter().map(|s| s.node))
+                });
+                let symbols = if first {
+                    for a in *asks {
+                        if let Some(asm) = a.assumptions {
+                            asm.check_context(cx)?;
+                        }
+                    }
+                    Vec::new()
+                } else {
+                    Self::declarations(cx, asks)?
+                };
                 let slot = stores
                     .slots
                     .iter()
-                    .position(|st| st.compatible(cx, &symbols))
+                    .position(|st| st.compatible(cx, symbols.iter().copied()))
                     .unwrap_or_else(|| {
                         // As in run, replace a single incompatible workspace between calls.
                         if groups.len() == 1 && !stores.slots.is_empty() {
@@ -2163,7 +2324,9 @@ impl Session {
                         Res::Varies(m) => Answer::Varies(m.clone()),
                         Res::Proved => Answer::Proved,
                         Res::Refuted(m) => Answer::Refuted(m.clone()),
-                        Res::Unknown(why) => Answer::Unknown(why.clone()),
+                        Res::Unknown(why) => {
+                            Answer::Unknown(import_unknown(cx, &st.cx, why.clone())?)
+                        }
                     };
                     Reply {
                         answer,
@@ -2215,7 +2378,7 @@ impl Session {
             }
             let j = self.job(st, key, &wanted);
             if !had && !known {
-                if matches!(st.graph.jobs[j].plan, Plan::Leaf) {
+                if matches!(st.graph.jobs[j].plan, Plan::Leaf | Plan::Refine(_)) {
                     self.ready_if(st, j);
                 } else {
                     fresh.push(j);
@@ -2234,30 +2397,33 @@ impl Session {
         let mut keys = Vec::with_capacity(asks.len());
         for a in asks {
             let before = st.cx.len();
-            let (what, root) = match a.kind {
+            let (what, id) = match a.kind {
                 Kind::Simplify(e) => {
                     // A whole simplification always returns an expression, even at
                     // a limit. Its wrapper would only duplicate the key, answer,
                     // constraints and dependency edge in the persistent store.
                     let split = self.config.split;
                     let what = if split.whole_first || !(split.hubs || split.equivalences) {
-                        What::LeafSimplify
+                        self.simplification()
                     } else {
                         What::AskSimplify
                     };
-                    (what, st.cx.import(src, &[e])?[0])
+                    (what, st.input(src, e)?)
                 }
-                Kind::Constant(e) => (What::AskConstant, st.cx.import(src, &[e])?[0]),
+                Kind::Constant(e) => (What::AskConstant, st.input(src, e)?),
                 Kind::Valid(p) => {
                     let w = src.wid(src.id(p)?);
                     if w != 1 {
                         return Err(crate::WidthError::Mismatch { left: 1, right: w }.into());
                     }
-                    (What::AskValid(0), st.cx.import(src, &[p])?[0])
+                    (What::AskValid(0), st.input(src, p)?)
                 }
                 Kind::Equal(x, y) => {
                     let both = st.cx.import(src, &[x, y])?;
-                    (What::AskValid(0), st.cx.cmp(CmpOp::Eq, both[0], both[1])?)
+                    (
+                        What::AskValid(0),
+                        st.cx.cmp(CmpOp::Eq, both[0], both[1])?.index(),
+                    )
                 }
             };
             let mut assume = Vec::new();
@@ -2267,13 +2433,22 @@ impl Session {
                     assume.push((st.cx.id(e)?, facts));
                 }
             }
-            let mut all = vec![root];
-            all.extend(assume.iter().map(|x| st.cx.handle(x.0)));
-            st.stats.nodes_asked += st.cx.post_order(&all)?.len() as u64;
+            let n = if assume.is_empty() {
+                if self.config.adaptive {
+                    st.shape(id).0
+                } else {
+                    Store::size(&mut st.cx, &mut st.sizes, id)
+                }
+            } else {
+                let mut all = vec![id];
+                all.extend(assume.iter().map(|x| x.0));
+                st.cx.post_order_ids(&all).len()
+            };
+            st.stats.nodes_asked += n as u64;
             st.stats.nodes_new += (st.cx.len() - before) as u64;
             keys.push(Key {
                 what,
-                root: st.cx.id(root)?,
+                root: id,
                 assume: assume.into(),
                 k: None,
             });
@@ -2323,7 +2498,11 @@ impl Session {
             None => State::Pending,
         };
         let plan = match key.what {
-            What::LeafSimplify
+            What::RefineSimplify | What::RefineValid => Plan::Refine(refine::Stage::Start),
+            What::FactorValid
+            | What::LightSimplify
+            | What::Normalize
+            | What::LeafSimplify
             | What::LeafValid
             | What::LeafHub
             | What::LeafEq
@@ -2394,6 +2573,9 @@ impl Session {
     fn revive(&self, st: &mut Store, j: usize) {
         let job = &mut st.graph.jobs[j];
         job.deps.truncate(job.base);
+        if let Plan::Refine(stage) = &mut job.plan {
+            *stage = refine::Stage::Start;
+        }
         job.stage = 0;
         job.partial = Cost::default();
         job.dependents.clear();
@@ -2793,7 +2975,7 @@ impl Session {
                 match &mut st.graph.jobs[parent].plan {
                     Plan::Ask { hubs, .. } => hubs.push(j),
                     Plan::Hub { below, .. } => below.push(j),
-                    Plan::Leaf => {}
+                    Plan::Leaf | Plan::Refine(_) => {}
                 }
             }
         }
@@ -2970,7 +3152,7 @@ impl Session {
             };
             match &mut st.graph.jobs[parent].plan {
                 Plan::Ask { eqs, .. } | Plan::Hub { eqs, .. } => eqs.push(edge),
-                Plan::Leaf => {}
+                Plan::Leaf | Plan::Refine(_) => {}
             }
         }
         Ok(())
@@ -2987,7 +3169,7 @@ impl Session {
                 *eq_again = true;
                 eqs.clone()
             }
-            Plan::Leaf => Vec::new(),
+            Plan::Leaf | Plan::Refine(_) => Vec::new(),
         };
         if assume.is_empty() || !split.assumed || !st.views.contains_key(&assume) {
             return Ok(());
@@ -3063,7 +3245,7 @@ impl Session {
             };
             match &mut st.graph.jobs[j].plan {
                 Plan::Ask { eqs, .. } | Plan::Hub { eqs, .. } => eqs.push(new_edge),
-                Plan::Leaf => {}
+                Plan::Leaf | Plan::Refine(_) => {}
             }
         }
         Ok(())
@@ -3131,7 +3313,7 @@ impl Session {
                 *again = true;
                 hubs.clone()
             }
-            Plan::Leaf => Vec::new(),
+            Plan::Leaf | Plan::Refine(_) => Vec::new(),
         };
         if assume.is_empty() || !split.assumed || !st.views.contains_key(&assume) {
             return Ok(());
@@ -3194,7 +3376,7 @@ impl Session {
             match &mut st.graph.jobs[j].plan {
                 Plan::Ask { hubs, .. } => hubs.push(again),
                 Plan::Hub { below, .. } => below.push(again),
-                Plan::Leaf => {}
+                Plan::Leaf | Plan::Refine(_) => {}
             }
         }
         Ok(())
@@ -3280,6 +3462,15 @@ impl Session {
         assume: Assumed,
         k: Option<BitVec>,
     ) -> usize {
+        let what = match (st.graph.jobs[j].key.what, what) {
+            (What::AskValid(0), What::LeafValid)
+                if self.config.refinement > 0 && self.config.prove.simplify =>
+            {
+                What::RefineValid
+            }
+            (What::AskSimplify, What::LeafSimplify) => self.simplification(),
+            _ => what,
+        };
         let key = Key {
             what,
             root,
@@ -3319,17 +3510,38 @@ impl Session {
             }
             let (key, stage) = (job.key.clone(), job.stage);
             match &job.plan {
+                Plan::Refine(_) => {
+                    if let Some(res) = self.refine(st, j, &key)? {
+                        let parts = self.parts(st, j);
+                        let Plan::Refine(stage) = st.graph.jobs[j].plan else {
+                            unreachable!()
+                        };
+                        let entry = st.entry(res, stage.cost(st, key.root), parts);
+                        self.finish(st, j, entry);
+                        return Ok(Step::Settled);
+                    }
+                    continue;
+                }
+                Plan::Leaf if key.what == What::Normalize => {
+                    let (res, cost) = st.normalize(key.root, self.config.prove.simplify_budget)?;
+                    let entry = st.entry(res, cost, Vec::new());
+                    self.finish(st, j, entry);
+                    return Ok(Step::Settled);
+                }
                 Plan::Leaf => {
                     let mut cx = Context::with_config(st.cx.config().clone());
                     cx.registry = st.cx.registry.clone();
-                    let root = cx.import(&st.cx, &[st.cx.handle(key.root)])?[0];
+                    let root = st.transfer.copy(&mut cx, &st.cx, key.root)?;
+                    let root = cx.handle(root);
                     let mut assume = Vec::with_capacity(key.assume.len());
                     for (e, f) in key.assume.iter() {
                         assume.push((cx.import(&st.cx, &[st.cx.handle(*e)])?[0], *f));
                     }
                     return Ok(Step::Solve(Box::new(Spec {
                         job: j,
-                        simplify: key.what == What::LeafSimplify,
+                        simplify: matches!(key.what, What::LeafSimplify | What::LightSimplify),
+                        light: key.what == What::LightSimplify,
+                        factor: key.what == What::FactorValid,
                         hub: matches!(key.what, What::LeafHub | What::LeafEq),
                         constant: key.k,
                         cx,
@@ -3786,7 +3998,9 @@ impl Session {
 
     /// `j` is done: kept in the store, and the tasks waiting for it are told.
     fn finish(&self, st: &mut Store, j: usize, mut entry: Entry) {
-        if st.graph.tops.contains(&j) || matches!(st.graph.jobs[j].plan, Plan::Ask { .. }) {
+        if st.graph.tops.contains(&j)
+            || matches!(st.graph.jobs[j].plan, Plan::Ask { .. } | Plan::Refine(_))
+        {
             // A question's cost: every task below it, once.
             let mut total = entry.own;
             let mut seen: HashSet<u64> = HashSet::new();
@@ -3828,6 +4042,9 @@ impl Session {
 
     /// A worker: takes ready tasks until every ask is answered.
     fn work(&self) {
+        // A worker processes one task at a time. Reuse the runner storage,
+        // never proofs, fact values or node ids from a previous arena.
+        let mut scratch = crate::engine::Scratch::new();
         let mut stores = self.lock();
         loop {
             if stores.error.is_some() {
@@ -3871,8 +4088,9 @@ impl Session {
             stores.slots[slot].graph.jobs[j].state = State::Running;
             stores.running += 1;
             drop(stores);
-            let solved =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.solve(*spec)));
+            let solved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.solve(*spec, &mut scratch)
+            }));
             stores = self.lock();
             stores.running -= 1;
             let st = &mut stores.slots[slot];
@@ -3906,15 +4124,14 @@ impl Session {
         };
         let res = match res {
             SolvedRes::Simplified(e, end) => {
-                let e = st.cx.import(&s.cx, &[e])?[0];
-                Res::Simplified {
-                    expr: st.cx.id(e)?,
-                    end,
-                }
+                let expr = st.transfer.copy(&mut st.cx, &s.cx, s.cx.id(e)?)?;
+                Res::Simplified { expr, end }
             }
             SolvedRes::Outcome(Outcome::Proved(_)) => Res::Proved,
             SolvedRes::Outcome(Outcome::Refuted(m)) => Res::Refuted(m),
-            SolvedRes::Outcome(Outcome::Unknown(why)) => Res::Unknown(why),
+            SolvedRes::Outcome(Outcome::Unknown(why)) => {
+                Res::Unknown(import_unknown(&mut st.cx, &s.cx, why)?)
+            }
         };
         if st.graph.jobs[j].key.what == What::LeafEq && matches!(res, Res::Proved) {
             st.stats.hubs_proved += 1;
@@ -3926,10 +4143,12 @@ impl Session {
     }
 
     /// Decides a leaf in its own context: the engine on its root, or a proof of it.
-    fn solve(&self, spec: Spec) -> Result<Solved, Error> {
+    fn solve(&self, spec: Spec, scratch: &mut crate::engine::Scratch) -> Result<Solved, Error> {
         let Spec {
             job,
             simplify,
+            light,
+            factor,
             hub,
             constant,
             mut cx,
@@ -3940,6 +4159,19 @@ impl Session {
         let cfg = match (hub, &self.config.hub) {
             (true, Some(h)) => h,
             _ => &self.config.prove,
+        };
+        let direct;
+        let cfg = if factor {
+            direct = (*cfg)
+                .with_simplify(false)
+                .with_samples(0)
+                .with_max_nodes(cfg.max_nodes.min(15_000))
+                .with_max_propagations(cfg.max_propagations.min(60_000))
+                .with_max_conflicts(cfg.max_conflicts.min(2_000))
+                .with_escalation(false);
+            &direct
+        } else {
+            cfg
         };
         let mut assumptions = Assumptions::new();
         for (e, facts) in &assume {
@@ -3952,9 +4184,18 @@ impl Session {
             ..Cost::default()
         };
         if simplify {
+            let mut budget = cfg.simplify_budget;
+            if light {
+                let cap = if cx.wid(root.index()) == 1 {
+                    1 << 16
+                } else {
+                    1 << 14
+                };
+                budget.pass_work = budget.pass_work.min(cap);
+            }
             let mut spent = Allowance::new(Budget::UNLIMITED);
             let mut run = Run::default()
-                .with_per_call(cfg.simplify_budget)
+                .with_per_call(budget)
                 .with_allowance(&mut spent);
             if let Some(a) = assumptions {
                 run = run.with_assumptions(a);
@@ -3963,7 +4204,9 @@ impl Session {
                 run = run.with_deadline(d);
             }
             let engine = self.simplifiers.engine(cfg.strict, cfg.proved_words);
-            let out = engine.run(&mut cx, &[root], run)?.roots[0];
+            let out = engine
+                .run_with_scratch(&mut cx, &[root], run, scratch)?
+                .roots[0];
             cost.simplify = spent.spent();
             let stopped = out.end == End::BudgetTerminated(Exhausted::Deadline);
             return Ok(Solved {
@@ -3989,7 +4232,9 @@ impl Session {
                     run = run.with_deadline(d);
                 }
                 let engine = self.simplifiers.engine(cfg.strict, cfg.proved_words);
-                let out = engine.run(&mut cx, &[root], run)?.roots[0];
+                let out = engine
+                    .run_with_scratch(&mut cx, &[root], run, scratch)?
+                    .roots[0];
                 cost.simplify = spent.spent();
                 if out.end == End::BudgetTerminated(Exhausted::Deadline) {
                     return Ok(Solved {
