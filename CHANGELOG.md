@@ -101,7 +101,7 @@
 
 ## 0.32.36
 
-- Relicensed Bitwright from PolyForm Noncommercial 1.0.0 to the MIT License (`Copyright (c) 2026 Valeria Labs`).
+- Relicensed Bitwright under the [MIT License](LICENSE) (`Copyright (c) 2026 Valeria Labs`).
 - `cases::split` in the linear pass again inspects shifted and multiplied sign-extension and arithmetic-shift condition masks (`sext(c) << k`, `sext(c) * k`, `(x >>s (W - 1)) * k`), restoring constant folds through `demanded` on sums of shifted condition masks.
 - Moved scaled sub-word slice alignment (`zext<W>(extract<lo, len>(x)) * C` with `ctz(C) >= lo`) from a standalone node rewrite into `linear::merge_fields`, so aligned slices still cancel against peer masked terms `(x & mask)` in a sum without respelling lone slices inside comparisons.
 
@@ -4164,4 +4164,4 @@ The first release.
 - **Tooling.** The book (`book/`), whose examples run as doctests; the built-in rule catalog; a
   command line for rule authors (`bitwright-cli`, not published); fuzz targets; and benchmarks
   measured in instructions retired (`bitwright-bench`, not published; `docs/benchmarking.md`).
-- **License.** PolyForm Noncommercial 1.0.0; licensor Emergentesombra Lda.
+- **License history.** Bitwright's initial license was superseded by the [MIT License](LICENSE) in version 0.32.36.
