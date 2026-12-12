@@ -60,9 +60,60 @@ duplicates. Expressions with address-like literals are excluded as whole cases
 to preserve the arithmetic. This heuristic can exclude ordinary constants or
 miss a distinctive value. Review any new fixtures before including them here.
 
+## Selective retries with a portfolio
+
+The ignored `batched_predicates` test uses the two stages in
+[the solving guide](../../../../book/src/solving.md#retrying-complex-batches).
+The first stage keeps the adaptive limits from 0.33.0. The second uses
+uniform refinement with 65,536 fuel, 400,000 circuit nodes, 8,000 conflicts
+and 1,600,000 propagations. Both use six workers, shared normalization,
+four refinement rounds and proof feedback. Splitting and escalation are off.
+Only search and size limits trigger a retry. Each attempt starts with the
+original question and constraints.
+
+| Validity check on 923 predicates | Proved | Refuted | Unknown |
+| --- | ---: | ---: | ---: |
+| 0.33.0 including selective retry | 788 | 127 | 8 |
+| New first stage | 788 | 115 | 20 |
+| New portfolio including 20 retries | 796 | 127 | 0 |
+
+All 915 earlier verdicts agreed. Of the eight previously undecided predicates,
+four now reduce to true during adaptive simplification and four need the
+second proof stage. The reference evaluator checked all 127 witnesses on
+the original predicates and guards. One and six workers gave the same
+verdict on every predicate. Other inputs can still reach a limit and return
+an unknown.
+
+| Batch | Single node | Total nodes | First call | Repeat |
+| --- | ---: | ---: | ---: | ---: |
+| 0.33.0 adaptive simplification, 964 questions | 784 | 45,466 | 718.2 ms | 14.0 ms |
+| New adaptive simplification, 964 questions | 788 | 44,263 | 711.7 ms | 14.0 ms |
+| New portfolio validity, 923 predicates | — | — | 1,920.9 ms | 11.0 ms |
+
+These are medians of five runs under the Linux setup described below.
+Each measured call used fresh contexts. The repeat reused the sessions.
+The simplification timings overlap across builds. Four results shrank
+relative to 0.33.0 and none grew. Compared with the original inputs, 951
+shrank and none grew. The reference evaluator sampled 12 satisfying
+assignments per question. This corpus informed the settings, so check the
+tradeoff with a separate batch before adopting them for other workloads.
+
+For a batch of validity queries, we also tried increasing the first stage
+to 600,000 propagations and limiting the retry to two refinement rounds.
+In a separate five-run comparison, this reduced the median from 1,915.0
+to 1,743.5 ms, with a 10.3 ms repeat. Just 15 questions needed a retry.
+At 800,000 propagations, 13 needed a retry and the median was 1,745.0 ms.
+Both settings kept every verdict and passed counterexample replay. These
+are optional changes to the example in the guide, applied only to proofs.
+
+```rust
+let proofs = Portfolio::new(first.with_prove(first.prove.with_max_propagations(600_000)))
+    .with_retry(retry.with_refinement(2));
+```
+
 ## Adaptive batches in 0.33.0
 
-The [corpus test](../../obfuscated_corpus.rs) uses one session, six workers,
+The 0.33.0 simplification test used one session, six workers,
 and the original ordered constraints. The batch settings are in
 [the solving guide](../../../../book/src/solving.md#retrying-complex-batches).
 The simplifier starts with 16,384 fuel and 131,072 pass-work units per pass.
