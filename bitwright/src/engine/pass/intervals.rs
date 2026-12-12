@@ -147,15 +147,11 @@ impl IntervalSet {
 
     /// Estimated comparison-leaf cost to emit this set.
     fn cost(&self, m: u64) -> usize {
-        if self.0.is_empty() || *self == Self::full(m) {
+        if self.0.is_empty() || self.0.as_slice() == [(0, m)] {
             return 0;
         }
         // Single wrapped range check `(x - lo) <=u (hi - lo)` takes 1 comparison (plus 1 add/sub),
         // or single equality / single inequality / single signed bound.
-        let c = self.complement(m);
-        if c.0.len() == 1 && c.0[0].0 == c.0[0].1 {
-            return 1; // `x != k`
-        }
         if self.0.len() == 1 {
             let (a, b) = self.0[0];
             return if a == b || a == 0 || b == m { 1 } else { 2 };
@@ -164,8 +160,8 @@ impl IntervalSet {
         // interval `[hi+1, lo-1]`, or signed interval `[smin, hi] U [lo, smax]`.
         if self.0.len() == 2 && self.0[0].0 == 0 && self.0[1].1 == m {
             let h = (m >> 1) + 1;
-            if self.0[0].1 == h - 1 || self.0[1].0 == h {
-                return 1; // single signed comparison!
+            if self.0[1].0 - self.0[0].1 == 2 || self.0[0].1 == h - 1 || self.0[1].0 == h {
+                return 1; // A single excluded point or signed comparison.
             }
             return 2;
         }
@@ -899,6 +895,30 @@ fn pair_intervals_disjoint_from_worlds(
     (possible & wmask) == 0
 }
 
+/// On a fully specified single-word grid, k unary tests of one variable can
+/// distinguish at most 2^k functions of the other variables (cofactors).
+/// Each nonconstant leaf costs at least one, so these lower bounds add.
+fn leaf_lower_bound(sp: &Space, values: u64) -> usize {
+    debug_assert!(sp.len <= 64);
+    let mut bound = 0;
+    for (j, var) in sp.vars.iter().enumerate() {
+        // Align each class with class zero, masking away all other classes.
+        let mut mask = [0];
+        fill_var_classes(sp, j, 1, &mut mask);
+        let mut seen = [0; MAX_CLASSES];
+        let mut count = 0;
+        for k in 0..var.size() {
+            let cofactor = (values >> (k * sp.strides[j])) & mask[0];
+            if !seen[..count].contains(&cofactor) {
+                seen[count] = cofactor;
+                count += 1;
+            }
+        }
+        bound += count.next_power_of_two().ilog2() as usize;
+    }
+    bound
+}
+
 fn depends(sp: &Space, t: &[Option<bool>], v: usize) -> bool {
     let s = sp.strides[v];
     let n = sp.vars[v].size();
@@ -1385,6 +1405,18 @@ fn minimize_grid(
 
     let mut values = vec![0u64; words];
     eval_truth_words(&sp, n, &mut values);
+    // Keep the grid charge and all care checks. Derived inputs can expose
+    // extra reductions through singleton propagation during factoring.
+    if !any_pruned
+        && words == 1
+        && sp
+            .vars
+            .iter()
+            .all(|v| cx.node(v.node_id()).op == OpCode::Sym)
+        && leaf_lower_bound(&sp, values[0]) >= n.cost()
+    {
+        return Ok(None);
+    }
     let table: Vec<Option<bool>> = (0..sp.len)
         .map(|i| {
             (((cared[i / 64] >> (i % 64)) & 1) != 0)
@@ -1637,6 +1669,87 @@ pub(crate) fn minimize_predicate(
 mod tests {
     use super::*;
     use crate::{FnEnv, ParseOptions, SymbolKey};
+
+    #[test]
+    fn cofactor_bound_never_exceeds_synthesis_cost_on_three_by_three_tables() {
+        let mut cx = Context::new();
+        let x = cx.symbol("x", Width::W8).unwrap();
+        let y = cx.symbol("y", Width::W8).unwrap();
+        let sp = Space {
+            vars: vec![
+                GridVar::Value(x.index(), 8, vec![(0, 127), (128, 128), (129, 255)]),
+                GridVar::Value(y.index(), 8, vec![(0, 0), (1, 254), (255, 255)]),
+            ],
+            strides: vec![1, 3],
+            len: 9,
+        };
+        for values in 0..512_u64 {
+            let t: Vec<_> = (0..sp.len).map(|i| Some(values >> i & 1 != 0)).collect();
+            let cost = synth_build(&cx, &sp, &t).cost();
+            assert!(leaf_lower_bound(&sp, values) <= cost, "table {values:09b}");
+        }
+        // y = 0, other, -1 give true, false and x = MIN respectively.
+        assert_eq!(leaf_lower_bound(&sp, 0b010_000_111), 3);
+    }
+
+    #[test]
+    fn full_word_grid_aligns_cofactors_and_handles_complement_endpoints() {
+        let variable = |id, w| GridVar::Value(id, w, (0..1_u64 << w).map(|k| (k, k)).collect());
+        let sp = Space {
+            vars: vec![variable(0, 4), variable(1, 2)],
+            strides: vec![1, 16],
+            len: 64,
+        };
+        // Four distinct rows. Five distinct columns, including the all-zero column.
+        let values = 1 | (1 << 17) | (1 << 34) | (1 << 63);
+        assert_eq!(leaf_lower_bound(&sp, values), 2 + 3);
+        let m = u64::MAX;
+        for k in [0, 1, m / 2, m - 1, m] {
+            assert_eq!(IntervalSet(vec![(k, k)]).complement(m).cost(m), 1);
+        }
+    }
+
+    #[test]
+    fn division_guard_respects_care_rows_and_work_limit() {
+        let mut cx = Context::new();
+        let x = cx.symbol("x", Width::W8).unwrap();
+        let y = cx.symbol("y", Width::W8).unwrap();
+        let guard = crate::traps::sdiv(&mut cx, x, y).unwrap();
+        let mut budget = Budget {
+            pass_work: 9,
+            ..Budget::default()
+        };
+        assert!(
+            minimize_predicate(&mut cx, guard, None, budget)
+                .unwrap()
+                .is_none()
+        );
+        let min = cx.constant_u64(Width::W8, 128).unwrap();
+        let pin = cx.eq(x, min).unwrap();
+        let mut assumptions = Assumptions::new();
+        let cid = assumptions.assume_true(&mut cx, pin).unwrap();
+        let (reduced, rel) = minimize_predicate(&mut cx, guard, Some(&assumptions), budget)
+            .unwrap()
+            .expect("a pinned dividend simplifies the guard");
+        assert_eq!(rel, Reliance::of(cid));
+        for v in 0..256 {
+            let env = FnEnv(|k: &SymbolKey, w| {
+                let value = match k {
+                    SymbolKey::Str(s) if s.as_ref() == "x" => 128,
+                    _ => v,
+                };
+                Some(BitVec::wrapping_from_u64(w, value))
+            });
+            let out = cx.eval(&[guard, reduced], &env).unwrap();
+            assert_eq!(out[0], out[1]);
+        }
+        budget.pass_work = 8;
+        assert!(
+            minimize_predicate(&mut cx, guard, Some(&assumptions), budget)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn correlated_inputs_retain_their_value_on_cared_rows() {

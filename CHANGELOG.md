@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Interval minimization avoids temporary sets when estimating comparison costs. For small, fully specified predicates over symbols, it can also prove that no cheaper form exists and skip synthesis. Work charges and assumption tracking are unchanged. See the [benchmark results](tools/interval-bench/README.md).
+
 ## 0.34.0
 
 ### Behavior changes
