@@ -60,7 +60,7 @@ duplicates. Expressions with address-like literals are excluded as whole cases
 to preserve the arithmetic. This heuristic can exclude ordinary constants or
 miss a distinctive value. Review any new fixtures before including them here.
 
-## Adaptive batches in 0.32.51
+## Adaptive batches in 0.33.0
 
 The [corpus test](../../obfuscated_corpus.rs) uses one session, six workers,
 and the original ordered constraints. The batch settings are in
@@ -79,9 +79,9 @@ as adaptive with `with_adaptive(false)`.
 | Batch simplification | Single node | Total nodes | First call | Repeat |
 | --- | ---: | ---: | ---: | ---: |
 | 0.32.50 | 709 | 90,582 | 938.8 ms | 54.3 ms |
-| 0.32.51, unchanged settings | 717 | 72,133 | 891.8 ms | 16.7 ms |
-| 0.32.51, adaptive | 784 | 45,466 | 718.0 ms | 14.0 ms |
-| 0.32.51, uniform retries | 789 | 35,770 | 1,843.2 ms | 13.1 ms |
+| 0.33.0, unchanged settings | 717 | 72,133 | 891.8 ms | 16.7 ms |
+| 0.33.0, adaptive | 784 | 45,466 | 718.0 ms | 14.0 ms |
+| 0.33.0, uniform retries | 789 | 35,770 | 1,843.2 ms | 13.1 ms |
 
 The machine ran Linux on a Ryzen 9 7950X3D. Both revisions used Rust 1.100.0
 and standard release builds, with six workers pinned to the same six physical

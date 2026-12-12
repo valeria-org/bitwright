@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.32.51
+## 0.33.0
+
+### Behavior changes
+
+Simplified expressions can differ from 0.32.50 even with the same settings. Review output snapshots when upgrading.
 
 - Batch sessions can normalize shared subexpressions, retry on smaller results and use validity proofs to simplify predicates. An optional adaptive policy limits repeated work on wide formulas with many inputs. The default configuration retains the existing single-pass policy.
 - Repeated questions from fresh contexts use a structural lookup with exact verification of the full expression and its declarations. Cached guarded proof results now return a guard in the caller's context.
