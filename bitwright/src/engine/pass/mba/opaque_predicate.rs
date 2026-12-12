@@ -3150,6 +3150,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "prove")]
     #[test]
     fn equal_lanes_proves_masked_shifted_and_narrow_identities() {
         let mut cx = Context::new();
@@ -3190,6 +3191,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "prove")]
     #[test]
     fn equal_lanes_rejects_unsound_narrow_complement_and_shifts() {
         let mut cx = Context::new();

@@ -1,0 +1,21 @@
+[package]
+name = "interval-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+meter = []
+
+[dependencies]
+bitwright = { path = "../../bitwright", default-features = false, features = ["mba", "eqsat"] }
+
+[[bin]]
+name = "bench"
+path = "bench.rs"
+
+[[bin]]
+name = "quality"
+path = "quality.rs"
