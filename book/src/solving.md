@@ -180,9 +180,48 @@ s.pop(1)?;
 # Ok::<(), bitwright::Error>(())
 ```
 
-For large batches of candidate equivalences across a DAG, `bitwright::batch::Session` shares one
-incremental circuit across proofs, and `Split::with_equivalences` partitions candidate word
-equivalence and bitwise-complement classes by simulation before certifying star-to-hub pairs.
+## Batches across contexts
+
+Use `bitwright::batch::Session` to schedule independent simplifications, proofs and
+constant queries. A single call to `run_contexts` accepts borrowed contexts and a
+slice of questions for each. The two indices of the returned replies preserve the
+input order. Each simplified expression belongs to the context that asked for it.
+
+```rust
+use bitwright::{Assumptions, Context, Width};
+use bitwright::batch::{Ask, Config, Session, Split};
+
+let session = Session::new(Config::default().with_threads(4).with_split(Split::none()));
+let mut left = Context::new();
+let mut right = Context::new();
+let p = left.symbol("flag", Width::W1)?;
+let q = right.symbol("flag", Width::W1)?;
+let mut left_path = Assumptions::new();
+let mut right_path = Assumptions::new();
+left_path.assume_true(&mut left, p)?;
+right_path.assume_false(&mut right, q)?;
+let replies = session.run_contexts(&mut [
+    (&mut left, &[Ask::simplify(p).under(&left_path)]),
+    (&mut right, &[Ask::simplify(q).under(&right_path)]),
+])?;
+assert_eq!(replies.len(), 2);
+# Ok::<(), bitwright::Error>(())
+```
+
+For whole-expression requests, `Split::none()` skips planning shared
+subexpressions. For questions with many common subexpressions, try
+`Split::shared()` and compare the number of tasks and the total work.
+`Split::with_equivalences` uses simulation to propose equivalent or complementary
+words. The solver certifies the relations before substituting them.
+
+Keep the session across batches to reuse answers. Matching requires the
+same expression and ordered constraints. Symbol widths and declared bits,
+context configuration and extension registry identity must agree. Changing
+one path condition can produce a different answer even when the printed
+expression is identical. `Session::stats` reports hits, tasks, stored nodes
+and flushes. `Config::store_nodes` bounds retention between calls. It does
+not cap peak memory during a call. Split unusually large inputs into smaller
+batches to control that peak, or use `Session::forget` to drop all answers.
 
 ## A session that lasts
 

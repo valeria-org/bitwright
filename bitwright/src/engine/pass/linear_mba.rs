@@ -3819,6 +3819,47 @@ fn masked_linear_form(
     )))
 }
 
+/// At a comparison root the two operands can each be hard to normalize even
+/// though all their variable terms cancel in the difference. Prove a constant
+/// difference directly, before rewriting either side loses the common terms.
+/// Only a proof in the operand ring decides equality. Failure (including a
+/// work cap) leaves the ordinary bottom-up walk available.
+pub(in crate::engine) fn comparison(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+) -> Result<Step, Stop> {
+    let node = cx.node(n);
+    let (a, b, eq) = (node.a, node.b, node.op == OpCode::Eq);
+    let kind = PassKind::LinearMba;
+    let cap = (r.meter.left_in(|b| b.pass_work) / 8).min(1 << 15);
+    if !(2..=64).contains(&cx.wid(a)) || cap < 128 || r.quarantined_passes.contains(&kind) {
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+    count(r).calls += 1;
+    let before = cx.len() as u32;
+    // Avoid allocating a synthetic subtraction against a literal. In
+    // particular, peeling an outer mask works directly on the original DAG.
+    let (term, expected) = match (cx.const_val(a), cx.const_val(b)) {
+        (Some(c), _) => (b, c.limbs()[0]),
+        (_, Some(c)) => (a, c.limbs()[0]),
+        _ => (r.build(cx, |cx| cx.c_bin(BinOp::Sub, a, b))?, 0),
+    };
+    let cfg = super::bitpos_mba::LinearConfig::default()
+        .with_max_work(cap)
+        .with_max_nodes(1024);
+    let value = bitpos_constant(r, cx, term, &cfg, &mut 0, &mut 0);
+    super::discard(r, cx, before);
+    let Some(value) = value? else {
+        return Ok(Step::Normal(Fin::FINAL));
+    };
+    let before = cx.len() as u32;
+    let e = r.build(cx, |cx| {
+        cx.mk_const_u64(1, u64::from(eq == (value == expected)))
+    })?;
+    super::finish(r, cx, kind, n, e, before, &[], Fin::FINAL)
+}
+
 /// Charge direct constant proofs as they run. The caller charges any other signature work
 /// at the end of the candidate, excluding the units already paid here.
 fn bitpos_constant(

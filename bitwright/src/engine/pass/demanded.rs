@@ -22,7 +22,7 @@ use crate::hash::IdMap;
 
 use super::{Fin, PassKind, Runner, Step, Stop, finish, known, known_words};
 use crate::expr::{Context, OpCode};
-use crate::facts::known::{bv_and, bv_not, bv_or, low_mask};
+use crate::facts::known::{bv_and, bv_not, bv_or, low_mask, rotate_all};
 use crate::ops::{BinOp, UnOp};
 use crate::{BitVec, Width};
 
@@ -126,6 +126,16 @@ pub(super) fn observed(cx: &Context, n: u32) -> Option<(u32, BitVec)> {
             };
             Some((node.a, m))
         }),
+        // A rotation observes the count modulo W. Rewriting a repeated
+        // operand here would change the data word too (rotl(x, x)).
+        OpCode::RotL | OpCode::RotR
+            if w.bits().is_power_of_two()
+                && node.a != node.b
+                && !cx.is_const(node.b)
+                && cx.node(node.b).op.arity() > 0 =>
+        {
+            Some((node.b, low_mask(w, w.bits().ilog2())))
+        }
         OpCode::Pdep => cx.const_val(node.b).and_then(|mask| {
             let pc = crate::facts::known::count_ones(&mask);
             (pc < u32::from(w.bits())).then(|| (node.a, low_mask(w, pc)))
@@ -1130,6 +1140,31 @@ fn simplify_in(
             let ma = BitVec::bin_unchecked(back, m, &k);
             let a = simplify(r, cx, st, node.a, &ma)?;
             bin(r, cx, op, a, node.b)?
+        }
+        // A bit is dead if it is dead under *all* inverse rotations. The
+        // sweep's private reduction cache cannot represent fact dependence.
+        OpCode::RotL | OpCode::RotR if st.whole.is_none() && !m.is_ones() => {
+            let (op, back) = if node.op == OpCode::RotL {
+                (BinOp::RotL, BinOp::RotR)
+            } else {
+                (BinOp::RotR, BinOp::RotL)
+            };
+            let (count, proof) = known(r, cx, node.b)?;
+            st.fin = st.fin.and(proof.unchanged());
+            let Some(count) = count else {
+                return stop(cx, st);
+            };
+            let ma = bv_not(&rotate_all(back, bv_not(m), &count));
+            if ma.is_ones() {
+                stop(cx, st)?
+            } else {
+                let a = simplify(r, cx, st, node.a, &ma)?;
+                if a != node.a {
+                    st.fin = st.fin.and(proof);
+                }
+                stop_at(cx, st, node.b);
+                bin(r, cx, op, a, node.b)?
+            }
         }
         OpCode::Bswap | OpCode::BitRev => {
             let u = if node.op == OpCode::Bswap {

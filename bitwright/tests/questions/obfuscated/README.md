@@ -11,11 +11,11 @@ boundary values and deterministic random inputs. A rewrite must agree whenever
 the assumptions it reports are true. Each case must also reach its sample quota
 with **all** assumptions true.
 
-With the default features, the prover must prove 12 predicates and refute five
+With the default features, the prover must prove 13 predicates and refute five
 under fixed budgets. The reference evaluator replays each counterexample.
 There is also a separately checked proof certificate for the extended borrow.
-The variable rotation case checks all 64 low-bit values with two upper words.
-Those 128 checks leave universal validity open.
+The variable rotation case also checks all 64 low-bit values with two upper
+words independently of its universal proof.
 
 ## Replaying the tests
 
@@ -35,6 +35,12 @@ directory or an individual folder or tar archive beginning with `bitwright` or
 `bw`. It reads regular text files in folders and `.tar`, `.tar.gz` and `.tgz`
 archives. It leaves the originals in place. Use a fresh output directory to avoid
 mixing snapshots.
+
+The ignored `batched_corpus` test runs each question in its own context,
+replays the batch in reverse order in the same session and checks the
+answers with the bit-serial evaluator. The reported first and repeat times
+cover only the two calls to `Session::run_contexts`. The timer excludes
+parsing, file reads and reference evaluation.
 
 ```powershell
 python -B tools/import_expression_corpus.py (Join-Path $HOME Downloads) target/expr-import/corpus

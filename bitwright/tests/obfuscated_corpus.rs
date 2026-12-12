@@ -19,6 +19,7 @@ const VALID: &[&str] = &[
     "predicate_selected_bits",
     "predicate_selected_sum",
     "predicate_shifted_sum",
+    "predicate_variable_rotation",
     "predicate_wide_quotient",
     "predicate_xor_products",
     "predicate_zero_product",
@@ -93,11 +94,26 @@ fn check(engine: &Engine, name: &str, text: &str, samples: usize) -> (usize, usi
         .with_assumptions(&facts);
     let result = engine.run(&mut cx, &[root], run).unwrap();
     let after = result.roots[0].expr;
+    let active: Vec<_> = ids
+        .iter()
+        .map(|&id| result.roots[0].relies_on.may_use(id))
+        .collect();
+    verify(&mut cx, name, [root, after], &guards, &active, samples)
+}
+
+fn verify(
+    cx: &mut Context,
+    name: &str,
+    [root, after]: [Expr; 2],
+    guards: &[Expr],
+    active: &[bool],
+    samples: usize,
+) -> (usize, usize) {
     let width = cx.width(root).unwrap();
     assert_eq!(width, cx.width(after).unwrap(), "{name}");
 
     let mut roots = vec![root];
-    roots.extend_from_slice(&guards);
+    roots.extend_from_slice(guards);
     let symbols: Vec<_> = cx
         .symbols_in(&roots)
         .unwrap()
@@ -112,7 +128,7 @@ fn check(engine: &Engine, name: &str, text: &str, samples: usize) -> (usize, usi
     // Generate bindings from the question alone so a rewrite cannot introduce
     // an extra unconstrained input and have the test supply it silently.
     roots.insert(1, after);
-    let reference = Canonical::new(&mut cx, &roots);
+    let reference = Canonical::new(cx, &roots);
     let mut rng = Rng(0xcd37_5451_d821_ee03);
     let mut checked = 0;
     for i in 0..samples * 16 {
@@ -138,8 +154,8 @@ fn check(engine: &Engine, name: &str, text: &str, samples: usize) -> (usize, usi
         // A rewrite that dropped a guard must also hold when that guard fails.
         if values[2..]
             .iter()
-            .zip(&ids)
-            .all(|(v, &id)| v.bit(0) || !result.roots[0].relies_on.may_use(id))
+            .zip(active)
+            .all(|(v, &used)| v.bit(0) || !used)
         {
             assert_eq!(values[0], values[1], "{name}, input {i}");
         }
@@ -172,7 +188,7 @@ fn check(engine: &Engine, name: &str, text: &str, samples: usize) -> (usize, usi
     (old, new)
 }
 
-fn replay(dir: &Path, samples: usize) -> usize {
+fn questions(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut files: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .map(|f| f.unwrap().path())
@@ -180,6 +196,11 @@ fn replay(dir: &Path, samples: usize) -> usize {
         .collect();
     files.sort();
     assert!(!files.is_empty(), "no questions in {}", dir.display());
+    files
+}
+
+fn replay(dir: &Path, samples: usize) -> usize {
+    let files = questions(dir);
     let engine = Engine::deobfuscate();
     let (mut smaller, mut larger, mut single) = (0, 0, 0);
     for path in &files {
@@ -223,8 +244,83 @@ fn extended_corpus() {
     });
 }
 
+#[cfg(all(feature = "prove", feature = "mba"))]
+#[test]
+#[ignore = "parallel cold and stored batches, with independent evaluation"]
+fn batched_corpus() {
+    on_corpus_stack(|| {
+        use bitwright::batch::{Answer, Ask, Config, Session, Source, Split};
+        let dir = std::env::var_os("BITWRIGHT_EXPRESSION_CORPUS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| FIXTURES.into());
+        let files = questions(&dir);
+        let session = Session::new(
+            Config::default()
+                .with_split(Split::none())
+                .with_prove(bitwright::prove::Config::default().with_simplify_fuel(1 << 14)),
+        );
+        let mut contexts = Vec::new();
+        let mut inputs = Vec::new();
+        for path in &files {
+            let name = path.file_stem().unwrap().to_str().unwrap();
+            let mut cx = Context::new();
+            let (root, guards) = parse(&mut cx, &std::fs::read_to_string(path).unwrap(), name);
+            let (facts, _) = assume(&mut cx, &guards);
+            contexts.push(cx);
+            inputs.push((root, guards, facts, name));
+        }
+        let asks: Vec<_> = inputs
+            .iter()
+            .map(|(root, _, facts, _)| [Ask::simplify(*root).under(facts)])
+            .collect();
+        let mut groups: Vec<_> = contexts
+            .iter_mut()
+            .zip(asks.iter().map(|a| a.as_slice()))
+            .collect();
+        let time = std::time::Instant::now();
+        let first = session.run_contexts(&mut groups).unwrap();
+        let cold = time.elapsed();
+        groups.reverse();
+        let time = std::time::Instant::now();
+        let again = session.run_contexts(&mut groups).unwrap();
+        let warm = time.elapsed();
+        assert_eq!(first.len(), files.len());
+        let stats = session.stats();
+        assert_eq!(again.len(), files.len());
+        let (mut single, mut smaller, mut larger, mut nodes) = (0, 0, 0, 0);
+        for (i, (cx, (root, guards, _, name))) in contexts.iter_mut().zip(inputs).enumerate() {
+            let repeated = &again[files.len() - 1 - i][0];
+            assert_eq!(first[i][0].answer, repeated.answer, "{name}");
+            assert_eq!(first[i][0].cost, repeated.cost, "{name}");
+            if stats.flushes == 0 {
+                assert_eq!(repeated.source, Source::Stored, "{name}");
+            }
+            let Answer::Simplified { expr, .. } = repeated.answer else {
+                panic!("{name}")
+            };
+            let (old, new) = verify(
+                cx,
+                name,
+                [root, expr],
+                &guards,
+                &vec![true; guards.len()],
+                12,
+            );
+            single += usize::from(new == 1);
+            smaller += usize::from(new < old);
+            larger += usize::from(new > old);
+            nodes += new;
+        }
+        println!(
+            "{} cases, {smaller} smaller, {larger} larger, {single} single-node results, {nodes} nodes, first {cold:?}, repeat {warm:?}, {:?}",
+            files.len(),
+            stats
+        );
+    });
+}
+
 // The two rotation formulas depend on the low six bits. Check all counts
-// with two different upper words, without requiring the prover to decide it.
+// with two different upper words independently of the proof.
 #[test]
 fn variable_rotations_agree_at_every_count() {
     let mut cx = Context::new();

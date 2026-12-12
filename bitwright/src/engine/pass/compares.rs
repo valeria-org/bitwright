@@ -35,6 +35,8 @@ use crate::fp::{FpFormat, FpOp};
 use crate::ops::{BinOp, CmpOp, UnOp};
 use crate::{BitVec, Width};
 
+mod byte_tests;
+
 /// The most intervals an interval set keeps before its node is treated as opaque.
 const MAX_INTERVALS: usize = 8;
 
@@ -2457,6 +2459,14 @@ fn extended_comparison(
 /// The compares pass at `n`.
 pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
     let node = cx.node(n);
+    if matches!(node.op, OpCode::RotL | OpCode::RotR) {
+        return lift_rotation_count(r, cx, n);
+    }
+    if node.width == 1
+        && let Some(step) = byte_tests::reduce(r, cx, n)?
+    {
+        return Ok(step);
+    }
     let mut cut_fin = if let Some(cmp) = node.op.as_cmp()
         && let Some(step) = high_product_comparison(r, cx, n, cmp)?
     {
@@ -4575,6 +4585,189 @@ fn stops_below(cx: &Context, n: u32, e: u32) -> Vec<u32> {
     stops
 }
 
+/// Unify count spellings across a rotation's arms. At power-of-two width W
+/// the low log2(W) bits survive both casts. Normalize K - x as ~x + K + 1
+/// so a complemented XOR mask and a displacement have one spelling.
+fn lift_rotation_count(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
+    let rot = cx.node(n);
+    let ext = cx.node(rot.b);
+    let skip = Step::Normal(Fin::FINAL);
+    if !rot.width.is_power_of_two() || !matches!(ext.op, OpCode::Zext | OpCode::Sext) {
+        return Ok(skip);
+    }
+    let narrow = cx.node(ext.a);
+    if u32::from(narrow.width) < rot.width.trailing_zeros() {
+        return Ok(skip);
+    }
+    let mask = u64::from(rot.width - 1);
+    let (inner, mut flips, bias) = match narrow.op {
+        OpCode::Sub if cx.is_const(narrow.a) => {
+            let k = cx.const_val(narrow.a).unwrap().limbs()[0];
+            (narrow.b, mask, k.wrapping_add(1) & mask)
+        }
+        OpCode::Add if cx.is_const(narrow.b) => {
+            let k = cx.const_val(narrow.b).unwrap().limbs()[0];
+            (narrow.a, 0, k & mask)
+        }
+        _ => (ext.a, 0, 0),
+    };
+    let xor = cx.node(inner);
+    let low = if xor.op == OpCode::Xor
+        && let Some(k) = cx.const_val(xor.b)
+    {
+        flips ^= k.limbs()[0] & mask;
+        cx.node(xor.a)
+    } else {
+        xor
+    };
+    if low.op != OpCode::Extract || low.b != 0 || cx.wid(low.a) != rot.width {
+        return Ok(skip);
+    }
+    let w = cx.width_of(n);
+    let before = cx.len() as u32;
+    let e = r.build(cx, |cx| {
+        let mut count = low.a;
+        if flips != 0 {
+            let k = cx.mk_const(&BitVec::wrapping_from_u64(w, flips))?;
+            count = cx.c_bin(BinOp::Xor, count, k)?;
+        }
+        if bias != 0 {
+            let k = cx.mk_const(&BitVec::wrapping_from_u64(w, bias))?;
+            count = cx.c_bin(BinOp::Add, count, k)?;
+        }
+        let op = if rot.op == OpCode::RotL {
+            BinOp::RotL
+        } else {
+            BinOp::RotR
+        };
+        cx.c_bin(op, rot.a, count)
+    })?;
+    finish(
+        r,
+        cx,
+        PassKind::Compares,
+        n,
+        e,
+        before,
+        &[low.a, rot.a],
+        Fin::FINAL,
+    )
+}
+
+/// Does `p == k` force a variable rotation to agree with the other arm?
+/// At power-of-two widths W only log2(W) low bits of the count matter.
+/// Evaluate in Z/WZ, stopping at the tested expression even when it is
+/// itself a large opaque word. Every traversed operation respects that quotient.
+fn rotation_at(
+    r: &mut Runner<'_, '_>,
+    cx: &Context,
+    mut p: u32,
+    k: u32,
+    held: u32,
+    other: u32,
+) -> Result<bool, Stop> {
+    let rot = cx.node(other);
+    if !matches!(rot.op, OpCode::RotL | OpCode::RotR) || !rot.width.is_power_of_two() {
+        return Ok(false);
+    }
+    let mask = u64::from(rot.width - 1);
+    let needed = rot.width.trailing_zeros() as u16;
+    let left = |op, count: u64| {
+        if op == OpCode::RotL {
+            count & mask
+        } else {
+            count.wrapping_neg() & mask
+        }
+    };
+    let target = if held == rot.a {
+        0
+    } else {
+        let arm = cx.node(held);
+        if !matches!(arm.op, OpCode::RotL | OpCode::RotR) || arm.a != rot.a {
+            return Ok(false);
+        }
+        let Some(count) = cx.const_val(arm.b) else {
+            return Ok(false);
+        };
+        left(arm.op, count.limbs()[0])
+    };
+    let mut known = crate::hash::IdMap::<u32, u64>::default();
+    let low = cx.const_val(k).unwrap().limbs()[0] & mask;
+    // The test may spell its low bits as a truncation, mask, or both.
+    for _ in 0..MAX_PEEL {
+        let n = cx.node(p);
+        if n.width < needed {
+            break;
+        }
+        r.meter.charge(Counter::PassWork, 1)?;
+        known.insert(p, low);
+        match n.op {
+            OpCode::Zext | OpCode::Sext => p = n.a,
+            OpCode::Extract if n.b == 0 => p = n.a,
+            OpCode::And
+                if cx
+                    .const_val(n.b)
+                    .is_some_and(|v| v.limbs()[0] & mask == mask) =>
+            {
+                p = n.a
+            }
+            _ => break,
+        }
+    }
+    let mut stack = vec![(rot.b, false)];
+    let mut visits = 0;
+    while let Some((id, done)) = stack.pop() {
+        if known.contains_key(&id) {
+            continue;
+        }
+        let n = cx.node(id);
+        if !done {
+            if visits == MAX_ARM || n.width < needed {
+                return Ok(false);
+            }
+            visits += 1;
+            r.meter.charge(Counter::PassWork, 1)?;
+            if let Some(v) = cx.const_val(id) {
+                known.insert(id, v.limbs()[0] & mask);
+                continue;
+            }
+            stack.push((id, true));
+            match n.op {
+                OpCode::Neg | OpCode::Not | OpCode::Zext | OpCode::Sext => {}
+                OpCode::Extract if n.b == 0 => {}
+                // Remainder by a multiple of W preserves the residue.
+                OpCode::URem if cx.const_val(n.b).is_some_and(|v| v.limbs()[0] & mask == 0) => {}
+                OpCode::Add
+                | OpCode::Sub
+                | OpCode::Mul
+                | OpCode::And
+                | OpCode::Or
+                | OpCode::Xor => {
+                    stack.push((n.b, false));
+                }
+                _ => return Ok(false),
+            }
+            stack.push((n.a, false));
+            continue;
+        }
+        let a = known[&n.a];
+        let v = match n.op {
+            OpCode::Add => a.wrapping_add(known[&n.b]),
+            OpCode::Sub => a.wrapping_sub(known[&n.b]),
+            OpCode::Mul => a.wrapping_mul(known[&n.b]),
+            OpCode::And => a & known[&n.b],
+            OpCode::Or => a | known[&n.b],
+            OpCode::Xor => a ^ known[&n.b],
+            OpCode::Neg => a.wrapping_neg(),
+            OpCode::Not => !a,
+            OpCode::Zext | OpCode::Sext | OpCode::Extract | OpCode::URem => a,
+            _ => unreachable!(),
+        };
+        known.insert(id, v & mask);
+    }
+    Ok(left(rot.op, known[&rot.b]) == target)
+}
+
 /// The one value `select(c, t, f)` takes, when it is one:
 ///
 /// - arms that read `c` (a flag a `setcc` and a carry both spell): `t` with `c` true and `f`
@@ -4620,6 +4813,9 @@ fn one_value(
         _ => return Ok(None),
     };
     let (held, other) = if cn.op == OpCode::Eq { (t, f) } else { (f, t) };
+    if rotation_at(r, cx, p, k, held, other)? {
+        return Ok(Some(other));
+    }
     // The value tested, and the same value as the arm may spell it: a test of the low bits
     // `trunc<n>(y)` is of `y & (2^n − 1)` too (the count of a shift, tested at its own
     // width and used at the word's).

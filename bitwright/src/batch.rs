@@ -4,7 +4,8 @@
 //!
 //! A [`Session`] owns what outlives a call: its engines, its solver and a store of answers.
 //! [`Session::run`] takes questions about expressions of one context ([`Ask`]) and returns a
-//! [`Reply`] for each. A question is copied into a context of its own and decided there, so
+//! [`Reply`] for each. [`Session::run_contexts`] schedules several contexts together.
+//! A question is copied into a context of its own and decided there, so
 //! what it costs and what it answers depend on the question and the session's [`Config`]
 //! alone: not on the other questions, their order, the number of threads, what the store
 //! already holds, or what was cancelled.
@@ -53,7 +54,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use crate::engine::{Allowance, Budget, Clock, Deadline, End, Exhausted, Run};
 use crate::error::Error;
-use crate::expr::{Context, ContextConfig, Expr, OpCode};
+use crate::expr::{Context, Expr, OpCode};
 use crate::facts::{Assumptions, Facts};
 use crate::hash::IdMap;
 use crate::prove::{self, Env, Limits, Model, Outcome, Question, Simplifiers, Unknown};
@@ -283,7 +284,8 @@ enum Kind {
     Equal(Expr, Expr),
 }
 
-/// A question about expressions of the context given to [`Session::run`].
+/// A question about expressions of the supplied context in [`Session::run`] or
+/// [`Session::run_contexts`].
 #[derive(Clone, Debug)]
 pub struct Ask<'a> {
     kind: Kind,
@@ -695,18 +697,91 @@ struct Graph {
     jobs: Vec<Job>,
     by_key: HashMap<Key, usize>,
     ready: VecDeque<usize>,
-    running: usize,
     /// Asks not answered yet (distinct tasks).
     open: usize,
     tops: HashSet<usize>,
+}
+
+/// Independent namespaces for declarations that cannot coexist in a Context.
+/// A single queue distributes their ready work across the session's threads.
+#[derive(Default)]
+struct Stores {
+    slots: Vec<Store>,
+    ready: VecDeque<usize>,
+    running: usize,
     error: Option<Error>,
+    prior: Stats,
+}
+
+impl Stores {
+    fn stats(&self) -> Stats {
+        let mut total = self.prior;
+        for st in &self.slots {
+            total.store_nodes += st.cx.len() as u64;
+            total.store_answers += st.done.len() as u64;
+            total.asks += st.stats.asks;
+            total.asks_stored += st.stats.asks_stored;
+            total.asks_repeated += st.stats.asks_repeated;
+            total.nodes_asked += st.stats.nodes_asked;
+            total.nodes_new += st.stats.nodes_new;
+            total.tasks_solved += st.stats.tasks_solved;
+            total.tasks_stored += st.stats.tasks_stored;
+            total.hubs += st.stats.hubs;
+            total.hubs_proved += st.stats.hubs_proved;
+            total.regrouped += st.stats.regrouped;
+            total.case_splits += st.stats.case_splits;
+            total.cancelled += st.stats.cancelled;
+            total.hubs_assumed += st.stats.hubs_assumed;
+        }
+        total
+    }
+
+    fn flush(&mut self) {
+        self.prior = Stats {
+            store_nodes: 0,
+            store_answers: 0,
+            flushes: self.prior.flushes + 1,
+            ..self.stats()
+        };
+        self.slots.clear();
+        self.ready.clear();
+    }
+
+    fn reset_graphs(&mut self) {
+        self.ready.clear();
+        // A stream of distinct registries could retain many host objects for
+        // very few nodes. Keep only the namespaces used by this batch, while
+        // preserving cumulative statistics. An empty batch leaves them alone.
+        if self.slots.iter().any(|st| !st.graph.tops.is_empty())
+            && self.slots.iter().any(|st| st.graph.tops.is_empty())
+        {
+            self.prior = Stats {
+                store_nodes: 0,
+                store_answers: 0,
+                flushes: self.prior.flushes + 1,
+                ..self.stats()
+            };
+            self.slots.retain(|st| !st.graph.tops.is_empty());
+            for st in &mut self.slots {
+                st.stats = Stats::default();
+            }
+        }
+        for st in &mut self.slots {
+            st.graph = Graph::default();
+        }
+    }
+
+    fn enqueue(&mut self, slot: usize) {
+        let graph = &self.slots[slot].graph;
+        if graph.open > 0 && !graph.ready.is_empty() {
+            self.ready.push_back(slot);
+        }
+    }
 }
 
 struct Store {
     cx: Context,
     done: HashMap<Key, Arc<Entry>>,
-    config: Option<ContextConfig>,
-    registry: Option<Arc<crate::ext::Registry>>,
     /// What the samples say of the context's nodes.
     sampled: Sampled,
     /// Polarity-canonicalized sample signatures of the context's nodes.
@@ -719,16 +794,47 @@ struct Store {
 }
 
 impl Store {
-    fn empty(&mut self, src: &Context) {
+    fn new(src: &Context) -> Self {
         let mut cx = Context::with_config(src.config().clone());
         cx.registry = src.registry.clone();
-        self.cx = cx;
-        self.sampled = Sampled::default();
-        self.eq_sampled.clear();
-        self.views.clear();
-        self.done.clear();
-        self.config = Some(src.config().clone());
-        self.registry = src.registry.clone();
+        Store {
+            cx,
+            done: HashMap::new(),
+            sampled: Sampled::default(),
+            eq_sampled: EqSampled::default(),
+            views: HashMap::new(),
+            next_id: 0,
+            stats: Stats::default(),
+            graph: Graph::default(),
+        }
+    }
+
+    fn compatible(&self, src: &Context, symbols: &[u32]) -> bool {
+        if self.cx.config() != src.config()
+            || !match (&self.cx.registry, &src.registry) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+        {
+            return false;
+        }
+        symbols.iter().all(|&id| {
+            let n = src.node(id);
+            if n.op == OpCode::Sym {
+                let key = &src.symbols.entries[n.a as usize].key;
+                self.cx.find_symbol(key).is_none_or(|s| {
+                    self.cx.wid(s.index()) == n.width
+                        && self.cx.declared_at(s.index()) == src.declared_at(id)
+                })
+            } else {
+                let e = &src.arr_symbols.entries[n.a as usize];
+                self.cx.arr_symbols.index.get(&e.key).is_none_or(|&i| {
+                    let have = &self.cx.arr_symbols.entries[i as usize];
+                    (have.index_width, have.elem_width) == (e.index_width, e.elem_width)
+                })
+            }
+        })
     }
 
     fn entry(&mut self, res: Res, own: Cost, parts: Vec<Arc<Entry>>) -> Entry {
@@ -1864,7 +1970,7 @@ const SLICE: Limits = Limits {
 pub struct Session {
     config: Config,
     simplifiers: Simplifiers,
-    store: Mutex<Store>,
+    store: Mutex<Stores>,
     wake: Condvar,
     /// One call at a time: the store's context is the calls' workspace.
     calls: Mutex<()>,
@@ -1903,18 +2009,7 @@ impl Session {
         Session {
             config,
             simplifiers,
-            store: Mutex::new(Store {
-                cx: Context::new(),
-                done: HashMap::new(),
-                config: None,
-                registry: None,
-                sampled: Sampled::default(),
-                eq_sampled: EqSampled::default(),
-                views: HashMap::new(),
-                next_id: 0,
-                stats: Stats::default(),
-                graph: Graph::default(),
-            }),
+            store: Mutex::new(Stores::default()),
             wake: Condvar::new(),
             calls: Mutex::new(()),
         }
@@ -1927,28 +2022,16 @@ impl Session {
 
     /// What it has done so far.
     pub fn stats(&self) -> Stats {
-        let st = self.lock();
-        Stats {
-            store_nodes: st.cx.len() as u64,
-            store_answers: st.done.len() as u64,
-            ..st.stats
-        }
+        self.lock().stats()
     }
 
     /// Empties the store. The next answers are the same, and take the time they first did.
     pub fn forget(&self) {
         let _call = self.calls.lock().unwrap_or_else(|e| e.into_inner());
-        let mut st = self.lock();
-        st.cx = Context::new();
-        st.sampled = Sampled::default();
-        st.eq_sampled.clear();
-        st.views.clear();
-        st.done.clear();
-        st.config = None;
-        st.stats.flushes += 1;
+        self.lock().flush();
     }
 
-    fn lock(&self) -> MutexGuard<'_, Store> {
+    fn lock(&self) -> MutexGuard<'_, Stores> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -1960,40 +2043,111 @@ impl Session {
     /// that do not fit) or a broken invariant; a question not decided is an
     /// [`Answer::Unknown`], not an error.
     pub fn run(&self, cx: &mut Context, asks: &[Ask<'_>]) -> Result<Vec<Reply>, Error> {
+        Ok(self.run_contexts(&mut [(cx, asks)])?.remove(0))
+    }
+
+    /// Answers several independent contexts in one call. `replies[i][j]` answers
+    /// question `j` of group `i`. Each expression and assumption set must belong to
+    /// its own group's context. Simplifications are returned to that context.
+    ///
+    /// All groups use one worker pool. A group joins the first store with matching
+    /// configuration and registry instance where every referenced symbol agrees in
+    /// width, sort and declared bits. In that store, identical questions share work
+    /// when their ordered constraints match. Incompatible groups use separate stores,
+    /// still scheduled together. Each store has its source context's arena limit.
+    /// Only stores used in the latest nonempty call are retained, subject to
+    /// [`Config::store_nodes`] on their combined size. As with
+    /// [`Self::run`], a malformed question fails the entire call and a cancelled
+    /// question can still receive a shared result.
+    pub fn run_contexts(
+        &self,
+        groups: &mut [(&mut Context, &[Ask<'_>])],
+    ) -> Result<Vec<Vec<Reply>>, Error> {
         let _call = self.calls.lock().unwrap_or_else(|e| e.into_inner());
-        let (tops, stored) = {
-            let mut st = self.lock();
-            st.graph = Graph::default();
-            let planned = self.plan(&mut st, cx, asks);
-            if planned.is_err() {
-                st.graph = Graph::default();
+        let mut stores = self.lock();
+        if stores.slots.iter().map(|st| st.cx.len()).sum::<usize>() > self.config.store_nodes {
+            stores.flush();
+        }
+        let mut fresh = vec![Vec::new(); stores.slots.len()];
+        let mut planned = Vec::with_capacity(groups.len());
+        let plan = (|| {
+            for (cx, asks) in groups.iter() {
+                if asks.is_empty() {
+                    planned.push(None);
+                    continue;
+                }
+                let symbols = Self::declarations(cx, asks)?;
+                let slot = stores
+                    .slots
+                    .iter()
+                    .position(|st| st.compatible(cx, &symbols))
+                    .unwrap_or_else(|| {
+                        // As in run, replace a single incompatible workspace between calls.
+                        if groups.len() == 1 && !stores.slots.is_empty() {
+                            stores.flush();
+                            fresh.clear();
+                        }
+                        let i = stores.slots.len();
+                        stores.slots.push(Store::new(cx));
+                        fresh.push(Vec::new());
+                        i
+                    });
+                let tops = self.plan(&mut stores.slots[slot], cx, asks, &mut fresh[slot])?;
+                planned.push(Some((slot, tops)));
             }
-            planned?
+            let mut pending = 0;
+            for (slot, jobs) in fresh.iter().enumerate() {
+                let st = &mut stores.slots[slot];
+                self.plan_asks(st, jobs)?;
+                pending += st.graph.open;
+                stores.enqueue(slot);
+            }
+            Ok(pending)
+        })();
+        let pending = match plan {
+            Ok(p) => p,
+            Err(e) => {
+                stores.reset_graphs();
+                return Err(e);
+            }
         };
-        let threads = match self.config.threads {
-            0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
-            n => n,
-        };
-        let pending = self.lock().graph.open;
-        let threads = threads.clamp(1, pending.max(1));
         if pending > 0 {
+            drop(stores);
+            let threads = match self.config.threads {
+                0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+                n => n,
+            };
             let work = || self.work();
             std::thread::scope(|s| {
-                for _ in 1..threads {
+                for _ in 1..threads.min(pending) {
                     if crate::threads::builder().spawn_scoped(s, work).is_err() {
                         break;
                     }
                 }
                 work();
             });
+            stores = self.lock();
         }
-        let mut st = self.lock();
-        let graph = core::mem::take(&mut st.graph);
-        if let Some(e) = graph.error {
-            return Err(e);
-        }
-        let mut replies = Vec::with_capacity(asks.len());
-        for (&j, &was_stored) in tops.iter().zip(&stored) {
+        let replies = if let Some(e) = stores.error.take() {
+            Err(e)
+        } else {
+            groups
+                .iter_mut()
+                .zip(planned)
+                .map(|((cx, _), plan)| match plan {
+                    Some((slot, tops)) => Self::replies(&stores.slots[slot], cx, &tops),
+                    None => Ok(Vec::new()),
+                })
+                .collect()
+        };
+        stores.reset_graphs();
+        replies
+    }
+
+    fn replies(st: &Store, cx: &mut Context, tops: &[(usize, bool)]) -> Result<Vec<Reply>, Error> {
+        let graph = &st.graph;
+        let mut replies = Vec::with_capacity(tops.len());
+        for &(j, was_stored) in tops {
             let job = &graph.jobs[j];
             replies.push(match &job.state {
                 State::Done(entry) => {
@@ -2022,7 +2176,7 @@ impl Session {
                 }
                 _ => Reply {
                     answer: Answer::Cancelled,
-                    cost: spent_below(&graph, j),
+                    cost: spent_below(graph, j),
                     source: Source::Solved,
                 },
             });
@@ -2030,43 +2184,17 @@ impl Session {
         Ok(replies)
     }
 
-    /// Copies the questions into the store's context and plans those it has no answer to:
-    /// each ask's task, and whether the store had its answer.
+    /// Copies questions into the store, collecting all new jobs before planning hubs.
     fn plan(
         &self,
         st: &mut Store,
         src: &Context,
         asks: &[Ask<'_>],
-    ) -> Result<(Vec<usize>, Vec<bool>), Error> {
-        for a in asks {
-            if let Some(a) = a.assumptions {
-                a.check_context(src)?;
-            }
-        }
-        // A store too large, or of contexts configured otherwise, starts again.
-        let same = st.config.as_ref() == Some(src.config())
-            && match (&st.registry, &src.registry) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                _ => false,
-            };
-        if !same || st.cx.len() > self.config.store_nodes {
-            if st.config.is_some() {
-                st.stats.flushes += 1;
-            }
-            st.empty(src);
-        }
-        if !self.declarations_agree(st, src, asks)? {
-            // The store holds a symbol declared otherwise: its answers are of other
-            // questions.
-            st.stats.flushes += 1;
-            st.empty(src);
-        }
+        fresh: &mut Vec<usize>,
+    ) -> Result<Vec<(usize, bool)>, Error> {
         let keys = self.import(st, src, asks)?;
         st.stats.asks += asks.len() as u64;
         let mut tops = Vec::with_capacity(asks.len());
-        let mut stored = Vec::with_capacity(asks.len());
-        let mut fresh: Vec<usize> = Vec::new();
         for (key, ask) in keys.into_iter().zip(asks) {
             let wanted = match &ask.cancel {
                 Some(c) => Wanted {
@@ -2079,24 +2207,26 @@ impl Session {
                 },
             };
             let had = st.done.contains_key(&key);
-            stored.push(had);
+            let known = st.graph.by_key.contains_key(&key);
             if had {
                 st.stats.asks_stored += 1;
-            } else if st.graph.by_key.contains_key(&key) {
+            } else if known {
                 st.stats.asks_repeated += 1;
             }
-            let known = st.graph.by_key.contains_key(&key);
             let j = self.job(st, key, &wanted);
             if !had && !known {
-                fresh.push(j);
+                if matches!(st.graph.jobs[j].plan, Plan::Leaf) {
+                    self.ready_if(st, j);
+                } else {
+                    fresh.push(j);
+                }
             }
             if st.graph.tops.insert(j) && !matches!(st.graph.jobs[j].state, State::Done(_)) {
                 st.graph.open += 1;
             }
-            tops.push(j);
+            tops.push((j, had));
         }
-        self.plan_asks(st, &fresh)?;
-        Ok((tops, stored))
+        Ok(tops)
     }
 
     /// The asks' keys: their expressions copied into the store's context.
@@ -2105,7 +2235,18 @@ impl Session {
         for a in asks {
             let before = st.cx.len();
             let (what, root) = match a.kind {
-                Kind::Simplify(e) => (What::AskSimplify, st.cx.import(src, &[e])?[0]),
+                Kind::Simplify(e) => {
+                    // A whole simplification always returns an expression, even at
+                    // a limit. Its wrapper would only duplicate the key, answer,
+                    // constraints and dependency edge in the persistent store.
+                    let split = self.config.split;
+                    let what = if split.whole_first || !(split.hubs || split.equivalences) {
+                        What::LeafSimplify
+                    } else {
+                        What::AskSimplify
+                    };
+                    (what, st.cx.import(src, &[e])?[0])
+                }
                 Kind::Constant(e) => (What::AskConstant, st.cx.import(src, &[e])?[0]),
                 Kind::Valid(p) => {
                     let w = src.wid(src.id(p)?);
@@ -2140,14 +2281,8 @@ impl Session {
         Ok(keys)
     }
 
-    /// Whether every symbol of the asks that the store's context holds is declared there as
-    /// in `src`.
-    fn declarations_agree(
-        &self,
-        st: &mut Store,
-        src: &Context,
-        asks: &[Ask<'_>],
-    ) -> Result<bool, Error> {
+    /// Only symbols reachable from the questions and constraints can affect them.
+    fn declarations(src: &Context, asks: &[Ask<'_>]) -> Result<Vec<u32>, Error> {
         let mut roots: Vec<Expr> = Vec::new();
         for a in asks {
             match a.kind {
@@ -2155,29 +2290,25 @@ impl Session {
                 Kind::Equal(x, y) => roots.extend([x, y]),
             }
             if let Some(asm) = a.assumptions {
+                asm.check_context(src)?;
                 roots.extend(asm.constraints().map(|c| c.1));
             }
         }
         let ids = src.ids(&roots)?;
-        let mut seen: HashSet<u32> = HashSet::new();
+        let mut seen = IdMap::default();
+        let mut symbols = Vec::new();
         let mut stack = ids;
         while let Some(i) = stack.pop() {
-            if !seen.insert(i) {
+            if seen.insert(i, ()).is_some() {
                 continue;
             }
             let n = src.node(i);
-            if n.op == OpCode::Sym {
-                let key = &src.symbols.entries[n.a as usize].key;
-                // (A symbol the store has not met is declared as it arrives.)
-                if let Some(theirs) = st.cx.find_symbol(key)
-                    && st.cx.declared_at(theirs.index()) != src.declared_at(i)
-                {
-                    return Ok(false);
-                }
+            if matches!(n.op, OpCode::Sym | OpCode::ArrSym) {
+                symbols.push(i);
             }
             stack.extend(n.children());
         }
-        Ok(true)
+        Ok(symbols)
     }
 
     /// The task of `key`, made if this call has none: done when the store has its answer.
@@ -2354,49 +2485,61 @@ impl Session {
         if asks.is_empty() {
             return Ok(());
         }
-        let mut roots: Vec<u32> = asks.iter().map(|&j| st.graph.jobs[j].key.root).collect();
-        let constants: Vec<usize> = (0..asks.len())
-            .filter(|&k| st.graph.jobs[asks[k]].key.what == What::AskConstant)
-            .collect();
         let cuts = split.hubs || split.equivalences;
-        if !cuts && constants.is_empty() {
+        if !cuts
+            && asks
+                .iter()
+                .all(|&j| st.graph.jobs[j].key.what != What::AskConstant)
+        {
             for &j in &asks {
                 st.graph.jobs[j].base = 0;
                 self.ready_if(st, j);
             }
             return Ok(());
         }
+        let mut roots: Vec<u32> = asks.iter().map(|&j| st.graph.jobs[j].key.root).collect();
         if split.hubs && split.terms {
-            let store = &mut *st;
-            let n = regroup(
-                &mut store.cx,
-                &mut store.sampled,
-                &mut roots,
-                split.points,
-                3,
-            )?;
-            st.stats.regrouped += n;
-        }
-        for (k, &j) in asks.iter().enumerate() {
-            if let Plan::Ask { root, .. } = &mut st.graph.jobs[j].plan {
-                *root = roots[k];
+            // Chain boundaries and the 128-symbol limit belong to a single
+            // question. Another root may contain this chain as an inner
+            // sum, or bring in unrelated symbols. Share the samples and
+            // reuse the result for identical roots under different paths.
+            let mut regrouped = IdMap::default();
+            for (k, &j) in asks.iter().enumerate() {
+                if let Some(&known) = regrouped.get(&roots[k]) {
+                    roots[k] = known;
+                } else {
+                    let original = roots[k];
+                    st.stats.regrouped += regroup(
+                        &mut st.cx,
+                        &mut st.sampled,
+                        std::slice::from_mut(&mut roots[k]),
+                        split.points,
+                        3,
+                    )?;
+                    regrouped.insert(original, roots[k]);
+                }
+                if let Plan::Ask { root, .. } = &mut st.graph.jobs[j].plan {
+                    *root = roots[k];
+                }
             }
         }
-        let store = &mut *st;
-        sample(&mut store.cx, &mut store.sampled, &roots, &[], split.points)?;
+        sample(&mut st.cx, &mut st.sampled, &roots, &[], split.points)?;
         // Where each set of assumptions holds: a constant question's value is read there,
-        // and a hub may be one there only.
+        // and a hub may be one there only. Keep the order of first use while indexing
+        // distinct paths so a batch of independent constraints stays linear.
         let mut groups: Vec<(Assumed, Vec<usize>)> = Vec::new();
+        let mut by_assumptions = HashMap::new();
         for (k, &j) in asks.iter().enumerate() {
             let key = &st.graph.jobs[j].key;
             let constant = key.what == What::AskConstant;
             if !constant && (key.assume.is_empty() || !cuts || !split.assumed) {
                 continue;
             }
-            match groups.iter_mut().find(|g| g.0 == key.assume) {
-                Some(g) => g.1.push(k),
-                None => groups.push((key.assume.clone(), vec![k])),
-            }
+            let i = *by_assumptions.entry(&key.assume).or_insert_with(|| {
+                groups.push((key.assume.clone(), Vec::new()));
+                groups.len() - 1
+            });
+            groups[i].1.push(k);
         }
         for (assume, members) in groups {
             if self.look(st, &assume, None)? == Looked::Search {
@@ -2408,7 +2551,7 @@ impl Session {
                 continue;
             }
             let constant: Vec<usize> = (members.iter().copied())
-                .filter(|k| constants.contains(k))
+                .filter(|&k| st.graph.jobs[asks[k]].key.what == What::AskConstant)
                 .collect();
             if constant.is_empty() {
                 continue;
@@ -3685,49 +3828,64 @@ impl Session {
 
     /// A worker: takes ready tasks until every ask is answered.
     fn work(&self) {
-        let mut st = self.lock();
+        let mut stores = self.lock();
         loop {
-            if st.graph.error.is_some() || st.graph.open == 0 {
+            if stores.error.is_some() {
                 self.wake.notify_all();
                 return;
             }
-            let Some(j) = st.graph.ready.pop_front() else {
-                if st.graph.running == 0 {
-                    st.graph.error = Some(Error::Contract("tasks left with none ready".into()));
-                    continue;
+            let Some(slot) = stores.ready.pop_front() else {
+                if stores.running == 0 {
+                    if stores.slots.iter().any(|st| st.graph.open > 0) {
+                        stores.error = Some(Error::Contract("tasks left with none ready".into()));
+                    }
+                    self.wake.notify_all();
+                    return;
                 }
-                st = self.wake.wait(st).unwrap_or_else(|e| e.into_inner());
+                stores = self.wake.wait(stores).unwrap_or_else(|e| e.into_inner());
                 continue;
             };
-            if !matches!(st.graph.jobs[j].state, State::Ready) {
-                continue;
-            }
-            if st.graph.jobs[j].wanted.stopped() {
-                self.cancel(&mut st, j, Cost::default());
-                continue;
-            }
-            let spec = match self.advance(&mut st, j) {
+            let st = &mut stores.slots[slot];
+            let j = st
+                .graph
+                .ready
+                .pop_front()
+                .expect("queued store has a ready job");
+            let step = if !matches!(st.graph.jobs[j].state, State::Ready) {
+                Ok(Step::Settled)
+            } else if st.graph.jobs[j].wanted.stopped() {
+                self.cancel(st, j, Cost::default());
+                Ok(Step::Settled)
+            } else {
+                self.advance(st, j)
+            };
+            stores.enqueue(slot);
+            let spec = match step {
                 Ok(Step::Settled) => continue,
                 Ok(Step::Solve(spec)) => spec,
                 Err(e) => {
-                    st.graph.error = Some(e);
+                    stores.error = Some(e);
                     continue;
                 }
             };
-            st.graph.jobs[j].state = State::Running;
-            st.graph.running += 1;
-            drop(st);
+            stores.slots[slot].graph.jobs[j].state = State::Running;
+            stores.running += 1;
+            drop(stores);
             let solved =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.solve(*spec)));
-            st = self.lock();
-            st.graph.running -= 1;
+            stores = self.lock();
+            stores.running -= 1;
+            let st = &mut stores.slots[slot];
+            let queued = !st.graph.ready.is_empty();
             let merged = match solved {
-                Ok(Ok(s)) => self.merge(&mut st, s),
+                Ok(Ok(s)) => self.merge(st, s),
                 Ok(Err(e)) => Err(e),
                 Err(_) => Err(Error::Contract("a task panicked".into())),
             };
             if let Err(e) = merged {
-                st.graph.error = Some(e);
+                stores.error = Some(e);
+            } else if !queued {
+                stores.enqueue(slot);
             }
         }
     }

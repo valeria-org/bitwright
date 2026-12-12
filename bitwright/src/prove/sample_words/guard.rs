@@ -347,6 +347,96 @@ pub(super) enum Requirement {
     Equal(usize, usize),
 }
 
+/// Comparison labels like `(x ^ y) + c == 0` and `(y ^ z) == k` have to
+/// be reached together. A component records each symbol's XOR distance
+/// from an arbitrary anchor. These are sample proposals only, so contradictory
+/// cycles can simply leave a label unsatisfied.
+#[derive(Default)]
+pub(super) struct XorLabels {
+    groups: Vec<Vec<(usize, u64)>>,
+}
+
+impl XorLabels {
+    pub(super) fn collect(p: &Program, targets: impl Iterator<Item = Target>) -> Self {
+        let mut labels = Self::default();
+        let mut fuel = 192;
+        let mut pending = Vec::new();
+        for target in targets.take(64) {
+            pending.push(target);
+            while let Some(Target { slot, value }) = pending.pop() {
+                if fuel == 0 {
+                    return labels;
+                }
+                fuel -= 1;
+                let ins = &p.ops[slot];
+                let Op::Binary(op, a, b) = ins.op else {
+                    continue;
+                };
+                if op == BinOp::Or && value == 0 {
+                    pending.extend([a, b].map(|slot| Target { slot, value: 0 }));
+                } else if let Some(t) = Target::literal(p, a, b) {
+                    let value = match op {
+                        BinOp::Add => value.wrapping_sub(t.value),
+                        BinOp::Xor => value ^ t.value,
+                        BinOp::Sub if a == t.slot => value.wrapping_add(t.value),
+                        BinOp::Sub => t.value.wrapping_sub(value),
+                        _ => continue,
+                    };
+                    pending.push(Target {
+                        slot: t.slot,
+                        value: value & ins.mask,
+                    });
+                } else if op == BinOp::Xor
+                    && let (Op::Symbol(x), Op::Symbol(y)) = (&p.ops[a].op, &p.ops[b].op)
+                    && x != y
+                {
+                    labels.link(*x, *y, value);
+                }
+            }
+        }
+        labels
+    }
+
+    fn link(&mut self, x: usize, y: usize, delta: u64) {
+        let find = |s| {
+            self.groups
+                .iter()
+                .enumerate()
+                .find_map(|(i, group)| group.iter().find(|&&(k, _)| k == s).map(|&(_, v)| (i, v)))
+        };
+        match (find(x), find(y)) {
+            (None, None) => self.groups.push(vec![(x, 0), (y, delta)]),
+            (Some((i, d)), None) => self.groups[i].push((y, delta ^ d)),
+            (None, Some((i, d))) => self.groups[i].push((x, delta ^ d)),
+            (Some((i, a)), Some((j, b))) if i != j => {
+                let more = self.groups.swap_remove(i.max(j));
+                self.groups[i.min(j)].extend(more.into_iter().map(|(s, d)| (s, d ^ delta ^ a ^ b)));
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn seed(&self, p: &Program, assignment: &mut [u64], lane: Option<usize>) {
+        for (i, group) in self.groups.iter().enumerate() {
+            // Try each internal switch separately before combining them.
+            if let Some(n) = lane
+                && n % self.groups.len() != i
+            {
+                continue;
+            }
+            let mut base = assignment[group[0].0];
+            for &(s, d) in group {
+                let sym = &p.symbols[s];
+                base = (base & sym.free) | ((sym.ones ^ d) & !sym.free);
+            }
+            for &(s, d) in group {
+                let sym = &p.symbols[s];
+                assignment[s] = sym.ones | ((base ^ d) & sym.free);
+            }
+        }
+    }
+}
+
 impl Requirement {
     fn repair(&self, p: &Program, values: &[u64], fuel: &mut u8) -> Option<(usize, u64)> {
         match *self {

@@ -481,6 +481,121 @@ pub(super) fn live_word(r: &mut Runner<'_, '_>, cx: &Context, x: u32) -> Result<
     Ok(is_live(r, e).then_some(e))
 }
 
+/// A constant mask and the other operand of a bitwise operation.
+fn masked_word(cx: &Context, x: u32, op: OpCode) -> Option<(u32, BitVec)> {
+    let node = cx.node(x);
+    if node.op != op {
+        return None;
+    }
+    cx.const_val(node.b)
+        .map(|k| (node.a, k))
+        .or_else(|| cx.const_val(node.a).map(|k| (node.b, k)))
+}
+
+/// Recover a lane of a packed add/subtract. It suffices to check this lane
+/// and the single bit immediately below it. A pair of zeroes kills carry
+/// into the lane, and 1 minus 0 kills borrow. The correction at the high
+/// bit restores the two omitted input bits (and removes the forced 1 for
+/// subtraction). This works with irregularly spaced barriers too.
+fn packed_lane(cx: &Context, root: u32, lo: u16, len: u16) -> Option<(BinOp, u32, u32)> {
+    use crate::facts::known::{bv_and, bv_not, bv_shl, low_mask};
+    let top = cx.node(root);
+    if top.op != OpCode::Xor || len < 2 {
+        return None;
+    }
+    let (sum, fix) = if matches!(cx.node(top.a).op, OpCode::Add | OpCode::Sub) {
+        (cx.node(top.a), top.b)
+    } else {
+        (cx.node(top.b), top.a)
+    };
+    let sub = sum.op == OpCode::Sub;
+    if !sub && sum.op != OpCode::Add {
+        return None;
+    }
+    let (x, mx) = masked_word(cx, sum.a, if sub { OpCode::Or } else { OpCode::And })?;
+    let (y, my) = masked_word(cx, sum.b, OpCode::And)?;
+    let (xy, high) = masked_word(cx, fix, OpCode::And)?;
+    let width = cx.width_of(root);
+    let lane = bv_shl(&low_mask(width, len.into()), lo.into());
+    let body = bv_shl(&low_mask(width, u32::from(len - 1)), lo.into());
+    let sign = bv_and(&lane, &bv_not(&body));
+    if bv_and(&high, &lane) != sign
+        || bv_and(&my, &lane) != body
+        || bv_and(&mx, &lane) != if sub { sign } else { body }
+        || (lo > 0 && (mx.bit(lo - 1) != Some(sub) || my.bit(lo - 1) != Some(false)))
+    {
+        return None;
+    }
+    let unnot = |v| {
+        let p = cx.node(v);
+        if p.op == OpCode::Not {
+            (p.a, true)
+        } else {
+            (v, false)
+        }
+    };
+    let (v, inv) = unnot(xy);
+    let xor = cx.node(v);
+    if xor.op != OpCode::Xor {
+        return None;
+    }
+    let (a, ia) = unnot(xor.a);
+    let (b, ib) = unnot(xor.b);
+    let (px, ix) = unnot(x);
+    let (py, iy) = unnot(y);
+    if (inv ^ ia ^ ib ^ ix ^ iy) != sub || !((a == px && b == py) || (a == py && b == px)) {
+        return None;
+    }
+    Some((if sub { BinOp::Sub } else { BinOp::Add }, x, y))
+}
+
+/// A multiplication by a sparse constant copies a short word into
+/// disjoint fields. A slice contained in one copy reads that word directly.
+/// Check every earlier copy too, since an overlap there could carry in.
+fn broadcast_slice(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    st: &mut Narrow,
+    x: u32,
+    lo: u16,
+    n: u16,
+) -> Result<Option<u32>, Stop> {
+    let Some((src, k)) = masked_word(cx, x, OpCode::Mul) else {
+        return Ok(None);
+    };
+    if lo == 0 || !k.bit(0).unwrap_or(false) {
+        return Ok(None);
+    }
+    let (bits, proof) = super::known(r, cx, src)?;
+    st.fin = st.fin.and(proof.unchanged());
+    let Some(bits) = bits else { return Ok(None) };
+    let used = cx.wid(src) - bits.leading_known_zeros() as u16;
+    if used == 0 || used > lo {
+        return Ok(None);
+    }
+    let mut last = 0u16;
+    for (i, &limb) in k.limbs().iter().enumerate() {
+        let mut set = if i == 0 { limb & !1 } else { limb };
+        while set != 0 {
+            r.meter.charge(Counter::PassWork, 1)?;
+            let pos = i as u16 * 64 + set.trailing_zeros() as u16;
+            if pos >= lo + n {
+                break;
+            }
+            if pos < last + used || pos > lo {
+                return Ok(None);
+            }
+            last = pos;
+            set &= set - 1;
+        }
+    }
+    if last == 0 {
+        return Ok(None);
+    }
+    st.fin = st.fin.and(proof);
+    Ok(Some(narrow(r, cx, st, src, lo - last, n)?))
+}
+
 /// `extract<lo, n>(x)`, narrowed as far as the rules above allow.
 fn narrow(
     r: &mut Runner<'_, '_>,
@@ -542,6 +657,14 @@ fn narrow(
             .extract(lo, crate::Width::new(n).map_err(|e| Stop::Error(e.into()))?)
             .map_err(|e| Stop::Error(e.into()))?;
         r.build(cx, |cx| cx.mk_const(&v))?
+    } else if let Some((op, x, y)) = packed_lane(cx, x, lo, n) {
+        let a = narrow(r, cx, st, x, lo, n)?;
+        let b = narrow(r, cx, st, y, lo, n)?;
+        r.build(cx, |cx| cx.c_bin(op, a, b))?
+    } else if node.op == OpCode::Mul
+        && let Some(lane) = broadcast_slice(r, cx, st, x, lo, n)?
+    {
+        lane
     } else {
         match node.op {
             OpCode::Add | OpCode::Sub | OpCode::Mul if lo == 0 => {

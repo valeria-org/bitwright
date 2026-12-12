@@ -1986,6 +1986,14 @@ pub(super) fn guard_samples(
         })
         .collect();
     let ranges = guard::intervals(&p, &terms);
+    let pins = guard::XorLabels::collect(
+        &p,
+        required.iter().filter_map(|r| match r {
+            guard::Requirement::Value(target) => Some(*target),
+            guard::Requirement::Equal(..) => None,
+        }),
+    );
+    let switches = guard::XorLabels::collect(&p, cases.iter().copied());
     let (_, cone_pins) = analyze_small_cones(&p, &terms, u64::MAX);
     let mut best = assignment.clone();
     let mut distance = u32::MAX;
@@ -2114,6 +2122,10 @@ pub(super) fn guard_samples(
                 let flip = (assignment[s].wrapping_add(bias) ^ target) & bit;
                 assignment[s] ^= flip & p.symbols[s].free;
             }
+        }
+        if (8..62).contains(&lane) {
+            switches.seed(&p, &mut assignment, Some(lane as usize - 8));
+            pins.seed(&p, &mut assignment, None);
         }
         p.evaluate_with(|s| assignment[s], &mut values);
         if lane == 0 {

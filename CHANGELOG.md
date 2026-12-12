@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.32.50
+
+- `batch::Session::run_contexts` schedules questions from multiple contexts on the same workers. It shares matching questions and path constraints while separating incompatible symbol declarations, registries and context configurations. Whole simplifications use a single store entry.
+- The linear MBA pass can prove equality or disequality from a constant modular difference before normalizing the operands. Weighted sums of carry and borrow indicators can cancel across modular offsets.
+- Variable rotations propagate known and demanded bits through partial counts, including wide counts and irregular widths. The engine can remove redundant rotation guards and normalize mixed-width counts. The prover tries correlated inputs for XOR guards and checks witnesses against the original question.
+- Packed arithmetic can recover individual lanes of masked sums, differences and broadcasts. The engine folds carry-free broadcast muxes and population counts, and recognizes zero-byte searches while accounting for borrow into neighboring bytes.
+- Added anonymized expression regressions, an optional local dataset importer and a parallel replay against the reference evaluator.
 
 - The native prover checks a product for zero with a linear-size circuit. Low masks and slices of the same product share one narrower multiplication, preserving carries up to the highest observed bit.
 - Polynomial analysis uses smaller stack frames for sums, differences and products. This fixes a stack overflow when factoring long arithmetic chains in unoptimized builds.
