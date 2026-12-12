@@ -60,7 +60,7 @@ duplicates. Expressions with address-like literals are excluded as whole cases
 to preserve the arithmetic. This heuristic can exclude ordinary constants or
 miss a distinctive value. Review any new fixtures before including them here.
 
-## Selective retries with a portfolio
+## Selective retries in 0.34.0
 
 The ignored `batched_predicates` test uses the two stages in
 [the solving guide](../../../../book/src/solving.md#retrying-complex-batches).
@@ -74,8 +74,8 @@ original question and constraints.
 | Validity check on 923 predicates | Proved | Refuted | Unknown |
 | --- | ---: | ---: | ---: |
 | 0.33.0 including selective retry | 788 | 127 | 8 |
-| New first stage | 788 | 115 | 20 |
-| New portfolio including 20 retries | 796 | 127 | 0 |
+| 0.34.0 first stage | 788 | 115 | 20 |
+| 0.34.0 portfolio including 20 retries | 796 | 127 | 0 |
 
 All 915 earlier verdicts agreed. Of the eight previously undecided predicates,
 four now reduce to true during adaptive simplification and four need the
@@ -87,8 +87,8 @@ an unknown.
 | Batch | Single node | Total nodes | First call | Repeat |
 | --- | ---: | ---: | ---: | ---: |
 | 0.33.0 adaptive simplification, 964 questions | 784 | 45,466 | 718.2 ms | 14.0 ms |
-| New adaptive simplification, 964 questions | 788 | 44,263 | 711.7 ms | 14.0 ms |
-| New portfolio validity, 923 predicates | — | — | 1,920.9 ms | 11.0 ms |
+| 0.34.0 adaptive simplification, 964 questions | 788 | 44,263 | 711.7 ms | 14.0 ms |
+| 0.34.0 portfolio validity, 923 predicates | — | — | 1,920.9 ms | 11.0 ms |
 
 These are medians of five runs under the Linux setup described below.
 Each measured call used fresh contexts. The repeat reused the sessions.
