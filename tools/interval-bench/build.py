@@ -13,6 +13,7 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 BASE = "d32b89676e8a44ebe1e75ac033a7e7b728170d27"
+BENCHMARK = "ba6096959aba428a7fdf49716b0569230b99c9a3"
 FILE = Path("bitwright/src/engine/pass/intervals.rs")
 SUFFIX = ".exe" if os.name == "nt" else ""
 
@@ -35,6 +36,10 @@ def sources(old, new):
 
 def build(out):
     out.mkdir(parents=True, exist_ok=False)
+    # The live path dependency follows the workspace version, while every
+    # archived variant still builds 0.34.0 with the original benchmark pins.
+    lock = subprocess.check_output(
+        ["git", "show", f"{BENCHMARK}:tools/interval-bench/Cargo.lock"], cwd=REPO)
     archive = subprocess.check_output(
         ["git", "archive", "--format=zip", BASE, "Cargo.toml", "Cargo.lock",
          "bitwright", "bitwright-ref", "bitwright-bench/src/workload.rs",
@@ -48,7 +53,8 @@ def build(out):
             (root / FILE).write_text(src, encoding="utf-8", newline="\n")
             folder = root / "tools/interval-bench"
             folder.mkdir(parents=True)
-            for name in ("Cargo.toml", "Cargo.lock", "bench.rs", "meter.rs", "quality.rs"):
+            (folder / "Cargo.lock").write_bytes(lock)
+            for name in ("Cargo.toml", "bench.rs", "meter.rs", "quality.rs"):
                 shutil.copyfile(HERE / name, folder / name)
             for mode, name in (("perf", "bench"), ("q", "quality"), ("meter", "bench")):
                 args = ["cargo", "build", "--release", "--locked", "--bin", name,
