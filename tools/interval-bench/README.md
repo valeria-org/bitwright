@@ -76,8 +76,9 @@ python tools/interval-bench/build.py target/interval-runs
 python tools/interval-bench/compare.py target/interval-runs target/interval-results 10
 ```
 
-The build script exports the 0.34.0 sources at `d32b896` and uses only the
-local `intervals.rs` to derive four variants. It checks for the two expected
+The build script exports the 0.34.0 sources at `d32b896` and the original
+benchmark lockfile at `ba60969`. Both commits must be available locally.
+It uses the local `intervals.rs` to derive four variants and checks for the two expected
 changes. It leaves the working tree alone. Keep the candidate file unchanged
 when reproducing this comparison. Cargo uses only `mba,eqsat` on Bitwright.
 Two tests requiring `prove` in the local checkout have no effect on these
