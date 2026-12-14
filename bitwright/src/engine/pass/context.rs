@@ -516,22 +516,69 @@ fn fixes_at<E>(
     match n.op {
         OpCode::Not => fixes_at(cx, n.a, !want, out, depth + 1, visit)?,
         OpCode::And if want => {
+            // Flatten conjunction spines without burning `depth` per binary `&`, so deep
+            // left-associative bit-slice guards (e.g. 16-term slice conjunctions) don't lose
+            // their leftmost conjuncts past `depth > 16`.
+            const MAX_SPINE_LEAVES: usize = 128;
+            let mut stack = vec![n.b, n.a];
+            let mut seen_leaves = 0usize;
             out.bits.push(Fact {
                 x: c,
                 mask: BitVec::one(Width::W1),
-                value: BitVec::from_bool(want),
+                value: BitVec::from_bool(true),
             });
-            fixes_at(cx, n.a, true, out, depth + 1, visit)?;
-            fixes_at(cx, n.b, true, out, depth + 1, visit)?;
+            while let Some(cur) = stack.pop() {
+                let cn = cx.node(cur);
+                if cn.op == OpCode::And
+                    && cn.width == 1
+                    && seen_leaves + stack.len() + 2 <= MAX_SPINE_LEAVES
+                {
+                    if !visit(cur, true, depth)? {
+                        continue;
+                    }
+                    out.bits.push(Fact {
+                        x: cur,
+                        mask: BitVec::one(Width::W1),
+                        value: BitVec::from_bool(true),
+                    });
+                    stack.push(cn.b);
+                    stack.push(cn.a);
+                } else {
+                    seen_leaves += 1;
+                    fixes_at(cx, cur, true, out, depth, visit)?;
+                }
+            }
         }
         OpCode::Or if !want => {
+            const MAX_SPINE_LEAVES: usize = 128;
+            let mut stack = vec![n.b, n.a];
+            let mut seen_leaves = 0usize;
             out.bits.push(Fact {
                 x: c,
                 mask: BitVec::one(Width::W1),
-                value: BitVec::from_bool(want),
+                value: BitVec::from_bool(false),
             });
-            fixes_at(cx, n.a, false, out, depth + 1, visit)?;
-            fixes_at(cx, n.b, false, out, depth + 1, visit)?;
+            while let Some(cur) = stack.pop() {
+                let cn = cx.node(cur);
+                if cn.op == OpCode::Or
+                    && cn.width == 1
+                    && seen_leaves + stack.len() + 2 <= MAX_SPINE_LEAVES
+                {
+                    if !visit(cur, false, depth)? {
+                        continue;
+                    }
+                    out.bits.push(Fact {
+                        x: cur,
+                        mask: BitVec::one(Width::W1),
+                        value: BitVec::from_bool(false),
+                    });
+                    stack.push(cn.b);
+                    stack.push(cn.a);
+                } else {
+                    seen_leaves += 1;
+                    fixes_at(cx, cur, false, out, depth, visit)?;
+                }
+            }
         }
         OpCode::Select => {
             out.bits.push(Fact {
@@ -1573,6 +1620,75 @@ pub(super) fn specialize_bool_bin(cx: &mut Context, n: u32) -> Result<Option<u32
         out = cx.c_bin(op, out, t)?;
     }
     Ok((out != n).then_some(out))
+}
+
+/// Specializes `e` under a set of 1-bit `guards` (and any symbol bit-facts deduced by `eff`)
+/// that are known to hold. Returns:
+/// - `Ok(Some(0_id))` when the guards/facts are contradictory (making any conjunction with `e` false),
+/// - `Ok(Some(new_e))` when specialization rewrote `e`,
+/// - `Ok(None)` when nothing changed or the visit cap was hit.
+#[cfg(feature = "prove")]
+pub(crate) fn specialize_under_guards(
+    cx: &mut Context,
+    e: u32,
+    guards: &[u32],
+    eff: &crate::Assumptions,
+) -> Result<Option<u32>, Error> {
+    let mut gf = GuardFacts::default();
+    for &g in guards {
+        fixes(cx, g, true, &mut gf, 0);
+        if gf.conflict {
+            return cx.mk_const_u64(1, 0).map(Some);
+        }
+    }
+    // Also inject any symbol bit-facts that `eff` deduced (e.g. from external assumptions or
+    // backward propagation through arithmetic/comparisons), so structural passes and opaque sweep
+    // observe the pinned bits inside `e` directly.
+    for &(expr, facts, _) in &eff.store.entries {
+        if let Ok(id) = cx.id(expr)
+            && cx.node(id).op == OpCode::Sym
+        {
+            let known = facts.known();
+            let mask = bv_or(&known.known_zero(), &known.known_one());
+            if !mask.is_zero() {
+                gf.bits.push(Fact {
+                    x: id,
+                    mask,
+                    value: known.known_one(),
+                });
+            }
+        }
+    }
+    if gf.is_empty() {
+        return Ok(None);
+    }
+    if merge_bit_facts(&gf.bits).is_err() {
+        return cx.mk_const_u64(1, 0).map(Some);
+    }
+    enum SpecErr {
+        Cap,
+        Err(Error),
+    }
+    impl From<Error> for SpecErr {
+        fn from(e: Error) -> Self {
+            SpecErr::Err(e)
+        }
+    }
+    let mut budget = 0usize;
+    let mut cache = None;
+    let res = put_in(cx, e, &gf, false, &mut cache, &mut || {
+        budget += 1;
+        if budget > 32768 {
+            Err(SpecErr::Cap)
+        } else {
+            Ok(())
+        }
+    });
+    match res {
+        Ok(out) => Ok((out != e).then_some(out)),
+        Err(SpecErr::Cap) => Ok(None),
+        Err(SpecErr::Err(err)) => Err(err),
+    }
 }
 
 /// Fast rejection before measuring or walking the root. Guarded products require a zero extension.

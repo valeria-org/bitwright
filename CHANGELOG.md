@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.34.2
+
+- Fixed multi-hop rewrite cycles in `Strategy::deobfuscate` on high-byte SWAR lane expressions by tracking bounded multi-hop rewrite chains across pass phases and packing disjoint constant-addend byte lanes (including pre-XOR, `select`-keyed, complement, and nested constant add/sub lanes) into canonical single-add SWAR forms.
+- Extended bit-position linear MBA normalization with XOR-canonical affine sum forms, trailing-zero carry-wall splits, affine-peer bit-slice matching, borrow-free subtraction to XOR, and a post-deepening non-MBA cleanup round so multi-lane byte ciphers under 64-bit linear/bitwise MBA polynomials collapse into compact canonical forms without introducing wide `concat`/`extract` trees.
+- Improved `walk_simplifiers=true` validity proving by specializing counterexample conjunctions and lifted guards under partial bitmask equalities (`(x & mask) == const`), flattening deep `And`/`Or` guard spines, and coalescing disjoint bit-slice equality conjunctions before MBA and SAT solving.
+
 ## 0.34.1
 
 - Interval minimization avoids temporary sets when estimating comparison costs. For small, fully specified predicates over symbols, it can also prove that no cheaper form exists and skip synthesis. Work charges and assumption tracking are unchanged. See the [benchmark results](tools/interval-bench/README.md).

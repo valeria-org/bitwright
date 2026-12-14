@@ -3934,7 +3934,7 @@ fn solve_bitpos_mba(
     if r.linear_mba.bitpos_none.contains(&n) {
         return Ok(None);
     }
-    let cap_max = if allow_tie { 1 << 13 } else { 1 << 11 };
+    let cap_max = if allow_tie { 1 << 15 } else { 1 << 14 };
     let cap = (r.meter.left_in(|b| b.pass_work) / 32)
         .min(max_sig_work.unwrap_or(cap_max))
         .min(cap_max);
@@ -3944,6 +3944,9 @@ fn solve_bitpos_mba(
     let bcfg = super::bitpos_mba::LinearConfig::default()
         .with_max_work(cap)
         .with_xorsum(false);
+    // Reserve at least half of `cap` for normalization so a non-constant large sum never
+    // starves `normalize_linear_mod_engine` in `bitpos_constant`.
+    let bcfg_const = bcfg.with_max_work((cap / 2).max(64));
     let before = cx.len() as u32;
     let mut work = 0u64;
     let mut charged = 0;
@@ -3957,7 +3960,7 @@ fn solve_bitpos_mba(
             &mut work,
         )
         .map_err(Stop::Error)?
-    } else if let Some(v) = bitpos_constant(r, cx, n, &bcfg, &mut work, &mut charged)? {
+    } else if let Some(v) = bitpos_constant(r, cx, n, &bcfg_const, &mut work, &mut charged)? {
         Some(r.build(cx, |cx| cx.mk_const_u64(w, v))?)
     } else {
         let mut c = super::bitpos_mba::normalize_linear_mod_engine(
@@ -4362,6 +4365,11 @@ fn solve(
             r.linear_mba.declined.insert(n, (reg.bounds, most));
         }
         super::discard(r, cx, before);
+        if has_bitpos_candidate(cx, n)
+            && let Some(step @ Step::To(..)) = solve_bitpos_mba(r, cx, n, max_sig_work, false)?
+        {
+            return Ok((step, None));
+        }
         return Ok((Step::Normal(f), None));
     }
     let kind = match &cand {
@@ -4490,6 +4498,12 @@ fn solve(
         Fin::FINAL,
         tie,
     )?;
+    if matches!(step, Step::Normal(_))
+        && has_bitpos_candidate(cx, n)
+        && let Some(bp_step @ Step::To(..)) = solve_bitpos_mba(r, cx, n, max_sig_work, false)?
+    {
+        return Ok((bp_step, None));
+    }
     Ok((step, None))
 }
 

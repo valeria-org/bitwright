@@ -1886,7 +1886,7 @@ pub(super) fn finish_within(
     slack: u32,
 ) -> Result<Step, Stop> {
     let name = kind.name();
-    if e == n || r.rewritten.contains_key(&(e, n)) {
+    if e == n || r.would_cycle(n, e) {
         if e != n {
             discard(r, cx, before);
         }

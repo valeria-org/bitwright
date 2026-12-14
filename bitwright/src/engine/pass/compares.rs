@@ -3522,6 +3522,9 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             if let Some(step) = recover_signed_flags(r, cx, n)? {
                 return Ok(step);
             }
+            if let Some(step) = coalesce_bit_slices(r, cx, n)? {
+                return Ok(step);
+            }
             if let Some(step) = packed_zero_or(r, cx, n)? {
                 return Ok(step);
             }
@@ -4790,6 +4793,439 @@ fn rotation_at(
 ///   when with `p` at `k` it is the other arm (a shift's flags by its count, `count != 0 ?
 ///   r == 0 : x == 0`, with `x << 0` being `x`; the shift's result itself likewise).
 ///
+enum ExactBits {
+    Exact(u32, BitVec, BitVec),
+    Conflict,
+    Unknown,
+}
+
+/// Peels exact bit-selecting operations from `(u & mask) == val` (invariant: `(val & !mask) == 0`).
+/// Every step is a strict bidirectional equivalence.
+fn peel_exact_bits(cx: &Context, mut u: u32, mut mask: BitVec, mut val: BitVec) -> ExactBits {
+    use crate::facts::known::{bv_and, bv_lshr, bv_not, bv_shl, low_mask};
+    for _ in 0..8 {
+        if mask.is_zero() {
+            return if val.is_zero() {
+                ExactBits::Exact(u, mask, val)
+            } else {
+                ExactBits::Conflict
+            };
+        }
+        if !bv_and(&val, &bv_not(&mask)).is_zero() {
+            return ExactBits::Conflict;
+        }
+        if let Some(cv) = cx.const_val(u) {
+            return if bv_and(&cv, &mask) == val {
+                ExactBits::Exact(u, BitVec::zero(mask.width()), BitVec::zero(mask.width()))
+            } else {
+                ExactBits::Conflict
+            };
+        }
+        let n = cx.node(u);
+        let uw = cx.width_of(u);
+        match n.op {
+            OpCode::Not => {
+                val = bv_and(&bv_not(&val), &mask);
+                u = n.a;
+            }
+            OpCode::Xor => {
+                let pair = match (cx.const_val(n.a), cx.const_val(n.b)) {
+                    (None, Some(k)) => Some((n.a, k)),
+                    (Some(k), None) => Some((n.b, k)),
+                    _ => None,
+                };
+                if let Some((a, k)) = pair {
+                    val = bv_and(&BitVec::bin_unchecked(BinOp::Xor, &val, &k), &mask);
+                    u = a;
+                } else {
+                    break;
+                }
+            }
+            OpCode::And => {
+                let pair = match (cx.const_val(n.a), cx.const_val(n.b)) {
+                    (None, Some(k)) => Some((n.a, k)),
+                    (Some(k), None) => Some((n.b, k)),
+                    _ => None,
+                };
+                if let Some((a, k)) = pair {
+                    if !bv_and(&val, &bv_not(&k)).is_zero() {
+                        return ExactBits::Conflict;
+                    }
+                    mask = bv_and(&mask, &k);
+                    val = bv_and(&val, &k);
+                    u = a;
+                } else {
+                    break;
+                }
+            }
+            OpCode::Or => {
+                let pair = match (cx.const_val(n.a), cx.const_val(n.b)) {
+                    (None, Some(k)) => Some((n.a, k)),
+                    (Some(k), None) => Some((n.b, k)),
+                    _ => None,
+                };
+                if let Some((a, k)) = pair {
+                    if !bv_and(&bv_and(&mask, &k), &bv_not(&val)).is_zero() {
+                        return ExactBits::Conflict;
+                    }
+                    let nk = bv_not(&k);
+                    mask = bv_and(&mask, &nk);
+                    val = bv_and(&val, &nk);
+                    u = a;
+                } else {
+                    break;
+                }
+            }
+            OpCode::Extract => {
+                let sw = cx.width_of(n.a);
+                if sw.bits() > 512 || n.b + u32::from(uw.bits()) > u32::from(sw.bits()) {
+                    break;
+                }
+                let Ok(m_w) = mask.zext(sw) else { break };
+                let Ok(v_w) = val.zext(sw) else { break };
+                mask = bv_shl(&m_w, n.b);
+                val = bv_shl(&v_w, n.b);
+                u = n.a;
+            }
+            OpCode::Zext => {
+                let sw = cx.width_of(n.a);
+                let hi = bv_not(&low_mask(uw, u32::from(sw.bits())));
+                if !bv_and(&val, &hi).is_zero() {
+                    return ExactBits::Conflict;
+                }
+                let Ok(m_s) = mask.extract(0, sw) else { break };
+                let Ok(v_s) = val.extract(0, sw) else { break };
+                mask = m_s;
+                val = v_s;
+                u = n.a;
+            }
+            OpCode::LShr => {
+                let Some(s) = cx
+                    .const_val(n.b)
+                    .and_then(|k| k.to_u64())
+                    .and_then(|k| u32::try_from(k).ok())
+                    .filter(|&s| s < u32::from(uw.bits()))
+                else {
+                    break;
+                };
+                let hi = bv_not(&low_mask(uw, u32::from(uw.bits()) - s));
+                if !bv_and(&val, &hi).is_zero() {
+                    return ExactBits::Conflict;
+                }
+                mask = bv_shl(&mask, s);
+                val = bv_shl(&val, s);
+                u = n.a;
+            }
+            OpCode::Shl => {
+                let Some(s) = cx
+                    .const_val(n.b)
+                    .and_then(|k| k.to_u64())
+                    .and_then(|k| u32::try_from(k).ok())
+                    .filter(|&s| s < u32::from(uw.bits()))
+                else {
+                    break;
+                };
+                let lo = low_mask(uw, s);
+                if !bv_and(&val, &lo).is_zero() {
+                    return ExactBits::Conflict;
+                }
+                mask = bv_lshr(&mask, s);
+                val = bv_lshr(&val, s);
+                u = n.a;
+            }
+            _ => break,
+        }
+    }
+    if cx.wid(u) <= 512 {
+        ExactBits::Exact(u, mask, val)
+    } else {
+        ExactBits::Unknown
+    }
+}
+
+/// Extracts exact bit-mask equality constraints from `u == k` (returns `Some(true)` if fully
+/// decomposed, `Some(false)` on contradiction, `None` if not an exact bit-slice test).
+fn extract_eq_const_bits(
+    cx: &Context,
+    u: u32,
+    k: BitVec,
+    out: &mut Vec<(u32, BitVec, BitVec)>,
+    depth: u8,
+) -> Option<bool> {
+    if depth > 12 || cx.wid(u) > 512 {
+        return None;
+    }
+    let n = cx.node(u);
+    if k.is_zero() && n.op == OpCode::Or {
+        let mark = out.len();
+        match extract_eq_const_bits(cx, n.a, k, out, depth + 1) {
+            Some(false) => return Some(false),
+            Some(true) => match extract_eq_const_bits(cx, n.b, k, out, depth + 1) {
+                Some(res) => return Some(res),
+                None => {
+                    out.truncate(mark);
+                    return None;
+                }
+            },
+            None => {
+                out.truncate(mark);
+                return None;
+            }
+        }
+    }
+    if k.is_ones() && n.op == OpCode::And {
+        let mark = out.len();
+        match extract_eq_const_bits(cx, n.a, k, out, depth + 1) {
+            Some(false) => return Some(false),
+            Some(true) => match extract_eq_const_bits(cx, n.b, k, out, depth + 1) {
+                Some(res) => return Some(res),
+                None => {
+                    out.truncate(mark);
+                    return None;
+                }
+            },
+            None => {
+                out.truncate(mark);
+                return None;
+            }
+        }
+    }
+    match peel_exact_bits(cx, u, BitVec::ones(k.width()), k) {
+        ExactBits::Conflict => Some(false),
+        ExactBits::Exact(base, m, v) => {
+            if !m.is_zero() {
+                out.push((base, m, v));
+            }
+            Some(true)
+        }
+        ExactBits::Unknown => None,
+    }
+}
+
+/// Extracts exact bit-mask constraints from a 1-bit guard `leaf == want_eq`.
+fn extract_bit_constraints(
+    cx: &Context,
+    leaf: u32,
+    want_eq: bool,
+    out: &mut Vec<(u32, BitVec, BitVec)>,
+    depth: u8,
+) -> Option<bool> {
+    use crate::facts::known::bv_shl;
+    if depth > 12 || cx.wid(leaf) != 1 {
+        return None;
+    }
+    if let Some(cv) = cx.const_val(leaf) {
+        return Some((cv.to_u64() == Some(1)) == want_eq);
+    }
+    let n = cx.node(leaf);
+    match n.op {
+        OpCode::Not => extract_bit_constraints(cx, n.a, !want_eq, out, depth + 1),
+        OpCode::And if want_eq => {
+            let mark = out.len();
+            match extract_bit_constraints(cx, n.a, true, out, depth + 1) {
+                Some(false) => Some(false),
+                Some(true) => match extract_bit_constraints(cx, n.b, true, out, depth + 1) {
+                    Some(res) => Some(res),
+                    None => {
+                        out.truncate(mark);
+                        None
+                    }
+                },
+                None => {
+                    out.truncate(mark);
+                    None
+                }
+            }
+        }
+        OpCode::Or if !want_eq => {
+            let mark = out.len();
+            match extract_bit_constraints(cx, n.a, false, out, depth + 1) {
+                Some(false) => Some(false),
+                Some(true) => match extract_bit_constraints(cx, n.b, false, out, depth + 1) {
+                    Some(res) => Some(res),
+                    None => {
+                        out.truncate(mark);
+                        None
+                    }
+                },
+                None => {
+                    out.truncate(mark);
+                    None
+                }
+            }
+        }
+        OpCode::Extract => {
+            let sw = cx.width_of(n.a);
+            if sw.bits() > 512 || n.b >= u32::from(sw.bits()) {
+                return None;
+            }
+            let m = bv_shl(&BitVec::one(sw), n.b);
+            let v = if want_eq { m } else { BitVec::zero(sw) };
+            out.push((n.a, m, v));
+            Some(true)
+        }
+        OpCode::Eq if want_eq => match (cx.const_val(n.a), cx.const_val(n.b)) {
+            (None, Some(k)) => extract_eq_const_bits(cx, n.a, k, out, depth + 1),
+            (Some(k), None) => extract_eq_const_bits(cx, n.b, k, out, depth + 1),
+            _ => None,
+        },
+        OpCode::Ne if !want_eq => match (cx.const_val(n.a), cx.const_val(n.b)) {
+            (None, Some(k)) => extract_eq_const_bits(cx, n.a, k, out, depth + 1),
+            (Some(k), None) => extract_eq_const_bits(cx, n.b, k, out, depth + 1),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Coalesces conjunctions (`And`) or disjunctions (`Or`) of exact bit-slice tests on the same
+/// variable into a single `(x & M) == V` / `x == V` / `extract<lo, len>(x) == V` (or `!=` for `Or`),
+/// collapsing complete/partial bit-slice guards like 32-bit extract chains before SAT.
+fn coalesce_bit_slices(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+) -> Result<Option<Step>, Stop> {
+    use crate::facts::known::{bv_and, bv_lshr, bv_or, bv_xor, low_mask, trailing_zeros};
+    let node = cx.node(n);
+    if cx.wid(n) != 1 || !matches!(node.op, OpCode::And | OpCode::Or) {
+        return Ok(None);
+    }
+    let want_eq = node.op == OpCode::And;
+    // Flatten `And` (resp. `Or`) spine, plus De Morgan `~(a | b)` inside `And` (and `~(a & b)` inside `Or`).
+    let mut leaves: Vec<(u32, bool)> = Vec::new();
+    let mut stack: Vec<(u32, bool)> = vec![(node.b, want_eq), (node.a, want_eq)];
+    while let Some((cur, pol)) = stack.pop() {
+        let cn = cx.node(cur);
+        if cn.op == OpCode::Not && leaves.len() + stack.len() < 64 {
+            stack.push((cn.a, !pol));
+        } else if ((cn.op == OpCode::And && pol) || (cn.op == OpCode::Or && !pol))
+            && leaves.len() + stack.len() + 2 <= 64
+        {
+            stack.push((cn.b, pol));
+            stack.push((cn.a, pol));
+        } else {
+            leaves.push((cur, pol));
+        }
+    }
+    if leaves.len() < 2 {
+        return Ok(None);
+    }
+    // Map each base variable `x -> (mask, val, merged_leaf_count)`.
+    let mut groups: Vec<(u32, BitVec, BitVec, usize)> = Vec::new();
+    let mut residuals: Vec<(u32, bool)> = Vec::new();
+    let mut tmp: Vec<(u32, BitVec, BitVec)> = Vec::new();
+    let mut conflict = false;
+    let mut total_matched_leaves = 0usize;
+    for &(leaf, pol) in &leaves {
+        tmp.clear();
+        match extract_bit_constraints(cx, leaf, pol, &mut tmp, 0) {
+            Some(false) => {
+                conflict = true;
+                break;
+            }
+            Some(true) => {
+                total_matched_leaves += 1;
+                for (base, m, v) in tmp.drain(..) {
+                    if let Some(g) = groups.iter_mut().find(|g| g.0 == base) {
+                        let overlap = bv_and(&g.1, &m);
+                        if !bv_and(&overlap, &bv_xor(&g.2, &v)).is_zero() {
+                            conflict = true;
+                            break;
+                        }
+                        g.1 = bv_or(&g.1, &m);
+                        g.2 = bv_or(&g.2, &v);
+                        g.3 += 1;
+                    } else {
+                        groups.push((base, m, v, 1));
+                    }
+                }
+                if conflict {
+                    break;
+                }
+            }
+            None => residuals.push((leaf, pol)),
+        }
+    }
+    if conflict {
+        let before = cx.len() as u32;
+        let c = bool_const(r, cx, !want_eq)?;
+        return finish(r, cx, PassKind::Compares, n, c, before, &[], Fin::FINAL).map(Some);
+    }
+    let any_merged = groups.iter().any(|g| g.3 >= 2) || total_matched_leaves > groups.len();
+    if !any_merged {
+        return Ok(None);
+    }
+    let before = cx.len() as u32;
+    let cmp_op = if want_eq { CmpOp::Eq } else { CmpOp::Ne };
+    let join_op = if want_eq { BinOp::And } else { BinOp::Or };
+    let mut terms: Vec<u32> = Vec::with_capacity(groups.len() + residuals.len());
+    let mut stops: Vec<u32> = Vec::with_capacity(groups.len() + residuals.len());
+    for (base, mask, val, _) in groups {
+        if mask.is_zero() {
+            continue;
+        }
+        stops.push(base);
+        let w = mask.width();
+        let cmp = r.build(cx, |cx| {
+            if mask.is_ones() {
+                let kv = cx.mk_const(&val)?;
+                cx.c_cmp(cmp_op, base, kv)
+            } else {
+                let tz = trailing_zeros(&mask);
+                let shifted = bv_lshr(&mask, tz);
+                let len = crate::facts::known::count_ones(&mask);
+                if len < u32::from(w.bits())
+                    && shifted == low_mask(w, len)
+                    && let Ok(sw) = Width::new(len as u16)
+                {
+                    let ext = cx.c_extract(base, tz as u16, len as u16)?;
+                    if len == 1 {
+                        let v1 = bv_lshr(&val, tz).extract(0, Width::W1).unwrap();
+                        let want1 = (v1.to_u64() == Some(1)) == want_eq;
+                        if want1 {
+                            Ok(ext)
+                        } else {
+                            cx.c_un(UnOp::Not, ext)
+                        }
+                    } else {
+                        let v_s = bv_lshr(&val, tz).extract(0, sw).unwrap();
+                        let kv = cx.mk_const(&v_s)?;
+                        cx.c_cmp(cmp_op, ext, kv)
+                    }
+                } else {
+                    let km = cx.mk_const(&mask)?;
+                    let masked = cx.c_bin(BinOp::And, base, km)?;
+                    let kv = cx.mk_const(&val)?;
+                    cx.c_cmp(cmp_op, masked, kv)
+                }
+            }
+        })?;
+        terms.push(cmp);
+    }
+    for (leaf, pol) in residuals {
+        stops.push(leaf);
+        let t = if pol == want_eq {
+            leaf
+        } else {
+            r.build(cx, |cx| cx.c_un(UnOp::Not, leaf))?
+        };
+        terms.push(t);
+    }
+    if terms.is_empty() {
+        let c = bool_const(r, cx, want_eq)?;
+        return finish(r, cx, PassKind::Compares, n, c, before, &[], Fin::FINAL).map(Some);
+    }
+    terms.sort_by(|&a, &b| cx.order(a, b));
+    let mut e = terms[0];
+    for &t in &terms[1..] {
+        e = r.build(cx, |cx| cx.c_bin(join_op, e, t))?;
+    }
+    stops.sort_unstable();
+    stops.dedup();
+    finish(r, cx, PassKind::Compares, n, e, before, &stops, Fin::FINAL).map(Some)
+}
+
 /// Only one value: a select with its arms rewritten is no smaller, and the commit rule would
 /// take it on one run and not another.
 fn one_value(

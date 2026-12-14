@@ -300,7 +300,7 @@ pub(crate) fn reduce(r: &mut Runner<'_, '_>, cx: &mut Context, root: u32) -> Res
     // candidate once for the entire stage, even on a cached DAG-size hit.
     let cap = order.len() as u32 - 1;
     r.meter.charge(Counter::PassWork, order.len() as u64)?;
-    if r.rewritten.contains_key(&(out, root))
+    if r.would_cycle(root, out)
         || !matches!(
             cx.dag_size_ids(&[out], cap, &mut || Ok::<_, Stop>(()))?,
             crate::Bounded::Exact(_)

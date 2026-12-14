@@ -911,7 +911,7 @@ fn sweep_ordered(
                 let rep = to.get(&rep).copied().unwrap_or(rep);
                 match asked!('nodes, related(r, cx, cfg, cur, rep, relation, &d)) {
                     Related::Proved(e) => {
-                        r.rewritten.insert((cur, e), ());
+                        r.record_rewrite(cur, e);
                         r.emit_part(cx, crate::engine::Stage::Sweep, cur, e);
                         to.insert(i, e);
                         continue 'nodes;
@@ -1492,8 +1492,7 @@ fn related_cheap(
         }
     })?;
     if e == cur
-        || (e != rep
-            && (r.rewritten.contains_key(&(e, cur)) || same_trivial_offset(cx, cur, rep, relation)))
+        || (e != rep && (r.would_cycle(cur, e) || same_trivial_offset(cx, cur, rep, relation)))
     {
         discard(r, cx, before);
         return Ok(Related::Written);
@@ -1558,8 +1557,7 @@ fn related(
         }
     })?;
     if e == cur
-        || (e != rep
-            && (r.rewritten.contains_key(&(e, cur)) || same_trivial_offset(cx, cur, rep, relation)))
+        || (e != rep && (r.would_cycle(cur, e) || same_trivial_offset(cx, cur, rep, relation)))
     {
         discard(r, cx, before);
         return Ok(Related::Written);
@@ -5408,7 +5406,7 @@ fn ask_with_answers(
                     if e == n {
                         return Ok(Step::Normal(Fin::FINAL));
                     }
-                    if r.rewritten.contains_key(&(e, n)) {
+                    if r.would_cycle(n, e) {
                         discard(r, cx, before);
                         return Ok(Step::Normal(Fin::PROVISIONAL));
                     }

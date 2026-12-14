@@ -2428,28 +2428,62 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         return Ok(step);
     }
     let mut pre_declined = Fin::FINAL;
-    // Borrow-free subtraction from a constant superset: whenever `z <=_bitwise c` at every bit
-    // (`known_zero(z) | c == all_ones`), `c - z == z ^ c` at any width with zero borrows.
-    if op == OpCode::Sub
-        && let Some(c_bv) = cx.const_val(node.a)
-        && cx.const_val(node.b).is_none()
-    {
-        let (kb_opt, kfin) = super::known(r, cx, node.b)?;
-        if let Some(kb) = kb_opt
-            && BitVec::bin_unchecked(BinOp::Or, &kb.known_zero(), &c_bv).is_ones()
+    // Borrow-free subtraction: whenever `b <=_bitwise a` at every bit (`known_zero(b) | known_one(a)
+    // == all_ones`, covering both constant supersets `c - b` and general `(x | mask) - (y & mask)`),
+    // `a - b == a ^ b` at any width with zero borrows.
+    if op == OpCode::Sub && cx.const_val(node.b).is_none() {
+        let (ka_opt, kfin_a) = super::known(r, cx, node.a)?;
+        let (kb_opt, kfin_b) = super::known(r, cx, node.b)?;
+        let kfin = kfin_a.and(kfin_b);
+        if let (Some(ka), Some(kb)) = (ka_opt, kb_opt)
+            && BitVec::bin_unchecked(BinOp::Or, &kb.known_zero(), &ka.known_one()).is_ones()
         {
             let before = cx.len() as u32;
-            let e = r.build(cx, |cx| cx.c_bin(BinOp::Xor, node.b, node.a))?;
-            let mut stops = vec![node.b];
-            if node.a < before {
-                stops.push(node.a);
-            }
+            let e = r.build(cx, |cx| cx.c_bin(BinOp::Xor, node.a, node.b))?;
+            let mut stops = vec![node.a, node.b];
+            stops.sort_unstable();
+            stops.dedup();
             match super::finish_with(r, cx, PassKind::Linear, n, e, before, &stops, kfin, true)? {
                 Step::Normal(f) => pre_declined = pre_declined.and(f),
                 done => return Ok(done),
             }
         } else {
             pre_declined = pre_declined.and(kfin.unchanged());
+        }
+    }
+    // Borrow-free reassociation: `(a - b) + c == a + (b ^ c)` whenever `b <=_bitwise c`
+    // (`known_zero(b) | c == all_ones`), turning `(x - (y & mask)) + const_superset` into
+    // carry-free addition/or without borrows.
+    if op == OpCode::Add
+        && let Some((sub_id, c_id, c_bv)) = match (cx.const_val(node.a), cx.const_val(node.b)) {
+            (None, Some(c)) if cx.node(node.a).op == OpCode::Sub => Some((node.a, node.b, c)),
+            (Some(c), None) if cx.node(node.b).op == OpCode::Sub => Some((node.b, node.a, c)),
+            _ => None,
+        }
+    {
+        let sn = cx.node(sub_id);
+        if cx.const_val(sn.b).is_none() {
+            let (kb_opt, kfin) = super::known(r, cx, sn.b)?;
+            if let Some(kb) = kb_opt
+                && BitVec::bin_unchecked(BinOp::Or, &kb.known_zero(), &c_bv).is_ones()
+            {
+                let before = cx.len() as u32;
+                let x = r.build(cx, |cx| cx.c_bin(BinOp::Xor, sn.b, c_id))?;
+                let e = r.build(cx, |cx| cx.c_bin(BinOp::Add, sn.a, x))?;
+                let mut stops = vec![sn.a, sn.b];
+                if c_id < before {
+                    stops.push(c_id);
+                }
+                stops.sort_unstable();
+                stops.dedup();
+                match super::finish_with(r, cx, PassKind::Linear, n, e, before, &stops, kfin, true)?
+                {
+                    Step::Normal(f) => pre_declined = pre_declined.and(f),
+                    done => return Ok(done),
+                }
+            } else {
+                pre_declined = pre_declined.and(kfin.unchanged());
+            }
         }
     }
     if matches!(op, OpCode::Add | OpCode::Sub) {

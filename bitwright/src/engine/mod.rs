@@ -1384,6 +1384,7 @@ pub struct Scratch {
     shuffle_full: IdMap<u32, pass::shuffle::Bits>,
     chains: IdMap<u32, pass::Chain>,
     rewritten: IdMap<(u32, u32), ()>,
+    rewritten_next: IdMap<u32, u32>,
     #[cfg(feature = "prove")]
     rooted: IdMap<u32, Fin>,
     #[cfg(feature = "prove")]
@@ -1416,6 +1417,7 @@ impl Default for Scratch {
             shuffle_full: IdMap::default(),
             chains: IdMap::default(),
             rewritten: IdMap::default(),
+            rewritten_next: IdMap::default(),
             #[cfg(feature = "prove")]
             rooted: IdMap::default(),
             #[cfg(feature = "prove")]
@@ -1470,6 +1472,7 @@ impl Scratch {
         self.shuffle_full.clear();
         self.chains.clear();
         self.rewritten.clear();
+        self.rewritten_next.clear();
         #[cfg(feature = "prove")]
         {
             self.rooted.clear();
@@ -1597,6 +1600,7 @@ impl<'r, 'a> Runner<'r, 'a> {
             mba: Default::default(),
             active: 0,
             rewritten: core::mem::take(&mut scratch.rewritten),
+            rewritten_next: core::mem::take(&mut scratch.rewritten_next),
             #[cfg(feature = "prove")]
             rooted: core::mem::take(&mut scratch.rooted),
             late: false,
@@ -1639,6 +1643,7 @@ impl<'r, 'a> Runner<'r, 'a> {
         scratch.shuffle_full = core::mem::take(&mut self.shuffle_full);
         scratch.chains = core::mem::take(&mut self.chains);
         scratch.rewritten = core::mem::take(&mut self.rewritten);
+        scratch.rewritten_next = core::mem::take(&mut self.rewritten_next);
         #[cfg(feature = "prove")]
         {
             scratch.rooted = core::mem::take(&mut self.rooted);
@@ -1823,6 +1828,8 @@ struct Runner<'r, 'a> {
     /// The rewrites passes made in this call, from and to: in a pass's phase a node is not
     /// rebuilt, over its operands' results, into one a pass rewrote it from (see `local`).
     rewritten: IdMap<(u32, u32), ()>,
+    /// Most recent rewrite target per node in this call, for detecting multi-hop cycles.
+    rewritten_next: IdMap<u32, u32>,
     /// The roots at which the demanded-bits pass's step at the root found nothing in this
     /// call, with what that decision contributes (see `at_root`).
     #[cfg(feature = "prove")]
@@ -2186,7 +2193,7 @@ impl Runner<'_, '_> {
             self.begin(cx, phase, out.0);
             match pass::demanded::narrow_root(self, cx, out.0)? {
                 Some((e, f)) => {
-                    self.rewritten.insert((out.0, e), ());
+                    self.record_rewrite(out.0, e);
                     let (r, f2) = self.walked(cx, phase, e)?;
                     (r, out.1.and(f).and(f2))
                 }
@@ -2258,7 +2265,7 @@ impl Runner<'_, '_> {
                         self.begin(cx, phase, cur);
                         if let Some((e, df)) = pass::demanded::dedup_root(self, cx, cur)? {
                             self.demanded.dedup_tried = None;
-                            self.rewritten.insert((cur, e), ());
+                            self.record_rewrite(cur, e);
                             let (r, f2) = self.walked(cx, phase, e)?;
                             fin = fin.and(f).and(df).and(f2);
                             cur = r;
@@ -2269,7 +2276,7 @@ impl Runner<'_, '_> {
                     return Ok((cur, fin.and(f)));
                 }
                 Step::To(e, f) => {
-                    self.rewritten.insert((cur, e), ());
+                    self.record_rewrite(cur, e);
                     let (r, f2) = self.walked(cx, phase, e)?;
                     fin = fin.and(f).and(f2);
                     cur = r;
@@ -2277,6 +2284,36 @@ impl Runner<'_, '_> {
             }
         }
         Ok((cur, fin))
+    }
+
+    /// Records a committed rewrite `from -> to` in this call for cycle detection.
+    pub(super) fn record_rewrite(&mut self, from: u32, to: u32) {
+        if from != to {
+            self.rewritten.insert((from, to), ());
+            self.rewritten_next.insert(from, to);
+        }
+    }
+
+    /// Whether rewriting `from -> to` would close a direct or bounded multi-hop cycle
+    /// among rewrites already committed in this call.
+    pub(super) fn would_cycle(&self, from: u32, to: u32) -> bool {
+        if from == to {
+            return false;
+        }
+        if self.rewritten.contains_key(&(to, from)) {
+            return true;
+        }
+        let mut cur = to;
+        for _ in 0..16 {
+            let Some(&next) = self.rewritten_next.get(&cur) else {
+                return false;
+            };
+            if next == from {
+                return true;
+            }
+            cur = next;
+        }
+        false
     }
 
     /// Prepares a phase run on `root`.
@@ -2441,7 +2478,7 @@ impl Runner<'_, '_> {
                             self.retire(cx, n);
                             self.set(cx, phase, n, r, fin.and(Fin::PROVISIONAL));
                         } else {
-                            self.rewritten.insert((n, r), ());
+                            self.record_rewrite(n, r);
                             *pending.entry(n).or_default() += 1;
                             self.life.live.replace(n, r);
                             self.retire(cx, n);
@@ -2491,8 +2528,7 @@ impl Runner<'_, '_> {
                             });
                         }
                         if n1 != n
-                            && (pending.contains_key(&n1)
-                                || (!local && self.rewritten.contains_key(&(n1, n))))
+                            && (pending.contains_key(&n1) || (!local && self.would_cycle(n, n1)))
                         {
                             self.stats.cycles_cut += 1;
                             self.set(cx, phase, n, n, own.and(Fin::PROVISIONAL));
@@ -2534,7 +2570,7 @@ impl Runner<'_, '_> {
                         }
                         Step::To(r, fin) => {
                             if !local {
-                                self.rewritten.insert((n, r), ());
+                                self.record_rewrite(n, r);
                                 *pending.entry(n).or_default() += 1;
                             }
                             self.life.live.replace(n, r);
@@ -2685,7 +2721,7 @@ impl Runner<'_, '_> {
                 self.emit(Event::NoChange { rule });
                 continue;
             }
-            if !pass::alone(self) && self.rewritten.contains_key(&(r, n)) {
+            if !pass::alone(self) && self.would_cycle(n, r) {
                 fin = fin.and(Fin::PROVISIONAL);
                 self.stats.cycles_cut += 1;
                 self.emit(Event::NoChange { rule });
@@ -3544,7 +3580,7 @@ impl Runner<'_, '_> {
             self.observer = observer;
             match step {
                 Ok(Step::To(e, f)) => {
-                    self.rewritten.insert((root, e), ());
+                    self.record_rewrite(root, e);
                     self.emit_part(cx, Stage::Whole, root, e);
                     self.emit_stage(cx, Stage::Whole, root, e);
                     cur = e;
@@ -3571,7 +3607,7 @@ impl Runner<'_, '_> {
             self.observer = observer;
             match step {
                 Ok(Step::To(e, f)) => {
-                    self.rewritten.insert((cur, e), ());
+                    self.record_rewrite(cur, e);
                     self.emit_part(cx, Stage::Whole, cur, e);
                     self.emit_stage(cx, Stage::Whole, cur, e);
                     cur = e;
@@ -3640,7 +3676,7 @@ impl Runner<'_, '_> {
             self.observer = observer;
             match step {
                 Ok(Step::To(e, f)) => {
-                    self.rewritten.insert((cur, e), ());
+                    self.record_rewrite(cur, e);
                     // (Its one part is its step, as a sweep's parts are its steps.)
                     self.emit_part(cx, Stage::Whole, cur, e);
                     self.emit_stage(cx, Stage::Whole, cur, e);
@@ -4054,7 +4090,7 @@ impl Runner<'_, '_> {
             let Ok(Some((e, mf))) = pass::classes::merge(self, cx, from) else {
                 continue;
             };
-            self.rewritten.insert((from, e), ());
+            self.record_rewrite(from, e);
             if shown != from {
                 self.emit_stage(cx, Stage::Classes, shown, from);
             }
@@ -4147,6 +4183,8 @@ impl Runner<'_, '_> {
         let (mut again, mut extra) = (false, false);
         let (mut words_runs, mut post_words) = (0u8, false);
         #[cfg(feature = "mba")]
+        let mut post_extra = false;
+        #[cfg(feature = "mba")]
         let mut context_deferred = false;
         #[cfg(feature = "mba")]
         let mut pre_mba: Option<(u32, Fin)> = None;
@@ -4194,6 +4232,10 @@ impl Runner<'_, '_> {
             #[cfg(feature = "mba")]
             let mut broke_for_context = false;
             for (phase, p) in inner.strategy.phases.iter().enumerate() {
+                #[cfg(feature = "mba")]
+                if post_extra && matches!(inner.phases[phase], PhaseImpl::Mba(_)) {
+                    continue;
+                }
                 #[cfg(feature = "mba")]
                 if !again
                     && !context_deferred
@@ -4385,6 +4427,12 @@ impl Runner<'_, '_> {
                 if post_words && words {
                     self.words.turn = true;
                     post_words = false;
+                    again = false;
+                    continue;
+                }
+                #[cfg(feature = "mba")]
+                if extra && !post_extra {
+                    post_extra = true;
                     again = false;
                     continue;
                 }

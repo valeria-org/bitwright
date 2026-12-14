@@ -1510,11 +1510,67 @@ struct MaskedSums {
     of: IdMap<u32, (u32, bool)>,
 }
 
-type ClearedTerm = (u32, u8);
+/// `(base_node, cleared_low_bits, canonical_xor_const)`.
+/// `canonical_xor_const` is zero outside `cleared_low_bits..w-1` and has bit `cleared_low_bits` = 0.
+type ClearedTerm = (u32, u8, u64);
 type SumForm = (Option<ClearedTerm>, u64, u64);
 
+fn peel_xor_const(cx: &Context, mut id: u32, w: u16) -> (u32, u64) {
+    let mask = low_u64(w);
+    let mut xk = 0u64;
+    for _ in 0..6 {
+        let n = cx.node(id);
+        match n.op {
+            OpCode::Not => {
+                xk ^= mask;
+                id = n.a;
+            }
+            OpCode::Xor => {
+                if let Some(c) = const_u64(cx, n.b) {
+                    xk ^= c & mask;
+                    id = n.a;
+                } else if let Some(c) = const_u64(cx, n.a) {
+                    xk ^= c & mask;
+                    id = n.b;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    (id, xk & mask)
+}
+
+/// Canonicalizes `((base & hi_mask) ^ (k & hi_mask))` modulo `2^w` where
+/// `hi_mask = low_u64(w) & !low_u64(cleared)`, using the exact modular identities
+/// `x ^ top == x + top` and `(x ^ c) + (x ^ (c ^ (hi_mask ^ top))) == hi_mask ^ top`.
+fn canonical_xor_form(base: u32, cleared: u8, k: u64, w: u16) -> SumForm {
+    let mask = low_u64(w);
+    let hi_mask = mask & !low_u64(u16::from(cleared));
+    let k = k & hi_mask;
+    if k == 0 {
+        return (Some((base, cleared, 0)), 1, 0);
+    }
+    let top = 1u64 << (w - 1);
+    let lsb = 1u64 << cleared;
+    if lsb == top {
+        return (Some((base, cleared, 0)), 1, k & top);
+    }
+    let top_add = k & top;
+    let lo_active = hi_mask ^ top;
+    let k_lo = k & lo_active;
+    if (k_lo & lsb) == 0 {
+        (Some((base, cleared, k_lo)), 1, top_add)
+    } else {
+        let k_canon = k_lo ^ lo_active;
+        let b = lo_active.wrapping_add(top_add) & mask;
+        (Some((base, cleared, k_canon)), mask, b)
+    }
+}
+
 fn cleared_term(cx: &Context, form: SumForm, w: u16) -> SumForm {
-    let (Some((n, 0)), a, b) = form else {
+    let (Some((n, 0, 0)), a, b) = form else {
         return form;
     };
     let node = cx.node(n);
@@ -1535,11 +1591,15 @@ fn cleared_term(cx: &Context, form: SumForm, w: u16) -> SumForm {
     }
     let sh = 64 - u32::from(w);
     let shifted = ((((a << sh) as i64) >> sh) >> (k as u32)) as u64 & low_u64(w);
-    (Some((node.a, k as u8)), shifted, b)
+    (Some((node.a, k as u8, 0)), shifted, b)
 }
 
 fn sum_form(cx: &Context, n: u32, w: u16, depth: u32) -> SumForm {
-    sum_form_with(cx, n, w, depth, &mut || Some(())).unwrap()
+    sum_form_mod_with(cx, n, w, w, depth, &mut || Some(())).unwrap()
+}
+
+fn sum_form_mod(cx: &Context, n: u32, node_w: u16, mod_w: u16, depth: u32) -> SumForm {
+    sum_form_mod_with(cx, n, node_w, mod_w, depth, &mut || Some(())).unwrap()
 }
 
 fn sum_form_with(
@@ -1549,16 +1609,27 @@ fn sum_form_with(
     depth: u32,
     visit: &mut impl FnMut() -> Option<()>,
 ) -> Option<SumForm> {
+    sum_form_mod_with(cx, n, w, w, depth, visit)
+}
+
+fn sum_form_mod_with(
+    cx: &Context,
+    n: u32,
+    node_w: u16,
+    mod_w: u16,
+    depth: u32,
+    visit: &mut impl FnMut() -> Option<()>,
+) -> Option<SumForm> {
     visit()?;
-    let mask = low_u64(w);
+    let mask = low_u64(mod_w);
     if let Some(k) = const_u64(cx, n) {
         return Some((None, 0, k & mask));
     }
-    let own = (Some((n, 0)), 1, 0);
+    let own = (Some((n, 0, 0)), 1, 0);
     let node = cx.node(n);
     let (kids_arr, kids_len) = node_kids(cx, n);
     let kids = &kids_arr[..kids_len];
-    if depth == 0 || kids.is_empty() || !kids.iter().all(|&c| cx.wid(c) == w) {
+    if depth == 0 || kids.is_empty() || !kids.iter().all(|&c| cx.wid(c) == node_w) {
         return Some(own);
     }
     if node.op == OpCode::And
@@ -1568,10 +1639,17 @@ fn sum_form_with(
             _ => None,
         }
         && let k = (!m & mask).trailing_ones() as u16
-        && (1..w).contains(&k)
+        && (1..mod_w).contains(&k)
         && m == mask & !low_u64(k)
     {
-        return Some((Some((v, k as u8)), 1, 0));
+        let (base, xk) = peel_xor_const(cx, v, mod_w);
+        return Some(canonical_xor_form(base, k as u8, xk, mod_w));
+    }
+    if node.op == OpCode::Xor
+        && (const_u64(cx, node.a).is_some() || const_u64(cx, node.b).is_some())
+    {
+        let (base, xk) = peel_xor_const(cx, n, mod_w);
+        return Some(canonical_xor_form(base, 0, xk, mod_w));
     }
     let scaled = |(t, a, b): SumForm, c: u64| -> SumForm {
         (t, a.wrapping_mul(c) & mask, b.wrapping_mul(c) & mask)
@@ -1588,32 +1666,50 @@ fn sum_form_with(
     };
     let form = match node.op {
         OpCode::Add => join(
-            sum_form_with(cx, node.a, w, depth - 1, visit)?,
-            sum_form_with(cx, node.b, w, depth - 1, visit)?,
+            sum_form_mod_with(cx, node.a, node_w, mod_w, depth - 1, visit)?,
+            sum_form_mod_with(cx, node.b, node_w, mod_w, depth - 1, visit)?,
         ),
         OpCode::Sub => join(
-            sum_form_with(cx, node.a, w, depth - 1, visit)?,
-            scaled(sum_form_with(cx, node.b, w, depth - 1, visit)?, u64::MAX),
+            sum_form_mod_with(cx, node.a, node_w, mod_w, depth - 1, visit)?,
+            scaled(
+                sum_form_mod_with(cx, node.b, node_w, mod_w, depth - 1, visit)?,
+                u64::MAX,
+            ),
         ),
         OpCode::Neg => Some(scaled(
-            sum_form_with(cx, node.a, w, depth - 1, visit)?,
+            sum_form_mod_with(cx, node.a, node_w, mod_w, depth - 1, visit)?,
             u64::MAX,
         )),
         OpCode::Not => {
-            let (t, a, b) = scaled(sum_form_with(cx, node.a, w, depth - 1, visit)?, u64::MAX);
+            let (t, a, b) = scaled(
+                sum_form_mod_with(cx, node.a, node_w, mod_w, depth - 1, visit)?,
+                u64::MAX,
+            );
             Some((t, a, b.wrapping_sub(1) & mask))
         }
         OpCode::Mul => match (const_u64(cx, node.a), const_u64(cx, node.b)) {
-            (Some(c), _) => Some(cleared_term(
-                cx,
-                scaled(sum_form_with(cx, node.b, w, depth - 1, visit)?, c),
-                w,
-            )),
-            (_, Some(c)) => Some(cleared_term(
-                cx,
-                scaled(sum_form_with(cx, node.a, w, depth - 1, visit)?, c),
-                w,
-            )),
+            (Some(c), _) => {
+                let s = scaled(
+                    sum_form_mod_with(cx, node.b, node_w, mod_w, depth - 1, visit)?,
+                    c,
+                );
+                Some(if mod_w == node_w {
+                    cleared_term(cx, s, mod_w)
+                } else {
+                    s
+                })
+            }
+            (_, Some(c)) => {
+                let s = scaled(
+                    sum_form_mod_with(cx, node.a, node_w, mod_w, depth - 1, visit)?,
+                    c,
+                );
+                Some(if mod_w == node_w {
+                    cleared_term(cx, s, mod_w)
+                } else {
+                    s
+                })
+            }
             _ => None,
         },
         _ => None,
@@ -1668,7 +1764,7 @@ fn find_masked_sums(cx: &Context, core: u32, ask: &mut Ask<'_>) -> Option<Masked
     for a in candidates {
         let w = cx.wid(a);
         if let (Some(t), ca, cb) = sum_form_with(cx, a, w, SUM_DEPTH, &mut || ask.charge(1))?
-            && t != (a, 0)
+            && t != (a, 0, 0)
         {
             sums.push((a, w, (t, ca, cb)));
         }
@@ -1709,8 +1805,12 @@ fn find_masked_sums(cx: &Context, core: u32, ask: &mut Ask<'_>) -> Option<Masked
             }
         }
     }
-    for &(_, _, ((t, cleared), ..)) in &kept {
-        if cleared == 0 && cx.node(t).children().next().is_some() && !out.leaves.contains(&t) {
+    for &(_, _, ((t, cleared, xk), ..)) in &kept {
+        if cleared == 0
+            && xk == 0
+            && cx.node(t).children().next().is_some()
+            && !out.leaves.contains(&t)
+        {
             out.leaves.push(t);
         }
     }
@@ -1735,10 +1835,9 @@ fn find_masked_sums(cx: &Context, core: u32, ask: &mut Ask<'_>) -> Option<Masked
             OpCode::RotL if by <= u64::from(w) => u64::from(w) - by,
             _ => continue,
         };
-        if kept
-            .iter()
-            .any(|&(_, kw, ((t, cleared), ..))| kw == w && t == node.a && u64::from(cleared) == k)
-            && !out.leaves.contains(&n)
+        if kept.iter().any(|&(_, kw, ((t, cleared, xk), ..))| {
+            kw == w && t == node.a && u64::from(cleared) == k && xk == 0
+        }) && !out.leaves.contains(&n)
         {
             out.leaves.push(n);
         }
@@ -3096,20 +3195,234 @@ fn structural_kb(cx: &Context, id: u32, depth: u8) -> Kb {
     kb_transfer(cx, id, &ck[..kids.len()])
 }
 
-/// Checks if `a + b == -1 (mod 2^w)` via simple 1-variable affine forms (so `b == ~a`).
-fn are_complement_sums(cx: &Context, a: u32, b: u32, w: u16) -> bool {
-    if a == b || cx.wid(a) != w || cx.wid(b) != w {
-        return false;
-    }
-    let fa = sum_form(cx, a, w, 6);
-    let fb = sum_form(cx, b, w, 6);
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SumRel {
+    /// `a == b` on every bit in the returned mask.
+    Equal(u64),
+    /// `a == ~b` on every bit in the returned mask.
+    Complement(u64),
+}
+
+/// Projects a 1-variable `SumForm` onto the upper bits `c..w` (`c >= k_clear`) when there is
+/// provably zero carry from bits `0..c` into bit `c`.
+fn project_sum_form_hi(form: SumForm, c: u8, w: u16) -> Option<(ClearedTerm, u64, u64)> {
+    let (Some((v, k_clear, xk)), a, b) = form else {
+        return None;
+    };
     let mask = low_u64(w);
-    match (fa, fb) {
-        ((Some(ta), aa, ba), (Some(tb), ab, bb)) => {
-            ta == tb && aa.wrapping_add(ab) & mask == 0 && ba.wrapping_add(bb) & mask == mask
-        }
-        _ => false,
+    let hi_mask = mask & !low_u64(u16::from(c));
+    if k_clear == c {
+        return Some(((v, c, xk), a, b & hi_mask));
     }
+    if k_clear > c || u16::from(c) >= w {
+        return None;
+    }
+    let lo_mask = low_u64(u16::from(c));
+    let b_hi = b & hi_mask;
+    if a == 1 && (b & lo_mask) == 0 {
+        // `((v & !low(k_clear)) ^ xk) + b_hi` has zero carry from bits `< c` into bit `c`.
+        let (Some(ct), ca, cb) = canonical_xor_form(v, c, xk, w) else {
+            return None;
+        };
+        return Some((ct, ca, cb.wrapping_add(b_hi) & mask));
+    }
+    if a == mask && (b & lo_mask) == lo_mask {
+        // `-u + (b_hi + lo_mask) == (~u + 1) + b_hi + (1<<c) - 1 == ~u + b_hi + (1<<c)`:
+        // bits `< c` produce zero carry into bit `c`, and on `c..w` equals `-u_hi + b_hi`.
+        let (Some(ct), ca, cb) = canonical_xor_form(v, c, xk, w) else {
+            return None;
+        };
+        return Some((ct, ca.wrapping_neg() & mask, b_hi.wrapping_sub(cb) & mask));
+    }
+    None
+}
+
+fn sum_form_relation_at(cx: &Context, a: u32, b: u32, node_w: u16, mod_w: u16) -> Option<SumRel> {
+    let fa = sum_form_mod(cx, a, node_w, mod_w, 6);
+    let fb = sum_form_mod(cx, b, node_w, mod_w, 6);
+    let mask = low_u64(mod_w);
+    let ((Some(ta), aa, ba), (Some(tb), ab, bb)) = (fa, fb) else {
+        return None;
+    };
+    if ta == tb {
+        let hi_mask = mask & !low_u64(u16::from(ta.1));
+        if aa == ab {
+            if ba == bb {
+                return Some(SumRel::Equal(mask));
+            }
+            if (ba & hi_mask) == (bb & hi_mask) {
+                return Some(SumRel::Equal(hi_mask));
+            }
+        }
+        if aa.wrapping_add(ab) & mask == 0 {
+            if ta.1 == 0 && ba.wrapping_add(bb) & mask == mask {
+                return Some(SumRel::Complement(mask));
+            }
+            if (ba & hi_mask).wrapping_add(bb & hi_mask) & mask == hi_mask {
+                return Some(SumRel::Complement(hi_mask));
+            }
+        }
+    }
+    // Cross-projection when one side cleared low bits `c` and the other is carry-free below `c`
+    // (e.g. `0xb0<<56 - ((v ^ 0xc<<56) & 0xff<<56)` vs `(v ^ 0xc<<56) + 0x4f<<56`).
+    if ta.0 == tb.0 && ta.1 != tb.1 {
+        let c = ta.1.max(tb.1);
+        let hi_mask = mask & !low_u64(u16::from(c));
+        if let (Some((pa, paa, pba)), Some((pb, pab, pbb))) = (
+            project_sum_form_hi(fa, c, mod_w),
+            project_sum_form_hi(fb, c, mod_w),
+        ) && pa == pb
+        {
+            if paa == pab && (pba & hi_mask) == (pbb & hi_mask) {
+                return Some(SumRel::Equal(hi_mask));
+            }
+            if paa.wrapping_add(pab) & mask == 0
+                && (pba & hi_mask).wrapping_add(pbb & hi_mask) & mask == hi_mask
+            {
+                return Some(SumRel::Complement(hi_mask));
+            }
+        }
+    }
+    None
+}
+
+/// Checks whether two `w`-bit expressions are equal or bitwise complements on a mask covering
+/// `rem` (at full width `w`, or modulo `2^hi_bit` when `rem` only inspects bits `< hi_bit`).
+fn sum_form_relation(cx: &Context, a: u32, b: u32, w: u16, rem: u64) -> Option<SumRel> {
+    if a == b || cx.wid(a) != w || cx.wid(b) != w {
+        return None;
+    }
+    if let Some(rel) = sum_form_relation_at(cx, a, b, w, w) {
+        return Some(rel);
+    }
+    if rem != 0 {
+        let hi_bit = (64 - rem.leading_zeros()) as u16;
+        if hi_bit >= 2 && hi_bit < w {
+            return sum_form_relation_at(cx, a, b, w, hi_bit);
+        }
+    }
+    None
+}
+
+/// Peels bit-position-local operations (`And` with known 1s on `hi_m`, `Or`/`Xor` with known 0s
+/// on `hi_m`, `Not`) that are identity on `hi_m`, returning `Some((base, inverted))` only if at
+/// least one `And`/`Or`/`Xor` was actually stripped.
+fn peel_high_mask(cx: &Context, mut id: u32, hi_m: u64, max_depth: u8) -> Option<(u32, bool)> {
+    let mut inv = false;
+    let mut stripped = false;
+    for _ in 0..max_depth {
+        let n = cx.node(id);
+        match n.op {
+            OpCode::Not => {
+                inv = !inv;
+                id = n.a;
+            }
+            OpCode::And => {
+                if (structural_kb(cx, n.b, 6).one & hi_m) == hi_m {
+                    id = n.a;
+                    stripped = true;
+                } else if (structural_kb(cx, n.a, 6).one & hi_m) == hi_m {
+                    id = n.b;
+                    stripped = true;
+                } else {
+                    break;
+                }
+            }
+            OpCode::Or | OpCode::Xor => {
+                if (structural_live_bits(cx, n.b, 6) & hi_m) == 0 {
+                    id = n.a;
+                    stripped = true;
+                } else if (structural_live_bits(cx, n.a, 6) & hi_m) == 0 {
+                    id = n.b;
+                    stripped = true;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    stripped.then_some((id, inv))
+}
+
+/// Strips outer `And(_, const_mask)`, `Xor(_, const)`, `Not`, `Zext`, low `Extract(_, 0)`,
+/// and `Xor(Select(c, k1, k2), x)` (when `k1` and `k2` agree on `chunk_m`) to represent
+/// `id` on `chunk_m` as `((base & kept_mask) ^ pre_xor) & chunk_m`.
+fn peel_masked_base_on(cx: &Context, mut id: u32, chunk_m: u64) -> (u32, u64, u64) {
+    let mut kept = chunk_m;
+    let mut pre_xor = 0u64;
+    for _ in 0..8 {
+        let n = cx.node(id);
+        match n.op {
+            OpCode::Not => {
+                // `((~a) & kept) ^ pre_xor == (a & kept) ^ (pre_xor ^ kept)`
+                pre_xor ^= kept;
+                id = n.a;
+            }
+            OpCode::Xor => {
+                if let Some(k) = const_u64(cx, n.b) {
+                    pre_xor ^= k & kept;
+                    id = n.a;
+                } else if let Some(k) = const_u64(cx, n.a) {
+                    pre_xor ^= k & kept;
+                    id = n.b;
+                } else {
+                    // Check `Xor(Select(c, k1, k2), x)` where `k1` and `k2` agree on `kept`.
+                    let sel_const = [(n.a, n.b), (n.b, n.a)].into_iter().find_map(|(s, other)| {
+                        let sn = cx.node(s);
+                        if sn.op == OpCode::Select
+                            && let (Some(k1), Some(k2)) = (const_u64(cx, sn.b), const_u64(cx, sn.c))
+                            && ((k1 ^ k2) & kept) == 0
+                        {
+                            Some((other, k1 & kept))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((other, kc)) = sel_const {
+                        pre_xor ^= kc;
+                        id = other;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            OpCode::And => {
+                // `((a & k) & kept) ^ pre_xor == (a & (kept & k)) ^ pre_xor` (`pre_xor` is outside `& k`!)
+                if let Some(k) = const_u64(cx, n.b) {
+                    kept &= k;
+                    id = n.a;
+                } else if let Some(k) = const_u64(cx, n.a) {
+                    kept &= k;
+                    id = n.b;
+                } else {
+                    break;
+                }
+            }
+            OpCode::Zext => {
+                kept &= low_u64(cx.wid(n.a));
+                id = n.a;
+            }
+            OpCode::Extract if n.b == 0 && cx.wid(n.a) <= 64 => {
+                kept &= low_u64(n.width);
+                id = n.a;
+            }
+            _ => break,
+        }
+    }
+    (id, kept, pre_xor)
+}
+
+#[derive(Copy, Clone, Debug)]
+struct AddChunk {
+    base: u32,
+    lo: u16,
+    hi: u16,
+    out_shift: u16,
+    base_mask: u64,
+    pre_xor: u64,
+    k_eff: u64,
+    slot: usize,
 }
 
 fn unwrap_not_cond(cx: &Context, cond: u32, yes: u32, no: u32) -> (u32, u32, u32) {
@@ -3289,6 +3602,7 @@ struct BpCtx<'a> {
     root_w: u16,
     vars: Vec<BpSlot>,
     memo: IdMap<(u32, u16, u16), BpTable>,
+    add_chunks: Vec<AddChunk>,
     has_special: bool,
     stop: Option<&'a IdSet<u32>>,
     expand_add: bool,
@@ -3296,56 +3610,153 @@ struct BpCtx<'a> {
 
 impl BpCtx<'_> {
     fn bp_var(&mut self, cx: &Context, var: BpVar, vm: u64) -> Option<BpTable> {
+        self.bp_var_masked(cx, var, vm, None).map(|(t, _)| t)
+    }
+
+    /// Allocates or reuses a slot for `var` on active mask `vm`. When `claim_override` is `Some(m)`,
+    /// restricts a newly claimed slot mask to `m & live` so disjoint bit-ranges of full-width words
+    /// can pack into one slot. Returns `(table, slot_index_if_single_slot)`.
+    fn bp_var_masked(
+        &mut self,
+        cx: &Context,
+        var: BpVar,
+        vm: u64,
+        claim_override: Option<u64>,
+    ) -> Option<(BpTable, Option<usize>)> {
         let full = low_u64(self.root_w);
-        let live = match var {
+        let struct_live = match var {
             BpVar::Word(w) if self.expand_add => structural_live_bits(cx, w, 8) & full,
             _ => full,
         };
-        if (live & vm) == 0 {
-            return Some(BpTable::zeros(self.cap_slots));
+        let need = vm & struct_live;
+        if need == 0 {
+            return Some((BpTable::zeros(self.cap_slots), None));
         }
-        if let Some((j, m_live)) = self.vars.iter().enumerate().find_map(|(j, sl)| {
-            sl.members
-                .iter()
-                .find(|(v, _)| *v == var)
-                .map(|&(_, l)| (j, l))
-        }) {
-            return Some(BpTable::var_table(j, vm & m_live, self.cap_slots));
-        }
-        if let BpVar::Word(n) = var
-            && live == full
-            && let Some(j) = self.vars.iter().position(|sl| {
-                sl.members.len() == 1
-                    && sl.used == full
-                    && matches!(sl.members[0].0, BpVar::Word(w) if are_complement_sums(cx, n, w, self.root_w))
-            })
-        {
-            let mut t = BpTable::var_table(j, vm, self.cap_slots);
-            for slot in t.as_mut_slice() {
-                *slot = (!*slot) & vm;
+        // 1. Existing exact member(s): cover as much of `need` as already stored (or expandable).
+        let mut covered = 0u64;
+        let mut acc = BpTable::zeros(self.cap_slots);
+        let mut single_slot: Option<usize> = None;
+        for j in 0..self.vars.len() {
+            let Some(m_idx) = self.vars[j].members.iter().position(|&(v, _)| v == var) else {
+                continue;
+            };
+            let cur_live = self.vars[j].members[m_idx].1;
+            let hit = need & cur_live;
+            let rem_here = (need & !covered) & !cur_live;
+            let expand = if rem_here != 0 && (self.vars[j].used & rem_here) == 0 {
+                self.vars[j].members[m_idx].1 |= rem_here;
+                self.vars[j].used |= rem_here;
+                rem_here
+            } else {
+                0
+            };
+            let take = (hit | expand) & !covered;
+            if take != 0 {
+                let part = BpTable::var_table(j, take, self.cap_slots);
+                for (d, &s) in acc.as_mut_slice().iter_mut().zip(part.as_slice()) {
+                    *d |= s;
+                }
+                covered |= take;
+                single_slot = if single_slot.is_none() && covered == need {
+                    Some(j)
+                } else {
+                    None
+                };
             }
-            self.has_special = true;
-            return Some(t);
+            if covered == need {
+                return Some((acc, single_slot));
+            }
         }
-        if self.expand_add
+        let rem = need & !covered;
+        // 2. Match equal or bitwise-complement 1-variable affine forms on `rem`.
+        if let BpVar::Word(n) = var {
+            let mut matched: Option<(usize, usize, SumRel)> = None;
+            'outer: for (j, sl) in self.vars.iter().enumerate() {
+                for (mi, &(mv, m_live)) in sl.members.iter().enumerate() {
+                    let BpVar::Word(existing) = mv else {
+                        continue;
+                    };
+                    if let Some(rel) = sum_form_relation(cx, n, existing, self.root_w, rem) {
+                        let rel_m = match rel {
+                            SumRel::Equal(m) | SumRel::Complement(m) => m,
+                        };
+                        if (rem & !rel_m) != 0 {
+                            continue;
+                        }
+                        let missing = rem & !m_live;
+                        if missing == 0
+                            || ((sl.used & missing) == 0
+                                && (structural_live_bits(cx, existing, 8) & missing) == missing)
+                        {
+                            matched = Some((j, mi, rel));
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            if let Some((j, mi, rel)) = matched {
+                let missing = rem & !self.vars[j].members[mi].1;
+                if missing != 0 {
+                    self.vars[j].members[mi].1 |= missing;
+                    self.vars[j].used |= missing;
+                }
+                let mut part = BpTable::var_table(j, rem, self.cap_slots);
+                if matches!(rel, SumRel::Complement(_)) {
+                    for slot in part.as_mut_slice() {
+                        *slot = (!*slot) & rem;
+                    }
+                }
+                for (d, &s) in acc.as_mut_slice().iter_mut().zip(part.as_slice()) {
+                    *d |= s;
+                }
+                self.has_special = true;
+                // Only return the slot index for direct (non-inverted) matches so callers
+                // never record an un-inverted `AddChunk` pointing at a complemented slot.
+                let ss = if covered == 0 && matches!(rel, SumRel::Equal(_)) {
+                    Some(j)
+                } else {
+                    None
+                };
+                return Some((acc, ss));
+            }
+        }
+        // 3. Disjoint-bit packing into an existing word slot, else allocate a new slot.
+        let claim = match claim_override {
+            Some(ov) if self.expand_add && matches!(var, BpVar::Word(_)) => {
+                (ov | rem) & struct_live
+            }
+            _ => {
+                if covered == 0 {
+                    struct_live
+                } else {
+                    rem
+                }
+            }
+        };
+        let slot_idx = if self.expand_add
             && matches!(var, BpVar::Word(_))
-            && live != full
+            && claim != full
             && let Some(j) = self.vars.iter().position(|sl| {
-                (sl.used & live) == 0 && sl.members.iter().all(|(v, _)| matches!(v, BpVar::Word(_)))
-            })
-        {
-            self.vars[j].members.push((var, live));
-            self.vars[j].used |= live;
+                (sl.used & claim) == 0
+                    && sl.members.iter().all(|(v, _)| matches!(v, BpVar::Word(_)))
+            }) {
+            self.vars[j].members.push((var, claim));
+            self.vars[j].used |= claim;
             self.has_special = true;
-            return Some(BpTable::var_table(j, vm & live, self.cap_slots));
-        }
-        if self.vars.len() < self.max_vars {
+            j
+        } else if self.vars.len() < self.max_vars {
             let j = self.vars.len();
-            self.vars.push(BpSlot::single(var, live));
-            Some(BpTable::var_table(j, vm & live, self.cap_slots))
+            self.vars.push(BpSlot::single(var, claim));
+            j
         } else {
-            None
+            return None;
+        };
+        let part = BpTable::var_table(slot_idx, rem, self.cap_slots);
+        for (d, &s) in acc.as_mut_slice().iter_mut().zip(part.as_slice()) {
+            *d |= s;
         }
+        let ss = if covered == 0 { Some(slot_idx) } else { None };
+        Some((acc, ss))
     }
 
     fn bp_leaf(
@@ -3410,6 +3821,30 @@ impl BpCtx<'_> {
                     *slot = (!*slot) & vm;
                 }
                 t
+            }
+            OpCode::And
+                if self.expand_add
+                    && (const_u64(cx, node.a).is_some() || const_u64(cx, node.b).is_some()) =>
+            {
+                let (other, km) = match (const_u64(cx, node.a), const_u64(cx, node.b)) {
+                    (None, Some(k)) => (node.a, k),
+                    (Some(k), None) => (node.b, k),
+                    _ => unreachable!(),
+                };
+                let km_v = km & low_u64(valid_bits);
+                if km_v == 0 {
+                    BpTable::zeros(self.cap_slots)
+                } else {
+                    let eff_bits = (64 - km_v.leading_zeros()) as u16;
+                    let Some(mut t) = self.bp_table(cx, other, eff_bits, out_shift)? else {
+                        return Ok(None);
+                    };
+                    let km_s = km_v << out_shift;
+                    for slot in t.as_mut_slice() {
+                        *slot &= km_s;
+                    }
+                    t
+                }
             }
             OpCode::And | OpCode::Or | OpCode::Xor => {
                 let Some(mut ta) = self.bp_table(cx, node.a, valid_bits, out_shift)? else {
@@ -3610,6 +4045,7 @@ impl BpCtx<'_> {
                 } else if let Some((runs, nruns)) = mask_bit_runs(mask) {
                     let saved_vars = self.vars.clone();
                     let saved_memo = self.memo.clone();
+                    let saved_chunks = self.add_chunks.clone();
                     let saved_special = self.has_special;
                     let expanded = (|| -> Result<Option<BpTable>, Error> {
                         let mut acc = BpTable::zeros(self.cap_slots);
@@ -3646,6 +4082,7 @@ impl BpCtx<'_> {
                     } else {
                         self.vars = saved_vars;
                         self.memo = saved_memo;
+                        self.add_chunks = saved_chunks;
                         self.has_special = saved_special;
                         let Some(t) = self.bp_leaf(cx, e, out_shift, vm)? else {
                             return Ok(None);
@@ -3667,6 +4104,7 @@ impl BpCtx<'_> {
                 } else if let Some((runs, nruns)) = mask_bit_runs(mask) {
                     let saved_vars = self.vars.clone();
                     let saved_memo = self.memo.clone();
+                    let saved_chunks = self.add_chunks.clone();
                     let saved_special = self.has_special;
                     let expanded = (|| -> Result<Option<BpTable>, Error> {
                         let mut acc = BpTable::zeros(self.cap_slots);
@@ -3699,6 +4137,7 @@ impl BpCtx<'_> {
                     } else {
                         self.vars = saved_vars;
                         self.memo = saved_memo;
+                        self.add_chunks = saved_chunks;
                         self.has_special = saved_special;
                         let Some(t) = self.bp_leaf(cx, e, out_shift, vm)? else {
                             return Ok(None);
@@ -3895,18 +4334,31 @@ impl BpCtx<'_> {
         let ew = node.width;
         let low_m = low_u64(valid_bits);
         let vm = low_m << out_shift;
-        // 1. `base + K` or `base - K` with deterministic carries.
+        // 1. `base + K`, `base - K`, or `K - base == (~base) + (K + 1)` with deterministic carries.
         let const_case = match node.op {
             OpCode::Add => match (const_u64(cx, node.a), const_u64(cx, node.b)) {
-                (None, Some(k)) => Some((node.a, k)),
-                (Some(k), None) => Some((node.b, k)),
+                (None, Some(k)) => Some((node.a, false, k)),
+                (Some(k), None) => Some((node.b, false, k)),
                 _ => None,
             },
-            OpCode::Sub => const_u64(cx, node.b).map(|k| (node.a, k.wrapping_neg())),
+            OpCode::Sub => match (const_u64(cx, node.a), const_u64(cx, node.b)) {
+                (None, Some(k)) => Some((node.a, false, k.wrapping_neg())),
+                (Some(k), None) => Some((node.b, true, k.wrapping_add(1))),
+                _ => None,
+            },
             _ => None,
         };
-        if let Some((base, k)) = const_case {
-            let ka = structural_kb(cx, base, 6);
+        if let Some((base, inv_base, k)) = const_case {
+            let raw_ka = structural_kb(cx, base, 6);
+            let ka = if inv_base {
+                let ew_m = low_u64(ew);
+                Kb {
+                    zero: raw_ka.one & ew_m,
+                    one: raw_ka.zero & ew_m,
+                }
+            } else {
+                raw_ka
+            };
             if let Some((keep, flip, set)) = add_const_bitwise(ka, k, valid_bits) {
                 let Some(mut ta) = self.bp_table(cx, base, valid_bits, out_shift)? else {
                     return Ok(None);
@@ -3914,7 +4366,8 @@ impl BpCtx<'_> {
                 self.has_special = true;
                 let (keep, flip, set) = (keep << out_shift, flip << out_shift, set << out_shift);
                 for slot in ta.as_mut_slice() {
-                    *slot = (((*slot & keep) ^ flip) | set) & vm;
+                    let s = if inv_base { (!*slot) & vm } else { *slot };
+                    *slot = (((s & keep) ^ flip) | set) & vm;
                 }
                 return Ok(Some(Some(ta)));
             }
@@ -4001,6 +4454,7 @@ impl BpCtx<'_> {
         if let Some((lhs, rhs)) = sub_pair {
             let saved_vars = self.vars.clone();
             let saved_memo = self.memo.clone();
+            let saved_chunks = self.add_chunks.clone();
             let saved_special = self.has_special;
             let trial = (|| -> Result<Option<BpTable>, Error> {
                 let Some(ta) = self.bp_table(cx, lhs, valid_bits, out_shift)? else {
@@ -4031,9 +4485,11 @@ impl BpCtx<'_> {
             }
             self.vars = saved_vars;
             self.memo = saved_memo;
+            self.add_chunks = saved_chunks;
             self.has_special = saved_special;
         }
-        // 4. Disjoint `add(a, b)` -> `a | b`.
+        // 4. Disjoint `add(a, b)` -> `a | b` (structural or truth-table disjointness across all
+        //    assignments, e.g. `(a & b) + ~a` where `a` and `~a` share no 1-bits).
         if node.op == OpCode::Add {
             let la = structural_live_bits(cx, node.a, 6);
             let lb = structural_live_bits(cx, node.b, 6);
@@ -4050,6 +4506,317 @@ impl BpCtx<'_> {
                 }
                 return Ok(Some(Some(ta)));
             }
+            if const_case.is_none() {
+                let saved_vars = self.vars.clone();
+                let saved_memo = self.memo.clone();
+                let saved_chunks = self.add_chunks.clone();
+                let saved_special = self.has_special;
+                let trial = (|| -> Result<Option<BpTable>, Error> {
+                    let Some(mut ta) = self.bp_table(cx, node.a, valid_bits, out_shift)? else {
+                        return Ok(None);
+                    };
+                    let Some(tb) = self.bp_table(cx, node.b, valid_bits, out_shift)? else {
+                        return Ok(None);
+                    };
+                    let slots = 1usize << self.vars.len();
+                    if (0..slots).all(|i| (ta.as_slice()[i] & tb.as_slice()[i] & vm) == 0) {
+                        for (a, &b) in ta.as_mut_slice().iter_mut().zip(tb.as_slice()) {
+                            *a = (*a | b) & vm;
+                        }
+                        Ok(Some(ta))
+                    } else {
+                        Ok(None)
+                    }
+                })()?;
+                if let Some(out) = trial {
+                    self.has_special = true;
+                    return Ok(Some(Some(out)));
+                }
+                self.vars = saved_vars;
+                self.memo = saved_memo;
+                self.add_chunks = saved_chunks;
+                self.has_special = saved_special;
+            }
+        }
+        // 5. Carry-wall decomposition of `base + K` / `base - K` / `K - base`:
+        //    every bit `i` with known carry-in `c_in[i]` is purely bitwise (`x[i] ^ k[i] ^ c_in[i]`
+        //    or constant), even when it initiates a carry into `i + 1`; only bits `(lo+1)..hi`
+        //    with unknown carry-in need a nonlinear slot.
+        if let Some((base, inv_base, k)) = const_case
+            && (k & low_m) != 0
+        {
+            let raw_ka = structural_kb(cx, base, 6);
+            let ka = if inv_base {
+                let ew_m = low_u64(ew);
+                Kb {
+                    zero: raw_ka.one & ew_m,
+                    one: raw_ka.zero & ew_m,
+                }
+            } else {
+                raw_ka
+            };
+            let mut c_in = [0u8; 65];
+            let mut const_mask = 0u64;
+            let mut const_val = 0u64;
+            let mut pass_mask = 0u64;
+            let mut pass_flip = 0u64;
+            let mut chunks: Vec<(u16, u16, u8)> = Vec::new();
+            let mut i = 0u16;
+            while i < valid_bits {
+                let x_min = u8::from((ka.one >> i) & 1 == 1);
+                let x_max = u8::from((ka.zero >> i) & 1 == 0);
+                let kb_bit = ((k >> i) & 1) as u8;
+                let cm = u8::from(c_in[i as usize] == 1);
+                let cx_max = u8::from(c_in[i as usize] != 0);
+                let s_min = x_min + kb_bit + cm;
+                let s_max = x_max + kb_bit + cx_max;
+                let next_c = if s_max <= 1 {
+                    0
+                } else if s_min >= 2 {
+                    1
+                } else {
+                    2
+                };
+                c_in[(i + 1) as usize] = next_c;
+                if c_in[i as usize] != 2 && x_min == x_max {
+                    const_mask |= 1u64 << i;
+                    if ((x_min ^ kb_bit ^ c_in[i as usize]) & 1) != 0 {
+                        const_val |= 1u64 << i;
+                    }
+                    i += 1;
+                } else {
+                    // `c_in[i]` is known (`0` or `1`) and `x_i` is unknown:
+                    // output bit `i` itself is ALWAYS pure bitwise `x_i ^ (kb_bit ^ c_in[i])`!
+                    pass_mask |= 1u64 << i;
+                    if ((kb_bit ^ c_in[i as usize]) & 1) != 0 {
+                        pass_flip |= 1u64 << i;
+                    }
+                    let lo = i;
+                    let lo_cin = c_in[lo as usize];
+                    i += 1;
+                    if next_c == 2 && i < valid_bits {
+                        while i < valid_bits && c_in[i as usize] == 2 {
+                            let xm = u8::from((ka.one >> i) & 1 == 1);
+                            let xx = u8::from((ka.zero >> i) & 1 == 0);
+                            let kb_b = ((k >> i) & 1) as u8;
+                            let smin = xm + kb_b;
+                            let smax = xx + kb_b + 1;
+                            c_in[(i + 1) as usize] = if smax <= 1 {
+                                0
+                            } else if smin >= 2 {
+                                1
+                            } else {
+                                2
+                            };
+                            i += 1;
+                        }
+                        chunks.push((lo, i, lo_cin));
+                    }
+                }
+            }
+            let mut acc = BpTable::splat((const_val & const_mask) << out_shift, self.cap_slots);
+            if pass_mask != 0 {
+                let pass_hi = (64 - pass_mask.leading_zeros()) as u16;
+                let Some(tb) = self.bp_table(cx, base, pass_hi, out_shift)? else {
+                    return Ok(None);
+                };
+                let pass_vm = pass_mask << out_shift;
+                let flip_vm = pass_flip << out_shift;
+                for (dst, &src) in acc.as_mut_slice().iter_mut().zip(tb.as_slice()) {
+                    let v = if inv_base {
+                        ((!src) ^ flip_vm) & pass_vm
+                    } else {
+                        (src ^ flip_vm) & pass_vm
+                    };
+                    *dst |= v;
+                }
+            }
+            if !chunks.is_empty() {
+                let word_for_e = if ew == self.root_w && out_shift == 0 {
+                    e
+                } else if out_shift == 0 {
+                    cast_to_width(cx, e, self.root_w)?
+                } else {
+                    let c = cast_to_width(cx, e, self.root_w)?;
+                    let sh = cx.mk_const_u64(self.root_w, u64::from(out_shift))?;
+                    cx.c_bin(BinOp::Shl, c, sh)?
+                };
+                for (lo, hi, lo_cin) in chunks {
+                    let chunk_m = low_u64(hi) & !low_u64(lo);
+                    // Only bits `(lo + 1)..hi` have unknown carry-in; bit `lo` is already in `acc`.
+                    let out_m = low_u64(hi) & !low_u64(lo + 1);
+                    let out_vm = out_m << out_shift;
+                    let k_chunk = k & chunk_m;
+                    // Subcase A: peel low-bit noise on upper chunk (`lo > 0, lo_cin == 0`) and
+                    // canonicalize via `sum_form` (handles both `(~(%4 ^ %6)) + K` and `K2 - (%4 ^ %6)`).
+                    if lo > 0
+                        && lo_cin == 0
+                        && let Some((pb, pinv)) = peel_high_mask(cx, base, chunk_m, 6)
+                    {
+                        let ew_m = low_u64(ew);
+                        let (st, sa, sb) = sum_form(cx, pb, ew, 6);
+                        let eff_inv = pinv ^ inv_base;
+                        let (sa, sb) = if eff_inv {
+                            (
+                                sa.wrapping_neg() & ew_m,
+                                sb.wrapping_neg().wrapping_sub(1) & ew_m,
+                            )
+                        } else {
+                            (sa, sb)
+                        };
+                        let sb = sb.wrapping_add(k_chunk) & ew_m;
+                        let canon_opt = match st {
+                            Some((var_b, 0, xk)) if sa == 1 => {
+                                let x_part = if xk == 0 {
+                                    var_b
+                                } else {
+                                    let xc = cx.mk_const_u64(ew, xk)?;
+                                    cx.c_bin(BinOp::Xor, var_b, xc)?
+                                };
+                                let node_c = if sb == 0 {
+                                    x_part
+                                } else {
+                                    let sc = cx.mk_const_u64(ew, sb)?;
+                                    cx.c_bin(BinOp::Add, x_part, sc)?
+                                };
+                                Some((node_c, false))
+                            }
+                            Some((var_b, 0, xk)) if sa == ew_m => {
+                                let x_part = if xk == 0 {
+                                    var_b
+                                } else {
+                                    let xc = cx.mk_const_u64(ew, xk)?;
+                                    cx.c_bin(BinOp::Xor, var_b, xc)?
+                                };
+                                let comp_b = sb.wrapping_neg().wrapping_sub(1) & ew_m;
+                                let node_c = if comp_b == 0 {
+                                    x_part
+                                } else {
+                                    let sc = cx.mk_const_u64(ew, comp_b)?;
+                                    cx.c_bin(BinOp::Add, x_part, sc)?
+                                };
+                                Some((node_c, true))
+                            }
+                            _ => None,
+                        };
+                        if let Some((canon_id, canon_inv)) = canon_opt
+                            && canon_id != e
+                        {
+                            let Some(tc) = self.bp_table(cx, canon_id, hi, out_shift)? else {
+                                return Ok(None);
+                            };
+                            for (dst, &src) in acc.as_mut_slice().iter_mut().zip(tc.as_slice()) {
+                                let v = if canon_inv {
+                                    (!src) & out_vm
+                                } else {
+                                    src & out_vm
+                                };
+                                *dst |= v;
+                            }
+                            self.has_special = true;
+                            continue;
+                        }
+                    }
+                    // Subcase B: canonicalize chunk `[lo..hi)` as
+                    // `((pbase & bm_chunk) ^ px_var) + k_eff` (absorbing constant XOR bits outside
+                    // `bm_chunk`, `inv_base`, and `lo_cin` into `k_eff`), and reuse any existing
+                    // direct or bitwise-complement `AddChunk` on `(pbase, lo)`.
+                    let (pbase, bm_chunk, raw_px) = peel_masked_base_on(cx, base, chunk_m);
+                    let eff_px = if inv_base { raw_px ^ chunk_m } else { raw_px };
+                    let px_var = eff_px & bm_chunk;
+                    let const_xor_bits = eff_px & !bm_chunk;
+                    let cin_add = if lo_cin == 1 { 1u64 << lo } else { 0 };
+                    let k_eff =
+                        k_chunk.wrapping_add(const_xor_bits).wrapping_add(cin_add) & chunk_m;
+                    let below_top = low_u64(hi - 1) & !low_u64(lo);
+                    let hit_opt = self.add_chunks.iter().find_map(|c| {
+                        if c.out_shift != out_shift
+                            || c.base != pbase
+                            || c.lo != lo
+                            || c.hi < hi
+                            || (c.base_mask & below_top) != (bm_chunk & below_top)
+                        {
+                            return None;
+                        }
+                        // Direct match on `[lo..hi-1)`.
+                        if (c.pre_xor & below_top) == (px_var & below_top)
+                            && (c.k_eff & below_top) == (k_eff & below_top)
+                        {
+                            return Some((*c, false));
+                        }
+                        // Complement match on `[lo..hi-1)` when `bm_chunk` covers all of
+                        // `below_top`: `(u + k1) + ((~u) + k2) == (1<<hi) - (1<<lo)` iff
+                        // `px1 ^ px2 == below_top` and `(k1 + k2) & below_top == 0` with
+                        // `(k1 & below_top) + (k2 & below_top) == 1 << (hi - 1)`.
+                        if (bm_chunk & below_top) == below_top
+                            && ((c.pre_xor ^ px_var) & below_top) == below_top
+                        {
+                            let ks = (c.k_eff & below_top).wrapping_add(k_eff & below_top);
+                            if ks == (1u64 << (hi - 1)) {
+                                return Some((*c, true));
+                            }
+                        }
+                        None
+                    });
+                    if let Some((hit, is_comp)) = hit_opt {
+                        let mut t = BpTable::var_table(hit.slot, out_vm, self.cap_slots);
+                        if is_comp {
+                            for dst in t.as_mut_slice() {
+                                *dst = (!*dst) & out_vm;
+                            }
+                        }
+                        let top_bit = 1u64 << (hi - 1);
+                        if ((hit.base_mask ^ bm_chunk) & top_bit) != 0 {
+                            let Some(tb) = self.bp_table(cx, pbase, hi, out_shift)? else {
+                                return Ok(None);
+                            };
+                            let top_vm = top_bit << out_shift;
+                            for (dst, &src) in t.as_mut_slice().iter_mut().zip(tb.as_slice()) {
+                                *dst ^= src & top_vm;
+                            }
+                        }
+                        // At `top_bit`, `is_comp`'s negation flips `carry_hit` -> `~carry_hit == carry_cur`
+                        // without changing the XOR parity of `base_term ^ pre_xor ^ k_eff`, so only the
+                        // parity delta between `hit` and `cur` remains.
+                        let flip_top = ((hit.pre_xor ^ hit.k_eff ^ px_var ^ k_eff) & top_bit) != 0;
+                        if flip_top {
+                            let top_vm = top_bit << out_shift;
+                            for dst in t.as_mut_slice() {
+                                *dst ^= top_vm;
+                            }
+                        }
+                        for (dst, &src) in acc.as_mut_slice().iter_mut().zip(t.as_slice()) {
+                            *dst |= src & out_vm;
+                        }
+                        self.has_special = true;
+                        continue;
+                    }
+                    // Subcase C: register bits `(lo+1)..hi` of `e` in a bit-masked `BpSlot`
+                    // (matching equal/complement `sum_form` peers) and record an `AddChunk`.
+                    let Some((t, slot_opt)) =
+                        self.bp_var_masked(cx, BpVar::Word(word_for_e), out_vm, Some(out_vm))
+                    else {
+                        return Ok(None);
+                    };
+                    if let Some(slot) = slot_opt {
+                        self.add_chunks.push(AddChunk {
+                            base: pbase,
+                            lo,
+                            hi,
+                            out_shift,
+                            base_mask: bm_chunk,
+                            pre_xor: px_var,
+                            k_eff,
+                            slot,
+                        });
+                    }
+                    for (dst, &src) in acc.as_mut_slice().iter_mut().zip(t.as_slice()) {
+                        *dst |= src & out_vm;
+                    }
+                }
+            }
+            self.has_special = true;
+            return Ok(Some(Some(acc)));
         }
         Ok(Some(None))
     }
@@ -4095,20 +4862,40 @@ fn bp_disjoint_neg_sum(
 
 fn slot_word_for_mask(
     cx: &mut Context,
+    w: u16,
     slot: &BpSlot,
     active_bits: u64,
 ) -> Result<Option<u32>, Error> {
-    let mut acc: Option<u32> = None;
+    let mut hits: Vec<(BpVar, u64)> = Vec::new();
     for &(var, live) in &slot.members {
-        if (live & active_bits) == 0 {
-            continue;
+        if (live & active_bits) != 0 {
+            hits.push((var, live));
         }
+    }
+    if hits.is_empty() {
+        return Ok(None);
+    }
+    if hits.len() == 1 {
+        return match hits[0].0 {
+            BpVar::Word(we) => Ok(Some(we)),
+            BpVar::Cond(c) => cx.c_sext(c, w).map(Some),
+        };
+    }
+    let mut acc: Option<u32> = None;
+    for (var, live) in hits {
         let BpVar::Word(we) = var else {
             return Ok(None);
         };
+        let spill = structural_live_bits(cx, we, 6) & active_bits & !live;
+        let part = if spill == 0 {
+            we
+        } else {
+            let mk = cx.mk_const_u64(w, live & active_bits)?;
+            cx.c_bin(BinOp::And, we, mk)?
+        };
         acc = Some(match acc {
-            None => we,
-            Some(prev) => cx.c_bin(BinOp::Or, prev, we)?,
+            None => part,
+            Some(prev) => cx.c_bin(BinOp::Or, prev, part)?,
         });
     }
     Ok(acc)
@@ -4284,7 +5071,7 @@ fn build_bp_bitwise_union(
                 .filter(|a| (a & step) == 0)
                 .any(|a| get(a) != get(a | step));
             if depends {
-                let Some(v) = slot_word_for_mask(cx, slot, bit_mask)? else {
+                let Some(v) = slot_word_for_mask(cx, w, slot, bit_mask)? else {
                     return Ok(None);
                 };
                 active_pairs.push((j, v));
@@ -4481,7 +5268,7 @@ fn bp_rebuild(
                 if (s >> i) & 1 == 0 {
                     continue;
                 }
-                let Some(we) = slot_word_for_mask(cx, sl, active_bits)? else {
+                let Some(we) = slot_word_for_mask(cx, w, sl, active_bits)? else {
                     return Ok(None);
                 };
                 conj_words.push(we);
@@ -4817,12 +5604,16 @@ fn run_bit_parallel(
         root_w,
         vars: Vec::with_capacity(max_vars),
         memo: IdMap::default(),
+        add_chunks: Vec::new(),
         has_special: valid_bits < root_w,
         stop,
         expand_add,
     };
+    let mut extra_k = 0u64;
     let mut collected: Vec<(BpTable, u64)> = Vec::with_capacity(sorted.len());
     if expand_add {
+        use crate::engine::dispatch::bit;
+        let add_sub_ops = bit(OpCode::Add) | bit(OpCode::Sub);
         let mut ordered: Vec<(u8, u32, u32, u64)> = sorted
             .iter()
             .filter_map(|&(t, c)| {
@@ -4830,9 +5621,9 @@ fn run_bit_parallel(
                 if c_m == 0 {
                     return None;
                 }
-                // Process compound bitwise/select/slice terms before bare scaled linear terms
-                // so multiplicative sub-atoms `u * M1` inside bitwise ops are registered in
-                // `bctx.vars` before bare `(u, M2)` terms look for scalar-multiple peers.
+                // Process compound terms containing Add/Sub first so carry-wall words (`t + K`)
+                // are registered in `bctx.vars` before bare `t` terms look for affine/mul peers.
+                let has_add = (cx.meta[t as usize].ops & add_sub_ops) != 0;
                 let is_compound = matches!(
                     cx.node(t).op,
                     OpCode::And
@@ -4846,12 +5637,19 @@ fn run_bit_parallel(
                         | OpCode::Extract
                         | OpCode::Zext
                 );
-                Some((u8::from(!is_compound), c_m.trailing_zeros(), t, c_m))
+                let rank = match (is_compound, has_add) {
+                    (true, true) => 0u8,
+                    (false, true) => 1u8,
+                    (true, false) => 2u8,
+                    (false, false) => 3u8,
+                };
+                Some((rank, c_m.trailing_zeros(), t, c_m))
             })
             .collect();
         ordered.sort_unstable_by(|&(r1, z1, t1, _), &(r2, z2, t2, _)| {
             r1.cmp(&r2)
                 .then_with(|| z1.cmp(&z2))
+                .then_with(|| cx.meta[t1 as usize].tree.cmp(&cx.meta[t2 as usize].tree))
                 .then_with(|| cx.order(t1, t2))
         });
         for (_, tz, t, c_m) in ordered {
@@ -4942,10 +5740,99 @@ fn run_bit_parallel(
                     };
                     (tb, c_m >> sh)
                 } else {
-                    let Some(tb) = bctx.bp_table(cx, t, valid_bits, 0)? else {
-                        return Ok(None);
+                    // Check if a registered word `w_id` in `bctx.vars` equals `t + K` (or `K - t`)
+                    // where `K` (resp. `K + 1`) has `tz_p > 0` trailing zeros. Because there is
+                    // zero carry from bits `< tz_p` into bit `tz_p`:
+                    //   `w = t + K` -> `t == (t & low(tz_p)) + (w & hi(tz_p)) - K`
+                    //   `w = K - t` -> `t == (t & low(tz_p)) - (w & hi(tz_p)) + (K & hi(tz_p))`
+                    // Splitting `t` aligns its upper bits with `w` so carries cancel identically.
+                    let affine_peer = if valid_bits == root_w
+                        && (cx.meta[t as usize].ops & add_sub_ops) == 0
+                        && let (Some((vt, kt, xt)), at, bt) = sum_form(cx, t, root_w, 4)
+                    {
+                        bctx.vars
+                            .iter()
+                            .flat_map(|sl| sl.members.iter())
+                            .filter_map(|&(v, _)| {
+                                let BpVar::Word(w_id) = v else {
+                                    return None;
+                                };
+                                if w_id == t || cx.wid(w_id) != root_w {
+                                    return None;
+                                }
+                                let (Some((vw, kw, xw)), aw, bw) = sum_form(cx, w_id, root_w, 6)
+                                else {
+                                    return None;
+                                };
+                                if vw != vt || kw != kt || xw != xt {
+                                    return None;
+                                }
+                                if kt > 0 {
+                                    // Both `t` and `w_id` are zero in bits `< kt`, so their
+                                    // upper bits `kt..valid_bits` have zero carry from `< kt`.
+                                    let hi_m = m & !low_u64(u16::from(kt));
+                                    let bt_lo = bt & low_u64(u16::from(kt));
+                                    if bt_lo != 0 {
+                                        return None;
+                                    }
+                                    if at == aw {
+                                        let delta = bw.wrapping_sub(bt) & hi_m;
+                                        if delta != 0 {
+                                            return Some((u16::from(kt), w_id, false, delta));
+                                        }
+                                    } else if (at.wrapping_add(aw) & m) == 0 {
+                                        let hi_k = bw.wrapping_add(bt) & hi_m;
+                                        return Some((u16::from(kt), w_id, true, hi_k));
+                                    }
+                                    return None;
+                                }
+                                if at == aw {
+                                    let delta = bw.wrapping_sub(bt) & m;
+                                    let tz_p = delta.trailing_zeros() as u16;
+                                    if delta != 0 && tz_p > 0 && tz_p < valid_bits {
+                                        return Some((tz_p, w_id, false, delta));
+                                    }
+                                } else if (at.wrapping_add(aw) & m) == 0 {
+                                    let s_sum = bw.wrapping_add(bt) & m;
+                                    let plus1 = s_sum.wrapping_add(1) & m;
+                                    let tz_p = plus1.trailing_zeros() as u16;
+                                    if plus1 != 0 && tz_p > 0 && tz_p < valid_bits {
+                                        let hi_k = s_sum & !low_u64(tz_p);
+                                        return Some((tz_p, w_id, true, hi_k));
+                                    }
+                                }
+                                None
+                            })
+                            .max_by_key(|&(tz_p, _, _, _)| tz_p)
+                    } else {
+                        None
                     };
-                    (tb, c_m)
+                    if let Some((tz_p, w_id, negated, k_adj)) = affine_peer {
+                        let Some(t_lo) = bctx.bp_table(cx, t, tz_p, 0)? else {
+                            return Ok(None);
+                        };
+                        let Some(mut w_hi) = bctx.bp_table(cx, w_id, valid_bits, 0)? else {
+                            return Ok(None);
+                        };
+                        let hi_m = m & !low_u64(tz_p);
+                        for slot in w_hi.as_mut_slice() {
+                            *slot &= hi_m;
+                        }
+                        bctx.has_special = true;
+                        collected.push((t_lo, c_m));
+                        if negated {
+                            extra_k = extra_k.wrapping_add(k_adj.wrapping_mul(c_m)) & m;
+                            (w_hi, c_m.wrapping_neg() & m)
+                        } else {
+                            extra_k = extra_k.wrapping_sub(k_adj.wrapping_mul(c_m)) & m;
+                            (w_hi, c_m)
+                        }
+                    } else {
+                        let Some(tb) = bctx.bp_table(cx, t, valid_bits, 0)? else {
+                            return Ok(None);
+                        };
+                        (tb, c_m)
+                    }
                 }
             };
             collected.push((tb, eff_c));
@@ -4975,14 +5862,11 @@ fn run_bit_parallel(
 
     let mut groups: Vec<Vec<(u64, u64)>> = vec![Vec::new(); slots];
     let mut poly = vec![0u64; slots];
-    let mut k = k_in;
+    let mut k = k_in.wrapping_add(extra_k) & m;
     // Track whether every bit position `at` is a pure Boolean function `val[a] - base ∈ {0, 1}`
     // (unit-scale, e.g. `t + q - 2 * (t & q) -> t ^ q` or mixed per-bit masked Boolean ops).
-    let mut unit_bw_ok = bctx
-        .vars
-        .iter()
-        .all(|sl| sl.members.iter().all(|(v, _)| matches!(v, BpVar::Word(_))));
-    let mut unit_bw_k = k_in;
+    let mut unit_bw_ok = true;
+    let mut unit_bw_k = k;
     let mut unit_by_tt: BTreeMap<[u64; 4], u64> = BTreeMap::new();
     for at in 0..valid_bits {
         poly.fill(0);
@@ -5084,12 +5968,12 @@ fn run_bit_parallel(
     if total == 0 {
         return Ok(Some(cx.mk_const_u64(root_w, k)?));
     }
-    if valid_bits < root_w || total > usize::from(cfg.max_emitted_terms) {
+    if valid_bits < root_w {
         return Ok(None);
     }
     let max_nodes = cfg.max_nodes as usize;
     let old_size = dag_size_u32(cx, root, max_nodes);
-    if old_size >= max_nodes || total >= old_size {
+    if old_size >= max_nodes {
         return Ok(None);
     }
     if unit_bw_ok
@@ -5141,6 +6025,9 @@ fn run_bit_parallel(
                 return Ok(Some(acc));
             }
         }
+    }
+    if total > usize::from(cfg.max_emitted_terms) || total >= old_size {
+        return Ok(None);
     }
     if total >= 2
         && let Some(scaled) = bp_rebuild_scaled_bitwise(

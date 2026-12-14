@@ -570,6 +570,51 @@ impl Simplifiers {
         })
     }
 
+    /// Cheap structural folding without MBA or opaque sweeps, used to fold bit-slice
+    /// conjunctions and lifted guard conjunctions before heavier phases.
+    fn fast_fold(&self) -> &'static crate::engine::Engine {
+        static FAST_FOLD: std::sync::LazyLock<crate::engine::Engine> =
+            std::sync::LazyLock::new(|| {
+                let strategy = crate::engine::Strategy::standard().with_max_rounds(2);
+                crate::engine::Engine::builder()
+                    .builtin()
+                    .strategy(strategy)
+                    .build()
+                    .unwrap_or_else(|_| crate::engine::Engine::standard())
+            });
+        &FAST_FOLD
+    }
+
+    /// Minimal constant/mask/shift/select fold (no `Compares`/`Linear`/`Demanded`/`Mba`),
+    /// used right after `specialize_under_guards` to collapse `(x & !m) | v` wrappers without
+    /// altering range-check comparisons before `opaque_sweep`.
+    fn mask_fold(&self) -> &'static crate::engine::Engine {
+        static MASK_FOLD: std::sync::LazyLock<crate::engine::Engine> =
+            std::sync::LazyLock::new(|| {
+                let strategy = crate::engine::Strategy::new(
+                    "mask_fold",
+                    vec![
+                        crate::engine::Phase::FactFold,
+                        crate::engine::Phase::Local {
+                            groups: vec![
+                                "core.bitwise".to_owned(),
+                                "core.casts".to_owned(),
+                                "core.select".to_owned(),
+                                "core.shift".to_owned(),
+                            ],
+                        },
+                    ],
+                )
+                .with_max_rounds(1);
+                crate::engine::Engine::builder()
+                    .builtin()
+                    .strategy(strategy)
+                    .build()
+                    .unwrap_or_else(|_| crate::engine::Engine::standard())
+            });
+        &MASK_FOLD
+    }
+
     /// Simplifiers whose every engine is `engine`: an escalation's, which carries the engine
     /// of the question it escalates.
     fn of_engine(engine: crate::engine::Engine) -> Simplifiers {
@@ -2302,10 +2347,27 @@ impl Question {
                     && cons.iter().all(|&i| {
                         let n = cx.node(i);
                         let n = if n.op == OpCode::Not { cx.node(n.a) } else { n };
-                        n.op == OpCode::Extract && n.width == 1
-                            || matches!(n.op, OpCode::Eq | OpCode::Ne)
-                                && cx.node(n.a).op == OpCode::Sym
-                                && cx.node(n.b).op == OpCode::Const
+                        if n.op == OpCode::Extract && n.width == 1 {
+                            return true;
+                        }
+                        if matches!(
+                            n.op,
+                            OpCode::Eq
+                                | OpCode::Ne
+                                | OpCode::Ult
+                                | OpCode::Ule
+                                | OpCode::Slt
+                                | OpCode::Sle
+                        ) {
+                            let is_sym_or_slice = |id: u32| {
+                                let m = cx.node(id);
+                                m.op == OpCode::Sym
+                                    || (m.op == OpCode::Extract && cx.node(m.a).op == OpCode::Sym)
+                            };
+                            return (is_sym_or_slice(n.a) && cx.node(n.b).op == OpCode::Const)
+                                || (is_sym_or_slice(n.b) && cx.node(n.a).op == OpCode::Const);
+                        }
+                        false
                     }))
             && let Some(trial) =
                 sample_words::try_sample(cx, pi, &cons, assumptions, &cfg.with_samples(64))
@@ -2591,14 +2653,36 @@ impl Question {
                     // external `assumptions` only (without spending MBA solver calls) before
                     // seeding `eff`, so declared-bit / constant facts fold away trivial guards.
                     if !f_units.is_empty() {
+                        // Specialize non-equality guards under equality guards in `f_units`
+                        // (without rewriting the equality guards themselves) so bitmask
+                        // equalities like `(x & 17) == 1` fold dependent shift/bit guards
+                        // before seeding `eff`.
+                        let eq_guards: Vec<u32> = f_units
+                            .iter()
+                            .copied()
+                            .filter(|&u| cx.node(u).op == OpCode::Eq)
+                            .collect();
+                        if !eq_guards.is_empty() {
+                            let base_assump = assumptions.cloned().unwrap_or_default();
+                            for u in &mut f_units {
+                                if cx.node(*u).op != OpCode::Eq
+                                    && let Some(spec) =
+                                        crate::engine::pass::context::specialize_under_guards(
+                                            cx,
+                                            *u,
+                                            &eq_guards,
+                                            &base_assump,
+                                        )?
+                                {
+                                    *u = spec;
+                                }
+                            }
+                        }
                         let mut f_conj = f_units[0];
                         for &u in &f_units[1..] {
                             f_conj = cx.c_bin(crate::BinOp::And, f_conj, u)?;
                         }
-                        let f_budget = crate::engine::Budget::fuel(2048)
-                            .with_mba_calls(0)
-                            .with_mba_steps(0)
-                            .min(&cfg.simplify_budget);
+                        let f_budget = crate::engine::Budget::fuel(2048).min(&cfg.simplify_budget);
                         let run = crate::engine::Run::default()
                             .with_per_call(f_budget)
                             .with_allowance(&mut allowance);
@@ -2610,7 +2694,11 @@ impl Question {
                             Some(d) => run.with_deadline(d),
                             None => run,
                         };
-                        let f_ro = engine.run(cx, &[cx.handle(f_conj)], run)?.roots[0];
+                        let f_ro = env
+                            .simplifiers
+                            .fast_fold()
+                            .run(cx, &[cx.handle(f_conj)], run)?
+                            .roots[0];
                         if f_ro.end
                             == crate::engine::End::BudgetTerminated(
                                 crate::engine::Exhausted::Deadline,
@@ -2677,21 +2765,44 @@ impl Question {
                         for &u in &r_units[1..] {
                             r_conj = cx.c_bin(crate::BinOp::And, r_conj, u)?;
                         }
+                        // Push lifted guard bit-mask / relational facts (and symbol bit-facts from
+                        // `eff`) structurally into `r_conj` before simplification, so partial
+                        // bitmask equalities like `(trunc<8>(x) & 17) == 16` pin bits directly in
+                        // `r_conj` for local folding and opaque-sweep sampling.
+                        if let Some(spec) = crate::engine::pass::context::specialize_under_guards(
+                            cx, r_conj, &f_units, &eff,
+                        )? {
+                            if cx.const_val(spec).is_some_and(|v| v.is_zero()) {
+                                q.stats.simplification = Simplification {
+                                    ran: true,
+                                    spent: allowance.spent(),
+                                    stopped: None,
+                                    decided: true,
+                                };
+                                return decided(q, Outcome::Proved(None));
+                            }
+                            r_conj = spec;
+                        }
                         let mut s = cx.c_un(crate::UnOp::Not, r_conj)?;
-                        for pass_round in 0..3u8 {
-                            let prev = s;
-                            let run = crate::engine::Run::default()
-                                .with_per_call(cfg.simplify_budget)
+                        // Collapse `(x & !m) | v` masks, constant shifts, and trivial selects
+                        // BEFORE `opaque_sweep`/`Phase::Mba` without rewriting range comparisons.
+                        {
+                            let fold_budget =
+                                crate::engine::Budget::fuel(4096).min(&cfg.simplify_budget);
+                            let fold_run = crate::engine::Run::default()
+                                .with_per_call(fold_budget)
                                 .with_allowance(&mut allowance)
                                 .with_assumptions(&eff);
-                            let run = match env.deadline {
-                                Some(d) => run.with_deadline(d),
-                                None => run,
+                            let fold_run = match env.deadline {
+                                Some(d) => fold_run.with_deadline(d),
+                                None => fold_run,
                             };
-                            let ro = engine.run(cx, &[cx.handle(s)], run)?.roots[0];
-                            s = cx.id(ro.expr)?;
-                            last_end = ro.end;
-                            if last_end
+                            let fold_ro = env
+                                .simplifiers
+                                .mask_fold()
+                                .run(cx, &[cx.handle(s)], fold_run)?
+                                .roots[0];
+                            if fold_ro.end
                                 == crate::engine::End::BudgetTerminated(
                                     crate::engine::Exhausted::Deadline,
                                 )
@@ -2704,29 +2815,70 @@ impl Question {
                                 };
                                 return decided(q, Outcome::Unknown(Unknown::Deadline));
                             }
-                            if let Some(cv) = cx.const_val(s) {
-                                if !cv.is_zero() {
+                            s = cx.id(fold_ro.expr)?;
+                            if let Some(cv) = cx.const_val(s)
+                                && !cv.is_zero()
+                            {
+                                q.stats.simplification = Simplification {
+                                    ran: true,
+                                    spent: allowance.spent(),
+                                    stopped: None,
+                                    decided: true,
+                                };
+                                return decided(q, Outcome::Proved(None));
+                            }
+                        }
+                        if cx.const_val(s).is_none() {
+                            for pass_round in 0..3u8 {
+                                let prev = s;
+                                let run = crate::engine::Run::default()
+                                    .with_per_call(cfg.simplify_budget)
+                                    .with_allowance(&mut allowance)
+                                    .with_assumptions(&eff);
+                                let run = match env.deadline {
+                                    Some(d) => run.with_deadline(d),
+                                    None => run,
+                                };
+                                let ro = engine.run(cx, &[cx.handle(s)], run)?.roots[0];
+                                s = cx.id(ro.expr)?;
+                                last_end = ro.end;
+                                if last_end
+                                    == crate::engine::End::BudgetTerminated(
+                                        crate::engine::Exhausted::Deadline,
+                                    )
+                                {
                                     q.stats.simplification = Simplification {
                                         ran: true,
                                         spent: allowance.spent(),
-                                        stopped: None,
-                                        decided: true,
+                                        stopped: Some(crate::engine::Exhausted::Deadline),
+                                        decided: false,
                                     };
-                                    return decided(q, Outcome::Proved(None));
+                                    return decided(q, Outcome::Unknown(Unknown::Deadline));
                                 }
-                                // `s == 0`: `r_conj` simplified to `true` under `eff`, so only
-                                // `f_units` remain in the counterexample conjunction.
-                                break;
-                            }
-                            let hit_mba_cap = matches!(
-                                last_end,
-                                crate::engine::End::BudgetTerminated(
-                                    crate::engine::Exhausted::MbaSteps
-                                        | crate::engine::Exhausted::MbaCalls
-                                )
-                            );
-                            if s == prev || !hit_mba_cap || pass_round == 2 {
-                                break;
+                                if let Some(cv) = cx.const_val(s) {
+                                    if !cv.is_zero() {
+                                        q.stats.simplification = Simplification {
+                                            ran: true,
+                                            spent: allowance.spent(),
+                                            stopped: None,
+                                            decided: true,
+                                        };
+                                        return decided(q, Outcome::Proved(None));
+                                    }
+                                    // `s == 0`: `r_conj` simplified to `true` under `eff`, so only
+                                    // `f_units` remain in the counterexample conjunction.
+                                    break;
+                                }
+                                let hit_mba_cap = matches!(
+                                    last_end,
+                                    crate::engine::End::BudgetTerminated(
+                                        crate::engine::Exhausted::MbaSteps
+                                            | crate::engine::Exhausted::MbaCalls
+                                    )
+                                );
+                                if s == prev || !hit_mba_cap || pass_round == 2 {
+                                    break;
+                                }
                             }
                         }
                         if cx.const_val(s).is_none() {
@@ -2882,6 +3034,111 @@ impl Question {
             let mut early_word = None;
             let mut primary_end = None;
             if !handled_by_clause_lift {
+                // On large goals with bit-slice / select guards, run a fast non-MBA structural
+                // fold BEFORE `word_trial` and the full simplifier so coalesced bit-slice
+                // equalities (e.g. `#x == K` from disjoint `extract` checks) are exposed to
+                // guard-directed sampling before spending MBA budget on a refutable DAG.
+                {
+                    let ops = cx.meta[goal_node as usize].ops;
+                    let has_guard_ops = ops
+                        & ((1u128 << (OpCode::Extract as u32))
+                            | (1u128 << (OpCode::Select as u32)))
+                        != 0;
+                    if has_guard_ops
+                        && cfg.simplify_budget.node_visits >= 65536
+                        && !matches!(
+                            cx.dag_size_ids(&[goal_node], 256, &mut || Ok::<(), Error>(()))?,
+                            crate::expr::Bounded::Exact(_)
+                        )
+                    {
+                        let fold_budget =
+                            crate::engine::Budget::fuel(8192).min(&cfg.simplify_budget);
+                        let fold_run = crate::engine::Run::default()
+                            .with_per_call(fold_budget)
+                            .with_allowance(&mut allowance);
+                        let fold_run = match assumptions {
+                            Some(a) => fold_run.with_assumptions(a),
+                            None => fold_run,
+                        };
+                        let fold_run = match env.deadline {
+                            Some(d) => fold_run.with_deadline(d),
+                            None => fold_run,
+                        };
+                        let fold_ro = env
+                            .simplifiers
+                            .fast_fold()
+                            .run(cx, &[cx.handle(goal_node)], fold_run)?
+                            .roots[0];
+                        if fold_ro.end
+                            == crate::engine::End::BudgetTerminated(
+                                crate::engine::Exhausted::Deadline,
+                            )
+                        {
+                            q.stats.simplification = Simplification {
+                                ran: true,
+                                spent: allowance.spent(),
+                                stopped: Some(crate::engine::Exhausted::Deadline),
+                                decided: false,
+                            };
+                            return decided(q, Outcome::Unknown(Unknown::Deadline));
+                        }
+                        let folded = cx.id(fold_ro.expr)?;
+                        if folded != goal_node {
+                            if cx.const_val(folded).is_some_and(|v| !v.is_zero()) {
+                                q.stats.rewritten = true;
+                                q.stats.simplification = Simplification {
+                                    ran: true,
+                                    spent: allowance.spent(),
+                                    stopped: None,
+                                    decided: true,
+                                };
+                                return decided(q, Outcome::Proved(None));
+                            }
+                            if !cfg.word_sampling
+                                && cfg.sample_mode == SampleMode::Random
+                                && cfg.samples >= 64
+                            {
+                                let mut folded_root = folded;
+                                if !cons.is_empty() {
+                                    let mut bad = cx.c_un(crate::UnOp::Not, folded)?;
+                                    for &c in &cons {
+                                        bad = cx.c_bin(crate::BinOp::And, bad, c)?;
+                                    }
+                                    folded_root = cx.c_un(crate::UnOp::Not, bad)?;
+                                }
+                                if let Some((tested, model)) =
+                                    sample_words::guard_samples(cx, folded_root, 64)
+                                {
+                                    q.stats.samples += tested;
+                                    remaining_samples = remaining_samples.saturating_sub(tested);
+                                    if let Some(mut model) = model {
+                                        complete_model(cx, q.root, &mut model)?;
+                                        if let Some(outcome) = q.try_refuted(cx, model)? {
+                                            q.stats.simplification = Simplification {
+                                                ran: true,
+                                                spent: allowance.spent(),
+                                                stopped: None,
+                                                decided: false,
+                                            };
+                                            return decided(q, outcome);
+                                        }
+                                    }
+                                }
+                            }
+                            let old_sz = cx
+                                .dag_size_ids(&[goal_node], 1 << 16, &mut || Ok::<(), Error>(()))?;
+                            let new_sz =
+                                cx.dag_size_ids(&[folded], 1 << 16, &mut || Ok::<(), Error>(()))?;
+                            if let (crate::expr::Bounded::Exact(o), crate::expr::Bounded::Exact(n)) =
+                                (old_sz, new_sz)
+                                && n < o
+                            {
+                                goal_node = folded;
+                                q.stats.rewritten = true;
+                            }
+                        }
+                    }
+                }
                 let mut prepared = None;
                 if !env.escalated
                     && cfg.escalation
