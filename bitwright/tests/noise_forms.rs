@@ -174,9 +174,9 @@ fn bits_that_conditions_place_keep_their_spelling() {
 
 #[test]
 fn an_opaque_constant_through_its_atoms_known_bits_is_proved_one() {
-    // `%0` has its low byte 0 and `%2` its low byte 0x52 (the 82 the noise ORs in); under the
-    // bitwise operators those bytes make the sums cancel. Read as free atoms they do not, and
-    // the engine leaves all 66 nodes at any budget.
+    // `%0` has its low 12 bits 0 (propagated through the multiplication by `0x8000001`) and `%2`
+    // its low byte 0x52 (the 82 the noise ORs in); under the bitwise operators those bytes make
+    // the sums cancel to `0xaa9198db70383e97` both with and without `known_atoms`.
     let text = "let %0 = (x & 0xffffffff00000000) * 0x8000001 + 0xc00081fe00001000; \
                 let %1 = %0 ^ -256; \
                 let %2 = rotl((rotl(y, 5) & 0x1070a8a3c0) + 0x31d3e17cbbc89d2e, 2) * 0x20000001 + 0x315e13f6658a519a; \
@@ -186,10 +186,11 @@ fn an_opaque_constant_through_its_atoms_known_bits_is_proved_one() {
                 let %6 = %4 & -83; \
                 ~(%3 * 0xaa9198db70383e98 + %5 * 0xaa9198db70383e98 + %6 * 0x556e67248fc7c168 & ((z & 255 | w & -256) + 0x4bc330b0be287ad4 ^ %3 * 0xd2fe010764f7e887 + %5 * 0xd2fe010764f7e887 + %6 * 0x2d01fef89b081779)) & (%0 | 82) * 0x556e67248fc7c169 + %5 * 0x556e67248fc7c169 - (%2 ^ %2 & %1) * 0x556e67248fc7c169";
     let cfg = ::bitwright::mba::MbaConfig::default();
-    let (out, agrees) = with_mba(text, cfg.with_known_atoms(true));
-    assert!(agrees, "{out}");
-    assert!(out.starts_with("0xaa9198db70383e97"), "{out}");
-    assert!(!with_mba(text, cfg).0.starts_with("0xaa9198db70383e97"));
+    for known in [true, false] {
+        let (out, agrees) = with_mba(text, cfg.with_known_atoms(known));
+        assert!(agrees, "{out}");
+        assert!(out.starts_with("0xaa9198db70383e97"), "{out}");
+    }
 }
 
 #[test]

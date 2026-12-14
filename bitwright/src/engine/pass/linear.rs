@@ -2446,6 +2446,88 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             done => return Ok(done),
         }
     }
+    // Canonicalize `c - (x ^ k) -> (x ^ ~k) + (c + 1)` and `c - (a | (b ^ k)) -> ((a | b) ^ ~k) + (c + 1)`
+    // (when `a & k == 0`, so `a | (b ^ k) == (a | b) ^ k`), normalizing negated-XOR pointer decoders
+    // to the standard additive `(... ^ K2) + C2` form without introducing extra nodes.
+    if op == OpCode::Sub
+        && let Some(c_bv) = cx.const_val(node.a)
+    {
+        let bn = cx.node(node.b);
+        let mut xk_fin = Fin::FINAL;
+        let xk_match: Option<(u32, Option<u32>, BitVec)> = if bn.op == OpCode::Xor {
+            match (cx.const_val(bn.a), cx.const_val(bn.b)) {
+                (None, Some(k)) => Some((bn.a, None, k)),
+                (Some(k), None) => Some((bn.b, None, k)),
+                _ => None,
+            }
+        } else if bn.op == OpCode::Or {
+            let mut found = None;
+            for (xor_id, other_id) in [(bn.a, bn.b), (bn.b, bn.a)] {
+                let xn = cx.node(xor_id);
+                if xn.op != OpCode::Xor {
+                    continue;
+                }
+                let inner = match (cx.const_val(xn.a), cx.const_val(xn.b)) {
+                    (None, Some(k)) => Some((xn.a, k)),
+                    (Some(k), None) => Some((xn.b, k)),
+                    _ => None,
+                };
+                if let Some((x, k_bv)) = inner {
+                    let (ko_opt, kfin) = super::known(r, cx, other_id)?;
+                    if let Some(ko) = ko_opt
+                        && BitVec::bin_unchecked(
+                            BinOp::Or,
+                            &ko.known_zero(),
+                            &BitVec::un_unchecked(UnOp::Not, &k_bv),
+                        )
+                        .is_ones()
+                    {
+                        xk_fin = kfin;
+                        found = Some((x, Some(other_id), k_bv));
+                        break;
+                    } else {
+                        pre_declined = pre_declined.and(kfin.unchanged());
+                    }
+                }
+            }
+            found
+        } else {
+            None
+        };
+        if let Some((x, or_other, k_bv)) = xk_match {
+            let before = cx.len() as u32;
+            let e = r.build(cx, |cx| {
+                let base_x = match or_other {
+                    Some(other) => cx.c_bin(BinOp::Or, other, x)?,
+                    None => x,
+                };
+                let not_k = BitVec::un_unchecked(UnOp::Not, &k_bv);
+                let xored = build_xor_const(cx, base_x, &not_k)?;
+                let c_plus_1 = BitVec::bin_unchecked(BinOp::Add, &c_bv, &BitVec::one(c_bv.width()));
+                if c_plus_1.is_zero() {
+                    Ok(xored)
+                } else {
+                    let kc = cx.mk_const(&c_plus_1)?;
+                    cx.c_bin(BinOp::Add, xored, kc)
+                }
+            })?;
+            let mut stops = Vec::with_capacity(2);
+            if x < before && !cx.is_const(x) {
+                stops.push(x);
+            }
+            if let Some(other) = or_other
+                && other < before
+                && !cx.is_const(other)
+                && !stops.contains(&other)
+            {
+                stops.push(other);
+            }
+            match super::finish_with(r, cx, PassKind::Linear, n, e, before, &stops, xk_fin, true)? {
+                Step::Normal(f) => pre_declined = pre_declined.and(f),
+                done => return Ok(done),
+            }
+        }
+    }
     // Borrow-free subtraction: whenever `b <=_bitwise a` at every bit (`known_zero(b) | known_one(a)
     // == all_ones`, covering both constant supersets `c - b` and general `(x | mask) - (y & mask)`),
     // `a - b == a ^ b` at any width with zero borrows.

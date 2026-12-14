@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.34.5
+
+- Unified SWAR byte-adder canonicalization across `packed_lane_add` and `emit_swar_from_anchor` in `bitwise` by reusing compatible live pre-XORed base nodes (including per-lane polarity reversal and carry-free low/MSB flip absorption) and canonicalizing free bits to `pre0 = 0`, ensuring equivalent high/low and subtracted-byte SWAR forms CSE to the same node.
+- Extended `linear_mba` with `Mul`/`Zext` trailing-zero propagation in `syntactic_low_zeros`, carry-free/borrow-free `Xor` peeling around `Add`/`Sub`, known-zero-aware XOR and opposite-sign masked-XOR residual solving, and bit-disjoint same-coefficient term coalescing; canonicalized `c - (x ^ k)` and `c - (a | (b ^ k))` (`a & k == 0`) to `(... ^ ~k) + (c + 1)` in `linear`.
+- Added De Morgan push-through for `Not` over `And`/`Or` chains of constant-arm `select` masks in `bitwise`.
+- Improved diamond nested `select` collapse in `bitwise` to invert comparisons directly, and extended `compares` with middle-slice `Map::Slice` peeling/restricted intersection and aligned power-of-two shift-equality emission so nested shared-default range+bit `select`s collapse to a single `select`.
+
 ## 0.34.4
 
 - Generalized SWAR carry-free low-bit and MSB splice canonicalization in `bitwise` and `linear` so split masks (`0x7e`/`0x81`, `0x78`/`0x87`), trailing-zero shifted byte adds, top-of-word post-adds, and 1-bit `select`-keyed byte lanes pack into a single canonical SWAR adder.

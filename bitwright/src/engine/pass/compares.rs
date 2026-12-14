@@ -286,6 +286,8 @@ enum Map {
     Trunc,
     /// The high bits of `t`, `extract<lo, W - lo>(t)` (`0 < lo < W`).
     High(u16),
+    /// A middle slice of `t`, `extract<lo, len>(t)` (`lo > 0`, `lo + len < W`).
+    Slice(u16, u16),
     /// `t >>u s` (`0 < s < W`).
     LShr(u16),
     /// `t >>s s` (`0 < s < W`).
@@ -304,6 +306,9 @@ fn peel(cx: &Context, e: u32) -> Option<(u32, Map)> {
         OpCode::Extract if n.b == 0 => return Some((n.a, Map::Trunc)),
         OpCode::Extract if n.b > 0 && u32::from(n.width) + n.b == u32::from(cx.wid(n.a)) => {
             return Some((n.a, Map::High(n.b as u16)));
+        }
+        OpCode::Extract if n.b > 0 && u32::from(n.width) + n.b < u32::from(cx.wid(n.a)) => {
+            return Some((n.a, Map::Slice(n.b as u16, n.width)));
         }
         OpCode::LShr | OpCode::AShr => {
             let s = cx.const_val(n.b)?.to_u64()?;
@@ -451,6 +456,44 @@ fn preimage(m: Map, s: &Set, w: Width, tw: Width) -> Option<Set> {
                     &fill,
                 );
                 out.push((t_lo, t_hi));
+            }
+        }
+        Map::Slice(lo_sh, len) => {
+            if s.is_empty() {
+                return Some(out);
+            }
+            if *s == full(w) {
+                return Some(full(tw));
+            }
+            let hi_bits = tw.bits() - (lo_sh + len);
+            let copies = 1u64
+                .checked_shl(u32::from(hi_bits))
+                .filter(|&c| c.saturating_mul(s.len() as u64) <= MAX_INTERVALS as u64)?;
+            let lo_bv = BitVec::wrapping_from_u64(tw, u64::from(lo_sh));
+            let fill = dec(&BitVec::bin_unchecked(BinOp::Shl, &one(tw), &lo_bv));
+            let step = BitVec::bin_unchecked(
+                BinOp::Shl,
+                &one(tw),
+                &BitVec::wrapping_from_u64(tw, u64::from(lo_sh + len)),
+            );
+            let mut base = BitVec::zero(tw);
+            for _ in 0..copies {
+                for (lo, hi) in s {
+                    let t_lo = add(
+                        &BitVec::bin_unchecked(BinOp::Shl, &lo.zext(tw).ok()?, &lo_bv),
+                        &base,
+                    );
+                    let t_hi = add(
+                        &BitVec::bin_unchecked(
+                            BinOp::Or,
+                            &BitVec::bin_unchecked(BinOp::Shl, &hi.zext(tw).ok()?, &lo_bv),
+                            &fill,
+                        ),
+                        &base,
+                    );
+                    out.push((t_lo, t_hi));
+                }
+                base = add(&base, &step);
             }
         }
         Map::LShr(sh) => {
@@ -681,6 +724,7 @@ fn common_restricted(
         let j_bits = match m_last {
             Map::Trunc => cx.wid(cut_nodes[cut_k - 1]),
             Map::Low(b) => b,
+            Map::Slice(lo_sh, len) => lo_sh.saturating_add(len),
             _ => return None,
         };
         if j_bits == 0 || j_bits >= bw.bits() {
@@ -696,6 +740,22 @@ fn common_restricted(
                 .filter_map(|(lo, hi)| Some((lo.zext(bw).ok()?, hi.zext(bw).ok()?)))
                 .collect(),
             Map::Low(_) => intersect(&t_mid, &vec![(BitVec::zero(bw), low_mask)]),
+            Map::Slice(lo_sh, _) => {
+                let lo_bv = BitVec::wrapping_from_u64(bw, u64::from(lo_sh));
+                let fill = dec(&BitVec::bin_unchecked(BinOp::Shl, &one(bw), &lo_bv));
+                t_mid
+                    .iter()
+                    .filter_map(|(lo, hi)| {
+                        let a = BitVec::bin_unchecked(BinOp::Shl, &lo.zext(bw).ok()?, &lo_bv);
+                        let b = BitVec::bin_unchecked(
+                            BinOp::Or,
+                            &BitVec::bin_unchecked(BinOp::Shl, &hi.zext(bw).ok()?, &lo_bv),
+                            &fill,
+                        );
+                        Some((a, b))
+                    })
+                    .collect()
+            }
             _ => unreachable!(),
         };
         if low_set.is_empty() {
@@ -933,17 +993,15 @@ fn leaf(cx: &Context, i: u32) -> Info {
         return float_leaf(cx, i);
     }
     if n.width == 1 && n.op == OpCode::Extract {
-        if n.b == 0 {
-            return Info::Values(
-                i,
-                vec![(BitVec::one(Width::W1), BitVec::one(Width::W1))],
-                None,
-            );
-        }
         let aw = cx.width_of(n.a);
         if n.b + 1 == u32::from(aw.bits()) {
             return Info::Values(n.a, vec![(BitVec::smin(aw), BitVec::ones(aw))], None);
         }
+        return Info::Values(
+            i,
+            vec![(BitVec::one(Width::W1), BitVec::one(Width::W1))],
+            None,
+        );
     }
     let Some(op) = n.op.as_cmp() else {
         return Info::Opaque;
@@ -1730,8 +1788,29 @@ fn emit_values(
         }
         return Ok(None);
     };
-    // x - lo <=u hi - lo (wrapping).
+    // x - lo <=u hi - lo (wrapping); for a naturally aligned power-of-two block `[q*2^k, q*2^k + 2^k - 1]`
+    // (`lo <u hi`, `span = 2^k - 1`, `(lo & span) == 0`), prefer `(x >>u k) == q` (2 ops, no wrap).
     let span = BitVec::bin_unchecked(BinOp::Sub, &hi, &lo);
+    if ult(&lo, &hi) && BitVec::bin_unchecked(BinOp::And, &lo, &span).is_zero() {
+        let span_plus_1 = inc(&span);
+        if !span_plus_1.is_zero()
+            && BitVec::bin_unchecked(BinOp::And, &span_plus_1, &span).is_zero()
+        {
+            let k_bits = crate::facts::known::trailing_zeros(&span_plus_1);
+            if k_bits > 0 && k_bits < u32::from(w.bits()) {
+                let sh = BitVec::wrapping_from_u64(w, u64::from(k_bits));
+                let q = BitVec::bin_unchecked(BinOp::LShr, &lo, &sh);
+                return r
+                    .build(cx, |cx| {
+                        let sh_id = cx.mk_const(&sh)?;
+                        let shifted = cx.c_bin(BinOp::LShr, x, sh_id)?;
+                        let q_id = cx.mk_const(&q)?;
+                        cx.c_cmp(CmpOp::Eq, shifted, q_id)
+                    })
+                    .map(Some);
+            }
+        }
+    }
     r.build(cx, |cx| {
         let l = cx.mk_const(&lo)?;
         let d = cx.c_bin(BinOp::Sub, x, l)?;
@@ -7209,5 +7288,90 @@ mod extra_tests {
         assert_eq!(r_xor, want_rot);
         let r_nest = cx.parse("rotl(rotl(x, 19), 45)", &o64).unwrap();
         assert_eq!(engine.simplify(&mut cx, r_nest).unwrap().expr, sym_x);
+    }
+
+    #[cfg(feature = "prove")]
+    #[test]
+    fn demorgan_const_select_masks_and_nested_shared_default_range_bit_select() {
+        let engine = crate::engine::Engine::standard();
+        let prover = crate::prove::Simplifiers::new();
+        let cfg = crate::prove::Config::default().with_simplify_fuel(1 << 14);
+        let o64 = ParseOptions::width(Width::W64);
+        let mut cx = Context::new();
+
+        // 3. De Morgan over bitwise-inverted constant-arm `select` masks (`~(&)` and `~(|)`).
+        let dm_and = cx
+            .parse(
+                "~(select(c1:1, 0xfffffffffffffffe:64, 0xffffffffffffffdf) \
+                   & select(c2:1, 0xfffffffffffffffe:64, 0xffffffffffffffbf) \
+                   & ~x:64)",
+                &o64,
+            )
+            .unwrap();
+        let dm_and_out = engine.simplify(&mut cx, dm_and).unwrap().expr;
+        let dm_and_want = cx
+            .parse(
+                "select(c1:1, 1:64, 0x20) | select(c2:1, 1:64, 0x40) | x:64",
+                &o64,
+            )
+            .unwrap();
+        let eq1 = cx.eq(dm_and_out, dm_and_want).unwrap();
+        assert!(matches!(
+            crate::prove::valid_under_with(&mut cx, eq1, None, &cfg, &prover).unwrap(),
+            crate::prove::Outcome::Proved(_)
+        ));
+        let disp1 = cx.display(dm_and_out).to_string();
+        assert!(
+            !disp1.contains('~'),
+            "expected De Morgan to eliminate `~`, got `{disp1}`"
+        );
+        assert!(matches!(
+            cx.dag_size(&[dm_and_out], 32).unwrap(),
+            crate::expr::Bounded::Exact(n) if n <= 10
+        ));
+
+        let dm_or = cx
+            .parse(
+                "~(select(c1:1, -2:64, -33) | select(c2:1, -2:64, -65))",
+                &o64,
+            )
+            .unwrap();
+        let dm_or_out = engine.simplify(&mut cx, dm_or).unwrap().expr;
+        let dm_or_want = cx
+            .parse("select(c1:1, 1:64, 0x20) & select(c2:1, 1:64, 0x40)", &o64)
+            .unwrap();
+        let eq2 = cx.eq(dm_or_out, dm_or_want).unwrap();
+        assert!(matches!(
+            crate::prove::valid_under_with(&mut cx, eq2, None, &cfg, &prover).unwrap(),
+            crate::prove::Outcome::Proved(_)
+        ));
+        assert!(!cx.display(dm_or_out).to_string().contains('~'));
+
+        // 4. Nested single-variable range + bit `select` with shared default collapses to one `select`.
+        for src in [
+            "select(4:8 <=u v:8, 0x200:64, select(((v >>u 1) & 1) != 0, 1:64, 0x200))",
+            "select(4:8 <=u v:8, 0x200:64, select(extract<1, 1>(v), 1:64, 0x200))",
+        ] {
+            let e = cx.parse(src, &o64).unwrap();
+            let got = engine.simplify(&mut cx, e).unwrap().expr;
+            let want = cx
+                .parse("select((v:8 >>u 1) == 1, 1:64, 0x200)", &o64)
+                .unwrap();
+            let eq = cx.eq(got, want).unwrap();
+            assert!(matches!(
+                crate::prove::valid_under_with(&mut cx, eq, None, &cfg, &prover).unwrap(),
+                crate::prove::Outcome::Proved(_)
+            ));
+            let disp = cx.display(got).to_string();
+            assert_eq!(
+                disp.matches("select(").count(),
+                1,
+                "expected single select for `{src}`, got `{disp}`"
+            );
+            assert!(matches!(
+                cx.dag_size(&[got], 32).unwrap(),
+                crate::expr::Bounded::Exact(n) if n <= 7
+            ));
+        }
     }
 }
