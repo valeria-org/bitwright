@@ -729,6 +729,160 @@ impl Algebra {
         Ok(out)
     }
 
+    /// Combines linear combinations of `Atom::Sel` terms sharing the same condition when doing so
+    /// reduces arm complexity, and absorbs a condition term `mu·c` into a non-constant-armed
+    /// `Sel(c, A, B)`.
+    fn coalesce_sels(&mut self, mut f: Form) -> R<Form> {
+        let mut sel_count = 0usize;
+        for &(a, _) in &f.t {
+            let r = self.key[a as usize].0;
+            if r > SEL {
+                break;
+            }
+            if r == SEL {
+                sel_count += 1;
+            }
+        }
+        if sel_count == 0 {
+            return Ok(f);
+        }
+        self.enter()?;
+        let res = self.coalesce_sels_in(&mut f);
+        self.depth -= 1;
+        res?;
+        Ok(f)
+    }
+
+    fn coalesce_sels_in(&mut self, f: &mut Form) -> R<()> {
+        for _ in 0..MAX_SETTLE {
+            let mut merged_any = false;
+            // 1. Pair `w1·Sel(c, a1, b1) + w2·Sel(c, a2, b2)` with identical condition `c`.
+            let mut sels: Vec<(AtomId, FormId, Int)> = Vec::new();
+            for &(a, w) in &f.t {
+                let r = self.key[a as usize].0;
+                if r > SEL {
+                    break;
+                }
+                if r == SEL
+                    && let Atom::Sel(ci, _, _) = self.atom(a)
+                {
+                    sels.push((a, ci, w));
+                }
+            }
+            'pair: for i in 0..sels.len() {
+                let (s1, c1, w1) = sels[i];
+                for &(s2, c2, w2) in &sels[i + 1..] {
+                    if c1 != c2 {
+                        continue;
+                    }
+                    let (Atom::Sel(_, a1i, b1i), Atom::Sel(_, a2i, b2i)) =
+                        (self.atom(s1), self.atom(s2))
+                    else {
+                        continue;
+                    };
+                    let tz = w1.trailing_zeros().min(w2.trailing_zeros());
+                    if tz >= room() {
+                        continue;
+                    }
+                    let neg = w1 < 0 && w2 < 0;
+                    let (u1, u2) = if neg {
+                        (-(w1 >> tz), -(w2 >> tz))
+                    } else {
+                        (w1 >> tz, w2 >> tz)
+                    };
+                    let scale = if neg {
+                        -(Int::ONE << tz)
+                    } else {
+                        Int::ONE << tz
+                    };
+                    if ck(scale).is_err() {
+                        continue;
+                    }
+                    let (a1, b1) = (self.form(a1i).clone(), self.form(b1i).clone());
+                    let (a2, b2) = (self.form(a2i).clone(), self.form(b2i).clone());
+                    let before_terms = a1.t.len() + b1.t.len() + a2.t.len() + b2.t.len();
+                    let Ok(ta) = self
+                        .scaled(&a1, u1)
+                        .and_then(|x| self.scaled(&a2, u2).and_then(|y| self.add(&x, &y, 1)))
+                    else {
+                        continue;
+                    };
+                    let Ok(tb) = self
+                        .scaled(&b1, u1)
+                        .and_then(|x| self.scaled(&b2, u2).and_then(|y| self.add(&x, &y, 1)))
+                    else {
+                        continue;
+                    };
+                    let after_terms = ta.t.len() + tb.t.len();
+                    if after_terms < before_terms || after_terms == 0 {
+                        let cond = self.form(c1).clone();
+                        let Ok(sel_f) = self.sel(&cond, &ta, &tb) else {
+                            continue;
+                        };
+                        let rest = f.without(s1).without(s2);
+                        if let Ok(next) = self.sum(&rest, &sel_f, scale) {
+                            *f = next;
+                            merged_any = true;
+                            break 'pair;
+                        }
+                    }
+                }
+            }
+            if merged_any {
+                continue;
+            }
+            // 2. Absorb `mu·c` into `lam·Sel(c, A, B)` when neither arm is a constant (so `sel`
+            // will not split it back out).
+            for (s, ci, lam) in sels {
+                let Atom::Sel(_, ai, bi) = self.atom(s) else {
+                    continue;
+                };
+                let (a, b) = (self.form(ai).clone(), self.form(bi).clone());
+                if a.is_const() || b.is_const() {
+                    continue;
+                }
+                let cond = self.form(ci).clone();
+                let Some(&(a0, c0)) = cond.t.first() else {
+                    continue;
+                };
+                let have = f.coeff(a0);
+                if have == 0 || have % c0 != 0 {
+                    continue;
+                }
+                let mu = have / c0;
+                let Ok(rest) = self.sum(f, &cond, -mu) else {
+                    continue;
+                };
+                let rest = rest.without(s);
+                if rest.t.len() + cond.t.len() + 1 != f.t.len() {
+                    continue;
+                }
+                let combined = if mu % lam == 0 {
+                    self.shift(&a, mu / lam)
+                        .and_then(|an| self.sel(&cond, &an, &b))
+                        .and_then(|sf| self.sum(&rest, &sf, lam))
+                } else {
+                    self.scaled(&a, lam)
+                        .and_then(|asc| self.shift(&asc, mu))
+                        .and_then(|an| {
+                            self.scaled(&b, lam)
+                                .and_then(|bn| self.sel(&cond, &an, &bn))
+                        })
+                        .and_then(|sf| self.sum(&rest, &sf, Int::ONE))
+                };
+                if let Ok(next) = combined {
+                    *f = next;
+                    merged_any = true;
+                    break;
+                }
+            }
+            if !merged_any {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// The form moved along the relations of its atoms to the one of fewest terms.
     ///
     /// An AND `A` of `x` and `y` has `2·A = x + y − (x ^ y)`, so a form and the form with any
@@ -740,6 +894,7 @@ impl Algebra {
     /// those of the ANDs in the form, and of the XORs in it one part of which and the rest
     /// are terms of it (`(x ^ y) − x − y` is `−2·(x & y)`).
     fn settle(&mut self, f: Form) -> R<Form> {
+        let mut f = self.coalesce_sels(f)?;
         let related = |s: &Self, f: &Form| {
             f.t.iter()
                 .any(|x| s.key[x.0 as usize].0 == XOR || s.linked[x.0 as usize])
@@ -747,7 +902,6 @@ impl Algebra {
         if !related(self, &f) {
             return Ok(f);
         }
-        let mut f = f;
         for _ in 0..MAX_SETTLE {
             self.spend(f.t.len() + 1)?;
             let mut ands: Vec<AtomId> = Vec::new();
@@ -940,6 +1094,12 @@ impl Algebra {
             && (ones >> ones.trailing_zeros()) & ((ones >> ones.trailing_zeros()) + 1) == 0
         {
             let f = f.clone();
+            // Toggling only the top bit `2^(p − 1)` of a `p`-bit value is exact addition modulo
+            // `2^p`: one floor `floor((f + 2^(p − 1)) / 2^p)` instead of two, matching `+ 2^(p − 1)`.
+            if ones == (Int::ONE << (p - 1)) {
+                let sum = self.shift(&f, ones)?;
+                return self.wrap(&sum, p, None);
+            }
             let and = self.band(p, &f, &Form::konst(ones))?;
             let sum = self.shift(&f, ones)?;
             return self.add(&sum, &and, -2);
@@ -1414,6 +1574,84 @@ impl Algebra {
                 iv = iv.meet(ir.plus(digit));
             }
         }
+        // A floor difference at the same shift: `floor(A / 2^k) − floor(B / 2^k)` lies in
+        // `[floor(L / 2^k), floor((H + 2^k − 1) / 2^k)]` whenever `A − B ∈ [L, H]`.
+        let (mut has_pos_fl, mut has_neg_fl) = (false, false);
+        for &(a, c) in &f.t {
+            if matches!(self.atom(a), Atom::Floor(..)) {
+                has_pos_fl |= c > 0;
+                has_neg_fl |= c < 0;
+            }
+        }
+        if has_pos_fl && has_neg_fl {
+            let mut by_shift = IdMap::<u8, Vec<(AtomId, FormId, Int)>>::default();
+            for &(a, c) in &f.t {
+                if let Atom::Floor(ri, k) = self.atom(a)
+                    && c < 0
+                {
+                    by_shift.entry(k).or_default().push((a, ri, c));
+                }
+            }
+            let mut tried = 0;
+            'fdiff: for &(a1, c1) in &f.t {
+                if self.limited {
+                    return iv;
+                }
+                if c1 <= 0 {
+                    continue;
+                }
+                let Atom::Floor(r1, k) = self.atom(a1) else {
+                    continue;
+                };
+                let Some(negs) = by_shift.get(&k) else {
+                    continue;
+                };
+                let ku = u32::from(k);
+                let step_m1 = (Int::ONE << ku) - 1;
+                let f1 = self.form(r1).clone();
+                for &(a2, r2, c2) in negs {
+                    if self.spend(1).is_err() {
+                        return iv;
+                    }
+                    if r1 == r2 {
+                        continue;
+                    }
+                    let f2 = self.form(r2).clone();
+                    let Ok(diff) = self.sum(&f1, &f2, Int::from(-1)) else {
+                        continue;
+                    };
+                    if diff.t.len() >= f1.t.len() + f2.t.len()
+                        && !(f1.t.is_empty() && f2.t.is_empty())
+                    {
+                        continue;
+                    }
+                    let diff = self.settle(diff.clone()).unwrap_or(diff);
+                    let lam = c1.min(-c2);
+                    let Ok(rest) = self
+                        .sum(f, &Self::one(a1), -lam)
+                        .and_then(|x| self.sum(&x, &Self::one(a2), lam))
+                    else {
+                        continue;
+                    };
+                    let rest = self.settle(rest.clone()).unwrap_or(rest);
+                    tried += 1;
+                    if tried > 3 {
+                        break 'fdiff;
+                    }
+                    let idiff = self.interval(&diff);
+                    let dlo = idiff.lo.map(|l| l >> ku);
+                    let dhi = idiff
+                        .hi
+                        .and_then(|h| h.checked_add(step_m1))
+                        .map(|h| h >> ku);
+                    if dlo.is_some() || dhi.is_some() {
+                        let ir = self.interval(&rest);
+                        let band = Iv { lo: dlo, hi: dhi }.scaled(lam);
+                        iv = iv.meet(ir.plus(band));
+                    }
+                }
+            }
+        }
         iv
     }
 
@@ -1532,6 +1770,69 @@ impl Algebra {
             let d = v1 - v0;
             let out = self.shift(&out, plus(v0, -mul(d, l)?)?)?;
             return self.add(&out, &Self::one(a), d);
+        }
+        // Two floors at the same shift whose difference takes at most two consecutive values:
+        // write `r = 2·M + E` where `floor(E / 2) = q` is constant, giving
+        // `floor(r / 2^k) = floor((M + q) / 2^(k − 1))`.
+        if k >= 1 {
+            let mut odd_idx = [usize::MAX; 3];
+            let mut odd_cnt = 0usize;
+            for (idx, &(_, c)) in r.t.iter().enumerate() {
+                if c & Int::ONE != 0 {
+                    if odd_cnt < 3 {
+                        odd_idx[odd_cnt] = idx;
+                    }
+                    odd_cnt += 1;
+                }
+            }
+            if odd_cnt == 2 {
+                let (a1, _) = r.t[odd_idx[0]];
+                let (a2, _) = r.t[odd_idx[1]];
+                if let (Atom::Floor(e1, s1), Atom::Floor(e2, s2)) = (self.atom(a1), self.atom(a2))
+                    && s1 == s2
+                    && e1 != e2
+                {
+                    let d = Form {
+                        c: Int::ZERO,
+                        t: vec![(a1, Int::ONE), (a2, Int::from(-1))],
+                    };
+                    let ivd = self.interval(&d);
+                    if let (Some(lo), Some(hi)) = (ivd.lo, ivd.hi)
+                        && lo <= hi
+                        && hi - lo <= 1
+                    {
+                        let ec = r.c & Int::ONE;
+                        for sign in [Int::ONE, Int::from(-1)] {
+                            let (elo, ehi) = if sign == Int::ONE {
+                                (lo + ec, hi + ec)
+                            } else {
+                                (-hi + ec, -lo + ec)
+                            };
+                            if (elo >> 1) == (ehi >> 1) {
+                                let q = elo >> 1;
+                                let mut mt = Vec::with_capacity(r.t.len());
+                                for &(a, c) in &r.t {
+                                    let adj = if a == a1 {
+                                        c - sign
+                                    } else if a == a2 {
+                                        c + sign
+                                    } else {
+                                        c
+                                    };
+                                    let half_c = adj >> 1;
+                                    if half_c != 0 {
+                                        mt.push((a, half_c));
+                                    }
+                                }
+                                let mc = plus((r.c - ec) >> 1, q)?;
+                                let mform = Form { c: mc, t: mt };
+                                let fl = self.floor(&mform, k - 1, None)?;
+                                return self.add(&out, &fl, Int::ONE);
+                            }
+                        }
+                    }
+                }
+            }
         }
         // A floor inside a floor: floor((floor(E / 2^a) + R) / 2^k) = floor((E + 2^a·R) / 2^(a + k)).
         let inner = r.t.iter().find_map(|&(a, c)| match self.atom(a) {
@@ -1844,6 +2145,12 @@ impl Algebra {
         }
         if a == b {
             return Ok(a.clone());
+        }
+        // Canonicalize a negated 0/1 condition `1 − c'` by swapping arms.
+        if c.c == 1 && c.t.first().is_some_and(|t| t.1 < 0) {
+            let neg = self.scale(c, Int::from(-1))?;
+            let flipped = self.shift(&neg, Int::ONE)?;
+            return self.sel(&flipped, b, a);
         }
         let d = self.add(a, b, Int::from(-1))?;
         if d.is_const() {

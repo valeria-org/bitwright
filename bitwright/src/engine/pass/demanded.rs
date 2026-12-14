@@ -2106,6 +2106,9 @@ fn demands_up_to(
             return Ok(None);
         }
         stack.push((i, true));
+        if cx.is_opaque_call(i) {
+            continue;
+        }
         for c in cx.node(i).children() {
             if !seen.contains_key(&c) {
                 stack.push((c, false));
@@ -2121,7 +2124,7 @@ fn demands_up_to(
         let Some(m) = read.get(&x).copied() else {
             continue;
         };
-        if m.is_zero() {
+        if m.is_zero() || cx.is_opaque_call(x) {
             continue;
         }
         if reads_through(cx, x) {
@@ -2186,7 +2189,7 @@ fn replaced(
     }
     r.meter.charge(Counter::PassWork, order.len() as u64)?;
     for &x in order {
-        if to.contains_key(&x) {
+        if to.contains_key(&x) || cx.is_opaque_call(x) {
             continue;
         }
         let node = cx.node(x);
@@ -2360,13 +2363,155 @@ fn words(
         return Ok(None);
     }
     full.sort_by(|a, b| cx.order(a.0, b.0));
-    let mut narrow: Vec<(u32, u16)> = full.iter().filter(|v| v.1 < cx.wid(v.0)).copied().collect();
-    narrow.truncate(MAX_NARROW);
-    full.truncate(MAX_FULL);
     let before = cx.len() as u32;
     let mut fin = Fin::FINAL;
     // Each sum with the word it is written over, and as what.
     let mut found: Vec<(u32, u32, u32)> = Vec::new();
+    // Fast O(N) pass: collapse partial-width `Add`/`Sub` nodes that share one operand with a
+    // wider-demanded sibling whose other operand agrees on all `j` demanded low bits
+    // (e.g. `(a | (hi << m)) + b` vs `a + b` when `j <= m`).
+    {
+        // Bucket `(op, width, slot, shared_operand) -> Vec<(sum_id, other_operand, demanded_j)>`.
+        type BucketKey = (u8, u16, u8, u32);
+        type BucketEntries = Vec<(u32, u32, u16)>;
+        let mut buckets: IdMap<BucketKey, BucketEntries> = IdMap::default();
+        let low_zeros_ge = |cx: &Context, id: u32, want: u16| -> bool {
+            let nd = cx.node(id);
+            match nd.op {
+                OpCode::Shl => cx
+                    .const_val(nd.b)
+                    .and_then(|v| v.to_u64())
+                    .is_some_and(|k| k >= u64::from(want)),
+                OpCode::Mul => cx
+                    .const_val(nd.a)
+                    .or_else(|| cx.const_val(nd.b))
+                    .is_some_and(|v| crate::facts::known::trailing_zeros(&v) >= u32::from(want)),
+                OpCode::Const => cx
+                    .const_val(id)
+                    .is_some_and(|v| crate::facts::known::trailing_zeros(&v) >= u32::from(want)),
+                _ => false,
+            }
+        };
+        let mut matched: IdMap<u32, (u32, u16)> = IdMap::default();
+        let demanded_j: IdMap<u32, u16> = full.iter().copied().collect();
+        for &(u, ju) in &full {
+            let nd = cx.node(u);
+            // Direct high-shifted delta: `y = x + (hi << s)` or `y = x - (hi << s)` with
+            // `s >= jx` agrees with `x` on all `jx` demanded low bits.
+            match nd.op {
+                OpCode::Add => {
+                    for (base, delta) in [(nd.a, nd.b), (nd.b, nd.a)] {
+                        if let Some(&jx) = demanded_j.get(&base)
+                            && jx < cx.wid(base)
+                            && (ju > jx || (ju == jx && cx.order(u, base).is_lt()))
+                            && low_zeros_ge(cx, delta, jx)
+                        {
+                            let replace = matched.get(&base).is_none_or(|&(by, bjy)| {
+                                ju > bjy || (ju == bjy && cx.order(u, by).is_lt())
+                            });
+                            if replace {
+                                matched.insert(base, (u, ju));
+                            }
+                        }
+                    }
+                    buckets
+                        .entry((0, nd.width, 0, nd.a))
+                        .or_default()
+                        .push((u, nd.b, ju));
+                    if nd.b != nd.a {
+                        buckets
+                            .entry((0, nd.width, 0, nd.b))
+                            .or_default()
+                            .push((u, nd.a, ju));
+                    }
+                }
+                OpCode::Sub => {
+                    if let Some(&jx) = demanded_j.get(&nd.a)
+                        && jx < cx.wid(nd.a)
+                        && (ju > jx || (ju == jx && cx.order(u, nd.a).is_lt()))
+                        && low_zeros_ge(cx, nd.b, jx)
+                    {
+                        let replace = matched.get(&nd.a).is_none_or(|&(by, bjy)| {
+                            ju > bjy || (ju == bjy && cx.order(u, by).is_lt())
+                        });
+                        if replace {
+                            matched.insert(nd.a, (u, ju));
+                        }
+                    }
+                    buckets
+                        .entry((1, nd.width, 0, nd.a))
+                        .or_default()
+                        .push((u, nd.b, ju));
+                    buckets
+                        .entry((1, nd.width, 1, nd.b))
+                        .or_default()
+                        .push((u, nd.a, ju));
+                }
+                _ => {}
+            }
+        }
+        for group in buckets.values() {
+            if group.len() < 2 || group.len() > 64 {
+                continue;
+            }
+            for &(x, ox, jx) in group {
+                if jx >= cx.wid(x) {
+                    continue;
+                }
+                let mut best: Option<(u32, u16)> = None;
+                for &(y, oy, jy) in group {
+                    if y == x || jy < jx || (jy == jx && !cx.order(y, x).is_lt()) {
+                        continue;
+                    }
+                    if best.is_some_and(|(by, bjy)| {
+                        jy < bjy || (jy == bjy && !cx.order(y, by).is_lt())
+                    }) {
+                        continue;
+                    }
+                    r.meter.charge(Counter::PassWork, 2)?;
+                    if ox == oy || super::shuffle::common_low_bits(cx, ox, oy, 64) >= u32::from(jx)
+                    {
+                        best = Some((y, jy));
+                    }
+                }
+                if let Some((y, jy)) = best {
+                    let replace = matched.get(&x).is_none_or(|&(by, bjy)| {
+                        jy > bjy || (jy == bjy && cx.order(y, by).is_lt())
+                    });
+                    if replace {
+                        matched.insert(x, (y, jy));
+                    }
+                }
+            }
+        }
+        // Follow chains `x -> y -> z` to the widest representative (bounded to prevent cycles).
+        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(matched.len());
+        for (&x, &(mut y, _)) in &matched {
+            let mut steps = 0;
+            while steps < 16
+                && let Some(&(next, _)) = matched.get(&y)
+                && next != x
+                && next != y
+            {
+                y = next;
+                steps += 1;
+            }
+            pairs.push((x, y));
+        }
+        pairs.sort_by(|a, b| cx.order(a.0, b.0));
+        for (x, y) in pairs {
+            if !holds_any(r, cx, y, &[x])? {
+                found.push((x, y, y));
+            }
+        }
+    }
+    let mut narrow: Vec<(u32, u16)> = full
+        .iter()
+        .filter(|v| v.1 < cx.wid(v.0) && !found.iter().any(|f| f.0 == v.0))
+        .copied()
+        .collect();
+    narrow.truncate(MAX_NARROW);
+    full.truncate(MAX_FULL);
     for &(x, j) in &narrow {
         let w = cx.wid(x);
         let jw = Width::new(j).map_err(|e| Stop::Error(e.into()))?;
@@ -2405,7 +2550,37 @@ fn words(
                 } else {
                     fx.add(&fy.neg())
                 };
-                let over = over.reduce(jw);
+                let mut over = over.reduce(jw);
+                // Cancel term pairs `(a, +c)` and `(b, −c)` whose low `j` bits provably agree.
+                let (ok_k, ok_terms, ok_fin) = over.parts();
+                if ok_terms.len() >= 2 && ok_terms.len() <= 16 {
+                    let mut kept_t = ok_terms.to_vec();
+                    let mut cancelled = false;
+                    let mut i = 0;
+                    while i < kept_t.len() {
+                        let mut hit = None;
+                        for q in (i + 1)..kept_t.len() {
+                            if BitVec::bin_unchecked(BinOp::Add, &kept_t[i].1, &kept_t[q].1)
+                                .is_zero()
+                                && super::shuffle::common_low_bits(cx, kept_t[i].0, kept_t[q].0, 64)
+                                    >= u32::from(j)
+                            {
+                                hit = Some(q);
+                                break;
+                            }
+                        }
+                        if let Some(q) = hit {
+                            kept_t.remove(q);
+                            kept_t.remove(i);
+                            cancelled = true;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if cancelled {
+                        over = Parts::from_parts(*ok_k, kept_t, ok_fin);
+                    }
+                }
                 let rest = match super::limbs::joined(r, cx, &over, j)? {
                     Some((f, _)) => f,
                     None => over,
@@ -2746,6 +2921,9 @@ fn narrow_constants(
                 continue;
             }
         }
+        if cx.is_opaque_call(u) {
+            continue;
+        }
         let node = cx.node(u);
         let mut kids = [node.a, node.b, node.c];
         let mut changed = false;
@@ -3065,21 +3243,25 @@ pub(crate) fn dedup_root(
     const MAX_DEDUP_PROOFS: u32 = 48;
 
     for &v in &order {
-        let node = cx.node(v);
-        let mut kids = [node.a, node.b, node.c];
-        let mut kids_changed = false;
-        for k in kids.iter_mut().take(node.op.arity()) {
-            if let Some(&t) = done.get(k)
-                && t != *k
-            {
-                *k = t;
-                kids_changed = true;
-            }
-        }
-        let v_cur = if kids_changed {
-            r.build(cx, |cx| cx.rebuild(v, kids))?
-        } else {
+        let v_cur = if cx.is_opaque_call(v) {
             v
+        } else {
+            let node = cx.node(v);
+            let mut kids = [node.a, node.b, node.c];
+            let mut kids_changed = false;
+            for k in kids.iter_mut().take(node.op.arity()) {
+                if let Some(&t) = done.get(k)
+                    && t != *k
+                {
+                    *k = t;
+                    kids_changed = true;
+                }
+            }
+            if kids_changed {
+                r.build(cx, |cx| cx.rebuild(v, kids))?
+            } else {
+                v
+            }
         };
         if v_cur != v {
             done.insert(v, v_cur);
@@ -3201,12 +3383,8 @@ pub(crate) fn dedup_root(
     // Propagate any reverse substitutions (`u_orig -> rep_v`) upward to `root`.
     if !done.is_empty() {
         for &u in &order {
-            if done
-                .get(&u)
-                .is_some_and(|&mapped| !order.contains(&mapped) || mapped != u)
-                && u != root
-            {
-                // Keep direct peer substitutions on `u`, while rebuilding parents above them.
+            if cx.is_opaque_call(u) {
+                continue;
             }
             let node = cx.node(u);
             let mut kids = [node.a, node.b, node.c];
@@ -3321,13 +3499,29 @@ fn prove_fresh(
     circuit_questions: &mut u8,
 ) -> Result<Option<Fin>, Stop> {
     if let Some(bits) = prefix_bits
-        && bits > 1
+        && bits >= 1
     {
-        if super::poly::equal_mod(r, cx, a, b, bits)? {
+        if super::shuffle::common_low_bits(cx, a, b, 64) >= u32::from(bits) {
             return Ok(Some(Fin::FINAL));
         }
-        if let Some(wfin) = super::words::prove_equal(r, cx, a, b, bits)? {
-            return Ok(Some(wfin));
+        if bits < cx.wid(a)
+            && let Ok(bw) = Width::new(bits)
+        {
+            let fa = super::linear::form_of(r, cx, a)?.reduce(bw);
+            let fb = super::linear::form_of(r, cx, b)?.reduce(bw);
+            let diff = fa.add(&fb.neg()).reduce(bw);
+            let (dk, dt) = diff.konst_terms();
+            if dt.is_empty() && dk.is_zero() {
+                return Ok(Some(fa.fin.and(fb.fin)));
+            }
+        }
+        if bits > 1 {
+            if super::poly::equal_mod(r, cx, a, b, bits)? {
+                return Ok(Some(Fin::FINAL));
+            }
+            if let Some(wfin) = super::words::prove_equal(r, cx, a, b, bits)? {
+                return Ok(Some(wfin));
+            }
         }
     }
     // Simplify both sides under `m` via `demanded::simplify` (exposes high-bit constant noise

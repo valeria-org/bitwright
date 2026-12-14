@@ -25,6 +25,7 @@
 //!
 //! All of it is exact at every width; the result replaces the node only when smaller.
 
+use crate::hash::IdMap;
 use core::cmp::Ordering;
 
 use super::{Fin, PassKind, Runner, Step, Stop, finish};
@@ -283,6 +284,8 @@ enum Map {
     Sext,
     /// The low bits of `t`, as a narrower value.
     Trunc,
+    /// The high bits of `t`, `extract<lo, W - lo>(t)` (`0 < lo < W`).
+    High(u16),
     /// `t >>u s` (`0 < s < W`).
     LShr(u16),
     /// `t >>s s` (`0 < s < W`).
@@ -299,6 +302,9 @@ fn peel(cx: &Context, e: u32) -> Option<(u32, Map)> {
         OpCode::Zext => return Some((n.a, Map::Zext)),
         OpCode::Sext => return Some((n.a, Map::Sext)),
         OpCode::Extract if n.b == 0 => return Some((n.a, Map::Trunc)),
+        OpCode::Extract if n.b > 0 && u32::from(n.width) + n.b == u32::from(cx.wid(n.a)) => {
+            return Some((n.a, Map::High(n.b as u16)));
+        }
         OpCode::LShr | OpCode::AShr => {
             let s = cx.const_val(n.b)?.to_u64()?;
             if s > 0 && s < u64::from(w.bits()) {
@@ -432,6 +438,19 @@ fn preimage(m: Map, s: &Set, w: Width, tw: Width) -> Option<Set> {
                     ));
                 }
                 base = add(&base, &step);
+            }
+        }
+        Map::High(lo_sh) => {
+            let sh_bv = BitVec::wrapping_from_u64(tw, u64::from(lo_sh));
+            let fill = dec(&BitVec::bin_unchecked(BinOp::Shl, &one(tw), &sh_bv));
+            for (lo, hi) in s {
+                let t_lo = BitVec::bin_unchecked(BinOp::Shl, &lo.zext(tw).ok()?, &sh_bv);
+                let t_hi = BitVec::bin_unchecked(
+                    BinOp::Or,
+                    &BitVec::bin_unchecked(BinOp::Shl, &hi.zext(tw).ok()?, &sh_bv),
+                    &fill,
+                );
+                out.push((t_lo, t_hi));
             }
         }
         Map::LShr(sh) => {
@@ -606,6 +625,127 @@ fn common(cx: &Context, x: u32, s: &Set, y: u32, t: &Set) -> Option<(u32, Set, S
         .enumerate()
         .find_map(|(i, n)| ys.iter().position(|m| m == n).map(|j| (i, j)))?;
     Some((xs[i], pull(cx, &xs, &xm, i, s)?, pull(cx, &ys, &ym, j, t)?))
+}
+
+/// Exact intersection (`And`) or union (`Or`) of `Values(x, s)` and `Values(y, t)` when one side
+/// pulls cleanly to a shared ancestor `base` and the other reaches `base` via a `Trunc`/`Low(j)`
+/// whose full preimage exceeds `MAX_INTERVALS`, but `s_base` only visits `<= MAX_INTERVALS`
+/// high-bit quotient buckets `q = v >> j`.
+fn common_restricted(
+    cx: &Context,
+    op: OpCode,
+    x: u32,
+    s: &Set,
+    y: u32,
+    t: &Set,
+) -> Option<(u32, Set)> {
+    if !matches!(op, OpCode::And | OpCode::Or) || x == y {
+        return None;
+    }
+    let (xs, xm) = chain(cx, x);
+    let (ys, ym) = chain(cx, y);
+    let (i, j) = xs
+        .iter()
+        .enumerate()
+        .find_map(|(i, n)| ys.iter().position(|m| m == n).map(|j| (i, j)))?;
+    let base = xs[i];
+    let bw = cx.width_of(base);
+    let is_or = op == OpCode::Or;
+    let s_eff = if is_or {
+        complement(s, cx.width_of(x))
+    } else {
+        s.clone()
+    };
+    let t_eff = if is_or {
+        complement(t, cx.width_of(y))
+    } else {
+        t.clone()
+    };
+    let try_side = |full_nodes: &[u32],
+                    full_maps: &[Map],
+                    full_k: usize,
+                    full_set: &Set,
+                    cut_nodes: &[u32],
+                    cut_maps: &[Map],
+                    cut_k: usize,
+                    cut_set: &Set|
+     -> Option<Set> {
+        if cut_k == 0 {
+            return None;
+        }
+        let s_base = pull(cx, full_nodes, full_maps, full_k, full_set)?;
+        if s_base.is_empty() {
+            return Some(Vec::new());
+        }
+        let m_last = cut_maps[cut_k - 1];
+        let j_bits = match m_last {
+            Map::Trunc => cx.wid(cut_nodes[cut_k - 1]),
+            Map::Low(b) => b,
+            _ => return None,
+        };
+        if j_bits == 0 || j_bits >= bw.bits() {
+            return None;
+        }
+        let t_mid = pull(cx, cut_nodes, cut_maps, cut_k - 1, cut_set)?;
+        let sh = BitVec::wrapping_from_u64(bw, u64::from(j_bits));
+        let step = BitVec::bin_unchecked(BinOp::Shl, &one(bw), &sh);
+        let low_mask = dec(&step);
+        let low_set: Set = match m_last {
+            Map::Trunc => t_mid
+                .iter()
+                .filter_map(|(lo, hi)| Some((lo.zext(bw).ok()?, hi.zext(bw).ok()?)))
+                .collect(),
+            Map::Low(_) => intersect(&t_mid, &vec![(BitVec::zero(bw), low_mask)]),
+            _ => unreachable!(),
+        };
+        if low_set.is_empty() {
+            return Some(Vec::new());
+        }
+        // Count total distinct quotient buckets visited by `s_base` (up to 16, keeping the
+        // resulting interval set bounded by `MAX_INTERVALS`).
+        const MAX_BUCKETS: u64 = 16;
+        let mut total_buckets = 0u64;
+        let mut ranges: Vec<(BitVec, BitVec, BitVec, BitVec)> = Vec::with_capacity(s_base.len());
+        for (a, b) in &s_base {
+            let q_lo = BitVec::bin_unchecked(BinOp::LShr, a, &sh);
+            let q_hi = BitVec::bin_unchecked(BinOp::LShr, b, &sh);
+            let cnt = sub(&q_hi, &q_lo).to_u64()?.checked_add(1)?;
+            total_buckets = total_buckets.checked_add(cnt)?;
+            if total_buckets > MAX_BUCKETS {
+                return None;
+            }
+            ranges.push((*a, *b, q_lo, q_hi));
+        }
+        let mut out = Set::new();
+        for (a, b, q_lo, q_hi) in ranges {
+            let mut q = q_lo;
+            loop {
+                let base_q = BitVec::bin_unchecked(BinOp::Shl, &q, &sh);
+                for (lo, hi) in &low_set {
+                    let c_lo = add(lo, &base_q);
+                    let c_hi = add(hi, &base_q);
+                    let lo_m = if ult(&c_lo, &a) { a } else { c_lo };
+                    let hi_m = if ult(&b, &c_hi) { b } else { c_hi };
+                    if ule(&lo_m, &hi_m) {
+                        out.push((lo_m, hi_m));
+                    }
+                }
+                if q == q_hi {
+                    break;
+                }
+                q = inc(&q);
+            }
+        }
+        let out = normalize(out);
+        let final_set = if is_or { complement(&out, bw) } else { out };
+        (final_set.len() <= MAX_INTERVALS).then_some(final_set)
+    };
+    if let Some(res) = try_side(&xs, &xm, i, &s_eff, &ys, &ym, j, &t_eff)
+        .or_else(|| try_side(&ys, &ym, j, &t_eff, &xs, &xm, i, &s_eff))
+    {
+        return Some((base, res));
+    }
+    None
 }
 
 // ----- floating-point encodings -------------------------------------------------------------------
@@ -792,12 +932,18 @@ fn leaf(cx: &Context, i: u32) -> Info {
     if float_cmp(n.op) {
         return float_leaf(cx, i);
     }
-    if n.width == 1 && n.op == OpCode::Extract && n.b == 0 {
-        return Info::Values(
-            i,
-            vec![(BitVec::one(Width::W1), BitVec::one(Width::W1))],
-            None,
-        );
+    if n.width == 1 && n.op == OpCode::Extract {
+        if n.b == 0 {
+            return Info::Values(
+                i,
+                vec![(BitVec::one(Width::W1), BitVec::one(Width::W1))],
+                None,
+            );
+        }
+        let aw = cx.width_of(n.a);
+        if n.b + 1 == u32::from(aw.bits()) {
+            return Info::Values(n.a, vec![(BitVec::smin(aw), BitVec::ones(aw))], None);
+        }
     }
     let Some(op) = n.op.as_cmp() else {
         return Info::Opaque;
@@ -1168,6 +1314,9 @@ fn combine(cx: &Context, op: OpCode, a: &Info, b: Option<&Info>) -> Info {
         }
         (_, Info::Values(x, s, h), Some(Info::Values(x2, t, h2))) => {
             let Some((base, s, t)) = common(cx, *x, s, *x2, t) else {
+                if let Some((base, r)) = common_restricted(cx, op, *x, s, *x2, t) {
+                    return Info::Values(base, r, hint(cx, base, *h, *h2));
+                }
                 // Unrelated terms: NaN tests of two floats are relations of the two.
                 return match nan_pair(cx, *x, s, *x2, t) {
                     Some((x, y, f, s, t)) => Info::Floats(x, y, f, bits_op(s, t)),
@@ -1201,7 +1350,7 @@ pub(in crate::engine) fn info_of(
             continue;
         }
         let node = cx.node(i);
-        if node.width != 1 || !boolean_op(node.op) {
+        if node.width != 1 || !(boolean_op(node.op) || node.op == OpCode::Select) {
             r.compares.insert(i, leaf(cx, i));
             continue;
         }
@@ -1216,10 +1365,19 @@ pub(in crate::engine) fn info_of(
         }
         r.meter.charge(Counter::PassWork, 1)?;
         r.meter.check()?;
-        let a = r.compares[&node.a].clone();
         let info = if node.op == OpCode::Not {
+            let a = r.compares[&node.a].clone();
             combine(cx, OpCode::Not, &a, None)
+        } else if node.op == OpCode::Select {
+            let c = r.compares[&node.a].clone();
+            let t = r.compares[&node.b].clone();
+            let f = r.compares[&node.c].clone();
+            let not_c = combine(cx, OpCode::Not, &c, None);
+            let hi = combine(cx, OpCode::And, &c, Some(&t));
+            let lo = combine(cx, OpCode::And, &not_c, Some(&f));
+            combine(cx, OpCode::Or, &hi, Some(&lo))
         } else {
+            let a = r.compares[&node.a].clone();
             let b = r.compares[&node.b].clone();
             combine(cx, node.op, &a, Some(&b))
         };
@@ -2644,15 +2802,23 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             Some(step) => return Ok(step),
             None => Fin::FINAL,
         };
-        return Ok(match order_step(r, cx, n)? {
-            Step::Normal(f) => Step::Normal(f.and(declined)),
-            step => step,
-        });
+        let ord_fin = match order_step(r, cx, n)? {
+            Step::Normal(f) => f.and(declined),
+            step => return Ok(step),
+        };
+        if node.width != 1 {
+            return Ok(Step::Normal(ord_fin));
+        }
+        cut_fin = cut_fin.and(ord_fin);
     }
     if node.width == 1 && node.op == OpCode::Extract {
         return masked_borrow_compare(r, cx, n);
     }
-    if node.width != 1 || !(boolean_op(node.op) || node.op.as_cmp().is_some() || float_cmp(node.op))
+    if node.width != 1
+        || !(boolean_op(node.op)
+            || node.op == OpCode::Select
+            || node.op.as_cmp().is_some()
+            || float_cmp(node.op))
     {
         return Ok(Step::Normal(Fin::FINAL));
     }
@@ -2889,6 +3055,25 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                         None => continue,
                     }
                 };
+                // Pulling a standalone comparison across `Map::High` (e.g. `extract<32, 32>(x) == 0`
+                // -> `x <=u 0xffffffff`) widens a high-slice test into a full-width magnitude
+                // comparator that reads dead low bits. Allow it on a standalone comparison only
+                // when the pulled set collapses to a constant or a pure sign-bit test (`x <s 0` /
+                // `0 <=s x`), while compound boolean joins (`&`/`|`/`^`/`select`) may freely use it.
+                if k > 0
+                    && node.op.as_cmp().is_some()
+                    && maps[..k].iter().any(|m| matches!(m, Map::High(_)))
+                {
+                    let nw = cx.width_of(nodes[k]);
+                    let is_sign_or_const = t.is_empty()
+                        || (t.len() == 1
+                            && ((t[0].0.is_zero() && t[0].1.is_ones())
+                                || (t[0].0.is_zero() && t[0].1 == BitVec::smax(nw))
+                                || (t[0].0 == BitVec::smin(nw) && t[0].1.is_ones())));
+                    if !is_sign_or_const {
+                        continue;
+                    }
+                }
                 // The term, and one comparison with a constant (two nodes) or a range check
                 // (a subtraction, two constants and the comparison).
                 let term = match cx.dag_size(&[cx.handle(nodes[k])], 256) {
@@ -3411,6 +3596,45 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                         }
                     }
                 }
+                // Aligned `select` comparison push-through:
+                // `cmp(select(c, a1, a0), select(c, b1, b0)) -> select(c, cmp(a1, b1), cmp(a0, b0))`.
+                if let Some(cmp_op) = node.op.as_cmp()
+                    && la.op == OpCode::Select
+                    && rb.op == OpCode::Select
+                    && let Some(flipped) = cond_rel_cmp(cx, la.a, rb.a)
+                {
+                    let (cond, a1, a0) = (la.a, la.b, la.c);
+                    let (b1, b0) = if flipped { (rb.c, rb.b) } else { (rb.b, rb.c) };
+                    let before = cx.len() as u32;
+                    let t_cmp = r.build(cx, |cx| cx.c_cmp(cmp_op, a1, b1))?;
+                    let f_cmp = r.build(cx, |cx| cx.c_cmp(cmp_op, a0, b0))?;
+                    let e = r.build(cx, |cx| cx.c_select(cond, t_cmp, f_cmp))?;
+                    let exposes_const = cx.wid(node.a) > 1
+                        && (cx.is_const(t_cmp)
+                            || cx.is_const(f_cmp)
+                            || cx.is_const(a1)
+                            || cx.is_const(b1)
+                            || cx.is_const(a0)
+                            || cx.is_const(b0));
+                    let mut stops = vec![cond, a1, a0, b1, b0];
+                    stops.retain(|&id| id < before && !cx.is_const(id));
+                    stops.sort_unstable();
+                    stops.dedup();
+                    match super::finish_with(
+                        r,
+                        cx,
+                        PassKind::Compares,
+                        n,
+                        e,
+                        before,
+                        &stops,
+                        Fin::FINAL,
+                        exposes_const,
+                    )? {
+                        Step::Normal(_) => {}
+                        step => return Ok(step),
+                    }
+                }
                 // Single-side `select` equality: `select(c, X, A) == X` is `c | (A == X)` and
                 // `select(c, A, X) == X` is `!c | (A == X)` (and `!=` is `!c & (A != X)` /
                 // `c & (A != X)`), dropping the wide mux and exposing the active branch condition.
@@ -3518,6 +3742,52 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                     let stops = stops_below(cx, n, e);
                     return finish(r, cx, PassKind::Compares, n, e, before, &stops, spec_fin);
                 }
+            }
+            // Aligned `select` comparison push-through for ordering comparisons (`Ult`/`Ule`/`Slt`/`Sle`).
+            if let Some(cmp_op) = node.op.as_cmp()
+                && !matches!(cmp_op, CmpOp::Eq | CmpOp::Ne)
+            {
+                let (la, rb) = (cx.node(node.a), cx.node(node.b));
+                if la.op == OpCode::Select
+                    && rb.op == OpCode::Select
+                    && let Some(flipped) = cond_rel_cmp(cx, la.a, rb.a)
+                {
+                    let (cond, a1, a0) = (la.a, la.b, la.c);
+                    let (b1, b0) = if flipped { (rb.c, rb.b) } else { (rb.b, rb.c) };
+                    let before = cx.len() as u32;
+                    let t_cmp = r.build(cx, |cx| cx.c_cmp(cmp_op, a1, b1))?;
+                    let f_cmp = r.build(cx, |cx| cx.c_cmp(cmp_op, a0, b0))?;
+                    let e = r.build(cx, |cx| cx.c_select(cond, t_cmp, f_cmp))?;
+                    let exposes_const = cx.wid(node.a) > 1
+                        && (cx.is_const(t_cmp)
+                            || cx.is_const(f_cmp)
+                            || cx.is_const(a1)
+                            || cx.is_const(b1)
+                            || cx.is_const(a0)
+                            || cx.is_const(b0));
+                    let mut stops = vec![cond, a1, a0, b1, b0];
+                    stops.retain(|&id| id < before && !cx.is_const(id));
+                    stops.sort_unstable();
+                    stops.dedup();
+                    match super::finish_with(
+                        r,
+                        cx,
+                        PassKind::Compares,
+                        n,
+                        e,
+                        before,
+                        &stops,
+                        Fin::FINAL,
+                        exposes_const,
+                    )? {
+                        Step::Normal(df) => spec_fin = spec_fin.and(df),
+                        step => return Ok(step),
+                    }
+                }
+            }
+            match bool_cone_reduce(r, cx, n)? {
+                Step::Normal(f) => spec_fin = spec_fin.and(f),
+                step => return Ok(step),
             }
             if let Some(step) = recover_signed_flags(r, cx, n)? {
                 return Ok(step);
@@ -3631,6 +3901,229 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         );
     }
     Ok(Step::Normal(fin))
+}
+
+/// Whether two 1-bit conditions are identical (`Some(false)`) or logical complements (`Some(true)`).
+fn cond_rel_cmp(cx: &Context, ca: u32, cb: u32) -> Option<bool> {
+    if ca == cb {
+        return Some(false);
+    }
+    if cx.are_bitwise_complements(ca, cb) {
+        return Some(true);
+    }
+    let (wa, ba, oa) = crate::expr::field::bit_literal(cx, ca);
+    let (wb, bb, ob) = crate::expr::field::bit_literal(cx, cb);
+    ((wa, ba) == (wb, bb)).then_some(oa != ob)
+}
+
+/// Collapses any 1-bit node whose bounded cone (`<= 48` nodes) is a pure function of constants
+/// and at most 3 1-bit condition leaves (e.g. flag-mask encodings like
+/// `(select(a, 8, 3) & (zext(b) + 7)) == 0 | ...` -> `!(a & b)` or `select(a, b, !c) & c` -> `a & b & c`)
+/// into its minimum-size Boolean formula via exact 2^k evaluation.
+fn bool_cone_reduce(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
+    const MAX_CONE: usize = 48;
+    const MAX_VARS: usize = 3;
+    let root = cx.node(n);
+    if root.width != 1
+        || cx.is_const(n)
+        || !(boolean_op(root.op) || root.op == OpCode::Select || root.op.as_cmp().is_some())
+    {
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+    // Collect a bounded BFS cone below `n`, stopping expansion at wide non-trivial leaves.
+    let mut visited: IdMap<u32, ()> = IdMap::default();
+    let mut expanded: IdMap<u32, ()> = IdMap::default();
+    let mut queue = std::collections::VecDeque::new();
+    visited.insert(n, ());
+    queue.push_back(n);
+    let mut order: Vec<u32> = Vec::new();
+    while let Some(u) = queue.pop_front() {
+        order.push(u);
+        let nd = cx.node(u);
+        if cx.is_const(u)
+            || nd.op == OpCode::Sym
+            || nd.op as u8 > OpCode::Select as u8
+            || cx.is_opaque_call(u)
+        {
+            continue;
+        }
+        // Only expand children if the total visited set stays within MAX_CONE.
+        let need: usize = nd.children().filter(|c| !visited.contains_key(c)).count();
+        if visited.len() + need > MAX_CONE {
+            continue;
+        }
+        expanded.insert(u, ());
+        for c in nd.children() {
+            if visited.insert(c, ()).is_none() {
+                queue.push_back(c);
+            }
+        }
+    }
+    if order.len() < 3 {
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+    r.meter.charge(Counter::PassWork, order.len() as u64)?;
+    order.sort_by_key(|&u| cx.meta[u as usize].height);
+    #[derive(Clone)]
+    enum Dep {
+        Open,
+        Cond(u32, bool),
+        Of(Vec<u32>),
+    }
+    let mut vars: Vec<u32> = Vec::new();
+    let mut register_cond = |cx: &Context, u: u32| -> (u32, bool) {
+        for &v in &vars {
+            if let Some(flip) = cond_rel_cmp(cx, u, v) {
+                return (v, flip);
+            }
+        }
+        vars.push(u);
+        (u, false)
+    };
+    let mut dep: IdMap<u32, Dep> = IdMap::default();
+    for &u in &order {
+        let nd = cx.node(u);
+        if cx.is_const(u) {
+            dep.insert(u, Dep::Of(Vec::new()));
+            continue;
+        }
+        let pure_expanded = expanded.contains_key(&u)
+            && !matches!(
+                nd.op,
+                OpCode::UDiv | OpCode::URem | OpCode::SDiv | OpCode::SRem
+            );
+        if !pure_expanded {
+            if nd.width == 1 {
+                let (v, flip) = register_cond(cx, u);
+                dep.insert(u, Dep::Cond(v, flip));
+            } else {
+                dep.insert(u, Dep::Open);
+            }
+            continue;
+        }
+        let mut union: Option<Vec<u32>> = Some(Vec::new());
+        for c in nd.children() {
+            match (&mut union, dep.get(&c)) {
+                (Some(acc), Some(Dep::Cond(v, _))) => {
+                    if !acc.contains(v) {
+                        acc.push(*v);
+                    }
+                }
+                (Some(acc), Some(Dep::Of(vs))) => {
+                    for &v in vs {
+                        if !acc.contains(&v) {
+                            acc.push(v);
+                        }
+                    }
+                }
+                _ => union = None,
+            }
+            if union.as_ref().is_some_and(|acc| acc.len() > MAX_VARS) {
+                union = None;
+            }
+        }
+        let d = match union {
+            Some(vs) => Dep::Of(vs),
+            None if nd.width == 1 => {
+                let (v, flip) = register_cond(cx, u);
+                Dep::Cond(v, flip)
+            }
+            None => Dep::Open,
+        };
+        dep.insert(u, d);
+    }
+    let Some(Dep::Of(root_vars)) = dep.get(&n) else {
+        return Ok(Step::Normal(Fin::FINAL));
+    };
+    if root_vars.len() > MAX_VARS {
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+    // Collect the interior `Dep::Of` nodes actually reachable from `n`, and check that the
+    // cone contains a wide op, select, or comparison (so trivial pure-1-bit bitwise cones
+    // stay for `bitwise`).
+    let mut reach: IdMap<u32, ()> = IdMap::default();
+    let mut stack = vec![n];
+    let mut has_mixed = false;
+    let mut interior_cnt = 0usize;
+    while let Some(u) = stack.pop() {
+        if reach.insert(u, ()).is_some() {
+            continue;
+        }
+        if matches!(dep.get(&u), Some(Dep::Of(_))) && !cx.is_const(u) {
+            let nd = cx.node(u);
+            interior_cnt += 1;
+            has_mixed |= nd.op == OpCode::Select
+                || (nd.width > 1 && !matches!(nd.op, OpCode::Zext | OpCode::Sext));
+            stack.extend(nd.children());
+        }
+    }
+    if !has_mixed || interior_cnt < 2 {
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+    let eval_order: Vec<u32> = order
+        .into_iter()
+        .filter(|u| reach.contains_key(u))
+        .collect();
+    let k = root_vars.len();
+    let cases = 1usize << k;
+    let mut table = [false; 8];
+    let mut vals: IdMap<u32, BitVec> = IdMap::default();
+    for (assign, slot) in table.iter_mut().enumerate().take(cases) {
+        vals.clear();
+        for &u in &eval_order {
+            let v = match dep.get(&u) {
+                Some(&Dep::Cond(canon, flip)) => {
+                    let Some(pos) = root_vars.iter().position(|&v| v == canon) else {
+                        return Ok(Step::Normal(Fin::FINAL));
+                    };
+                    let bit = ((assign >> pos) & 1 != 0) ^ flip;
+                    BitVec::from_bool(bit)
+                }
+                _ => {
+                    let Ok(ev) = cx.eval_node(
+                        u,
+                        |c| {
+                            vals.get(&c)
+                                .copied()
+                                .unwrap_or_else(|| BitVec::zero(cx.width_of(c)))
+                        },
+                        |_, _| None,
+                    ) else {
+                        return Ok(Step::Normal(Fin::FINAL));
+                    };
+                    ev
+                }
+            };
+            vals.insert(u, v);
+        }
+        let Some(nv) = vals.get(&n) else {
+            return Ok(Step::Normal(Fin::FINAL));
+        };
+        *slot = !nv.is_zero();
+    }
+    let mut tt = 0u8;
+    for row in 0..8usize {
+        let idx = row & (cases - 1);
+        if table[idx] {
+            tt |= 1u8 << row;
+        }
+    }
+    let before = cx.len() as u32;
+    let e = if tt == 0 {
+        bool_const(r, cx, false)?
+    } else if tt == 0xff {
+        bool_const(r, cx, true)?
+    } else {
+        super::bitwise::emit(r, cx, tt, root_vars)?
+    };
+    if e == n {
+        super::discard(r, cx, before);
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+    let mut stops = root_vars.clone();
+    stops.sort_unstable();
+    stops.dedup();
+    finish(r, cx, PassKind::Compares, n, e, before, &stops, Fin::FINAL)
 }
 
 /// Recognizes lifted native x86-64 (`EFLAGS`: `SF != OF`) and AArch64 (`NZCV`: `N != V`) signed
@@ -6022,6 +6515,60 @@ mod extra_tests {
                 expected_s,
                 "expected `{src}` to simplify to `{}` but got `{}`",
                 cx.display(expected_s),
+                cx.display(simp)
+            );
+        }
+    }
+
+    #[test]
+    fn compares_collapses_bool_cones_aligned_select_cmps_and_high_extracts() {
+        let engine = crate::engine::Engine::standard();
+        let prover = crate::prove::Simplifiers::new();
+        let cfg = crate::prove::Config::default().with_simplify_fuel(1 << 16);
+        let mut cx = Context::new();
+        let opt = ParseOptions::width(Width::W32);
+        let cases = [
+            // 2-input flag-mask boolean cone collapse: `!(a & b)` (`~((x <u y) & (y <s 0))`, 7 DAG nodes).
+            (
+                "let a = x <u y; let b = y <s 0:32; let m = select(a, 8:4, 3:4) & (zext<4>(b) + 7:4); (m == 0:4) | (m == 3:4)",
+                "~(x <u y) | (0:32 <=s y)",
+                7u32,
+            ),
+            // Aligned select ordering + Map::High + 3-var bool_cone_reduce + restricted Trunc intersection.
+            (
+                "let c = trunc<28>(x) == 0x0fffffff:28; \
+                 let v32 = 0xfffffffe:32 - x; \
+                 let v41 = 0x8ffffffe:32 - x; \
+                 let v45 = select(c, 7:4, extract<28, 4>(v32)) <u select(c, extract<28, 4>(v41), 8:4); \
+                 let v49 = v32 <s 0:32; \
+                 ~(v45 & v49)",
+                "x != 0xffffffff:32",
+                4u32,
+            ),
+            // High extract ordering maps directly via `Map::High`.
+            ("extract<28, 4>(x) <u 8:4", "0:32 <=s x", 4u32),
+        ];
+        for (src, target, max_nodes) in cases {
+            let e = cx.parse(src, &opt).unwrap();
+            let want = cx.parse(target, &opt).unwrap();
+            let simp = engine.simplify(&mut cx, e).unwrap().expr;
+            let eq1 = cx.eq(e, simp).unwrap();
+            let eq2 = cx.eq(simp, want).unwrap();
+            assert!(matches!(
+                crate::prove::valid_under_with(&mut cx, eq1, None, &cfg, &prover).unwrap(),
+                crate::prove::Outcome::Proved(_)
+            ));
+            assert!(matches!(
+                crate::prove::valid_under_with(&mut cx, eq2, None, &cfg, &prover).unwrap(),
+                crate::prove::Outcome::Proved(_)
+            ));
+            let sz = match cx.dag_size(&[simp], 256).unwrap() {
+                crate::expr::Bounded::Exact(n) => n,
+                other => panic!("unexpected dag_size: {other:?}"),
+            };
+            assert!(
+                sz <= max_nodes,
+                "expected `{src}` <= {max_nodes} nodes, got {sz} (`{}`)",
                 cx.display(simp)
             );
         }

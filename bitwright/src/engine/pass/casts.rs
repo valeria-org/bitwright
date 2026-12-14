@@ -563,34 +563,57 @@ fn broadcast_slice(
     let Some((src, k)) = masked_word(cx, x, OpCode::Mul) else {
         return Ok(None);
     };
-    if lo == 0 || !k.bit(0).unwrap_or(false) {
+    if k.is_zero() {
         return Ok(None);
     }
-    let (bits, proof) = super::known(r, cx, src)?;
-    st.fin = st.fin.and(proof.unchanged());
-    let Some(bits) = bits else { return Ok(None) };
-    let used = cx.wid(src) - bits.leading_known_zeros() as u16;
-    if used == 0 || used > lo {
+    let first = crate::facts::known::trailing_zeros(&k) as u16;
+    if lo + n <= first {
+        let z = r.build(cx, |cx| cx.mk_const(&BitVec::zero(crate::Width::new(n)?)))?;
+        return Ok(Some(z));
+    }
+    if lo < first {
         return Ok(None);
     }
-    let mut last = 0u16;
+    // Collect set bit positions of `k` strictly above `first` and below `lo + n`.
+    let mut higher = Vec::new();
     for (i, &limb) in k.limbs().iter().enumerate() {
-        let mut set = if i == 0 { limb & !1 } else { limb };
+        let mut set = limb;
         while set != 0 {
             r.meter.charge(Counter::PassWork, 1)?;
             let pos = i as u16 * 64 + set.trailing_zeros() as u16;
             if pos >= lo + n {
                 break;
             }
-            if pos < last + used || pos > lo {
-                return Ok(None);
+            if pos > first {
+                if pos > lo {
+                    return Ok(None);
+                }
+                higher.push(pos);
             }
-            last = pos;
             set &= set - 1;
         }
     }
-    if last == 0 {
+    if higher.is_empty() {
+        // No copy above `first` reaches bits `[0, lo + n)`, so `(src * k)` agrees with
+        // `src << first` on `[lo, lo + n)` unconditionally.
+        if first == 0 && lo == 0 {
+            return Ok(None);
+        }
+        return Ok(Some(narrow(r, cx, st, src, lo - first, n)?));
+    }
+    let (bits, proof) = super::known(r, cx, src)?;
+    st.fin = st.fin.and(proof.unchanged());
+    let Some(bits) = bits else { return Ok(None) };
+    let used = cx.wid(src) - bits.leading_known_zeros() as u16;
+    if used == 0 {
         return Ok(None);
+    }
+    let mut last = first;
+    for pos in higher {
+        if pos < last + used {
+            return Ok(None);
+        }
+        last = pos;
     }
     st.fin = st.fin.and(proof);
     Ok(Some(narrow(r, cx, st, src, lo - last, n)?))
@@ -1243,33 +1266,236 @@ fn rejoined(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, St
         (s.op == OpCode::Extract).then_some((s.a, s.b as u16))
     };
     let bitwise = |cx: &Context, x: u32, other: u32| {
-        let op = cx.node(x).op;
-        matches!(
+        let nx = cx.node(x);
+        let op = nx.op;
+        let oop = cx.node(other).op;
+        (matches!(
             op,
             OpCode::And | OpCode::Or | OpCode::Xor | OpCode::Not | OpCode::Select
-        ) && cx.node(other).op == op
+        ) && oop == op)
+            || (matches!(op, OpCode::RotL | OpCode::RotR)
+                && cx.is_const(nx.b)
+                && matches!(
+                    oop,
+                    OpCode::And
+                        | OpCode::Or
+                        | OpCode::Xor
+                        | OpCode::Not
+                        | OpCode::Extract
+                        | OpCode::Const
+                ))
     };
-    let (x, lo, at, len, other) = match (sliced(cx, l), sliced(cx, h)) {
+    if let Some((x, lo, at, len, other)) = match (sliced(cx, l), sliced(cx, h)) {
         (Some((x, lo)), _)
             if bitwise(cx, x, h)
                 && u32::from(lo) + u32::from(lw) + u32::from(hw) <= u32::from(cx.wid(x)) =>
         {
-            (x, lo, lo + lw, hw, h)
+            Some((x, lo, lo + lw, hw, h))
         }
-        (_, Some((x, lo))) if bitwise(cx, x, l) && lo >= lw => (x, lo - lw, lo - lw, lw, l),
-        _ => return Ok(Step::Normal(Fin::FINAL)),
-    };
-    let before = cx.len() as u32;
-    let Some((e, fin, _)) = narrowed_from(r, cx, x, at, len)? else {
-        super::discard(r, cx, before);
-        return Ok(Step::Normal(Fin::FINAL));
-    };
-    if e != other {
-        super::discard(r, cx, before);
-        return Ok(Step::Normal(fin));
+        (_, Some((x, lo))) if bitwise(cx, x, l) && lo >= lw => Some((x, lo - lw, lo - lw, lw, l)),
+        _ => None,
+    } {
+        let before = cx.len() as u32;
+        let Some((e, fin, _)) = narrowed_from(r, cx, x, at, len)? else {
+            super::discard(r, cx, before);
+            return Ok(Step::Normal(Fin::FINAL));
+        };
+        if e == other {
+            let e = r.build(cx, |cx| cx.c_extract(x, lo, hw + lw))?;
+            match finish(r, cx, PassKind::Casts, n, e, before, &[x], fin)? {
+                Step::Normal(_) => {}
+                done => return Ok(done),
+            }
+        } else {
+            super::discard(r, cx, before);
+        }
     }
-    let e = r.build(cx, |cx| cx.c_extract(x, lo, hw + lw))?;
-    finish(r, cx, PassKind::Casts, n, e, before, &[x], fin)
+    let mut declined = Fin::FINAL;
+    // Single-source partial rotation wrap:
+    // `concat(extract<0, hw>(s), extract<W - lw, lw>(s))` -> `extract<0, lw + hw>(rotl(s, lw))`
+    // when `W = wid(s)` is a power of two (`16..=64`) and `lw + hw <= W`.
+    if let (Some((sh, 0)), Some((sl, lo_l))) = (sliced(cx, h), sliced(cx, l))
+        && sh == sl
+    {
+        let sw = cx.wid(sh);
+        if sw.is_power_of_two()
+            && (16..=64).contains(&sw)
+            && lo_l.checked_add(lw) == Some(sw)
+            && lw + hw <= sw
+        {
+            let before = cx.len() as u32;
+            let w_ty = crate::Width::new(sw).map_err(|e| Stop::Error(e.into()))?;
+            let e = r.build(cx, |cx| {
+                let rc = cx.mk_const(&BitVec::wrapping_from_u64(w_ty, u64::from(lw)))?;
+                let rot = cx.c_bin(BinOp::RotL, sh, rc)?;
+                cx.c_extract(rot, 0, lw + hw)
+            })?;
+            match super::finish_with(
+                r,
+                cx,
+                PassKind::Casts,
+                n,
+                e,
+                before,
+                &[sh],
+                Fin::FINAL,
+                true,
+            )? {
+                Step::Normal(f) => declined = declined.and(f),
+                done => return Ok(done),
+            }
+        }
+    }
+    // Dual bitwise slice coalescing:
+    // - `concat(extract<lo+lw, hw>(a) op extract<lo+lw, hw>(b), extract<lo, lw>(a) op extract<lo, lw>(b))`
+    //   -> `extract<lo, lw+hw>(a) op extract<lo, lw+hw>(b)` (contiguous slices)
+    // - `concat(extract<0, hw>(a) op extract<0, hw>(b), extract<W-lw, lw>(a) op extract<W-lw, lw>(b))`
+    //   -> `extract<0, lw+hw>(rotl(trunc<W>(a) op trunc<W>(b), lw))` (nibble/byte-assembled rotation)
+    let (nh, nl) = (cx.node(h), cx.node(l));
+    if nh.op != nl.op {
+        return Ok(Step::Normal(declined));
+    }
+    #[derive(Clone, Copy)]
+    enum Joined {
+        Slice {
+            src: u32,
+            lo: u16,
+            len: u16,
+        },
+        Const {
+            hi: u32,
+            lo: u32,
+        },
+        Rot {
+            src: u32,
+            w: u16,
+            rot: u16,
+            len: u16,
+        },
+    }
+    let slice_of = |cx: &Context, id: u32| -> (u32, u16, u16) {
+        let nd = cx.node(id);
+        if nd.op == OpCode::Extract {
+            (nd.a, nd.b as u16, nd.width)
+        } else {
+            (id, 0, nd.width)
+        }
+    };
+    let join_pair = |cx: &Context, hp: u32, lp: u32| -> Option<Joined> {
+        if cx.is_const(hp) && cx.is_const(lp) {
+            return Some(Joined::Const { hi: hp, lo: lp });
+        }
+        let (sa, loa, la) = slice_of(cx, hp);
+        let (sb, lob, lb) = slice_of(cx, lp);
+        if sa == sb {
+            if u32::from(lob) + u32::from(lb) == u32::from(loa) {
+                return Some(Joined::Slice {
+                    src: sa,
+                    lo: lob,
+                    len: lb + la,
+                });
+            }
+            let end = lob.checked_add(lb)?;
+            if loa == 0
+                && end.is_power_of_two()
+                && (16..=64).contains(&end)
+                && end <= cx.wid(sa)
+                && lb + la <= end
+            {
+                return Some(Joined::Rot {
+                    src: sa,
+                    w: end,
+                    rot: lb,
+                    len: lb + la,
+                });
+            }
+        }
+        None
+    };
+    if nh.op == OpCode::Not
+        && let Some(Joined::Slice { src, lo, len }) = join_pair(cx, nh.a, nl.a)
+    {
+        let before = cx.len() as u32;
+        let e = r.build(cx, |cx| {
+            let sl = cx.c_extract(src, lo, len)?;
+            cx.c_un(UnOp::Not, sl)
+        })?;
+        return finish(r, cx, PassKind::Casts, n, e, before, &[src], Fin::FINAL);
+    }
+    if matches!(nh.op, OpCode::And | OpCode::Or | OpCode::Xor) {
+        let op = nh.op.as_bin().unwrap();
+        let pairings = [(nh.a, nl.a, nh.b, nl.b), (nh.a, nl.b, nh.b, nl.a)];
+        for (ha, la, hb, lb) in pairings {
+            let (Some(ja), Some(jb)) = (join_pair(cx, ha, la), join_pair(cx, hb, lb)) else {
+                continue;
+            };
+            match (ja, jb) {
+                (
+                    Joined::Rot {
+                        src: sa,
+                        w: wa,
+                        rot: ra,
+                        len: lena,
+                    },
+                    Joined::Rot {
+                        src: sb,
+                        w: wb,
+                        rot: rb,
+                        len: lenb,
+                    },
+                ) if wa == wb && ra == rb && lena == lenb => {
+                    let before = cx.len() as u32;
+                    let w_ty = crate::Width::new(wa).map_err(|e| Stop::Error(e.into()))?;
+                    let e = r.build(cx, |cx| {
+                        let a_w = cx.c_extract(sa, 0, wa)?;
+                        let b_w = cx.c_extract(sb, 0, wa)?;
+                        let mixed = cx.c_bin(op, a_w, b_w)?;
+                        let rc = cx.mk_const(&BitVec::wrapping_from_u64(w_ty, u64::from(ra)))?;
+                        let rot = cx.c_bin(BinOp::RotL, mixed, rc)?;
+                        cx.c_extract(rot, 0, lena)
+                    })?;
+                    let mut stops = vec![sa, sb];
+                    stops.sort_unstable();
+                    stops.dedup();
+                    match finish(r, cx, PassKind::Casts, n, e, before, &stops, Fin::FINAL)? {
+                        Step::Normal(f) => declined = declined.and(f),
+                        done => return Ok(done),
+                    }
+                }
+                (
+                    Joined::Slice { .. } | Joined::Const { .. },
+                    Joined::Slice { .. } | Joined::Const { .. },
+                ) if matches!(ja, Joined::Slice { .. }) || matches!(jb, Joined::Slice { .. }) => {
+                    let before = cx.len() as u32;
+                    let mut stops = Vec::with_capacity(2);
+                    let mut build_side = |r: &mut Runner<'_, '_>,
+                                          cx: &mut Context,
+                                          j: Joined|
+                     -> Result<u32, Stop> {
+                        match j {
+                            Joined::Slice { src, lo, len } => {
+                                stops.push(src);
+                                r.build(cx, |cx| cx.c_extract(src, lo, len))
+                            }
+                            Joined::Const { hi, lo } => r.build(cx, |cx| cx.c_concat(hi, lo)),
+                            Joined::Rot { .. } => unreachable!(),
+                        }
+                    };
+                    let ea = build_side(r, cx, ja)?;
+                    let eb = build_side(r, cx, jb)?;
+                    let e = r.build(cx, |cx| cx.c_bin(op, ea, eb))?;
+                    stops.sort_unstable();
+                    stops.dedup();
+                    match finish(r, cx, PassKind::Casts, n, e, before, &stops, Fin::FINAL)? {
+                        Step::Normal(f) => declined = declined.and(f),
+                        done => return Ok(done),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(Step::Normal(declined))
 }
 
 /// The most operations of a `select`'s arms read as the same.
@@ -3586,6 +3812,69 @@ mod extra_tests {
         assert!(
             rep_dir.certified() && rep_dir.unproved.is_empty(),
             "{rep_dir:?}"
+        );
+    }
+
+    #[test]
+    fn casts_broadcast_slice_and_dual_rot_coalescing() {
+        let engine = crate::engine::Engine::standard();
+        let prover = crate::prove::Simplifiers::new();
+        let cfg = crate::prove::Config::default().with_simplify_fuel(1 << 14);
+        let mut cx = Context::new();
+        let x32 = cx.symbol("x", Width::W32).unwrap();
+        let x128 = cx.zext(x32, Width::W128).unwrap();
+
+        // 1. Shifted broadcast multiplier: k = (1 << 4) | (1 << 36), non-overlapping for 32-bit x.
+        let k_sh = cx
+            .constant_u128(Width::W128, (1u128 << 4) | (1u128 << 36))
+            .unwrap();
+        let prod_sh = cx.mul(x128, k_sh).unwrap();
+        let lane = cx.extract(prod_sh, 36, Width::W8).unwrap();
+        let lane_out = engine.simplify(&mut cx, lane).unwrap().expr;
+        let expected_lane = cx.extract(x32, 0, Width::W8).unwrap();
+        assert_eq!(lane_out, expected_lane);
+
+        // Slice strictly below lowest set bit folds to zero.
+        let zero_slice = cx.extract(prod_sh, 0, Width::W4).unwrap();
+        let zero_out = engine.simplify(&mut cx, zero_slice).unwrap().expr;
+        assert_eq!(zero_out, cx.constant_u64(Width::W4, 0).unwrap());
+
+        // 2. Soundness guard: overlapping lanes (spacing 16 < width(x)=32) must stay equivalent!
+        let k_ov = cx
+            .constant_u128(Width::W128, (1u128 << 0) | (1u128 << 16))
+            .unwrap();
+        let prod_ov = cx.mul(x128, k_ov).unwrap();
+        let ov_slice = cx.extract(prod_ov, 16, Width::W8).unwrap();
+        let ov_out = engine.simplify(&mut cx, ov_slice).unwrap().expr;
+        let eq_ov = cx.eq(ov_slice, ov_out).unwrap();
+        assert!(matches!(
+            crate::prove::valid_under_with(&mut cx, eq_ov, None, &cfg, &prover).unwrap(),
+            crate::prove::Outcome::Proved(_)
+        ));
+        assert_ne!(ov_out, expected_lane);
+
+        // 3. Nibble-assembled partial rotl32(a ^ b, 16) coalesces via `casts::rejoined`.
+        let opt32 = ParseOptions::width(Width::W32);
+        let nib_rot = cx
+            .parse(
+                "concat(\
+                    concat(extract<4, 4>(a) ^ extract<4, 4>(b), extract<0, 4>(a) ^ extract<0, 4>(b)), \
+                    concat(\
+                        concat(extract<28, 4>(a) ^ extract<28, 4>(b), extract<24, 4>(a) ^ extract<24, 4>(b)), \
+                        concat(extract<20, 4>(a) ^ extract<20, 4>(b), extract<16, 4>(a) ^ extract<16, 4>(b))))",
+                &opt32,
+            )
+            .unwrap();
+        let rot_out = engine.simplify(&mut cx, nib_rot).unwrap().expr;
+        let eq_rot = cx.eq(nib_rot, rot_out).unwrap();
+        assert!(matches!(
+            crate::prove::valid_under_with(&mut cx, eq_rot, None, &cfg, &prover).unwrap(),
+            crate::prove::Outcome::Proved(_)
+        ));
+        let rendered = cx.display(rot_out).to_string();
+        assert!(
+            rendered.contains("rotl") || rendered.contains("rotr"),
+            "expected nibble-assembled XOR rotation to coalesce into rotl/rotr, got `{rendered}`"
         );
     }
 }

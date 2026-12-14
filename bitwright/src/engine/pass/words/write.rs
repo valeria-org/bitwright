@@ -535,6 +535,8 @@ impl Build {
                             cx.c_un(u, a)?
                         } else if let Some(bo) = op.as_bin() {
                             cx.c_bin(bo, a, b)?
+                        } else if let Some(co) = op.as_cmp() {
+                            cx.c_cmp(co, a, b)?
                         } else {
                             return Err(crate::Error::Contract(
                                 "a scratch node of an operator the pass does not write".into(),
@@ -597,6 +599,8 @@ pub(super) struct Search<'a> {
     pub(super) b: &'a mut Build,
     /// The nodes under the root, operands before what uses them.
     cone: Vec<u32>,
+    /// Frontier boundary nodes treated as opaque leaves (children lie outside `cone`).
+    frontier: IdMap<u32, ()>,
     /// Each one's place in `cone`.
     place: IdMap<u32, u32>,
     /// Each one's form.
@@ -655,6 +659,7 @@ impl<'a> Search<'a> {
             lift,
             b,
             cone,
+            frontier: IdMap::default(),
             place,
             forms: Vec::new(),
             cur: Vec::new(),
@@ -725,6 +730,14 @@ impl<'a> Search<'a> {
         self.allow = allow.min(MAX_WORK);
     }
 
+    /// Marks `leaves` as opaque frontier boundaries whose subgraphs lie outside `cone`.
+    pub(super) fn set_frontier(&mut self, leaves: &[u32]) {
+        self.frontier.clear();
+        for &n in leaves {
+            self.frontier.insert(n, ());
+        }
+    }
+
     /// Reads the facts and the form of every node, and what each is.
     fn prepare(&mut self, r: &mut Runner<'_, '_>, cx: &mut Context) -> Result<bool, Stop> {
         for i in 0..self.cone.len() {
@@ -736,8 +749,11 @@ impl<'a> Search<'a> {
         let mut listed: IdMap<(AtomId, u32), ()> = IdMap::default();
         for i in 0..self.cone.len() {
             let n = self.cone[i];
-            // (Past the allowance a node is the atom it is.)
-            if self.lift.alg.work < self.allow && !self.lift.alg.limited {
+            // (Past the allowance or at a frontier leaf, a node stays the atom it is.)
+            if !self.frontier.contains_key(&n)
+                && self.lift.alg.work < self.allow
+                && !self.lift.alg.limited
+            {
                 self.lift.read(cx, n);
             }
             let w = cx.node(n).width;
@@ -796,7 +812,8 @@ impl<'a> Search<'a> {
                 self.follow(s, i as u32)
             } else {
                 let node = cx.node(n);
-                if matches!(node.op, OpCode::Const | OpCode::Sym) {
+                if matches!(node.op, OpCode::Const | OpCode::Sym) || self.frontier.contains_key(&n)
+                {
                     self.b.leaf(cx, n)
                 } else {
                     let mut kids = [0u32; 3];
@@ -931,12 +948,109 @@ impl<'a> Search<'a> {
         }
         self.step()?;
         let mask = low(m);
+        // 1-bit carry out of bit `k`: `(floor((B + C) / 2^k) − floor(B / 2^k)) mod 2` with
+        // `0 < C < 2^k` equals `trunc<k>(B) >=u 2^k − C` (`trunc<k>(B) == 2^k − 1` for `C = 1`).
+        if m == 1
+            && let [(a1, _), (a2, _)] = f.t[..]
+            && let (Atom::Floor(e1, k1), Atom::Floor(e2, k2)) =
+                (self.lift.alg.atom(a1), self.lift.alg.atom(a2))
+            && k1 == k2
+            && k1 >= 1
+            && u32::from(k1) <= MAX_WIDTH
+        {
+            let k = u32::from(k1);
+            let f1 = self.lift.alg.form(e1).clone();
+            let f2 = self.lift.alg.form(e2).clone();
+            if let Ok(diff) = self.lift.alg.sum(&f1, &f2, Int::from(-1))
+                && diff.is_const()
+                && diff.c != 0
+            {
+                let (base, c) = if diff.c > 0 {
+                    (f2, diff.c)
+                } else {
+                    (f1, -diff.c)
+                };
+                if c < (Int::ONE << k) {
+                    let inv = f.c.low_u128() & 1 != 0;
+                    let be = self.form(r, cx, &base, k)?;
+                    let e = if c == 1 {
+                        let ke = self.konst(r, cx, low(k), k)?;
+                        self.b
+                            .op(if inv { OpCode::Ne } else { OpCode::Eq }, 1, [be, ke, 0])
+                    } else {
+                        let thresh = low(k).wrapping_sub(c.low_u128());
+                        let ke = self.konst(r, cx, thresh, k)?;
+                        if inv {
+                            self.b.op(OpCode::Ule, 1, [be, ke, 0])
+                        } else {
+                            self.b.op(OpCode::Ult, 1, [ke, be, 0])
+                        }
+                    };
+                    self.written.insert((id, m), e);
+                    return Ok(e);
+                }
+            }
+        }
         let mut parts: Vec<(u32, u128)> = Vec::new();
         self.regroup(r, cx, &mut f, m, &mut parts)?;
         if self.variant.words {
             self.words(r, cx, &mut f, m, &mut parts)?;
         }
         self.choices(r, cx, &mut f, m, &mut parts)?;
+        // A single 0/1 condition scaled and shifted (`k0 + k1·c` with `k0 != 0` and
+        // `k1 ∉ {0, 1, −1}`) is a single `select(c, k0 + k1, k0)` instead of `zext·k1 + k0`.
+        if m >= 2
+            && parts.is_empty()
+            && let [(a, c)] = f.t[..]
+            && self.lift.alg.bounds(a).within(Int::ZERO, Int::ONE)
+        {
+            let k0 = f.c.low_u128() & mask;
+            let k1 = c.low_u128() & mask;
+            if k0 != 0 && k1 != 0 && k1 != 1 && k1 != mask {
+                let ce = self.atom(r, cx, a, 1)?;
+                let hi = self.konst(r, cx, k0.wrapping_add(k1) & mask, m)?;
+                let lo = self.konst(r, cx, k0, m)?;
+                let e = self.b.op(OpCode::Select, m, [ce, hi, lo]);
+                self.written.insert((id, m), e);
+                return Ok(e);
+            }
+        }
+        // Push a non-zero constant bias into a unit-weighted pure constant-select tree so the
+        // bias folds into its leaf constants instead of emitting an outer `+ C`.
+        let fc_mod = f.c.low_u128() & mask;
+        if m >= 2 && fc_mod != 0 {
+            let mut push_idx = None;
+            for (idx, &(a, c)) in f.t.iter().enumerate() {
+                let cm = c.low_u128() & mask;
+                if (cm == 1 || cm == mask)
+                    && let Atom::Sel(_, ai, bi) = self.lift.alg.atom(a)
+                    && self.is_const_sel_tree(self.lift.alg.form(ai), 0)
+                    && self.is_const_sel_tree(self.lift.alg.form(bi), 0)
+                {
+                    push_idx = Some((idx, a, cm));
+                    break;
+                }
+            }
+            if let Some((idx, a, cm)) = push_idx
+                && let Atom::Sel(ci, ai, bi) = self.lift.alg.atom(a)
+            {
+                let bias = if cm == 1 { f.c } else { -f.c };
+                let c_form = self.lift.alg.form(ci).clone();
+                let a_form = self.lift.alg.form(ai).clone();
+                let b_form = self.lift.alg.form(bi).clone();
+                if let (Ok(a_sh), Ok(b_sh)) = (
+                    self.lift.alg.shift(&a_form, bias),
+                    self.lift.alg.shift(&b_form, bias),
+                ) {
+                    let ce = self.form(r, cx, &c_form, 1)?;
+                    let xe = self.form(r, cx, &a_sh, m)?;
+                    let ye = self.form(r, cx, &b_sh, m)?;
+                    parts.push((self.b.op(OpCode::Select, m, [ce, xe, ye]), cm));
+                    f.t.remove(idx);
+                    f.c = Int::ZERO;
+                }
+            }
+        }
         for &(a, c) in &f.t {
             let c = c.low_u128() & mask;
             if c == 0 {
@@ -1059,6 +1173,29 @@ impl<'a> Search<'a> {
             let (ge, he) = (self.form(r, cx, &g, m)?, self.form(r, cx, &h, m)?);
             parts.push((self.b.op(kind, m, [ge, he, 0]), lam.low_u128() & mask));
             *f = rest;
+        }
+    }
+
+    /// Whether `f` is a pure constant-or-condition select tree (up to depth 8), so adding a
+    /// constant shifts only its leaf constants without adding arithmetic ops.
+    fn is_const_sel_tree(&self, f: &Form, depth: u8) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match f.t[..] {
+            [] => true,
+            [(a, _)] => {
+                if self.lift.alg.bounds(a).within(Int::ZERO, Int::ONE) {
+                    return true;
+                }
+                if let Atom::Sel(_, ai, bi) = self.lift.alg.atom(a) {
+                    self.is_const_sel_tree(self.lift.alg.form(ai), depth + 1)
+                        && self.is_const_sel_tree(self.lift.alg.form(bi), depth + 1)
+                } else {
+                    false
+                }
+            }
+            _ => false,
         }
     }
 
@@ -1620,7 +1757,10 @@ impl<'a> Search<'a> {
             let n = self.cone[i];
             let node = cx.node(n);
             let w = u32::from(node.width);
-            if matches!(node.op, OpCode::Const | OpCode::Sym) || w > WORD {
+            if matches!(node.op, OpCode::Const | OpCode::Sym)
+                || self.frontier.contains_key(&n)
+                || w > WORD
+            {
                 continue;
             }
             // (The marks and the demand are of the root as it is now.)

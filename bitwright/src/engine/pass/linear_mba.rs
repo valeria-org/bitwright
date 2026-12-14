@@ -215,6 +215,8 @@ pub(crate) struct Scratch {
     /// Nodes where `solve_bitpos_mba` found no smaller candidate in this call (purely syntactic,
     /// so subsequent rounds need not re-run bit-parallel evaluation on the same node).
     bitpos_none: crate::hash::IdSet<u32>,
+    /// `(node, k, exact_prefix)` triples where `simplify_prefix` found no smaller modulo-`2^k` form.
+    prefix_none: crate::hash::IdSet<(u32, u16, bool)>,
     /// Reusable workspace for bit-position arbitrary-mask linear MBA proving & normalization.
     bitpos: super::bitpos_mba::LinearWorkspace,
 }
@@ -4523,6 +4525,7 @@ pub(super) fn simplify_prefix(
         || w_bits > 64
         || !matches!(cx.node(n).op, OpCode::Add | OpCode::Sub)
         || !interior(cx, n, Mode::Linear)
+        || r.linear_mba.prefix_none.contains(&(n, k, exact_prefix))
     {
         return Ok(None);
     }
@@ -4542,27 +4545,36 @@ pub(super) fn simplify_prefix(
                 return Ok(Some(e));
             }
         }
-        let cap = (r.meter.left_in(|b| b.pass_work) / 16).min(1 << 11);
-        if cap >= 64 {
-            let bcfg = super::bitpos_mba::LinearConfig::default().with_max_work(cap);
-            let mut work = 0u64;
-            let res = super::bitpos_mba::normalize_linear_mod_engine(
-                cx,
-                n,
-                k,
-                &bcfg,
-                &mut r.linear_mba.bitpos,
-                &mut work,
-            )
-            .map_err(Stop::Error)?;
-            r.meter.charge(Counter::PassWork, work)?;
-            if let Some(e) = res.filter(|&e| e != n) {
-                return Ok(Some(e));
+        if has_bitpos_candidate(cx, n) {
+            let cap = (r.meter.left_in(|b| b.pass_work) / 16).min(1 << 11);
+            if cap >= 64 {
+                let bcfg = super::bitpos_mba::LinearConfig::default().with_max_work(cap);
+                let mut work = 0u64;
+                r.linear_mba.bitpos.proof_cut = false;
+                let res = super::bitpos_mba::normalize_linear_mod_engine(
+                    cx,
+                    n,
+                    k,
+                    &bcfg,
+                    &mut r.linear_mba.bitpos,
+                    &mut work,
+                )
+                .map_err(Stop::Error)?;
+                r.meter.charge(Counter::PassWork, work)?;
+                if let Some(e) = res.filter(|&e| e != n) {
+                    return Ok(Some(e));
+                }
+                if work < cap && !r.linear_mba.bitpos.proof_cut {
+                    r.linear_mba.prefix_none.insert((n, k, exact_prefix));
+                }
             }
+        } else {
+            r.linear_mba.prefix_none.insert((n, k, exact_prefix));
         }
         return Ok(None);
     };
     if !reg.mixed || !reg.lifts.is_empty() || reg.atoms.is_empty() || reg.order.len() < 3 {
+        r.linear_mba.prefix_none.insert((n, k, exact_prefix));
         return Ok(None);
     }
     // Also merge atoms that become equal or bitwise complements modulo `2^k` after `demanded`
@@ -4603,6 +4615,7 @@ pub(super) fn simplify_prefix(
             })
             .count();
         if masked_atoms >= 1 {
+            r.linear_mba.prefix_none.insert((n, k, exact_prefix));
             return Ok(None);
         }
     }
@@ -4610,6 +4623,7 @@ pub(super) fn simplify_prefix(
     let _ = exact_prefix;
     let sig_work = (reg.order.len() << t) as u64;
     if sig_work > 8192 {
+        r.linear_mba.prefix_none.insert((n, k, exact_prefix));
         return Ok(None);
     }
     r.meter.charge(Counter::PassWork, sig_work)?;
@@ -4667,8 +4681,14 @@ pub(super) fn simplify_prefix(
         let est = ands + linear::estimate(&linear::Form::of(konst, &placeholder));
         cands.push((est, Candidate::Conjunctions(konst, terms)));
 
-        if r.inner.strategy.basis_sums && t >= 3 {
-            let share = (r.meter.limit.pass_work / COBRA_SHARE).max(1);
+        // Any expression genuinely depending on `u` atoms needs at least `u - 1` binary ops,
+        // so `est + 1 >= u`; COBRA can only pass `est + 1 < reg.order.len()` when `u < reg.order.len()`.
+        let active_mask = (1..d.len())
+            .filter(|&s| !d[s].is_zero())
+            .fold(0usize, |acc, s| acc | s);
+        let active_atoms = active_mask.count_ones() as usize;
+        if r.inner.strategy.basis_sums && t >= 3 && active_atoms < reg.order.len() {
+            let share = (r.meter.limit.pass_work / COBRA_SHARE).clamp(1, 1 << 10);
             let allow = r.meter.left_in(|b| b.pass_work).min(share);
             let mut left = allow;
             let cobra_res = crate::cobra::decompose(t, kw, u32::from(k), &d, &mut left);
@@ -4738,9 +4758,11 @@ pub(super) fn simplify_prefix(
 
     cands.sort_by_key(|c| c.0);
     let Some((est, cand)) = cands.into_iter().next() else {
+        r.linear_mba.prefix_none.insert((n, k, exact_prefix));
         return Ok(None);
     };
     if est.saturating_add(1) >= reg.order.len() as u32 {
+        r.linear_mba.prefix_none.insert((n, k, exact_prefix));
         return Ok(None);
     }
     let before = cx.len() as u32;

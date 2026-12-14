@@ -108,6 +108,20 @@ const SECOND_SLACK: u64 = 1 << 14;
 /// The most work of later questions whose answers were not taken, in a call: past it none
 /// is asked (the plain forms are not what reads the call's XORs).
 const MAX_LOST: u64 = 1 << 23;
+/// Alternations between word arithmetic (`+`/`-`/`*`) and bitwise mixing (`^`/`rotl`/`rotr`)
+/// at which a cone is lifted over a shallow frontier rather than all at once.
+const ARX_FRONTIER_TRIGGER: u16 = 6;
+/// Minimum ARX transitions along a path from the window root before cutting at a word-level ARX
+/// boundary (`>= 3` keeps a full quarter-round `add -> nibble-xor/rot -> add` inside one window).
+const FRONTIER_ARX_DROP: u16 = 3;
+/// Hard depth cap for a shallow frontier window.
+const FRONTIER_HARD_DEPTH: u16 = 16;
+/// Maximum nodes in a single shallow frontier window.
+const FRONTIER_MAX_CONE: usize = 192;
+/// Work allowance per leg of a shallow frontier window.
+const FRONTIER_WORK: u64 = 1 << 14;
+/// Work allowance per lift inside the speculative [`prove_equal`] equality lens.
+const LENS_WORK: u64 = 1 << 15;
 
 /// The pass's state for a call.
 #[derive(Default)]
@@ -291,7 +305,7 @@ pub(in crate::engine::pass) fn prove_equal(
                         cx: &mut Context,
                         mut lift: lift::Lift|
      -> Result<(Option<Fin>, bool, bool), Stop> {
-        let local = write::MAX_WORK.min(MAX_WORK.saturating_sub(r.words.work));
+        let local = LENS_WORK.min(MAX_WORK.saturating_sub(r.words.work));
         if local == 0 {
             limited = true;
             return Ok((None, false, false));
@@ -501,13 +515,14 @@ fn quiet_key(cx: &Context, lift: &lift::Lift, nodes: &[u32], limit: u64) -> Opti
 }
 
 /// One question: the search over `nodes` with the forms of `lift`, in `build`, within
-/// `limit` of work when one is given.
+/// `limit` of work when one is given. Nodes in `frontier` are treated as opaque leaves.
 fn leg(
     r: &mut Runner<'_, '_>,
     cx: &mut Context,
     mut lift: lift::Lift,
     mut build: write::Build,
     nodes: Vec<u32>,
+    frontier: &[u32],
     limit: Option<u64>,
 ) -> Result<Leg, Stop> {
     // The facts first, as the search reads them first: they are part of the question.
@@ -516,8 +531,8 @@ fn leg(
     }
     let requested = limit.unwrap_or(write::MAX_WORK).min(write::MAX_WORK);
     let limit = requested.min(MAX_WORK.saturating_sub(r.words.work));
-    // A shortened question near the end of one call is not a reusable answer.
-    let key = if limit == requested {
+    // A shortened question or a frontier window is not kept in the cross-call store.
+    let key = if frontier.is_empty() && limit == requested {
         quiet_key(cx, &lift, &nodes, limit)
     } else {
         None
@@ -577,6 +592,9 @@ fn leg(
     // (The cone, for an answer kept: the search takes it.)
     let cone = key.as_ref().map(|_| nodes.clone());
     let mut search = write::Search::new(&mut lift, &mut build, nodes);
+    if !frontier.is_empty() {
+        search.set_frontier(frontier);
+    }
     search.limit(limit);
     let found = search.run(r, cx);
     let work = search.work();
@@ -649,6 +667,127 @@ pub(crate) fn asks_first(r: &Runner<'_, '_>, cx: &Context, n: u32) -> bool {
         && !r.quarantined_passes.contains(&PassKind::Words)
 }
 
+/// ARX mixing kind of node `u`: `1` = word arithmetic, `2` = bitwise mixing (`^`/`rot`), `0` = transparent.
+fn arx_kind(cx: &Context, u: u32) -> u8 {
+    let nd = cx.node(u);
+    match nd.op {
+        OpCode::Add | OpCode::Sub | OpCode::Mul
+            if nd.width >= 16 && !cx.is_const(nd.a) && !cx.is_const(nd.b) =>
+        {
+            1
+        }
+        OpCode::Xor if nd.width >= 4 && !cx.is_const(nd.a) && !cx.is_const(nd.b) => 2,
+        OpCode::RotL | OpCode::RotR if nd.width >= 16 => 2,
+        _ => 0,
+    }
+}
+
+/// Whether `u` is a clean word-width ARX boundary where a shallow frontier window may stop.
+fn is_word_arx_boundary(cx: &Context, u: u32) -> bool {
+    let nd = cx.node(u);
+    nd.width >= 16
+        && matches!(
+            nd.op,
+            OpCode::Add | OpCode::Sub | OpCode::Xor | OpCode::RotL | OpCode::RotR
+        )
+}
+
+/// Bottom-up ARX alternation depth across a topologically sorted slice of nodes.
+fn compute_arx_depth(cx: &Context, nodes: &[u32]) -> IdMap<u32, u16> {
+    let mut depth: IdMap<u32, (u16, u8)> = IdMap::default();
+    for &u in nodes {
+        let k = arx_kind(cx, u);
+        let mut best: (u16, u8) = (0, 0);
+        for c in cx.node(u).children() {
+            let &(cd, ck) = depth.get(&c).unwrap_or(&(0, 0));
+            let cand = if k == 0 {
+                (cd, ck)
+            } else if cd == 0 {
+                (1, k)
+            } else {
+                (cd + u16::from(ck != 0 && ck != k), k)
+            };
+            if cand.0 > best.0 || (cand.0 == best.0 && cand.1 != 0 && best.1 == 0) {
+                best = cand;
+            }
+        }
+        if best.0 == 0 && k != 0 {
+            best = (1, k);
+        }
+        depth.insert(u, best);
+    }
+    depth.into_iter().map(|(u, (d, _))| (u, d)).collect()
+}
+
+/// A cone to lift: either the full DAG under `n`, or a shallow ARX window bounded by `leaves`.
+enum Scope {
+    Full(Vec<u32>),
+    Frontier {
+        nodes: Vec<u32>,
+        leaves: Vec<u32>,
+        hard_cut: bool,
+    },
+}
+
+/// Extracts a shallow frontier window rooted at `n`, stopping at clean word-level ARX boundaries
+/// (or at the hard depth / node cap). Returns `(nodes, leaves, hard_cut, min_hard_dist)`. Every
+/// child of every interior node is guaranteed to lie in `nodes`.
+fn frontier_cone(
+    r: &mut Runner<'_, '_>,
+    cx: &Context,
+    n: u32,
+) -> Result<(Vec<u32>, Vec<u32>, bool, u16), Stop> {
+    let mut seen: IdMap<u32, ()> = IdMap::default();
+    let mut queue: std::collections::VecDeque<(u32, u16, u16, u8)> =
+        std::collections::VecDeque::new();
+    let mut nodes: Vec<u32> = Vec::new();
+    let mut leaves: Vec<u32> = Vec::new();
+    let mut hard_cut = false;
+    let mut min_hard_dist = u16::MAX;
+    seen.insert(n, ());
+    queue.push_back((n, 0, 0, arx_kind(cx, n)));
+    while let Some((u, dist, trans, last_k)) = queue.pop_front() {
+        nodes.push(u);
+        let nd = cx.node(u);
+        if matches!(nd.op, OpCode::Const | OpCode::Sym) {
+            continue;
+        }
+        let is_leaf = if u == n {
+            false
+        } else if is_word_arx_boundary(cx, u)
+            && dist >= 4
+            && (trans >= FRONTIER_ARX_DROP || dist >= 8)
+        {
+            true
+        } else if dist >= FRONTIER_HARD_DEPTH || nodes.len() + queue.len() >= FRONTIER_MAX_CONE {
+            hard_cut = true;
+            min_hard_dist = min_hard_dist.min(dist);
+            true
+        } else {
+            false
+        };
+        if is_leaf {
+            leaves.push(u);
+            continue;
+        }
+        for c in nd.children() {
+            if seen.insert(c, ()).is_some() {
+                continue;
+            }
+            let ck = arx_kind(cx, c);
+            let next_trans = trans + u16::from(ck != 0 && last_k != 0 && ck != last_k);
+            let next_k = if ck != 0 { ck } else { last_k };
+            queue.push_back((c, dist + 1, next_trans, next_k));
+        }
+    }
+    r.meter.charge(Counter::PassWork, 2 * nodes.len() as u64)?;
+    let height = |i: u32| cx.meta[i as usize].height;
+    nodes.sort_by(|&a, &b| height(a).cmp(&height(b)).then_with(|| cx.order(a, b)));
+    leaves.sort_unstable();
+    leaves.dedup();
+    Ok((nodes, leaves, hard_cut, min_hard_dist))
+}
+
 /// The nodes under `n` when there are at most [`MAX_CONE`], operands before what uses them, in
 /// an order that does not depend on how the expression was built: by height, then in the
 /// context's canonical order. Otherwise whether they were counted to find that out.
@@ -677,6 +816,49 @@ fn cone(r: &mut Runner<'_, '_>, cx: &Context, n: u32) -> Result<Result<Vec<u32>,
     Ok(Ok(out))
 }
 
+/// Decides whether to lift `n` over its full cone or over a bounded ARX frontier window.
+fn scope(r: &mut Runner<'_, '_>, cx: &Context, n: u32) -> Result<Result<Scope, bool>, Stop> {
+    match cone(r, cx, n)? {
+        Ok(nodes) => {
+            let arx = compute_arx_depth(cx, &nodes);
+            let root_arx = arx.get(&n).copied().unwrap_or(0);
+            if root_arx >= ARX_FRONTIER_TRIGGER || (nodes.len() >= 256 && root_arx >= 3) {
+                let (wnodes, leaves, hard_cut, min_hard_dist) = frontier_cone(r, cx, n)?;
+                if hard_cut && min_hard_dist <= 6 {
+                    // Fan-out root whose children exceed the window cap before reaching clean
+                    // boundaries: descend to its children instead of lifting a truncated stub.
+                    return Ok(Err(false));
+                }
+                if !leaves.is_empty() && wnodes.len() < nodes.len() {
+                    return Ok(Ok(Scope::Frontier {
+                        nodes: wnodes,
+                        leaves,
+                        hard_cut,
+                    }));
+                }
+            }
+            Ok(Ok(Scope::Full(nodes)))
+        }
+        Err(counted) => {
+            if counted {
+                let (wnodes, leaves, hard_cut, min_hard_dist) = frontier_cone(r, cx, n)?;
+                let arx = compute_arx_depth(cx, &wnodes);
+                if !(hard_cut && min_hard_dist <= 6)
+                    && !leaves.is_empty()
+                    && arx.get(&n).copied().unwrap_or(0) >= 3
+                {
+                    return Ok(Ok(Scope::Frontier {
+                        nodes: wnodes,
+                        leaves,
+                        hard_cut,
+                    }));
+                }
+            }
+            Ok(Err(counted))
+        }
+    }
+}
+
 /// The pass at a root, before the walk has come to its operands: `Some` rewrite when one is
 /// taken, and the walk asks what the root became in turn, until nothing is found. The nodes
 /// under a root that was asked are not asked in the phase run.
@@ -686,8 +868,13 @@ pub(crate) fn first(
     n: u32,
 ) -> Result<Option<(u32, Fin)>, Stop> {
     r.words.covered.insert(n);
-    let nodes = match cone(r, cx, n)? {
-        Ok(nodes) => nodes,
+    let (nodes, frontier, hard_cut) = match scope(r, cx, n)? {
+        Ok(Scope::Full(nodes)) => (nodes, Vec::new(), false),
+        Ok(Scope::Frontier {
+            nodes,
+            leaves,
+            hard_cut,
+        }) => (nodes, leaves, hard_cut),
         Err(counted) => {
             // (Too large to ask, which no budget changes; its operands are asked in turn.)
             r.words.large += u32::from(counted);
@@ -695,8 +882,19 @@ pub(crate) fn first(
             return Ok(None);
         }
     };
-    for &i in &nodes {
-        r.words.covered.insert(i);
+    let _ = hard_cut;
+    if frontier.is_empty() {
+        for &i in &nodes {
+            r.words.covered.insert(i);
+        }
+    } else {
+        // Cover interior nodes of the window while leaving frontier leaves uncovered so the
+        // walk visits each lower round once in O(N) total work.
+        for &i in &nodes {
+            if frontier.binary_search(&i).is_err() {
+                r.words.covered.insert(i);
+            }
+        }
     }
     if let Some(&fin) = r.words.quiet.get(&n) {
         r.words.asked.insert(n, fin);
@@ -708,7 +906,7 @@ pub(crate) fn first(
         .or_default()
         .calls += 1;
     let mut build = core::mem::take(&mut r.words.build);
-    let out = ask(r, cx, &mut build, n, nodes);
+    let out = ask(r, cx, &mut build, n, nodes, &frontier);
     r.words.build = build;
     let (step, found) = out?;
     Ok(match step {
@@ -742,20 +940,36 @@ fn answers(
     cx: &mut Context,
     build: write::Build,
     nodes: Vec<u32>,
+    frontier: &[u32],
     with_sums: bool,
 ) -> Result<Answers, Stop> {
-    let first = leg(r, cx, lift::Lift::default(), build, nodes.clone(), None)?;
+    let cap = (!frontier.is_empty()).then_some(FRONTIER_WORK);
+    let first = leg(
+        r,
+        cx,
+        lift::Lift::default(),
+        build,
+        nodes.clone(),
+        frontier,
+        cap,
+    )?;
     let mut fin = first.fin;
-    let allow = 2 * first.work + SECOND_SLACK;
-    let mut forked = first.forked || with_sums;
+    let allow = match cap {
+        Some(c) => (2 * first.work + SECOND_SLACK).min(c),
+        None => 2 * first.work + SECOND_SLACK,
+    };
+    // On a frontier window whose first leg already hit its cap, skip the secondary legs.
+    let saturated = cap.is_some_and(|c| first.work >= c);
+    let mut forked = !saturated && (first.forked || with_sums);
     let mut values = None;
-    if first.wordy && r.words.lost < MAX_LOST {
+    if !saturated && first.wordy && r.words.lost < MAX_LOST {
         let l = leg(
             r,
             cx,
             lift::Lift::values(),
             write::Build::default(),
             nodes.clone(),
+            frontier,
             Some(allow),
         )?;
         fin = fin.and(l.fin);
@@ -770,8 +984,13 @@ fn answers(
             lift::Lift::plain(),
             write::Build::default(),
             nodes,
+            frontier,
             // (At their own answer the sums are asked as before there were atoms.)
-            (!with_sums).then_some(allow),
+            if !frontier.is_empty() || !with_sums {
+                Some(allow)
+            } else {
+                None
+            },
         )?;
         fin = fin.and(l.fin);
         if l.found.is_none() {
@@ -837,6 +1056,7 @@ fn chase(
                 lift::Lift::plain(),
                 write::Build::default(),
                 nodes,
+                &[],
                 None,
             )?;
             *fin = fin.and(l.fin);
@@ -845,7 +1065,7 @@ fn chase(
             };
             e = l.build.write(r, cx, root)?;
         } else {
-            let a = answers(r, cx, write::Build::default(), nodes, with_sums)?;
+            let a = answers(r, cx, write::Build::default(), nodes, &[], with_sums)?;
             *fin = fin.and(a.fin);
             let Some((l, root, _)) = a.least() else {
                 // (Nothing is found at `e`, which no later question changes.)
@@ -892,17 +1112,19 @@ fn unused(r: &mut Runner<'_, '_>, cx: &Context, before: u32, e: u32) -> Result<(
 /// The answer `e` for `n` under the commit rule, and whether it stands as found: with
 /// [`Strategy::words_proved`](crate::engine::Strategy::words_proved), an answer no circuit
 /// and search prove is not one.
+#[allow(clippy::too_many_arguments)]
 fn committed(
     r: &mut Runner<'_, '_>,
     cx: &mut Context,
     n: u32,
     e: u32,
     before: u32,
+    atoms: &[u32],
     fin: Fin,
     kept_ref: Option<&std::sync::Arc<Kept>>,
 ) -> Result<(Step, bool), Stop> {
     if r.inner.strategy.words_proved && e != n {
-        if let Err(more) = super::shrinks(r, cx, n, e, &[])? {
+        if let Err(more) = super::shrinks(r, cx, n, e, atoms)? {
             r.explain = None;
             r.stats
                 .passes
@@ -936,7 +1158,7 @@ fn committed(
         }
     }
     Ok((
-        finish(r, cx, PassKind::Words, n, e, before, &[], fin)?,
+        finish(r, cx, PassKind::Words, n, e, before, atoms, fin)?,
         true,
     ))
 }
@@ -949,6 +1171,7 @@ fn ask(
     build: &mut write::Build,
     n: u32,
     nodes: Vec<u32>,
+    frontier: &[u32],
 ) -> Result<(Step, bool), Stop> {
     let before = cx.len() as u32;
     // A question with a node of more than 64 bits is read within the wider bounds.
@@ -970,11 +1193,11 @@ fn ask(
     // sums alone (what was done before there were atoms) and the atoms' with every kind,
     // and the end with the smaller DAG is taken, the atoms' of two as small. What was made
     // on the way to the other is no one's.
-    let with_sums = r.words.sums_at.take() == Some(n);
-    let a = answers(r, cx, core::mem::take(build), nodes, with_sums)?;
+    let with_sums = frontier.is_empty() && r.words.sums_at.take() == Some(n);
+    let a = answers(r, cx, core::mem::take(build), nodes, frontier, with_sums)?;
     let mut fin = a.fin;
     let out = match (a.atoms(), a.sums()) {
-        (Some((la, ra, sa)), Some((ls, rs, ss))) if sa < ss => {
+        (Some((la, ra, sa)), Some((ls, rs, ss))) if frontier.is_empty() && sa < ss => {
             // (The questions on the way to the end that is not taken are questions whose
             // answers were not taken.)
             let es = ls.build.write(r, cx, rs)?;
@@ -992,12 +1215,13 @@ fn ask(
                 ea
             };
             unused(r, cx, before, e)?;
-            committed(r, cx, n, e, before, fin, None)?
+            committed(r, cx, n, e, before, frontier, fin, None)?
         }
         _ => match a.least() {
             Some((l, root, _)) => {
                 let e = l.build.write(r, cx, root)?;
-                let (step, found) = committed(r, cx, n, e, before, fin, l.kept_ref.as_ref())?;
+                let (step, found) =
+                    committed(r, cx, n, e, before, frontier, fin, l.kept_ref.as_ref())?;
                 if let Step::To(e, _) = step
                     && a.of_sums(l)
                 {

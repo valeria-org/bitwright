@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.34.3
+
+- Extended integer-word lifting (`words`) to recover exact 1-bit XOR carry differences without opaque `band` atoms, fold compound sign-bit and modular two-value equality carries, simplify opposite-sign and equal-shift floor pairs, and coalesce multi-level constant `select` trees across ripple-borrow/carry limbs into a single word-width `select` tree.
+- Added bounded-window ARX frontier lifting in `words`, local nibble/byte-assembled rotation and dual bitwise slice coalescing in `casts`/`shuffle`, O(N) low-prefix duplicate-sum deduplication in `demanded`, and negative prefix memoization + active-atom COBRA pruning in `linear_mba` so deep multi-round ARX DAGs simplify within default pass-work budgets.
+- Extended `compares` with bounded 1-bit Boolean cone collapse (up to 3 condition leaves), aligned-`select` ordering comparison push-through, top-slice `Extract` interval propagation across compound predicates, and top-byte unsigned range recognition in SWAR byte-zero tests.
+- Generalized non-overlapping power-of-two broadcast-multiply slice extraction and multi-lane provenance tracing in `casts` and `shuffle` across wide widths (including `i128`).
+
 ## 0.34.2
 
 - Fixed multi-hop rewrite cycles in `Strategy::deobfuscate` on high-byte SWAR lane expressions by tracking bounded multi-hop rewrite chains across pass phases and packing disjoint constant-addend byte lanes (including pre-XOR, `select`-keyed, complement, and nested constant add/sub lanes) into canonical single-add SWAR forms.

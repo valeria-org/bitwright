@@ -97,6 +97,7 @@ fn traced_op_emit(op: OpCode) -> bool {
             | OpCode::Or
             | OpCode::Xor
             | OpCode::Add
+            | OpCode::Mul
             | OpCode::Shl
             | OpCode::LShr
             | OpCode::AShr
@@ -231,6 +232,53 @@ fn trace_into<'a>(
             out[0] = Prov::Zero;
             get(n.a).copy_to(&mut out[1..], 0);
         }
+        OpCode::Mul => {
+            // Non-overlapping broadcast/shift multiply `a * Σ 2^(s_j)` where every gap
+            // `s_{j+1} - s_j >= used(a)` produces zero carries and exact bit copies.
+            let (src, k) = match (cx.const_val(n.a), cx.const_val(n.b)) {
+                (None, Some(k)) => (n.a, k),
+                (Some(k), None) => (n.b, k),
+                _ => return None,
+            };
+            if k.is_zero() {
+                out.fill(Prov::Zero);
+                return Some(());
+            }
+            let a = get(src);
+            let mut used = 0usize;
+            for j in (0..w).rev() {
+                if a.at(j) != Prov::Zero {
+                    used = j + 1;
+                    break;
+                }
+            }
+            if used == 0 {
+                out.fill(Prov::Zero);
+                return Some(());
+            }
+            let mut shifts: Vec<usize> = Vec::new();
+            for (li, &limb) in k.limbs().iter().enumerate() {
+                let mut set = limb;
+                while set != 0 {
+                    let pos = li * 64 + set.trailing_zeros() as usize;
+                    if pos >= w {
+                        break;
+                    }
+                    if let Some(&prev) = shifts.last()
+                        && pos < prev + used
+                    {
+                        return None;
+                    }
+                    shifts.push(pos);
+                    set &= set - 1;
+                }
+            }
+            out.fill(Prov::Zero);
+            for s in shifts {
+                let take = used.min(w - s);
+                a.copy_to(&mut out[s..s + take], 0);
+            }
+        }
         OpCode::Sub if full && n.a == n.b => out.fill(Prov::Zero),
         OpCode::And | OpCode::Or | OpCode::Xor | OpCode::Add | OpCode::Sub if full => {
             let (a, b) = (get(n.a), get(n.b));
@@ -347,7 +395,11 @@ pub(super) fn bits_of(r: &mut Runner<'_, '_>, cx: &Context, root: u32) -> Result
             continue;
         }
         let node = cx.node(i);
-        if node.width == 0 || node.width > MAX_WIDTH || !traced_op_emit(node.op) {
+        if node.width == 0
+            || node.width > MAX_WIDTH
+            || !traced_op_emit(node.op)
+            || (node.op == OpCode::Mul && !cx.is_const(node.a) && !cx.is_const(node.b))
+        {
             r.shuffle.insert(i, None);
             continue;
         }
@@ -384,7 +436,11 @@ fn runs_bounded(cx: &Context, root: u32, max_nodes: usize) -> Option<Vec<BitRun>
             continue;
         }
         let node = cx.node(i);
-        if node.width == 0 || node.width > MAX_WIDTH || !traced_op_full(node.op) {
+        if node.width == 0
+            || node.width > MAX_WIDTH
+            || !traced_op_full(node.op)
+            || (node.op == OpCode::Mul && !cx.is_const(node.a) && !cx.is_const(node.b))
+        {
             memo.insert(i, None);
             continue;
         }
@@ -880,7 +936,11 @@ fn bits_of_full(r: &mut Runner<'_, '_>, cx: &Context, root: u32) -> Result<Bits,
             continue;
         }
         let node = cx.node(i);
-        if node.width == 0 || node.width > MAX_WIDTH || !traced_op_full(node.op) {
+        if node.width == 0
+            || node.width > MAX_WIDTH
+            || !traced_op_full(node.op)
+            || (node.op == OpCode::Mul && !cx.is_const(node.a) && !cx.is_const(node.b))
+        {
             r.shuffle_full.insert(i, None);
             continue;
         }
@@ -1109,9 +1169,17 @@ fn emit(
         })?;
         return Ok((Some(built), fin));
     }
+    // If the top bits are all zero, build the low concat first and wrap in one outer `zext`
+    // so adjacent slices stay contiguous inside `concat` instead of hiding the top slice in `zext`.
+    let has_top_zero = rs.len() >= 2 && matches!(rs.last(), Some(BitRun::Const { val: false, .. }));
+    let low_runs = if has_top_zero {
+        &rs[..rs.len() - 1]
+    } else {
+        &rs[..]
+    };
     // A concat of the runs, high first.
     let mut acc: Option<u32> = None;
-    for run in rs.iter().rev() {
+    for run in low_runs.iter().rev() {
         r.meter.charge(Counter::PassWork, 1)?;
         let piece = match *run {
             BitRun::Const { val, len } => {
@@ -1132,6 +1200,9 @@ fn emit(
             None => piece,
             Some(h) => r.build(cx, |cx| cx.c_concat(h, piece))?,
         });
+    }
+    if has_top_zero && let Some(low) = acc {
+        acc = Some(r.build(cx, |cx| cx.c_zext(low, w))?);
     }
     r.meter.check()?;
     Ok((acc, Fin::FINAL))
@@ -1639,7 +1710,11 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             );
         }
     }
-    if node.width > MAX_WIDTH || !traced_op_emit(node.op) || node.op == OpCode::Const {
+    if node.width > MAX_WIDTH
+        || !traced_op_emit(node.op)
+        || node.op == OpCode::Const
+        || (node.op == OpCode::Mul && !cx.is_const(node.a) && !cx.is_const(node.b))
+    {
         return Ok(Step::Normal(pre_declined));
     }
     let Some(bits) = bits_of(r, cx, n)? else {

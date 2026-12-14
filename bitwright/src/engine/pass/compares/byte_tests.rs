@@ -11,6 +11,51 @@ fn splat(w: Width, byte: u8) -> BitVec {
     BitVec::wrapping_from_limbs(w, &[word; 8])
 }
 
+/// Matches one byte equality/inequality lane of a word: either `extract<8*i, 8>(x) ==/!= b`,
+/// or a top-byte unsigned range comparison (`x <=u 0x00ff..ff`, `0xff00..00 <=u x`, and their
+/// strict / negated counterparts).
+fn byte_lane(cx: &Context, id: u32, any: bool) -> Option<(u32, u8, u16)> {
+    let t = cx.node(id);
+    let cmp = if any { OpCode::Eq } else { OpCode::Ne };
+    if t.op == cmp && cx.wid(t.a) == 8 {
+        let lane = cx.node(t.a);
+        let k = cx.const_val(t.b)?;
+        if lane.op == OpCode::Extract && lane.b.is_multiple_of(8) {
+            return Some((lane.a, k.limbs()[0] as u8, (lane.b / 8) as u16));
+        }
+        return None;
+    }
+    if !matches!(t.op, OpCode::Ult | OpCode::Ule) {
+        return None;
+    }
+    let (ka, kb) = (cx.const_val(t.a), cx.const_val(t.b));
+    if ka.is_some() == kb.is_some() {
+        return None;
+    }
+    let w = cx.width_of(t.a);
+    let bits = w.bits();
+    if bits < 32 || !bits.is_multiple_of(8) {
+        return None;
+    }
+    let top = bits / 8 - 1;
+    let lo_mask = crate::facts::known::low_mask(w, u32::from(bits - 8));
+    let hi_min = BitVec::un_unchecked(UnOp::Not, &lo_mask);
+    let one = BitVec::wrapping_from_u64(w, 1);
+    let lo_hi = BitVec::bin_unchecked(BinOp::Add, &lo_mask, &one);
+    let hi_prev = BitVec::bin_unchecked(BinOp::Sub, &hi_min, &one);
+    match (t.op, ka, kb, any) {
+        (OpCode::Ule, None, Some(k), true) if k == lo_mask => Some((t.a, 0, top)),
+        (OpCode::Ult, None, Some(k), true) if k == lo_hi => Some((t.a, 0, top)),
+        (OpCode::Ule, Some(k), None, true) if k == hi_min => Some((t.b, 0xff, top)),
+        (OpCode::Ult, Some(k), None, true) if k == hi_prev => Some((t.b, 0xff, top)),
+        (OpCode::Ult, Some(k), None, false) if k == lo_mask => Some((t.b, 0, top)),
+        (OpCode::Ule, Some(k), None, false) if k == lo_hi => Some((t.b, 0, top)),
+        (OpCode::Ult, None, Some(k), false) if k == hi_min => Some((t.a, 0xff, top)),
+        (OpCode::Ule, None, Some(k), false) if k == hi_prev => Some((t.a, 0xff, top)),
+        _ => None,
+    }
+}
+
 /// All comparisons must cover the same complete word. A test of only a
 /// subset of the bytes would observe borrows from bytes outside that subset.
 fn joined(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Option<Step>, Stop> {
@@ -19,7 +64,9 @@ fn joined(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Option<Ste
     let cmp = if any { OpCode::Eq } else { OpCode::Ne };
     let plausible = |id| {
         let a = cx.node(id);
-        a.op == node.op || a.op == cmp && cx.wid(a.a) == 8
+        a.op == node.op
+            || (a.op == cmp && cx.wid(a.a) == 8)
+            || matches!(a.op, OpCode::Ult | OpCode::Ule)
     };
     if !plausible(node.a)
         || !plausible(node.b)
@@ -37,22 +84,15 @@ fn joined(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Option<Ste
             todo.extend([t.a, t.b]);
             continue;
         }
-        if t.op != cmp || cx.wid(t.a) != 8 {
-            return Ok(None);
-        }
-        let lane = cx.node(t.a);
-        let Some(k) = cx.const_val(t.b) else {
+        let Some((src, byte, lane_idx)) = byte_lane(cx, id, any) else {
             return Ok(None);
         };
-        if lane.op != OpCode::Extract || !lane.b.is_multiple_of(8) {
-            return Ok(None);
-        }
         r.meter.charge(Counter::PassWork, 1)?;
-        let key = (lane.a, k.limbs()[0] as u8);
+        let key = (src, byte);
         if *source.get_or_insert(key) != key {
             return Ok(None);
         }
-        lanes |= 1u64 << (lane.b / 8);
+        lanes |= 1u64 << lane_idx;
     }
     let Some((x, byte)) = source else {
         return Ok(None);

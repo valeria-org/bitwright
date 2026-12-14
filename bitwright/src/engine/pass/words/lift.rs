@@ -429,6 +429,31 @@ impl Lift {
         // Any width both sides fit in decides an unsigned comparison.
         let mut k = bit_len(kx.hi).max(bit_len(ky.hi)).max(1);
         if matches!(op, OpCode::Slt | OpCode::Sle) {
+            // Direct sign-bit comparison against 0 or -1 on compound forms: `x <s 0` and
+            // `x <=s -1` are `floor(x / 2^(w − 1))`; `0 <=s y` and `-1 <s y` are
+            // `1 − floor(y / 2^(w − 1))`. Avoiding the `+ 2^(w − 1)` wrap keeps the shift
+            // at `w − 1` so carries cancel, while single-atom `x <s 0` stays canonical.
+            let full = mask(w);
+            if fx.single().is_none()
+                && fy.is_const()
+                && ((op == OpCode::Slt && fy.c == 0) || (op == OpCode::Sle && fy.c == full))
+            {
+                let out = self.alg.floor(&fx, w - 1, Some(rx))?;
+                let id = self.alg.intern(&out)?;
+                self.less.entry(id).or_insert((fx, w));
+                return Ok(out);
+            }
+            if fy.single().is_none()
+                && fx.is_const()
+                && ((op == OpCode::Sle && fx.c == 0) || (op == OpCode::Slt && fx.c == full))
+            {
+                let not = self.alg.floor(&fy, w - 1, Some(ry))?;
+                let id = self.alg.intern(&not)?;
+                self.less.entry(id).or_insert((fy, w));
+                return self
+                    .alg
+                    .add(&Form::konst(Int::from(1)), &not, Int::from(-1));
+            }
             // The sign bits flipped: an unsigned comparison at the width.
             k = w;
             let h = Int::ONE << (w - 1);
@@ -483,24 +508,78 @@ impl Lift {
                 let d = self.alg.add(&cx_, &cy_, Int::from(-1))?;
                 let iv = span(ix, iy).meet(self.alg.interval(&d));
                 let top = mask(w);
-                let (d, k, iv) = match (iv.lo, iv.hi) {
+                let mut narrowed = match (iv.lo, iv.hi) {
                     (Some(lo), Some(hi)) if lo >= -top && hi <= top && lo <= hi => {
                         let k = bit_len(hi.max(Int::from(0)))
                             .max(bit_len((-lo).max(Int::from(0))))
                             .max(1);
-                        (d, k, iv)
+                        Some((d.clone(), k, iv))
                     }
-                    _ => (self.alg.add(&fx, &fy, Int::from(-1))?, w, span(rx, ry)),
+                    _ => None,
                 };
-                // [d = 0] = floor(d / 2^k) − floor((d − 1) / 2^k)
-                let below = self.alg.shift(&d, Int::from(-1))?;
-                let a = self.alg.floor(&d, k, Some(iv))?;
-                let down = Iv {
-                    lo: iv.lo.map(|x| x - 1),
-                    hi: iv.hi.map(|x| x - 1),
+                // Stripping multiples of `2^w` preserves `d ≡ 0 (mod 2^w)`. Whenever the
+                // reduced form spans less than `2^w`, at most one multiple of `2^w` lies in
+                // its range, turning the congruence into an exact zero test on a tighter range.
+                if narrowed.is_none()
+                    && w <= max_shift()
+                    && let Ok(d_red) = self.alg.reduce(&d, w)
+                {
+                    let iv_red = self.alg.interval(&d_red);
+                    if let (Some(lo), Some(hi)) = (iv_red.lo, iv_red.hi)
+                        && lo <= hi
+                        && hi - lo <= top
+                        && let Some(lo_up) = lo.checked_add(top)
+                    {
+                        let q = lo_up >> w;
+                        if let Some(qw) = q.checked_mul(Int::ONE << w) {
+                            if qw > hi {
+                                let e = Form::default();
+                                return if op == OpCode::Eq {
+                                    Ok(e)
+                                } else {
+                                    Ok(Form::konst(Int::ONE))
+                                };
+                            }
+                            if let Ok(d2) = self.alg.shift(&d_red, -qw) {
+                                let iv2 = Iv::new(lo - qw, hi - qw);
+                                let k2 = bit_len((hi - qw).max(Int::from(0)))
+                                    .max(bit_len((qw - lo).max(Int::from(0))))
+                                    .max(1);
+                                narrowed = Some((d2, k2, iv2));
+                            }
+                        }
+                    }
+                }
+                let (d, k, iv) = match narrowed {
+                    Some(v) => v,
+                    None => {
+                        let d0 = self.alg.add(&fx, &fy, Int::from(-1))?;
+                        let iv0 = span(rx, ry).meet(self.alg.interval(&d0));
+                        (d0, w, iv0)
+                    }
                 };
-                let b = self.alg.floor(&below, k, Some(down))?;
-                let e = self.alg.add(&a, &b, Int::from(-1))?;
+                // Where `d` only takes two consecutive values containing 0, `[d = 0]` is
+                // linear in `d` without introducing extra floor atoms.
+                let e = match (iv.lo, iv.hi) {
+                    (Some(lo), _) if lo > 0 => Form::default(),
+                    (_, Some(hi)) if hi < 0 => Form::default(),
+                    (Some(lo), Some(hi)) if lo == 0 && hi == 0 => Form::konst(Int::ONE),
+                    (Some(lo), Some(hi)) if lo == 0 && hi == 1 => {
+                        self.alg.add(&Form::konst(Int::ONE), &d, Int::from(-1))?
+                    }
+                    (Some(lo), Some(hi)) if lo == -1 && hi == 0 => self.alg.shift(&d, Int::ONE)?,
+                    _ => {
+                        // [d = 0] = floor(d / 2^k) − floor((d − 1) / 2^k)
+                        let below = self.alg.shift(&d, Int::from(-1))?;
+                        let a = self.alg.floor(&d, k, Some(iv))?;
+                        let down = Iv {
+                            lo: iv.lo.map(|x| x - 1),
+                            hi: iv.hi.map(|x| x - 1),
+                        };
+                        let b = self.alg.floor(&below, k, Some(down))?;
+                        self.alg.add(&a, &b, Int::from(-1))?
+                    }
+                };
                 let id = self.alg.intern(&e)?;
                 self.zero.entry(id).or_insert((d, k));
                 if op == OpCode::Eq {
@@ -593,6 +672,39 @@ impl Lift {
                 self.alg.add(&sum, &both, Int::from(-1))
             }
             _ => {
+                // For 0/1 forms `u, v`, any integer form `R ≡ u + v ≡ v − u (mod 2)` whose
+                // range lies in `[lo, lo + 1]` equals `u ^ v` identically without a `band`
+                // atom (`R − lo` when `lo` is even, `(lo + 1) − R` when `lo` is odd).
+                for m in [Int::from(-1), Int::ONE] {
+                    let cand = self.alg.add(v, u, m)?;
+                    let mut rt = Vec::with_capacity(cand.t.len());
+                    for &(a, c) in &cand.t {
+                        if c & Int::ONE != 0 {
+                            rt.push((a, if c > 0 { Int::ONE } else { Int::from(-1) }));
+                        }
+                    }
+                    let r = Form {
+                        c: cand.c & Int::ONE,
+                        t: rt,
+                    };
+                    if r.is_const() {
+                        return Ok(Form::konst(r.c & Int::ONE));
+                    }
+                    let iv = self.alg.interval(&r);
+                    if let (Some(lo), Some(hi)) = (iv.lo, iv.hi)
+                        && lo <= hi
+                        && hi - lo <= 1
+                    {
+                        if lo == hi {
+                            return Ok(Form::konst(lo & Int::ONE));
+                        }
+                        if lo & Int::ONE == 0 {
+                            return self.alg.shift(&r, -lo);
+                        }
+                        let neg = self.alg.scale(&r, Int::from(-1))?;
+                        return self.alg.shift(&neg, hi);
+                    }
+                }
                 let sum = self.alg.add(u, v, Int::from(1))?;
                 let both = and(self)?;
                 self.alg.add(&sum, &both, Int::from(-2))
