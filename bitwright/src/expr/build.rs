@@ -392,6 +392,37 @@ impl Context {
                         let k = self.c_uint(w, left)?;
                         return self.c_bin(BinOp::RotL, a, k);
                     }
+                    // Fold constant rotations of shift-or/xor rotation spellings directly:
+                    // `rotl((x << s) | (x >>u (W - s)), k2) == rotl(x, (s + k2) % W)` for `0 < s < W`.
+                    // (`rotl(rotl(x, k1), k2)` is left to `core.shift::rotl_rotl`.)
+                    let inner = self.node(a);
+                    let w64 = u64::from(w);
+                    if matches!(inner.op, OpCode::Or | OpCode::Xor) {
+                        let (na, nb) = (self.node(inner.a), self.node(inner.b));
+                        let pair = match (na.op, nb.op) {
+                            (OpCode::Shl, OpCode::LShr) => Some((na, nb)),
+                            (OpCode::LShr, OpCode::Shl) => Some((nb, na)),
+                            _ => None,
+                        };
+                        if let Some((shl, lshr)) = pair
+                            && shl.a == lshr.a
+                            && let (Some(sa), Some(sb)) = (
+                                self.const_val(shl.b).and_then(|v| v.to_u64()),
+                                self.const_val(lshr.b).and_then(|v| v.to_u64()),
+                            )
+                            && sa > 0
+                            && sa < w64
+                            && sb == w64 - sa
+                        {
+                            let sum = (sa + left) % w64;
+                            return if sum == 0 {
+                                Ok(shl.a)
+                            } else {
+                                let k = self.c_uint(w, sum)?;
+                                self.c_bin(BinOp::RotL, shl.a, k)
+                            };
+                        }
+                    }
                 }
             }
             BinOp::Pdep | BinOp::Pext => {

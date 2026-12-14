@@ -3364,12 +3364,17 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             }
         }
     }
-    if matches!(op, OpCode::Or | OpCode::Xor | OpCode::And | OpCode::Not)
-        && let Some(step) = packed_lane_add(r, cx, n)?
-    {
-        match step {
-            Step::Normal(f) => pre_fin = pre_fin.and(f),
-            done => return Ok(done),
+    if matches!(op, OpCode::Or | OpCode::Xor | OpCode::And | OpCode::Not) {
+        if let Some(step) = packed_lane_add(r, cx, n)? {
+            match step {
+                Step::Normal(f) => pre_fin = pre_fin.and(f),
+                done => return Ok(done),
+            }
+        } else if let Some(step) = pack_via_lane_sig(r, cx, n)? {
+            match step {
+                Step::Normal(f) => pre_fin = pre_fin.and(f),
+                done => return Ok(done),
+            }
         }
     }
     let hoisted = match hoist_cast(r, cx, n)? {
@@ -3489,11 +3494,16 @@ pub(super) fn packed_lane_add(
         return Ok(None);
     }
     let root_op = cx.node(n).op;
-    if r.chain_parent
-        .get(&n)
-        .is_some_and(|&p| matches!(cx.node(p).op, OpCode::Or | OpCode::Concat | OpCode::Zext))
-    {
-        return Ok(None);
+    if let Some(&p) = r.chain_parent.get(&n) {
+        let pop = cx.node(p).op;
+        if matches!(pop, OpCode::Or | OpCode::Concat)
+            || (pop == OpCode::Zext
+                && r.chain_parent
+                    .get(&p)
+                    .is_some_and(|&gp| matches!(cx.node(gp).op, OpCode::Or | OpCode::Concat)))
+        {
+            return Ok(None);
+        }
     }
     let ops = cx.meta[n as usize].ops;
     let arithmetic = ops & (bit(OpCode::Add) | bit(OpCode::Sub)) != 0;
@@ -3561,149 +3571,271 @@ pub(super) fn packed_lane_add(
         }
     };
 
-    // Peel casts, masks, shifts-in-place, complements, constant XORs, and 1-bit `select(c, K1, K2)`
-    // XORs down to a common width-`wb` base expression at offset 0.
+    // Peel casts, masks, shifts-in-place, complements, constant XORs, 1-bit `select(c, K1, K2)`
+    // XORs, known-constant disjoint arms, and carry-free additions down to a common base
+    // expression (of width `>= wb`) at offset 0.
     // Returns `(base, sel_xor: Option<(cond, k1_root, k2_root)>, pre_xor_root)`.
     #[allow(clippy::type_complexity)]
-    let peel_lane_base = |cx: &Context,
-                          mut id: u32,
-                          mut off: i32,
-                          mut m_cur: BitVec|
-     -> Option<(u32, Option<(u32, BitVec, BitVec)>, BitVec)> {
-        let mut pre_xor = BitVec::zero(w);
-        let mut sel_xor: Option<(u32, BitVec, BitVec)> = None;
-        for _ in 0..10 {
-            let cw = cx.wid(id);
-            if cw == 0 || cw > 512 {
-                return None;
-            }
-            let w_cur = cx.width_of(id);
-            m_cur = resize_mask(m_cur, w_cur)?;
-            if m_cur.is_zero() {
-                return None;
-            }
-            let nd = cx.node(id);
-            match nd.op {
-                OpCode::Extract => {
-                    let sw = cx.wid(nd.a);
-                    if sw > 512 {
-                        return None;
-                    }
-                    let lo = nd.b;
-                    let w_src = cx.width_of(nd.a);
-                    let m_wide = m_cur.zext(w_src).ok()?;
-                    m_cur = bv_shl(&m_wide, lo);
-                    off -= lo as i32;
-                    id = nd.a;
+    let peel_lane_base =
+        |r: &mut Runner<'_, '_>,
+         cx: &mut Context,
+         mut id: u32,
+         mut off: i32,
+         mut m_cur: BitVec,
+         fin: &mut Fin|
+         -> Result<Option<(u32, Option<(u32, BitVec, BitVec)>, BitVec)>, Stop> {
+            let mut pre_xor = BitVec::zero(w);
+            let mut sel_xor: Option<(u32, BitVec, BitVec)> = None;
+            for _ in 0..20 {
+                let cw = cx.wid(id);
+                if cw == 0 || cw > 512 {
+                    return Ok(None);
                 }
-                OpCode::Zext => {
-                    let sw = cx.wid(nd.a);
-                    let keep = mask_of(w_cur, sw);
-                    if !bv_and(&m_cur, &bv_not(&keep)).is_zero() {
-                        return None;
-                    }
-                    m_cur = m_cur.extract(0, cx.width_of(nd.a)).ok()?;
-                    id = nd.a;
+                let w_cur = cx.width_of(id);
+                let Some(m_next) = resize_mask(m_cur, w_cur) else {
+                    return Ok(None);
+                };
+                m_cur = m_next;
+                if m_cur.is_zero() {
+                    return Ok(None);
                 }
-                OpCode::And => {
-                    let pair = match (cx.const_val(nd.a), cx.const_val(nd.b)) {
-                        (None, Some(c)) => Some((nd.a, c)),
-                        (Some(c), None) => Some((nd.b, c)),
-                        _ => None,
-                    };
-                    if let Some((a, c)) = pair
-                        && bv_and(&m_cur, &c) == m_cur
-                    {
-                        id = a;
-                        continue;
-                    }
-                    break;
-                }
-                OpCode::Shl => {
-                    if let Some(s) = cx.const_val(nd.b).and_then(|v| v.to_u64())
-                        && s < u64::from(cw)
-                        && bv_and(&m_cur, &mask_of(w_cur, s as u16)).is_zero()
-                    {
-                        m_cur = bv_lshr(&m_cur, s as u32);
-                        off += s as i32;
+                let nd = cx.node(id);
+                match nd.op {
+                    OpCode::Extract => {
+                        let sw = cx.wid(nd.a);
+                        if sw > 512 {
+                            return Ok(None);
+                        }
+                        let lo = nd.b;
+                        let w_src = cx.width_of(nd.a);
+                        let Ok(m_wide) = m_cur.zext(w_src) else {
+                            return Ok(None);
+                        };
+                        m_cur = bv_shl(&m_wide, lo);
+                        off -= lo as i32;
                         id = nd.a;
-                        continue;
                     }
-                    break;
-                }
-                OpCode::LShr => {
-                    if let Some(s) = cx.const_val(nd.b).and_then(|v| v.to_u64())
-                        && s < u64::from(cw)
-                        && bv_and(&m_cur, &bv_not(&mask_of(w_cur, cw - s as u16))).is_zero()
-                    {
-                        m_cur = bv_shl(&m_cur, s as u32);
-                        off -= s as i32;
+                    OpCode::Zext => {
+                        let sw = cx.wid(nd.a);
+                        let keep = mask_of(w_cur, sw);
+                        if !bv_and(&m_cur, &bv_not(&keep)).is_zero() {
+                            return Ok(None);
+                        }
+                        let Ok(m_s) = m_cur.extract(0, cx.width_of(nd.a)) else {
+                            return Ok(None);
+                        };
+                        m_cur = m_s;
                         id = nd.a;
-                        continue;
                     }
-                    break;
-                }
-                OpCode::Not => {
-                    let mr = shift_mask_to_root(&m_cur, off)?;
-                    pre_xor = bv_xor(&pre_xor, &mr);
-                    id = nd.a;
-                }
-                OpCode::Xor => {
-                    if let Some((a, c)) = match (cx.const_val(nd.a), cx.const_val(nd.b)) {
-                        (None, Some(c)) => Some((nd.a, c)),
-                        (Some(c), None) => Some((nd.b, c)),
-                        _ => None,
-                    } {
-                        let cr = shift_mask_to_root(&bv_and(&c, &m_cur), off)?;
-                        pre_xor = bv_xor(&pre_xor, &cr);
-                        id = a;
-                        continue;
-                    }
-                    let sel_side =
-                        [(nd.a, nd.b), (nd.b, nd.a)]
-                            .into_iter()
-                            .find_map(|(s, other)| {
-                                let sn = cx.node(s);
-                                if sn.op == OpCode::Select
-                                    && cx.wid(sn.a) == 1
-                                    && let (Some(k1), Some(k2)) =
-                                        (cx.const_val(sn.b), cx.const_val(sn.c))
-                                {
-                                    Some((other, sn.a, k1, k2))
-                                } else {
-                                    None
-                                }
-                            });
-                    if let Some((other, cond, k1, k2)) = sel_side {
-                        let k1r = shift_mask_to_root(&bv_and(&k1, &m_cur), off)?;
-                        let k2r = shift_mask_to_root(&bv_and(&k2, &m_cur), off)?;
-                        // Canonicalize `select(cond, k1, k2) == select(cond, 0, k1 ^ k2) ^ k1`
-                        // so `pre_xor` is independent of how constants were split across `select`/`xor`.
-                        pre_xor = bv_xor(&pre_xor, &k1r);
-                        let diff = bv_xor(&k1r, &k2r);
-                        if !diff.is_zero() {
-                            match &mut sel_xor {
-                                None => sel_xor = Some((cond, BitVec::zero(w), diff)),
-                                Some((sc, _, s2)) if *sc == cond => {
-                                    *s2 = bv_xor(s2, &diff);
-                                }
-                                _ => break,
+                    OpCode::And => {
+                        let pair = match (cx.const_val(nd.a), cx.const_val(nd.b)) {
+                            (None, Some(c)) => Some((nd.a, c)),
+                            (Some(c), None) => Some((nd.b, c)),
+                            _ => None,
+                        };
+                        if let Some((a, c)) = pair {
+                            if bv_and(&m_cur, &c) == m_cur {
+                                id = a;
+                                continue;
+                            }
+                            break;
+                        }
+                        let mut peeled = false;
+                        for (other, test) in [(nd.b, nd.a), (nd.a, nd.b)] {
+                            let (ft, gt) = super::facts(r, cx, test)?;
+                            *fin = fin.and(gt);
+                            if let Some(ft) = ft
+                                && bv_and(&ft.known().known_one(), &m_cur) == m_cur
+                            {
+                                id = other;
+                                peeled = true;
+                                break;
                             }
                         }
-                        id = other;
-                        continue;
+                        if peeled {
+                            continue;
+                        }
+                        break;
                     }
-                    break;
+                    OpCode::Or => {
+                        if let Some((a, c)) = match (cx.const_val(nd.a), cx.const_val(nd.b)) {
+                            (None, Some(c)) => Some((nd.a, c)),
+                            (Some(c), None) => Some((nd.b, c)),
+                            _ => None,
+                        } {
+                            if bv_and(&m_cur, &c).is_zero() {
+                                id = a;
+                                continue;
+                            }
+                            break;
+                        }
+                        let mut peeled = false;
+                        for (other, test) in [(nd.b, nd.a), (nd.a, nd.b)] {
+                            let (ft, gt) = super::facts(r, cx, test)?;
+                            *fin = fin.and(gt);
+                            if let Some(ft) = ft
+                                && bv_and(&ft.known().known_zero(), &m_cur) == m_cur
+                            {
+                                id = other;
+                                peeled = true;
+                                break;
+                            }
+                        }
+                        if peeled {
+                            continue;
+                        }
+                        break;
+                    }
+                    OpCode::Add | OpCode::Sub => {
+                        let pair = match (nd.op, cx.const_val(nd.a), cx.const_val(nd.b)) {
+                            (OpCode::Add, None, Some(c)) => Some((nd.a, c)),
+                            (OpCode::Add, Some(c), None) => Some((nd.b, c)),
+                            (OpCode::Sub, None, Some(c)) => {
+                                Some((nd.a, BitVec::un_unchecked(UnOp::Neg, &c)))
+                            }
+                            _ => None,
+                        };
+                        if let Some((a, c_add)) = pair {
+                            let s = trailing_zeros(&m_cur);
+                            let hi_m = u32::from(cw) - leading_zeros(&m_cur);
+                            let span = bv_shl(&mask_of(w_cur, (hi_m - s) as u16), s);
+                            if bv_and(&c_add, &span).is_zero() {
+                                let no_carry = if s == 0 || trailing_zeros(&c_add) >= s {
+                                    true
+                                } else if c_add.bit((s - 1) as u16) == Some(false) {
+                                    let (fa, ga) = super::facts(r, cx, a)?;
+                                    *fin = fin.and(ga);
+                                    fa.is_some_and(|f| {
+                                        f.known().known_zero().bit((s - 1) as u16) == Some(true)
+                                    })
+                                } else {
+                                    false
+                                };
+                                if no_carry {
+                                    id = a;
+                                    continue;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    OpCode::Shl => {
+                        if let Some(s) = cx.const_val(nd.b).and_then(|v| v.to_u64())
+                            && s < u64::from(cw)
+                            && bv_and(&m_cur, &mask_of(w_cur, s as u16)).is_zero()
+                        {
+                            m_cur = bv_lshr(&m_cur, s as u32);
+                            off += s as i32;
+                            id = nd.a;
+                            continue;
+                        }
+                        break;
+                    }
+                    OpCode::LShr => {
+                        if let Some(s) = cx.const_val(nd.b).and_then(|v| v.to_u64())
+                            && s < u64::from(cw)
+                            && bv_and(&m_cur, &bv_not(&mask_of(w_cur, cw - s as u16))).is_zero()
+                        {
+                            m_cur = bv_shl(&m_cur, s as u32);
+                            off -= s as i32;
+                            id = nd.a;
+                            continue;
+                        }
+                        break;
+                    }
+                    OpCode::Not => {
+                        let Some(mr) = shift_mask_to_root(&m_cur, off) else {
+                            return Ok(None);
+                        };
+                        pre_xor = bv_xor(&pre_xor, &mr);
+                        id = nd.a;
+                    }
+                    OpCode::Xor => {
+                        if let Some((a, c)) = match (cx.const_val(nd.a), cx.const_val(nd.b)) {
+                            (None, Some(c)) => Some((nd.a, c)),
+                            (Some(c), None) => Some((nd.b, c)),
+                            _ => None,
+                        } {
+                            let Some(cr) = shift_mask_to_root(&bv_and(&c, &m_cur), off) else {
+                                return Ok(None);
+                            };
+                            pre_xor = bv_xor(&pre_xor, &cr);
+                            id = a;
+                            continue;
+                        }
+                        let sel_side =
+                            [(nd.a, nd.b), (nd.b, nd.a)]
+                                .into_iter()
+                                .find_map(|(s, other)| {
+                                    let sn = cx.node(s);
+                                    if sn.op == OpCode::Select
+                                        && cx.wid(sn.a) == 1
+                                        && let (Some(k1), Some(k2)) =
+                                            (cx.const_val(sn.b), cx.const_val(sn.c))
+                                    {
+                                        Some((other, sn.a, k1, k2))
+                                    } else {
+                                        None
+                                    }
+                                });
+                        if let Some((other, cond, k1, k2)) = sel_side {
+                            let Some(k1r) = shift_mask_to_root(&bv_and(&k1, &m_cur), off) else {
+                                return Ok(None);
+                            };
+                            let Some(k2r) = shift_mask_to_root(&bv_and(&k2, &m_cur), off) else {
+                                return Ok(None);
+                            };
+                            // Canonicalize `select(cond, k1, k2) == select(cond, 0, k1 ^ k2) ^ k1`
+                            // so `pre_xor` is independent of how constants were split across `select`/`xor`.
+                            pre_xor = bv_xor(&pre_xor, &k1r);
+                            let diff = bv_xor(&k1r, &k2r);
+                            if !diff.is_zero() {
+                                match &mut sel_xor {
+                                    None => sel_xor = Some((cond, BitVec::zero(w), diff)),
+                                    Some((sc, _, s2)) if *sc == cond => {
+                                        *s2 = bv_xor(s2, &diff);
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            id = other;
+                            continue;
+                        }
+                        let mut peeled = false;
+                        for (other, test) in [(nd.b, nd.a), (nd.a, nd.b)] {
+                            let (ft, gt) = super::facts(r, cx, test)?;
+                            *fin = fin.and(gt);
+                            if let Some(ft) = ft {
+                                let known =
+                                    bv_or(&ft.known().known_zero(), &ft.known().known_one());
+                                if bv_and(&known, &m_cur) == m_cur {
+                                    let ones_m = bv_and(&ft.known().known_one(), &m_cur);
+                                    if !ones_m.is_zero() {
+                                        let Some(or_r) = shift_mask_to_root(&ones_m, off) else {
+                                            return Ok(None);
+                                        };
+                                        pre_xor = bv_xor(&pre_xor, &or_r);
+                                    }
+                                    id = other;
+                                    peeled = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if peeled {
+                            continue;
+                        }
+                        break;
+                    }
+                    _ => break,
                 }
-                _ => break,
             }
-        }
-        if off == 0 && cx.wid(id) == wb {
-            Some((id, sel_xor, pre_xor))
-        } else {
-            None
-        }
-    };
+            if off == 0 && cx.wid(id) >= wb {
+                Ok(Some((id, sel_xor, pre_xor)))
+            } else {
+                Ok(None)
+            }
+        };
 
     // `(cur, bit_off, m_cur, inv, pending_add_at_cur_width)`
     let mut stack: Vec<(u32, i32, BitVec, bool, Option<BitVec>)> =
@@ -3726,6 +3858,7 @@ pub(super) fn packed_lane_add(
     }
     let mut frags: Vec<LaneFrag> = Vec::new();
     let mut add_sources: Vec<u32> = Vec::new();
+    let mut orig_swar_lo_mask: Option<BitVec> = None;
     // `(m_root, pre_xor_root)`
     let mut passthrough: Vec<(BitVec, BitVec)> = Vec::new();
     let mut global_post = BitVec::zero(w);
@@ -3922,10 +4055,9 @@ pub(super) fn packed_lane_add(
                         if m_add.is_zero() {
                             continue;
                         }
-                        let mut runs: Vec<(u32, u32)> = Vec::new();
+                        let mut runs: Vec<(u32, u32, bool)> = Vec::new();
                         let mut pos = 0u32;
                         let cw32 = u32::from(cw);
-                        let mut runs_ok = true;
                         let mut needed_msbs = BitVec::zero(w_cur);
                         let mut all_runs_mask = BitVec::zero(w_cur);
                         while pos < cw32 {
@@ -3938,7 +4070,11 @@ pub(super) fn packed_lane_add(
                                 pos += 1;
                             }
                             if pos >= cw32 {
-                                runs_ok = false;
+                                // Top-of-word run `[start..cw32)` wraps mod `2^cw` with no
+                                // external MSB barrier needed.
+                                let lane_m = bv_shl(&mask_of(w_cur, (cw32 - start) as u16), start);
+                                all_runs_mask = bv_or(&all_runs_mask, &lane_m);
+                                runs.push((start, cw32, false));
                                 break;
                             }
                             let msb_bit = bv_shl(&BitVec::one(w_cur), pos);
@@ -3947,10 +4083,10 @@ pub(super) fn packed_lane_add(
                             }
                             let lane_m = bv_shl(&mask_of(w_cur, (pos + 1 - start) as u16), start);
                             all_runs_mask = bv_or(&all_runs_mask, &lane_m);
-                            runs.push((start, pos + 1));
+                            runs.push((start, pos + 1, true));
                             pos += 1;
                         }
-                        if !runs_ok || runs.is_empty() {
+                        if runs.is_empty() {
                             continue;
                         }
                         // Find a companion `x_hi & hi_m` arm providing `needed_msbs` (if any MSBs are demanded).
@@ -4037,16 +4173,20 @@ pub(super) fn packed_lane_add(
                             };
                             global_post = bv_xor(&global_post, &pr);
                         }
-                        for (r_lo, r_end) in &runs {
-                            let lane_m = bv_shl(&mask_of(w_cur, (r_end - r_lo) as u16), *r_lo);
+                        for &(r_lo, r_end, has_msb_barrier) in &runs {
+                            let lane_m = bv_shl(&mask_of(w_cur, (r_end - r_lo) as u16), r_lo);
                             let inter = bv_and(&covered_here, &lane_m);
                             if inter.is_zero() {
                                 continue;
                             }
-                            let lo_run = bv_shl(&mask_of(w_cur, (r_end - r_lo - 1) as u16), *r_lo);
+                            let lo_run = if has_msb_barrier {
+                                bv_shl(&mask_of(w_cur, (r_end - r_lo - 1) as u16), r_lo)
+                            } else {
+                                lane_m
+                            };
                             let msb_bit = bv_shl(&BitVec::one(w_cur), r_end - 1);
                             let Some((bx_lo, sel_lo, pre_lo_raw)) =
-                                peel_lane_base(cx, x_lo, bit_off, lo_run)
+                                peel_lane_base(r, cx, x_lo, bit_off, lo_run, &mut fin)?
                             else {
                                 return Ok(None);
                             };
@@ -4056,7 +4196,7 @@ pub(super) fn packed_lane_add(
                                 return Ok(None);
                             };
                             let pre_lo = bv_xor(&pre_lo_raw, &pre_extra_root);
-                            let reads_msb = !bv_and(&inter, &msb_bit).is_zero();
+                            let reads_msb = has_msb_barrier && !bv_and(&inter, &msb_bit).is_zero();
                             if !accept_base(
                                 &mut base_id,
                                 &mut sel_cond,
@@ -4070,7 +4210,7 @@ pub(super) fn packed_lane_add(
                             let pre_hi = if reads_msb {
                                 let (_, x_hi, _) = hi_pair.unwrap();
                                 let Some((bx_hi, mut sel_hi, mut pre_hi)) =
-                                    peel_lane_base(cx, x_hi, bit_off, msb_bit)
+                                    peel_lane_base(r, cx, x_hi, bit_off, msb_bit, &mut fin)?
                                 else {
                                     return Ok(None);
                                 };
@@ -4151,6 +4291,11 @@ pub(super) fn packed_lane_add(
                         }
                         if !add_sources.contains(&arms[i]) {
                             add_sources.push(arms[i]);
+                            if add_sources.len() == 1
+                                && let Some(lr) = shift_mask_to_root(&lo_m, bit_off)
+                            {
+                                orig_swar_lo_mask = Some(lr);
+                            }
                         }
                         used_arm[i] = true;
                         if let Some((s_idx, _, _, _)) = sel_msb_arm {
@@ -4535,11 +4680,32 @@ pub(super) fn packed_lane_add(
             let tz_m = trailing_zeros(&m_root);
             let c_up_to_hi = bv_and(&c_root, &mask_of(w, hi as u16));
             if c_up_to_hi.is_zero() {
-                let Some((bx, sel_l, mut pre_l)) = peel_lane_base(cx, raw_x, bit_off, m) else {
+                stack.push((raw_x, bit_off, m, inv ^ sub_inv, None));
+                continue;
+            }
+            let tz_c = trailing_zeros(&c_up_to_hi);
+            // Carry starts at `tz_c` (below `tz_c`, `c_root` is 0 so `raw_x` passes through untouched
+            // and may itself be a multi-lane SWAR / Or / Xor / Concat sub-expression).
+            let lo_cur = tz_c as i32 - bit_off;
+            let hi_cur = hi as i32 - bit_off;
+            if lo_cur < 0 || hi_cur > i32::from(cw) {
+                return Ok(None);
+            }
+            let lane_span_cur = bv_shl(&mask_of(w_cur, (hi - tz_c) as u16), lo_cur as u32);
+            let lane_span_root = bv_shl(&mask_of(w, (hi - tz_c) as u16), tz_c);
+            let m_below_cur = bv_and(&m, &mask_of(w_cur, lo_cur as u16));
+            if !m_below_cur.is_zero() {
+                stack.push((raw_x, bit_off, m_below_cur, inv ^ sub_inv, None));
+            }
+            let dem_hi = bv_and(&m_root, &lane_span_root);
+            if !dem_hi.is_zero() {
+                let Some((bx, sel_l, mut pre_l)) =
+                    peel_lane_base(r, cx, raw_x, bit_off, lane_span_cur, &mut fin)?
+                else {
                     return Ok(None);
                 };
                 if sub_inv {
-                    pre_l = bv_xor(&pre_l, &m_root);
+                    pre_l = bv_xor(&pre_l, &lane_span_root);
                 }
                 if !accept_base(
                     &mut base_id,
@@ -4552,68 +4718,28 @@ pub(super) fn packed_lane_add(
                     return Ok(None);
                 }
                 if inv {
-                    global_post = bv_xor(&global_post, &m_root);
+                    global_post = bv_xor(&global_post, &dem_hi);
                 }
-                passthrough.push((m_root, pre_l));
-                continue;
-            }
-            let tz_c = trailing_zeros(&c_up_to_hi);
-            // Carry starts at `tz_c` (below `tz_c`, `c_root` is 0 so bits are passthrough).
-            let lo_cur = tz_c as i32 - bit_off;
-            let hi_cur = hi as i32 - bit_off;
-            if lo_cur < 0 || hi_cur > i32::from(cw) {
-                return Ok(None);
-            }
-            let lane_span_cur = bv_shl(&mask_of(w_cur, (hi - tz_c) as u16), lo_cur as u32);
-            let lane_span_root = bv_shl(&mask_of(w, (hi - tz_c) as u16), tz_c);
-            // Demanded bits strictly below `tz_c` are carry-free passthrough.
-            let m_below_cur = bv_and(&m, &mask_of(w_cur, lo_cur as u16));
-            let m_peel_cur = bv_or(&lane_span_cur, &m_below_cur);
-            let m_peel_root = bv_or(&lane_span_root, &bv_and(&m_root, &mask_of(w, tz_c as u16)));
-            let Some((bx, sel_l, mut pre_l)) = peel_lane_base(cx, raw_x, bit_off, m_peel_cur)
-            else {
-                return Ok(None);
-            };
-            if sub_inv {
-                pre_l = bv_xor(&pre_l, &m_peel_root);
-            }
-            if !accept_base(
-                &mut base_id,
-                &mut sel_cond,
-                &mut sel_k1,
-                &mut sel_k2,
-                bx,
-                sel_l,
-            ) {
-                return Ok(None);
-            }
-            if inv {
-                global_post = bv_xor(&global_post, &m_root);
-            }
-            let below_root = bv_and(&m_root, &mask_of(w, tz_c as u16));
-            if !below_root.is_zero() {
-                passthrough.push((below_root, bv_and(&pre_l, &below_root)));
-            }
-            let dem_hi = bv_and(&m_root, &lane_span_root);
-            let cm = bv_and(&c_root, &lane_span_root);
-            if hi - tz_c == 1 {
-                passthrough.push((dem_hi, bv_and(&bv_xor(&pre_l, &cm), &dem_hi)));
-            } else if !dem_hi.is_zero() {
-                let _ = tz_m;
-                if !add_sources.contains(&cur) {
-                    add_sources.push(cur);
+                let cm = bv_and(&c_root, &lane_span_root);
+                if hi - tz_c == 1 {
+                    passthrough.push((dem_hi, bv_and(&bv_xor(&pre_l, &cm), &dem_hi)));
+                } else {
+                    let _ = tz_m;
+                    if !add_sources.contains(&cur) {
+                        add_sources.push(cur);
+                    }
+                    frags.push(LaneFrag {
+                        demanded: dem_hi,
+                        lo: tz_c,
+                        hi,
+                        pre: bv_and(&pre_l, &lane_span_root),
+                        cm,
+                    });
                 }
-                frags.push(LaneFrag {
-                    demanded: dem_hi,
-                    lo: tz_c,
-                    hi,
-                    pre: bv_and(&pre_l, &lane_span_root),
-                    cm,
-                });
             }
             continue;
         }
-        let Some((bx, sel_p, mut pre_p)) = peel_lane_base(cx, cur, bit_off, m) else {
+        let Some((bx, sel_p, mut pre_p)) = peel_lane_base(r, cx, cur, bit_off, m, &mut fin)? else {
             return Ok(None);
         };
         let Some(m_root) = shift_mask_to_root(&m, bit_off) else {
@@ -4638,7 +4764,7 @@ pub(super) fn packed_lane_add(
     let Some(base) = base_id else {
         return Ok(None);
     };
-    if frags.is_empty() || add_sources.len() < 2 {
+    if frags.is_empty() || (add_sources.len() < 2 && orig_swar_lo_mask.is_none()) {
         return Ok(None);
     }
     // Combine passthrough bits first so lanes missing their carry-seed bit `lo` can reclaim it
@@ -4719,18 +4845,11 @@ pub(super) fn packed_lane_add(
     if merged.len() < 2 {
         return Ok(None);
     }
-    let mut claimed = BitVec::zero(w);
-    let mut mask_l = BitVec::zero(w);
-    let mut pre_l = BitVec::zero(w);
-    let mut konst_l = BitVec::zero(w);
-    let mut mask_h = BitVec::zero(w);
-    for lane in &merged {
-        let full_m = bv_shl(&mask_of(w, (lane.hi - lane.lo) as u16), lane.lo);
+    // First reclaim any missing carry-seed bit `lo` from `passthrough` BEFORE downward expansion
+    // so `lo` is still the true carry-entry bit `tz(lane.cm)`.
+    for lane in &mut merged {
         let lo_bit = bv_shl(&BitVec::one(w), lane.lo);
-        let mut dem = lane.demanded;
-        // Reclaim carry-seed bit `lo` from `passthrough` if missing from `dem` and `sel_cond`
-        // does not vary at bit `lo`.
-        if bv_and(&dem, &lo_bit).is_zero() {
+        if bv_and(&lane.demanded, &lo_bit).is_zero() {
             if bv_and(&pass_mask, &lo_bit) != lo_bit
                 || !bv_and(&bv_xor(&sel_k1, &sel_k2), &lo_bit).is_zero()
             {
@@ -4739,10 +4858,52 @@ pub(super) fn packed_lane_add(
             pass_mask = bv_and(&pass_mask, &bv_not(&lo_bit));
             let fix_b = bv_and(&bv_xor(&bv_xor(&pass_pre, &lane.pre), &lo_bit), &lo_bit);
             post_h = bv_xor(&post_h, &fix_b);
-            dem = bv_or(&dem, &lo_bit);
+            lane.demanded = bv_or(&lane.demanded, &lo_bit);
         }
+    }
+    // Now expand each lane downward across carry-free low passthrough bits (`konst_l == 0` below `lo`)
+    // to the natural byte/nibble boundary so SWAR adders canonicalize to uniform `0x7f..7f`/`0x80..80`
+    // masks instead of leaving `ctz(c_j)` low bits split out into the `^` mask (`0x7e`/`0x81`, `0x78`/`0x87`).
+    let mut expanded_low = BitVec::zero(w);
+    let orig_ranges: Vec<(u32, u32)> = merged.iter().map(|l| (l.lo, l.hi)).collect();
+    for (idx, lane) in merged.iter_mut().enumerate() {
+        let align = if lane.hi.is_multiple_of(8) {
+            8u32
+        } else if lane.hi.is_multiple_of(4) {
+            4u32
+        } else {
+            0u32
+        };
+        if align != 0 {
+            let target_lo = lane.lo & !(align - 1);
+            if target_lo < lane.lo {
+                let span = bv_shl(&mask_of(w, (lane.lo - target_lo) as u16), target_lo);
+                let overlaps_other = orig_ranges
+                    .iter()
+                    .enumerate()
+                    .any(|(j, &(olo, ohi))| j != idx && !(ohi <= target_lo || olo >= lane.lo));
+                if !overlaps_other && bv_and(&pass_mask, &span) == span {
+                    pass_mask = bv_and(&pass_mask, &bv_not(&span));
+                    lane.lo = target_lo;
+                    lane.demanded = bv_or(&lane.demanded, &span);
+                    lane.pre = bv_or(
+                        &bv_and(&lane.pre, &bv_not(&span)),
+                        &bv_and(&pass_pre, &span),
+                    );
+                    expanded_low = bv_or(&expanded_low, &span);
+                }
+            }
+        }
+    }
+    let mut claimed = BitVec::zero(w);
+    let mut mask_l = BitVec::zero(w);
+    let mut pre_l = BitVec::zero(w);
+    let mut konst_l = BitVec::zero(w);
+    let mut mask_h = BitVec::zero(w);
+    for lane in &merged {
+        let full_m = bv_shl(&mask_of(w, (lane.hi - lane.lo) as u16), lane.lo);
         // Every bit of `[lo..hi)` must now be accounted for.
-        if dem != full_m || !bv_and(&claimed, &full_m).is_zero() {
+        if lane.demanded != full_m || !bv_and(&claimed, &full_m).is_zero() {
             return Ok(None);
         }
         claimed = bv_or(&claimed, &full_m);
@@ -4760,31 +4921,54 @@ pub(super) fn packed_lane_add(
     mask_h = bv_or(&mask_h, &pass_mask);
     post_h = bv_xor(&post_h, &bv_and(&pass_pre, &pass_mask));
 
+    // When only one SWAR adder was present (no multi-lane merge), only commit as a strictly
+    // terminating canonicalization when `mask_l` strictly expands over the input SWAR mask.
+    let single_canon = add_sources.len() < 2;
+    if single_canon {
+        let Some(orig_lo) = orig_swar_lo_mask else {
+            return Ok(None);
+        };
+        if bv_and(&orig_lo, &mask_l) != orig_lo || mask_l == orig_lo {
+            return Ok(None);
+        }
+    }
+
     let before = cx.len() as u32;
     let e = r.build(cx, |cx| {
+        let base_w = if cx.wid(base) > wb {
+            cx.c_extract(base, 0, wb)?
+        } else {
+            base
+        };
         let ml = cx.mk_const(&mask_l)?;
         let kl = cx.mk_const(&konst_l)?;
         let mh = cx.mk_const(&mask_h)?;
-        let absorb_post = bv_and(&post_h, &bv_not(&mask_h)).is_zero();
-        let u_hi_mask = if absorb_post { post_h } else { BitVec::zero(w) };
-        let rem_post = if absorb_post { BitVec::zero(w) } else { post_h };
+        let absorbable = bv_or(&mask_h, &expanded_low);
+        let absorb_post = bv_and(&post_h, &bv_not(&absorbable)).is_zero();
+        let (pre_l_use, u_hi_mask, rem_post) = if absorb_post {
+            let exp_flip = bv_and(&post_h, &expanded_low);
+            let hi_flip = bv_and(&post_h, &mask_h);
+            (bv_xor(&pre_l, &exp_flip), hi_flip, BitVec::zero(w))
+        } else {
+            (pre_l, BitVec::zero(w), post_h)
+        };
 
         if let Some(cond) = sel_cond {
             let active = bv_or(&mask_l, &mask_h);
-            let k1 = bv_xor(&bv_and(&sel_k1, &active), &bv_or(&pre_l, &u_hi_mask));
-            let k2 = bv_xor(&bv_and(&sel_k2, &active), &bv_or(&pre_l, &u_hi_mask));
+            let k1 = bv_xor(&bv_and(&sel_k1, &active), &bv_or(&pre_l_use, &u_hi_mask));
+            let k2 = bv_xor(&bv_and(&sel_k2, &active), &bv_or(&pre_l_use, &u_hi_mask));
             let u = if k1 == k2 {
                 if k1.is_zero() {
-                    base
+                    base_w
                 } else {
                     let kc = cx.mk_const(&k1)?;
-                    cx.c_bin(BinOp::Xor, base, kc)?
+                    cx.c_bin(BinOp::Xor, base_w, kc)?
                 }
             } else {
                 let c1 = cx.mk_const(&k1)?;
                 let c2 = cx.mk_const(&k2)?;
                 let s = cx.c_select(cond, c1, c2)?;
-                cx.c_bin(BinOp::Xor, base, s)?
+                cx.c_bin(BinOp::Xor, base_w, s)?
             };
             let ul = cx.c_bin(BinOp::And, u, ml)?;
             let sum_l = cx.c_bin(BinOp::Add, ul, kl)?;
@@ -4797,27 +4981,27 @@ pub(super) fn packed_lane_add(
                 cx.c_bin(BinOp::Xor, comb, rp)
             }
         } else if absorb_post {
-            let pre_all = bv_or(&pre_l, &u_hi_mask);
+            let pre_all = bv_or(&pre_l_use, &u_hi_mask);
             let u = if pre_all.is_zero() {
-                base
+                base_w
             } else {
                 let kc = cx.mk_const(&pre_all)?;
-                cx.c_bin(BinOp::Xor, base, kc)?
+                cx.c_bin(BinOp::Xor, base_w, kc)?
             };
             let ul = cx.c_bin(BinOp::And, u, ml)?;
             let sum_l = cx.c_bin(BinOp::Add, ul, kl)?;
             let uh = cx.c_bin(BinOp::And, u, mh)?;
             cx.c_bin(BinOp::Xor, sum_l, uh)
         } else {
-            let u_lo = if pre_l.is_zero() {
-                base
+            let u_lo = if pre_l_use.is_zero() {
+                base_w
             } else {
-                let kc = cx.mk_const(&pre_l)?;
-                cx.c_bin(BinOp::Xor, base, kc)?
+                let kc = cx.mk_const(&pre_l_use)?;
+                cx.c_bin(BinOp::Xor, base_w, kc)?
             };
             let ul = cx.c_bin(BinOp::And, u_lo, ml)?;
             let sum_l = cx.c_bin(BinOp::Add, ul, kl)?;
-            let uh = cx.c_bin(BinOp::And, base, mh)?;
+            let uh = cx.c_bin(BinOp::And, base_w, mh)?;
             let comb = cx.c_bin(BinOp::Xor, sum_l, uh)?;
             let rp = cx.mk_const(&rem_post)?;
             cx.c_bin(BinOp::Xor, comb, rp)
@@ -4833,7 +5017,2105 @@ pub(super) fn packed_lane_add(
     {
         stops.push(cond);
     }
-    finish(r, cx, PassKind::Bitwise, n, e, before, &stops, fin).map(Some)
+    super::finish_with(
+        r,
+        cx,
+        PassKind::Bitwise,
+        n,
+        e,
+        before,
+        &stops,
+        fin,
+        single_canon,
+    )
+    .map(Some)
+}
+
+/// Canonical per-bit semantics of a bit inside a width `<= 64` word built from bitwise ops,
+/// shifts, slices, concats, constant adds/subs, SWAR adders, and 1-bit constant-arm `select`s
+/// over a single `(base, cond)` pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BitLane {
+    /// Constant bit `0` or `1`.
+    Const(bool),
+    /// Pure passthrough of bit `src_bit` of `base`, XORed with `flip0` (`cond=false`) / `flip1` (`cond=true`).
+    Pass {
+        src_bit: u8,
+        flip0: bool,
+        flip1: bool,
+    },
+    /// Bit `src_bit` of `((base ^ pre) + c) ^ post` with exact carry entry bit `lo < src_bit`:
+    /// - `c_low` is masked to `[lo..src_bit)` and has bit `lo` set,
+    /// - `pre0_low` (`cond=false`) and `pre1_low` (`cond=true`) are masked to `[lo..src_bit)`
+    ///   with bit `lo` of `pre0_low` canonicalized to `0` (complementing `[lo..src_bit)`,
+    ///   negating `c_low`, and flipping `(flip0, flip1)` whenever `pre0[lo] == 1`),
+    /// - `has_top`: `true` for `(base[src_bit] ^ flip) ^ carry`, `false` for `flip ^ carry`
+    ///   (pure carry-out bit before SWAR MSB XOR).
+    AddBit {
+        src_bit: u8,
+        lo: u8,
+        has_top: bool,
+        pre0_low: u64,
+        pre1_low: u64,
+        c_low: u64,
+        flip0: bool,
+        flip1: bool,
+    },
+    Opaque,
+}
+
+impl BitLane {
+    #[inline]
+    pub(super) fn invert(self) -> Self {
+        match self {
+            BitLane::Const(v) => BitLane::Const(!v),
+            BitLane::Pass {
+                src_bit,
+                flip0,
+                flip1,
+            } => BitLane::Pass {
+                src_bit,
+                flip0: !flip0,
+                flip1: !flip1,
+            },
+            BitLane::AddBit {
+                src_bit,
+                lo,
+                has_top,
+                pre0_low,
+                pre1_low,
+                c_low,
+                flip0,
+                flip1,
+            } => BitLane::AddBit {
+                src_bit,
+                lo,
+                has_top,
+                pre0_low,
+                pre1_low,
+                c_low,
+                flip0: !flip0,
+                flip1: !flip1,
+            },
+            BitLane::Opaque => BitLane::Opaque,
+        }
+    }
+
+    #[inline]
+    pub(super) fn flip_cond(self, f0: bool, f1: bool) -> Self {
+        match self {
+            BitLane::Const(v) => {
+                if f0 == f1 {
+                    BitLane::Const(v ^ f0)
+                } else {
+                    BitLane::Opaque
+                }
+            }
+            BitLane::Pass {
+                src_bit,
+                flip0,
+                flip1,
+            } => BitLane::Pass {
+                src_bit,
+                flip0: flip0 ^ f0,
+                flip1: flip1 ^ f1,
+            },
+            BitLane::AddBit {
+                src_bit,
+                lo,
+                has_top,
+                pre0_low,
+                pre1_low,
+                c_low,
+                flip0,
+                flip1,
+            } => BitLane::AddBit {
+                src_bit,
+                lo,
+                has_top,
+                pre0_low,
+                pre1_low,
+                c_low,
+                flip0: flip0 ^ f0,
+                flip1: flip1 ^ f1,
+            },
+            BitLane::Opaque => BitLane::Opaque,
+        }
+    }
+
+    /// Canonical constructor for `AddBit` over `[lo..src_bit)`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn make_add(
+        src_bit: u8,
+        lo: u8,
+        has_top: bool,
+        pre0: u64,
+        pre1: u64,
+        c: u64,
+        mut flip0: bool,
+        mut flip1: bool,
+    ) -> Self {
+        let low_span = ((1u128 << src_bit) - (1u128 << lo)) as u64;
+        let mut c_low = c & low_span;
+        let mut pre0_low = pre0 & low_span;
+        let mut pre1_low = pre1 & low_span;
+        if ((pre0_low >> lo) & 1) != 0 {
+            pre0_low ^= low_span;
+            pre1_low ^= low_span;
+            c_low = c_low.wrapping_neg() & low_span;
+            flip0 = !flip0;
+            flip1 = !flip1;
+        }
+        BitLane::AddBit {
+            src_bit,
+            lo,
+            has_top,
+            pre0_low,
+            pre1_low,
+            c_low,
+            flip0,
+            flip1,
+        }
+    }
+
+    /// Swap `cond=false` and `cond=true` branches while preserving canonical `pre0_low[lo] == 0`.
+    #[inline]
+    pub(super) fn swap_cond(self) -> Self {
+        match self {
+            BitLane::Const(v) => BitLane::Const(v),
+            BitLane::Pass {
+                src_bit,
+                flip0,
+                flip1,
+            } => BitLane::Pass {
+                src_bit,
+                flip0: flip1,
+                flip1: flip0,
+            },
+            BitLane::AddBit {
+                src_bit,
+                lo,
+                has_top,
+                pre0_low,
+                pre1_low,
+                c_low,
+                flip0,
+                flip1,
+            } => BitLane::make_add(
+                src_bit, lo, has_top, pre1_low, pre0_low, c_low, flip1, flip0,
+            ),
+            BitLane::Opaque => BitLane::Opaque,
+        }
+    }
+
+    /// Returns `Some(false)` if `self == other` identically, `Some(true)` if `self == !other`
+    /// identically, or `None` if incompatible.
+    #[inline]
+    pub(super) fn rel_to(self, other: Self) -> Option<bool> {
+        if self == other {
+            Some(false)
+        } else if self == other.invert() {
+            Some(true)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct LaneSig {
+    pub(super) width: u16,
+    pub(super) base: Option<u32>,
+    pub(super) cond: Option<u32>,
+    pub(super) bits: [BitLane; 64],
+}
+
+impl LaneSig {
+    fn const_sig(width: u16, v: u64) -> Self {
+        let mut bits = [BitLane::Const(false); 64];
+        for (i, slot) in bits.iter_mut().enumerate().take(usize::from(width)) {
+            *slot = BitLane::Const(((v >> i) & 1) != 0);
+        }
+        Self {
+            width,
+            base: None,
+            cond: None,
+            bits,
+        }
+    }
+
+    fn base_sig(id: u32, width: u16) -> Self {
+        let mut bits = [BitLane::Const(false); 64];
+        for (i, slot) in bits.iter_mut().enumerate().take(usize::from(width)) {
+            *slot = BitLane::Pass {
+                src_bit: i as u8,
+                flip0: false,
+                flip1: false,
+            };
+        }
+        Self {
+            width,
+            base: Some(id),
+            cond: None,
+            bits,
+        }
+    }
+
+    fn opaque_sig(width: u16) -> Self {
+        let mut bits = [BitLane::Const(false); 64];
+        for slot in bits.iter_mut().take(usize::from(width)) {
+            *slot = BitLane::Opaque;
+        }
+        Self {
+            width,
+            base: None,
+            cond: None,
+            bits,
+        }
+    }
+
+    fn swap_cond(&mut self, new_cond: u32) {
+        self.cond = Some(new_cond);
+        for slot in self.bits.iter_mut().take(usize::from(self.width)) {
+            *slot = slot.swap_cond();
+        }
+    }
+
+    pub(super) fn has_opaque(&self) -> bool {
+        self.bits[..usize::from(self.width)]
+            .iter()
+            .any(|b| matches!(b, BitLane::Opaque))
+    }
+
+    pub(super) fn has_add(&self) -> bool {
+        self.bits[..usize::from(self.width)]
+            .iter()
+            .any(|b| matches!(b, BitLane::AddBit { .. }))
+    }
+}
+
+fn align_lane_sigs(
+    cx: &Context,
+    a: &LaneSig,
+    b: &LaneSig,
+) -> Option<(Option<u32>, Option<u32>, LaneSig)> {
+    let base = match (a.base, b.base) {
+        (None, x) | (x, None) => x,
+        (Some(x), Some(y)) if x == y => Some(x),
+        _ => return None,
+    };
+    let mut b_aligned = b.clone();
+    let cond = match (a.cond, b.cond) {
+        (None, c) | (c, None) => c,
+        (Some(c1), Some(c2)) if c1 == c2 => Some(c1),
+        (Some(c1), Some(c2)) if complementary_conds(cx, c1, c2) => {
+            b_aligned.swap_cond(c1);
+            Some(c1)
+        }
+        _ => return None,
+    };
+    Some((base, cond, b_aligned))
+}
+
+fn lane_add_const(a: &LaneSig, c: u64) -> LaneSig {
+    #[derive(Clone, Copy)]
+    enum Carry {
+        Zero,
+        One,
+        Chain {
+            lo: u8,
+            src_base: u8,
+            pre0: u64,
+            pre1: u64,
+            c: u64,
+        },
+        Unknown,
+    }
+    let w = a.width;
+    let mut bits = [BitLane::Opaque; 64];
+    let mut carry = Carry::Zero;
+    for i in 0..usize::from(w) {
+        let ci = ((c >> i) & 1) != 0;
+        let ai = a.bits[i];
+        match (carry, ai) {
+            (Carry::Zero, BitLane::Const(v)) => {
+                bits[i] = BitLane::Const(v ^ ci);
+                carry = if v && ci { Carry::One } else { Carry::Zero };
+            }
+            (
+                Carry::Zero,
+                BitLane::Pass {
+                    src_bit,
+                    flip0,
+                    flip1,
+                },
+            ) => {
+                if !ci {
+                    bits[i] = ai;
+                } else {
+                    bits[i] = BitLane::Pass {
+                        src_bit,
+                        flip0: !flip0,
+                        flip1: !flip1,
+                    };
+                    carry = Carry::Chain {
+                        lo: i as u8,
+                        src_base: src_bit,
+                        pre0: if flip0 { 1u64 << src_bit } else { 0 },
+                        pre1: if flip1 { 1u64 << src_bit } else { 0 },
+                        c: 1u64 << src_bit,
+                    };
+                }
+            }
+            (Carry::Zero, BitLane::AddBit { .. } | BitLane::Opaque) => {
+                if !ci {
+                    bits[i] = ai;
+                } else if i + 1 == usize::from(w) {
+                    // Adding 1 at the top bit `w - 1` cannot carry out: it simply flips that bit.
+                    bits[i] = ai.invert();
+                } else {
+                    bits[i] = BitLane::Opaque;
+                    carry = Carry::Unknown;
+                }
+            }
+            (Carry::One, BitLane::Const(v)) => {
+                let sum = u8::from(v) + u8::from(ci) + 1;
+                bits[i] = BitLane::Const((sum & 1) != 0);
+                carry = if sum >= 2 { Carry::One } else { Carry::Zero };
+            }
+            (
+                Carry::One,
+                BitLane::Pass {
+                    src_bit,
+                    flip0,
+                    flip1,
+                },
+            ) => {
+                if ci {
+                    // `a[i] + 1 + 1 == a[i]` with carry-out proved `1`.
+                    bits[i] = ai;
+                } else {
+                    // `a[i] + 0 + 1` starts a carry chain identical to `Carry::Zero` with `ci = 1`.
+                    bits[i] = BitLane::Pass {
+                        src_bit,
+                        flip0: !flip0,
+                        flip1: !flip1,
+                    };
+                    carry = Carry::Chain {
+                        lo: i as u8,
+                        src_base: src_bit,
+                        pre0: if flip0 { 1u64 << src_bit } else { 0 },
+                        pre1: if flip1 { 1u64 << src_bit } else { 0 },
+                        c: 1u64 << src_bit,
+                    };
+                }
+            }
+            (Carry::One, BitLane::AddBit { .. } | BitLane::Opaque) => {
+                if ci {
+                    bits[i] = ai;
+                } else if i + 1 == usize::from(w) {
+                    bits[i] = ai.invert();
+                } else {
+                    bits[i] = BitLane::Opaque;
+                    carry = Carry::Unknown;
+                }
+            }
+            (
+                Carry::Chain {
+                    lo,
+                    src_base,
+                    pre0,
+                    pre1,
+                    c: c_acc,
+                },
+                BitLane::Const(v),
+            ) => {
+                if (!v && !ci) || (v && ci) {
+                    let top_src = src_base.saturating_add(i as u8 - lo);
+                    if top_src < 64 {
+                        bits[i] = BitLane::make_add(
+                            top_src, src_base, false, pre0, pre1, c_acc, false, false,
+                        );
+                    } else {
+                        bits[i] = BitLane::Opaque;
+                    }
+                    // `0 + 0 + cin <= 1` -> carry-out `0`; `1 + 1 + cin >= 2` -> carry-out `1`.
+                    carry = if v { Carry::One } else { Carry::Zero };
+                } else {
+                    bits[i] = BitLane::Opaque;
+                    carry = Carry::Unknown;
+                }
+            }
+            (
+                Carry::Chain {
+                    lo,
+                    src_base,
+                    mut pre0,
+                    mut pre1,
+                    c: mut c_acc,
+                },
+                BitLane::Pass {
+                    src_bit,
+                    flip0,
+                    flip1,
+                },
+            ) => {
+                let expected_src = src_base.saturating_add(i as u8 - lo);
+                if src_bit == expected_src && src_bit < 64 {
+                    bits[i] = BitLane::make_add(
+                        src_bit,
+                        src_base,
+                        true,
+                        pre0,
+                        pre1,
+                        c_acc,
+                        flip0 ^ ci,
+                        flip1 ^ ci,
+                    );
+                    if flip0 {
+                        pre0 |= 1u64 << src_bit;
+                    }
+                    if flip1 {
+                        pre1 |= 1u64 << src_bit;
+                    }
+                    if ci {
+                        c_acc |= 1u64 << src_bit;
+                    }
+                    carry = Carry::Chain {
+                        lo,
+                        src_base,
+                        pre0,
+                        pre1,
+                        c: c_acc,
+                    };
+                } else {
+                    bits[i] = BitLane::Opaque;
+                    carry = Carry::Unknown;
+                }
+            }
+            (Carry::Chain { .. } | Carry::Unknown, _) => {
+                bits[i] = BitLane::Opaque;
+                carry = Carry::Unknown;
+            }
+        }
+    }
+    LaneSig {
+        width: w,
+        base: a.base,
+        cond: a.cond,
+        bits,
+    }
+}
+
+fn lane_neg(a: &LaneSig) -> LaneSig {
+    let mut inv = a.clone();
+    for slot in inv.bits.iter_mut().take(usize::from(a.width)) {
+        *slot = slot.invert();
+    }
+    lane_add_const(&inv, 1)
+}
+
+fn lane_sub_from_const(a: &LaneSig, k: u64) -> LaneSig {
+    let mut inv = a.clone();
+    for slot in inv.bits.iter_mut().take(usize::from(a.width)) {
+        *slot = slot.invert();
+    }
+    lane_add_const(&inv, k.wrapping_add(1))
+}
+
+/// Exact bit-wise addition of two aligned `LaneSig`s whose non-constant bits are disjoint:
+/// decomposes each side into `var + const_bits`, merges disjoint `var`s with zero carries, and
+/// feeds the combined constant `const_a + const_b` into [`lane_add_const`].
+fn lane_add_sigs(cx: &Context, a: &LaneSig, b: &LaneSig) -> LaneSig {
+    let w = a.width;
+    let Some((base, cond, b_al)) = align_lane_sigs(cx, a, b) else {
+        return LaneSig::opaque_sig(w);
+    };
+    let mut merged = [BitLane::Const(false); 64];
+    let mut ka = 0u64;
+    let mut kb = 0u64;
+    for i in 0..usize::from(w) {
+        match (a.bits[i], b_al.bits[i]) {
+            (BitLane::Const(va), BitLane::Const(vb)) => {
+                if va {
+                    ka |= 1u64 << i;
+                }
+                if vb {
+                    kb |= 1u64 << i;
+                }
+            }
+            (BitLane::Const(v), x) => {
+                if v {
+                    ka |= 1u64 << i;
+                }
+                merged[i] = x;
+            }
+            (x, BitLane::Const(v)) => {
+                if v {
+                    kb |= 1u64 << i;
+                }
+                merged[i] = x;
+            }
+            _ => {
+                merged[i] = BitLane::Opaque;
+            }
+        }
+    }
+    let var_sig = LaneSig {
+        width: w,
+        base,
+        cond,
+        bits: merged,
+    };
+    lane_add_const(&var_sig, ka.wrapping_add(kb))
+}
+
+/// Flattens an additive chain `K + Σ (+t_j) + Σ (-s_k)` rooted at `id` and evaluates it via
+/// exact disjoint-variable merging: `Σ var(t_j) + Σ var(~s_k) + (K + Σ const(t_j) + Σ (const(~s_k) + 1))`.
+/// Handles idioms such as `-%10 - %11 - 1 == ~(%10 | %11)` and `((x ^ c) & m) + (y | (~x & ~m) ^ d) + k`
+/// where intermediate pairwise sums would carry across non-constant bits even though the total constant cancels.
+fn lane_add_chain(
+    cx: &Context,
+    id: u32,
+    w: u16,
+    memo: &crate::hash::IdMap<u32, LaneSig>,
+) -> Option<LaneSig> {
+    let mut terms: Vec<(u32, bool)> = Vec::new();
+    let mut konst = 0u64;
+    let mut stack = vec![(id, false)];
+    let mut steps = 0usize;
+    while let Some((cur, neg)) = stack.pop() {
+        steps += 1;
+        if steps > 32 {
+            return None;
+        }
+        if let Some(v) = cx.const_val(cur).and_then(|c| c.to_u64()) {
+            konst = if neg {
+                konst.wrapping_sub(v)
+            } else {
+                konst.wrapping_add(v)
+            };
+            continue;
+        }
+        let n = cx.node(cur);
+        match n.op {
+            OpCode::Add => {
+                stack.push((n.b, neg));
+                stack.push((n.a, neg));
+            }
+            OpCode::Sub => {
+                stack.push((n.b, !neg));
+                stack.push((n.a, neg));
+            }
+            OpCode::Neg => {
+                stack.push((n.a, !neg));
+            }
+            _ => {
+                terms.push((cur, neg));
+            }
+        }
+    }
+    if terms.len() < 2 {
+        return None;
+    }
+    let mut base: Option<u32> = None;
+    let mut cond: Option<u32> = None;
+    let mut merged = [BitLane::Const(false); 64];
+    for &(tid, neg) in &terms {
+        let mut s = memo.get(&tid)?.clone();
+        if neg {
+            for slot in s.bits.iter_mut().take(usize::from(w)) {
+                *slot = slot.invert();
+            }
+            konst = konst.wrapping_add(1);
+        }
+        match (base, s.base) {
+            (None, b) => base = b,
+            (Some(_), None) => {}
+            (Some(b1), Some(b2)) if b1 == b2 => {}
+            _ => return None,
+        }
+        match (cond, s.cond) {
+            (None, c) => cond = c,
+            (Some(_), None) => {}
+            (Some(c1), Some(c2)) if c1 == c2 => {}
+            (Some(c1), Some(c2)) if complementary_conds(cx, c1, c2) => {
+                s.swap_cond(c1);
+            }
+            _ => return None,
+        }
+        let mut tk = 0u64;
+        for i in 0..usize::from(w) {
+            match s.bits[i] {
+                BitLane::Const(false) => {}
+                BitLane::Const(true) => tk |= 1u64 << i,
+                BitLane::Opaque => return None,
+                x => {
+                    if !matches!(merged[i], BitLane::Const(false)) {
+                        return None;
+                    }
+                    merged[i] = x;
+                }
+            }
+        }
+        konst = konst.wrapping_add(tk);
+    }
+    let var_sig = LaneSig {
+        width: w,
+        base,
+        cond,
+        bits: merged,
+    };
+    let out = lane_add_const(&var_sig, konst);
+    (!out.has_opaque()).then_some(out)
+}
+
+/// Extracts a `cond`-independent modular-addition lane `u_p = ((base ^ pre)[s..s+p] + c) mod 2^p`
+/// occupying bits `s..s+p` (`2 <= p <= w - s`, `p <= 8`), returning `(p, pre_eff, c_eff, flip_mask)`
+/// (shifted down to bits `0..p`), where `bits[s + j]` equals `u_p[j]` if `flip_mask[j] == 0` and
+/// `!u_p[j]` if `flip_mask[j] == 1`. When `allow_bit_flips == false`, requires `flip_mask == 0`.
+/// Self-verified by running [`lane_add_const`] and checking [`BitLane::rel_to`] at every bit.
+pub(super) fn extract_mod_add_lane(
+    bits: &[BitLane; 64],
+    s: usize,
+    w: u16,
+    max_len: usize,
+    allow_bit_flips: bool,
+) -> Option<(usize, u64, u64, u64)> {
+    let wu = usize::from(w);
+    if s >= wu || max_len < 2 {
+        return None;
+    }
+    let max_p = (wu - s).min(8).min(max_len);
+    // Find the highest `AddBit` in `s..s+max_p` whose `lo >= s` and `has_top == true`.
+    let mut top_idx: Option<usize> = None;
+    for (i, &bi) in bits.iter().enumerate().skip(s).take(max_p) {
+        if let BitLane::AddBit {
+            src_bit,
+            lo,
+            has_top: true,
+            pre0_low,
+            pre1_low,
+            flip0,
+            flip1,
+            ..
+        } = bi
+            && usize::from(src_bit) == i
+            && usize::from(lo) >= s
+            && pre0_low == pre1_low
+            && flip0 == flip1
+        {
+            top_idx = Some(i);
+        }
+    }
+    let top_i = top_idx?;
+    let p = top_i - s + 1;
+    let BitLane::AddBit {
+        lo,
+        pre0_low,
+        c_low,
+        flip0: f_top,
+        ..
+    } = bits[top_i]
+    else {
+        return None;
+    };
+    let lo_us = usize::from(lo);
+    let BitLane::Pass {
+        src_bit: lo_sb,
+        flip0: f_lo,
+        flip1: f1_lo,
+    } = bits[lo_us]
+    else {
+        return None;
+    };
+    if usize::from(lo_sb) != lo_us || f_lo != f1_lo {
+        return None;
+    }
+    let span_lo_top = ((1u128 << top_i) - (1u128 << lo_us)) as u64;
+    let try_polarity = |neg_u: bool| -> Option<(usize, u64, u64, u64)> {
+        let (mut pre_raw, c_raw) = if !neg_u {
+            (
+                pre0_low & span_lo_top,
+                (c_low & span_lo_top) | if f_top { 1u64 << top_i } else { 0 },
+            )
+        } else {
+            (
+                (pre0_low ^ span_lo_top) & span_lo_top,
+                (c_low.wrapping_neg() & span_lo_top) | if !f_top { 1u64 << top_i } else { 0 },
+            )
+        };
+        for (i, &bi) in bits.iter().enumerate().take(lo_us).skip(s) {
+            let BitLane::Pass {
+                src_bit,
+                flip0,
+                flip1,
+            } = bi
+            else {
+                return None;
+            };
+            if usize::from(src_bit) != i || flip0 != flip1 {
+                return None;
+            }
+            if flip0 {
+                pre_raw |= 1u64 << i;
+            }
+        }
+        // Self-verify: synthesize `((base ^ pre_raw) + c_raw)` on `s..s+p` and check `rel_to`.
+        let mut synth = LaneSig::const_sig(w, 0);
+        for (i, slot) in synth.bits.iter_mut().enumerate().skip(s).take(p) {
+            let f = ((pre_raw >> i) & 1) != 0;
+            *slot = BitLane::Pass {
+                src_bit: i as u8,
+                flip0: f,
+                flip1: f,
+            };
+        }
+        let added = lane_add_const(&synth, c_raw);
+        let mut flip_mask = 0u64;
+        for j in 0..p {
+            let rel = added.bits[s + j].rel_to(bits[s + j])?;
+            if rel {
+                if !allow_bit_flips {
+                    return None;
+                }
+                flip_mask |= 1u64 << j;
+            }
+        }
+        let pmask = (1u64 << p) - 1;
+        Some((p, (pre_raw >> s) & pmask, (c_raw >> s) & pmask, flip_mask))
+    };
+    let prefer_neg = !f_lo;
+    try_polarity(prefer_neg)
+        .or_else(|| allow_bit_flips.then(|| try_polarity(!prefer_neg)).flatten())
+}
+
+/// Resolves an opaque high byte/slice `[s..w)` (`1 <= w - s <= 8`) of an `Add`/`Sub` node whose
+/// low bits `[0..s)` are already non-opaque, when the high slice is a mod-`2^(w-s)` linear
+/// combination of a `p`-bit modular-add lane `u_p = ((y_p + c) mod 2^p)` and `y_p` with
+/// `2^(w - s - p) | coeff(y_p)` (so `k * y_p == k * u_p - k * c (mod 2^(w - s))`).
+fn lane_high_slice_mul_chain(
+    cx: &Context,
+    id: u32,
+    w: u16,
+    direct: &LaneSig,
+    memo: &crate::hash::IdMap<u32, LaneSig>,
+) -> Option<LaneSig> {
+    let wu = usize::from(w);
+    let s = (0..wu).find(|&i| direct.bits[i] == BitLane::Opaque)?;
+    let m = wu - s;
+    if s == 0 || !(2..=8).contains(&m) {
+        return None;
+    }
+    let mmask = (1u64 << m) - 1;
+    let low_zero = |nid: u32| -> bool {
+        if let Some(v) = cx.const_val(nid).and_then(|c| c.to_u64()) {
+            return (v & ((1u64 << s) - 1)) == 0;
+        }
+        memo.get(&nid)
+            .is_some_and(|sig| (0..s).all(|i| sig.bits[i] == BitLane::Const(false)))
+    };
+    let hi_zero = |nid: u32| -> bool {
+        if let Some(v) = cx.const_val(nid).and_then(|c| c.to_u64()) {
+            return ((v >> s) & mmask) == 0;
+        }
+        memo.get(&nid)
+            .is_some_and(|sig| (s..wu).all(|i| sig.bits[i] == BitLane::Const(false)))
+    };
+
+    struct HiCollect<'a> {
+        leaves: Vec<(&'a LaneSig, u64)>,
+        konst: u64,
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn collect<'a>(
+        cx: &Context,
+        cur: u32,
+        s: usize,
+        wu: usize,
+        mmask: u64,
+        scale: u64,
+        depth: u8,
+        memo: &'a crate::hash::IdMap<u32, LaneSig>,
+        low_zero: &impl Fn(u32) -> bool,
+        hi_zero: &impl Fn(u32) -> bool,
+        out: &mut HiCollect<'a>,
+    ) -> Option<()> {
+        if scale == 0 {
+            return Some(());
+        }
+        if depth == 0 {
+            return None;
+        }
+        if let Some(v) = cx.const_val(cur).and_then(|c| c.to_u64()) {
+            out.konst = out.konst.wrapping_add(scale.wrapping_mul((v >> s) & mmask)) & mmask;
+            return Some(());
+        }
+        if let Some(sig) = memo.get(&cur)
+            && (s..wu).all(|i| matches!(sig.bits[i], BitLane::Const(_)))
+        {
+            let mut v = 0u64;
+            for (i, &bi) in sig.bits.iter().enumerate().take(wu).skip(s) {
+                if bi == BitLane::Const(true) {
+                    v |= 1u64 << (i - s);
+                }
+            }
+            out.konst = out.konst.wrapping_add(scale.wrapping_mul(v)) & mmask;
+            return Some(());
+        }
+        let n = cx.node(cur);
+        match n.op {
+            OpCode::Add if low_zero(n.a) || low_zero(n.b) => {
+                collect(
+                    cx,
+                    n.a,
+                    s,
+                    wu,
+                    mmask,
+                    scale,
+                    depth - 1,
+                    memo,
+                    low_zero,
+                    hi_zero,
+                    out,
+                )?;
+                collect(
+                    cx,
+                    n.b,
+                    s,
+                    wu,
+                    mmask,
+                    scale,
+                    depth - 1,
+                    memo,
+                    low_zero,
+                    hi_zero,
+                    out,
+                )
+            }
+            OpCode::Sub if low_zero(n.b) => {
+                collect(
+                    cx,
+                    n.a,
+                    s,
+                    wu,
+                    mmask,
+                    scale,
+                    depth - 1,
+                    memo,
+                    low_zero,
+                    hi_zero,
+                    out,
+                )?;
+                collect(
+                    cx,
+                    n.b,
+                    s,
+                    wu,
+                    mmask,
+                    scale.wrapping_neg() & mmask,
+                    depth - 1,
+                    memo,
+                    low_zero,
+                    hi_zero,
+                    out,
+                )
+            }
+            OpCode::Neg if low_zero(n.a) => collect(
+                cx,
+                n.a,
+                s,
+                wu,
+                mmask,
+                scale.wrapping_neg() & mmask,
+                depth - 1,
+                memo,
+                low_zero,
+                hi_zero,
+                out,
+            ),
+            OpCode::Mul => {
+                let (inner, k) = match (
+                    cx.const_val(n.a).and_then(|v| v.to_u64()),
+                    cx.const_val(n.b).and_then(|v| v.to_u64()),
+                ) {
+                    (None, Some(k)) => (n.a, k),
+                    (Some(k), None) => (n.b, k),
+                    _ => return None,
+                };
+                if !low_zero(inner) {
+                    return None;
+                }
+                collect(
+                    cx,
+                    inner,
+                    s,
+                    wu,
+                    mmask,
+                    scale.wrapping_mul(k) & mmask,
+                    depth - 1,
+                    memo,
+                    low_zero,
+                    hi_zero,
+                    out,
+                )
+            }
+            OpCode::Or | OpCode::Xor => {
+                if hi_zero(n.a) {
+                    collect(
+                        cx,
+                        n.b,
+                        s,
+                        wu,
+                        mmask,
+                        scale,
+                        depth - 1,
+                        memo,
+                        low_zero,
+                        hi_zero,
+                        out,
+                    )
+                } else if hi_zero(n.b) {
+                    collect(
+                        cx,
+                        n.a,
+                        s,
+                        wu,
+                        mmask,
+                        scale,
+                        depth - 1,
+                        memo,
+                        low_zero,
+                        hi_zero,
+                        out,
+                    )
+                } else {
+                    let sig = memo.get(&cur)?;
+                    if (s..wu).any(|i| sig.bits[i] == BitLane::Opaque) {
+                        return None;
+                    }
+                    out.leaves.push((sig, scale));
+                    Some(())
+                }
+            }
+            _ => {
+                let sig = memo.get(&cur)?;
+                if (s..wu).any(|i| sig.bits[i] == BitLane::Opaque) {
+                    return None;
+                }
+                out.leaves.push((sig, scale));
+                Some(())
+            }
+        }
+    }
+
+    let mut out = HiCollect {
+        leaves: Vec::new(),
+        konst: 0,
+    };
+    collect(
+        cx, id, s, wu, mmask, 1, 16, memo, &low_zero, &hi_zero, &mut out,
+    )?;
+    if out.leaves.len() < 2 {
+        return None;
+    }
+    let mut base = direct.base;
+    for &(lsig, _) in &out.leaves {
+        match (base, lsig.base) {
+            (None, b) => base = b,
+            (Some(_), None) => {}
+            (Some(b1), Some(b2)) if b1 == b2 => {}
+            _ => return None,
+        }
+    }
+    let base = base?;
+    // Find a `p`-bit modular-add lane `u_p` (with `p < m` and upper bits `s+p..w` zero).
+    let (u_sig, p, pre_eff, c_eff) = out.leaves.iter().find_map(|&(lsig, _)| {
+        let (p, pre, c, _) = extract_mod_add_lane(&lsig.bits, s, w, m.saturating_sub(1), false)?;
+        if p >= m || (s + p..wu).any(|i| lsig.bits[i] != BitLane::Const(false)) {
+            return None;
+        }
+        Some((lsig, p, pre, c))
+    })?;
+    let pmask = (1u64 << p) - 1;
+    let even_mask = (1u64 << (m - p)) - 1;
+    let mut k_u = 0u64;
+    let mut konst = out.konst;
+    for &(lsig, lscale) in &out.leaves {
+        if (s..wu).all(|i| lsig.bits[i] == u_sig.bits[i]) {
+            k_u = k_u.wrapping_add(lscale) & mmask;
+            continue;
+        }
+        // Check if `lsig` is `y_p` on `s..s+p` with `s+p..w` all zero and `2^(m - p) | lscale`.
+        if (lscale & even_mask) != 0 || (s + p..wu).any(|i| lsig.bits[i] != BitLane::Const(false)) {
+            return None;
+        }
+        let mut lpre = 0u64;
+        for j in 0..p {
+            let BitLane::Pass {
+                src_bit,
+                flip0,
+                flip1,
+            } = lsig.bits[s + j]
+            else {
+                return None;
+            };
+            if usize::from(src_bit) != s + j || flip0 != flip1 {
+                return None;
+            }
+            if flip0 {
+                lpre |= 1u64 << j;
+            }
+        }
+        let diff = (lpre ^ pre_eff) & pmask;
+        let c_adj = if diff == 0 {
+            c_eff
+        } else if diff == (1u64 << (p - 1)) {
+            // Flipping bit `p - 1` of `y_p` shifts `y_p` by `2^(p-1) (mod 2^p)`.
+            c_eff ^ (1u64 << (p - 1))
+        } else {
+            return None;
+        };
+        // `lscale * y_p == lscale * u_p - lscale * c_adj (mod 2^m)`.
+        k_u = k_u.wrapping_add(lscale) & mmask;
+        konst = konst.wrapping_sub(lscale.wrapping_mul(c_adj)) & mmask;
+    }
+    let mut res = direct.clone();
+    res.base = Some(base);
+    if k_u == 0 {
+        for (i, slot) in res.bits.iter_mut().enumerate().take(wu).skip(s) {
+            *slot = BitLane::Const(((konst >> (i - s)) & 1) != 0);
+        }
+        return Some(res);
+    }
+    if k_u == 1 {
+        let mut u_hi = LaneSig::const_sig(w, 0);
+        u_hi.base = Some(base);
+        u_hi.bits[s..wu].copy_from_slice(&u_sig.bits[s..wu]);
+        let added = lane_add_const(&u_hi, konst << s);
+        if (s..wu).any(|i| added.bits[i] == BitLane::Opaque) {
+            return None;
+        }
+        res.bits[s..wu].copy_from_slice(&added.bits[s..wu]);
+        return Some(res);
+    }
+    if k_u == mmask {
+        let mut u_inv = LaneSig::const_sig(w, 0);
+        u_inv.base = Some(base);
+        for i in s..wu {
+            u_inv.bits[i] = u_sig.bits[i].invert();
+        }
+        let added = lane_add_const(&u_inv, ((konst.wrapping_add(1)) & mmask) << s);
+        if (s..wu).any(|i| added.bits[i] == BitLane::Opaque) {
+            return None;
+        }
+        res.bits[s..wu].copy_from_slice(&added.bits[s..wu]);
+        return Some(res);
+    }
+    None
+}
+
+/// Computes the exact per-bit canonical lane-add signature of `root` (width `2..=64`) over a
+/// single base word (plus optional 1-bit `select` condition), caching intermediate nodes in `memo`.
+pub(super) fn lane_sig_of(
+    cx: &Context,
+    root: u32,
+    memo: &mut crate::hash::IdMap<u32, LaneSig>,
+    budget: &mut usize,
+) -> Option<LaneSig> {
+    let rw = cx.wid(root);
+    if !(2..=64).contains(&rw) {
+        return None;
+    }
+    if let Some(s) = memo.get(&root) {
+        return Some(s.clone());
+    }
+    let mut stack = vec![(root, false)];
+    while let Some((id, ready)) = stack.pop() {
+        if memo.contains_key(&id) {
+            continue;
+        }
+        let w = cx.wid(id);
+        if w == 0 || w > 64 {
+            memo.insert(id, LaneSig::opaque_sig(w.min(64)));
+            continue;
+        }
+        if !ready {
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            stack.push((id, true));
+            let n = cx.node(id);
+            match n.op {
+                OpCode::Not | OpCode::Neg | OpCode::Zext | OpCode::Extract => {
+                    stack.push((n.a, false));
+                }
+                OpCode::And
+                | OpCode::Or
+                | OpCode::Xor
+                | OpCode::Concat
+                | OpCode::Add
+                | OpCode::Sub => {
+                    stack.push((n.b, false));
+                    stack.push((n.a, false));
+                }
+                OpCode::Shl | OpCode::LShr if cx.is_const(n.b) => {
+                    stack.push((n.a, false));
+                }
+                OpCode::Select if cx.wid(n.a) == 1 => {
+                    stack.push((n.c, false));
+                    stack.push((n.b, false));
+                }
+                OpCode::Mul => {
+                    if cx.is_const(n.b) {
+                        stack.push((n.a, false));
+                    } else if cx.is_const(n.a) {
+                        stack.push((n.b, false));
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let n = cx.node(id);
+        let sig = if let Some(v) = cx.const_val(id).and_then(|c| c.to_u64()) {
+            LaneSig::const_sig(w, v)
+        } else {
+            match n.op {
+                OpCode::Not => {
+                    let mut s = memo.get(&n.a)?.clone();
+                    for slot in s.bits.iter_mut().take(usize::from(w)) {
+                        *slot = slot.invert();
+                    }
+                    s
+                }
+                OpCode::Neg => lane_neg(memo.get(&n.a)?),
+                OpCode::Zext => {
+                    if cx.wid(n.a) > 64 {
+                        LaneSig::opaque_sig(w)
+                    } else {
+                        let src = memo.get(&n.a)?;
+                        let mut s = LaneSig::const_sig(w, 0);
+                        s.base = src.base;
+                        s.cond = src.cond;
+                        let sw = usize::from(src.width.min(w));
+                        s.bits[..sw].copy_from_slice(&src.bits[..sw]);
+                        s
+                    }
+                }
+                OpCode::Extract => {
+                    if cx.wid(n.a) > 64 {
+                        LaneSig::opaque_sig(w)
+                    } else {
+                        let src = memo.get(&n.a)?;
+                        let lo = n.b as usize;
+                        let mut s = LaneSig::opaque_sig(w);
+                        s.base = src.base;
+                        s.cond = src.cond;
+                        for i in 0..usize::from(w) {
+                            if lo + i < usize::from(src.width) {
+                                s.bits[i] = src.bits[lo + i];
+                            }
+                        }
+                        s
+                    }
+                }
+                OpCode::Concat => {
+                    let hi = memo.get(&n.a)?;
+                    let lo = memo.get(&n.b)?;
+                    let lw = usize::from(lo.width);
+                    let hw = usize::from(hi.width);
+                    if let Some((base, cond, hi_al)) = align_lane_sigs(cx, lo, hi) {
+                        let mut bits = [BitLane::Const(false); 64];
+                        bits[..lw].copy_from_slice(&lo.bits[..lw]);
+                        bits[lw..lw + hw].copy_from_slice(&hi_al.bits[..hw]);
+                        LaneSig {
+                            width: w,
+                            base,
+                            cond,
+                            bits,
+                        }
+                    } else {
+                        LaneSig::opaque_sig(w)
+                    }
+                }
+                OpCode::Shl if cx.is_const(n.b) => {
+                    let sh = cx.const_val(n.b).and_then(|v| v.to_u64()).unwrap_or(64);
+                    let src = memo.get(&n.a)?;
+                    let mut s = LaneSig::const_sig(w, 0);
+                    if sh < u64::from(w) {
+                        s.base = src.base;
+                        s.cond = src.cond;
+                        let sh = sh as usize;
+                        for i in sh..usize::from(w) {
+                            s.bits[i] = src.bits[i - sh];
+                        }
+                    }
+                    s
+                }
+                OpCode::LShr if cx.is_const(n.b) => {
+                    let sh = cx.const_val(n.b).and_then(|v| v.to_u64()).unwrap_or(64);
+                    let src = memo.get(&n.a)?;
+                    let mut s = LaneSig::const_sig(w, 0);
+                    if sh < u64::from(w) {
+                        s.base = src.base;
+                        s.cond = src.cond;
+                        let sh = sh as usize;
+                        for i in 0..(usize::from(w) - sh) {
+                            s.bits[i] = src.bits[i + sh];
+                        }
+                    }
+                    s
+                }
+                OpCode::Add => {
+                    let direct = match (
+                        cx.const_val(n.a).and_then(|v| v.to_u64()),
+                        cx.const_val(n.b).and_then(|v| v.to_u64()),
+                    ) {
+                        (None, Some(k)) => lane_add_const(memo.get(&n.a)?, k),
+                        (Some(k), None) => lane_add_const(memo.get(&n.b)?, k),
+                        _ => {
+                            let (sa, sb) = (memo.get(&n.a)?, memo.get(&n.b)?);
+                            lane_add_sigs(cx, sa, sb)
+                        }
+                    };
+                    if !direct.has_opaque() {
+                        direct
+                    } else if let Some(chain) = lane_add_chain(cx, id, w, memo) {
+                        chain
+                    } else if let Some(hi_fixed) =
+                        lane_high_slice_mul_chain(cx, id, w, &direct, memo)
+                    {
+                        hi_fixed
+                    } else {
+                        direct
+                    }
+                }
+                OpCode::Sub => {
+                    let direct = match (
+                        cx.const_val(n.a).and_then(|v| v.to_u64()),
+                        cx.const_val(n.b).and_then(|v| v.to_u64()),
+                    ) {
+                        (None, Some(k)) => lane_add_const(memo.get(&n.a)?, k.wrapping_neg()),
+                        (Some(k), None) => lane_sub_from_const(memo.get(&n.b)?, k),
+                        _ => {
+                            let (sa, sb) = (memo.get(&n.a)?, memo.get(&n.b)?);
+                            lane_add_sigs(cx, sa, &lane_neg(sb))
+                        }
+                    };
+                    if !direct.has_opaque() {
+                        direct
+                    } else if let Some(chain) = lane_add_chain(cx, id, w, memo) {
+                        chain
+                    } else if let Some(hi_fixed) =
+                        lane_high_slice_mul_chain(cx, id, w, &direct, memo)
+                    {
+                        hi_fixed
+                    } else {
+                        direct
+                    }
+                }
+                OpCode::Mul => {
+                    let inner_k = match (
+                        cx.const_val(n.a).and_then(|v| v.to_u64()),
+                        cx.const_val(n.b).and_then(|v| v.to_u64()),
+                    ) {
+                        (None, Some(k)) => Some((n.a, k)),
+                        (Some(k), None) => Some((n.b, k)),
+                        _ => None,
+                    };
+                    if let Some((inner, k)) = inner_k
+                        && let Some(si) = memo.get(&inner)
+                    {
+                        let tz_a = (0..usize::from(w))
+                            .take_while(|&i| si.bits[i] == BitLane::Const(false))
+                            .count();
+                        let tz_k = if k == 0 {
+                            usize::from(w)
+                        } else {
+                            (k.trailing_zeros() as usize).min(usize::from(w))
+                        };
+                        let z = (tz_a + tz_k).min(usize::from(w));
+                        if z > 0 {
+                            let mut s = LaneSig::opaque_sig(w);
+                            s.base = si.base;
+                            s.cond = si.cond;
+                            for slot in s.bits.iter_mut().take(z) {
+                                *slot = BitLane::Const(false);
+                            }
+                            s
+                        } else {
+                            LaneSig::base_sig(id, w)
+                        }
+                    } else {
+                        LaneSig::base_sig(id, w)
+                    }
+                }
+                OpCode::Select if cx.wid(n.a) == 1 => {
+                    let c_sel = n.a;
+                    let st = memo.get(&n.b)?;
+                    let sf = memo.get(&n.c)?;
+                    let base = match (st.base, sf.base) {
+                        (None, b) | (b, None) => b,
+                        (Some(b1), Some(b2)) if b1 == b2 => Some(b1),
+                        _ => None,
+                    };
+                    let cond_ok = |s: &LaneSig| match s.cond {
+                        None => Some(false),
+                        Some(c) if c == c_sel => Some(false),
+                        Some(c) if complementary_conds(cx, c, c_sel) => Some(true),
+                        _ => None,
+                    };
+                    if let (Some(swap_t), Some(swap_f)) = (cond_ok(st), cond_ok(sf))
+                        && (st.base.is_none() || sf.base.is_none() || st.base == sf.base)
+                    {
+                        let mut bits = [BitLane::Opaque; 64];
+                        for (i, slot) in bits.iter_mut().enumerate().take(usize::from(w)) {
+                            let bt = if swap_t {
+                                st.bits[i].swap_cond()
+                            } else {
+                                st.bits[i]
+                            };
+                            let bf = if swap_f {
+                                sf.bits[i].swap_cond()
+                            } else {
+                                sf.bits[i]
+                            };
+                            *slot = match (bt, bf) {
+                                (BitLane::Const(vt), BitLane::Const(vf)) if vt == vf => {
+                                    BitLane::Const(vt)
+                                }
+                                (
+                                    BitLane::Pass {
+                                        src_bit: st_b,
+                                        flip1: ft,
+                                        ..
+                                    },
+                                    BitLane::Pass {
+                                        src_bit: sf_b,
+                                        flip0: ff,
+                                        ..
+                                    },
+                                ) if st_b == sf_b => BitLane::Pass {
+                                    src_bit: st_b,
+                                    flip0: ff,
+                                    flip1: ft,
+                                },
+                                (
+                                    BitLane::AddBit {
+                                        src_bit: st_b,
+                                        lo: lt,
+                                        has_top: ht,
+                                        pre1_low: p1,
+                                        c_low: ct,
+                                        flip1: ft,
+                                        ..
+                                    },
+                                    BitLane::AddBit {
+                                        src_bit: sf_b,
+                                        lo: lf,
+                                        has_top: hf,
+                                        pre0_low: p0,
+                                        c_low: cf,
+                                        flip0: ff,
+                                        ..
+                                    },
+                                ) if st_b == sf_b && lt == lf && ht == hf && ct == cf => {
+                                    BitLane::make_add(st_b, lt, ht, p0, p1, ct, ff, ft)
+                                }
+                                _ => BitLane::Opaque,
+                            };
+                        }
+                        LaneSig {
+                            width: w,
+                            base,
+                            cond: Some(c_sel),
+                            bits,
+                        }
+                    } else {
+                        LaneSig::base_sig(id, w)
+                    }
+                }
+                OpCode::And => {
+                    let sa = memo.get(&n.a)?;
+                    let sb = memo.get(&n.b)?;
+                    if let Some((base, cond, sb_al)) = align_lane_sigs(cx, sa, sb) {
+                        let mut bits = [BitLane::Const(false); 64];
+                        for (i, slot) in bits.iter_mut().enumerate().take(usize::from(w)) {
+                            *slot = match (sa.bits[i], sb_al.bits[i]) {
+                                (BitLane::Const(false), _) | (_, BitLane::Const(false)) => {
+                                    BitLane::Const(false)
+                                }
+                                (BitLane::Const(true), x) | (x, BitLane::Const(true)) => x,
+                                (x, y) if x != BitLane::Opaque && x == y => x,
+                                (x, y) if x != BitLane::Opaque && x == y.invert() => {
+                                    BitLane::Const(false)
+                                }
+                                _ => BitLane::Opaque,
+                            };
+                        }
+                        LaneSig {
+                            width: w,
+                            base,
+                            cond,
+                            bits,
+                        }
+                    } else {
+                        LaneSig::opaque_sig(w)
+                    }
+                }
+                OpCode::Or => {
+                    let sa = memo.get(&n.a)?;
+                    let sb = memo.get(&n.b)?;
+                    if let Some((base, cond, sb_al)) = align_lane_sigs(cx, sa, sb) {
+                        let mut bits = [BitLane::Const(false); 64];
+                        for (i, slot) in bits.iter_mut().enumerate().take(usize::from(w)) {
+                            *slot = match (sa.bits[i], sb_al.bits[i]) {
+                                (BitLane::Const(true), _) | (_, BitLane::Const(true)) => {
+                                    BitLane::Const(true)
+                                }
+                                (BitLane::Const(false), x) | (x, BitLane::Const(false)) => x,
+                                (x, y) if x != BitLane::Opaque && x == y => x,
+                                (x, y) if x != BitLane::Opaque && x == y.invert() => {
+                                    BitLane::Const(true)
+                                }
+                                _ => BitLane::Opaque,
+                            };
+                        }
+                        LaneSig {
+                            width: w,
+                            base,
+                            cond,
+                            bits,
+                        }
+                    } else {
+                        LaneSig::opaque_sig(w)
+                    }
+                }
+                OpCode::Xor => {
+                    fn const_select_of(
+                        cx: &Context,
+                        id: u32,
+                        depth: u8,
+                    ) -> Option<(u32, u64, u64)> {
+                        if depth == 0 || cx.wid(id) > 64 {
+                            return None;
+                        }
+                        let w = cx.wid(id);
+                        let wmask = u64::MAX >> (64 - w);
+                        let nd = cx.node(id);
+                        match nd.op {
+                            OpCode::Select if cx.wid(nd.a) == 1 => Some((
+                                nd.a,
+                                cx.const_val(nd.b)?.to_u64()? & wmask,
+                                cx.const_val(nd.c)?.to_u64()? & wmask,
+                            )),
+                            OpCode::Zext if cx.wid(nd.a) <= 64 => {
+                                const_select_of(cx, nd.a, depth - 1)
+                            }
+                            OpCode::Not => {
+                                let (c, k1, k2) = const_select_of(cx, nd.a, depth - 1)?;
+                                Some((c, (!k1) & wmask, (!k2) & wmask))
+                            }
+                            OpCode::And | OpCode::Or | OpCode::Xor => {
+                                let (inner, km) = match (
+                                    cx.const_val(nd.a).and_then(|v| v.to_u64()),
+                                    cx.const_val(nd.b).and_then(|v| v.to_u64()),
+                                ) {
+                                    (None, Some(k)) => (nd.a, k & wmask),
+                                    (Some(k), None) => (nd.b, k & wmask),
+                                    _ => return None,
+                                };
+                                let (c, k1, k2) = const_select_of(cx, inner, depth - 1)?;
+                                let apply = |x: u64| match nd.op {
+                                    OpCode::And => x & km,
+                                    OpCode::Or => (x | km) & wmask,
+                                    OpCode::Xor => (x ^ km) & wmask,
+                                    _ => unreachable!(),
+                                };
+                                Some((c, apply(k1), apply(k2)))
+                            }
+                            _ => None,
+                        }
+                    }
+                    let sel_side = [(n.a, n.b), (n.b, n.a)].into_iter().find_map(|(s, other)| {
+                        const_select_of(cx, s, 4).map(|(c, k1, k2)| (other, c, k1, k2))
+                    });
+                    if let Some((other, c_sel, k1, k2)) = sel_side {
+                        let mut so = memo.get(&other)?.clone();
+                        let ok = match so.cond {
+                            None => {
+                                so.cond = Some(c_sel);
+                                true
+                            }
+                            Some(prev) if prev == c_sel => true,
+                            Some(prev) if complementary_conds(cx, prev, c_sel) => {
+                                so.swap_cond(c_sel);
+                                true
+                            }
+                            _ => false,
+                        };
+                        if ok {
+                            for (i, slot) in so.bits.iter_mut().enumerate().take(usize::from(w)) {
+                                let f1 = ((k1 >> i) & 1) != 0;
+                                let f0 = ((k2 >> i) & 1) != 0;
+                                *slot = slot.flip_cond(f0, f1);
+                            }
+                            so
+                        } else {
+                            LaneSig::opaque_sig(w)
+                        }
+                    } else {
+                        let sa = memo.get(&n.a)?;
+                        let sb = memo.get(&n.b)?;
+                        if let Some((base, cond, sb_al)) = align_lane_sigs(cx, sa, sb) {
+                            let mut bits = [BitLane::Const(false); 64];
+                            for (i, slot) in bits.iter_mut().enumerate().take(usize::from(w)) {
+                                *slot = match (sa.bits[i], sb_al.bits[i]) {
+                                    (BitLane::Const(false), x) | (x, BitLane::Const(false)) => x,
+                                    (BitLane::Const(true), x) | (x, BitLane::Const(true)) => {
+                                        x.invert()
+                                    }
+                                    (x, y) if x != BitLane::Opaque && x == y => {
+                                        BitLane::Const(false)
+                                    }
+                                    (x, y) if x != BitLane::Opaque && x == y.invert() => {
+                                        BitLane::Const(true)
+                                    }
+                                    // SWAR MSB completion: `(carry_out) ^ (base[src_bit] ^ g)`
+                                    (
+                                        BitLane::AddBit {
+                                            src_bit,
+                                            lo,
+                                            has_top: false,
+                                            pre0_low,
+                                            pre1_low,
+                                            c_low,
+                                            flip0,
+                                            flip1,
+                                        },
+                                        BitLane::Pass {
+                                            src_bit: p_bit,
+                                            flip0: g0,
+                                            flip1: g1,
+                                        },
+                                    )
+                                    | (
+                                        BitLane::Pass {
+                                            src_bit: p_bit,
+                                            flip0: g0,
+                                            flip1: g1,
+                                        },
+                                        BitLane::AddBit {
+                                            src_bit,
+                                            lo,
+                                            has_top: false,
+                                            pre0_low,
+                                            pre1_low,
+                                            c_low,
+                                            flip0,
+                                            flip1,
+                                        },
+                                    ) if src_bit == p_bit => BitLane::AddBit {
+                                        src_bit,
+                                        lo,
+                                        has_top: true,
+                                        pre0_low,
+                                        pre1_low,
+                                        c_low,
+                                        flip0: flip0 ^ g0,
+                                        flip1: flip1 ^ g1,
+                                    },
+                                    _ => BitLane::Opaque,
+                                };
+                            }
+                            LaneSig {
+                                width: w,
+                                base,
+                                cond,
+                                bits,
+                            }
+                        } else {
+                            LaneSig::opaque_sig(w)
+                        }
+                    }
+                }
+                _ => LaneSig::base_sig(id, w),
+            }
+        };
+        memo.insert(id, sig);
+    }
+    memo.get(&root).cloned()
+}
+
+/// Synthesizes one canonical width-`w` (`<= 64`) SWAR adder `((u & L) + K) ^ (u & H)` matching
+/// every `Some(bit)` in `anchor[0..w]` up to a returned constant XOR mask `flip_out` (so
+/// `bit_i(emitted) ^ flip_out[i] == anchor[i]` for every `Some` bit `i`).
+pub(super) fn emit_swar_from_anchor(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    w: u16,
+    base: u32,
+    cond: Option<u32>,
+    anchor: &[Option<BitLane>; 64],
+) -> Result<Option<(u32, u64)>, Stop> {
+    if !(2..=64).contains(&w) || cx.wid(base) < w {
+        return Ok(None);
+    }
+    struct LaneBuild {
+        lo: u8,
+        hi: u8,
+        pre0: u64,
+        pre1: u64,
+        c: u64,
+    }
+    let mut lanes: Vec<LaneBuild> = Vec::new();
+    let mut pass_mask = 0u64;
+    let mut pass_f0 = 0u64;
+    let mut pass_f1 = 0u64;
+    for (i, slot) in anchor.iter().enumerate().take(usize::from(w)) {
+        let Some(b) = *slot else { continue };
+        match b {
+            BitLane::Pass {
+                src_bit,
+                flip0,
+                flip1,
+            } => {
+                if usize::from(src_bit) != i {
+                    return Ok(None);
+                }
+                let bit = 1u64 << i;
+                pass_mask |= bit;
+                if flip0 {
+                    pass_f0 |= bit;
+                }
+                if flip1 {
+                    pass_f1 |= bit;
+                }
+            }
+            BitLane::AddBit {
+                src_bit,
+                lo,
+                has_top: true,
+                pre0_low,
+                pre1_low,
+                c_low,
+                ..
+            } => {
+                if usize::from(src_bit) != i || lo >= src_bit {
+                    return Ok(None);
+                }
+                if let Some(existing) = lanes.iter_mut().find(|l| l.lo == lo) {
+                    let prev_hi = existing.hi;
+                    let overlap_hi = (prev_hi - 1).min(src_bit);
+                    let ov = ((1u128 << overlap_hi) - (1u128 << lo)) as u64;
+                    if (existing.pre0 & ov) != (pre0_low & ov)
+                        || (existing.pre1 & ov) != (pre1_low & ov)
+                        || (existing.c & ov) != (c_low & ov)
+                    {
+                        return Ok(None);
+                    }
+                    if src_bit + 1 > existing.hi {
+                        existing.hi = src_bit + 1;
+                        existing.pre0 = pre0_low;
+                        existing.pre1 = pre1_low;
+                        existing.c = c_low;
+                    }
+                } else {
+                    lanes.push(LaneBuild {
+                        lo,
+                        hi: src_bit + 1,
+                        pre0: pre0_low,
+                        pre1: pre1_low,
+                        c: c_low,
+                    });
+                }
+            }
+            _ => return Ok(None),
+        }
+    }
+    if lanes.is_empty() {
+        return Ok(None);
+    }
+    lanes.sort_by_key(|l| l.lo);
+    for pair in lanes.windows(2) {
+        if pair[0].hi > pair[1].lo {
+            return Ok(None);
+        }
+    }
+    // Expand lanes downward into carry-free low passthrough bits to byte/nibble boundaries.
+    let mut mask_l = 0u64;
+    let mut mask_h = 0u64;
+    let mut konst_l = 0u64;
+    let mut pre0_all = 0u64;
+    let mut pre1_all = 0u64;
+    let mut flip_out = 0u64;
+    let mut claimed = 0u64;
+    let prev_his: Vec<u8> = lanes.iter().map(|l| l.hi).collect();
+    for (idx, lane) in lanes.iter_mut().enumerate() {
+        let align = if lane.hi.is_multiple_of(8) {
+            8u8
+        } else if lane.hi.is_multiple_of(4) {
+            4u8
+        } else {
+            0u8
+        };
+        if align != 0 {
+            let target_lo = lane.lo & !(align - 1);
+            let min_lo = if idx > 0 { prev_his[idx - 1] } else { 0 };
+            if target_lo < lane.lo && target_lo >= min_lo {
+                let span = ((1u128 << lane.lo) - (1u128 << target_lo)) as u64;
+                if (pass_mask & span) == span {
+                    pass_mask &= !span;
+                    lane.lo = target_lo;
+                    lane.pre0 |= pass_f0 & span;
+                    lane.pre1 |= pass_f1 & span;
+                }
+            }
+        }
+        let full_m = ((1u128 << lane.hi) - (1u128 << lane.lo)) as u64;
+        let msb = 1u64 << (lane.hi - 1);
+        let lo_m = full_m ^ msb;
+        claimed |= full_m;
+        mask_l |= lo_m;
+        mask_h |= msb;
+        konst_l |= lane.c & lo_m;
+        pre0_all |= lane.pre0 & lo_m;
+        pre1_all |= lane.pre1 & lo_m;
+        // MSB `hi - 1` sits in `mask_h`; absorb its `cond`-diff into `pre1_all` (with `pre0=0`),
+        // and put its false-branch parity into `flip_out`.
+        if let Some(BitLane::AddBit { flip0, flip1, .. }) = anchor[usize::from(lane.hi - 1)] {
+            if flip0 != flip1 {
+                pre1_all |= msb;
+            }
+            if flip0 {
+                flip_out |= msb;
+            }
+        }
+        // Check interior bits `[lo .. hi - 1)` for `flip_out` and `cond`-compatibility.
+        for bit_i in lane.lo..(lane.hi - 1) {
+            let bit = 1u64 << bit_i;
+            match anchor[usize::from(bit_i)] {
+                Some(BitLane::AddBit { flip0, flip1, .. }) => {
+                    let emit0 = (((lane.pre0 ^ lane.c) >> bit_i) & 1) != 0;
+                    let emit1 = (((lane.pre1 ^ lane.c) >> bit_i) & 1) != 0;
+                    if (flip0 ^ emit0) != (flip1 ^ emit1) {
+                        return Ok(None);
+                    }
+                    if flip0 ^ emit0 {
+                        flip_out |= bit;
+                    }
+                }
+                Some(BitLane::Pass { flip0, flip1, .. }) => {
+                    let emit0 = (((lane.pre0 ^ lane.c) >> bit_i) & 1) != 0;
+                    let emit1 = (((lane.pre1 ^ lane.c) >> bit_i) & 1) != 0;
+                    if (flip0 ^ emit0) != (flip1 ^ emit1) {
+                        return Ok(None);
+                    }
+                    if flip0 ^ emit0 {
+                        flip_out |= bit;
+                    }
+                }
+                None => {}
+                _ => return Ok(None),
+            }
+        }
+    }
+    let rem_pass = pass_mask & !claimed;
+    mask_h |= rem_pass;
+    pre0_all |= pass_f0 & rem_pass;
+    pre1_all |= pass_f1 & rem_pass;
+
+    let before = cx.len() as u32;
+    let swar = r.build(cx, |cx| {
+        let base_w = if cx.wid(base) > w {
+            cx.c_extract(base, 0, w)?
+        } else {
+            base
+        };
+        let u = match cond {
+            Some(c) if pre0_all != pre1_all => {
+                let k1 = cx.mk_const_u64(w, pre1_all)?;
+                let k0 = cx.mk_const_u64(w, pre0_all)?;
+                let s = cx.c_select(c, k1, k0)?;
+                cx.c_bin(BinOp::Xor, base_w, s)?
+            }
+            _ if pre0_all != 0 => {
+                let k0 = cx.mk_const_u64(w, pre0_all)?;
+                cx.c_bin(BinOp::Xor, base_w, k0)?
+            }
+            _ => base_w,
+        };
+        let ml = cx.mk_const_u64(w, mask_l)?;
+        let kl = cx.mk_const_u64(w, konst_l)?;
+        let mh = cx.mk_const_u64(w, mask_h)?;
+        let ul = cx.c_bin(BinOp::And, u, ml)?;
+        let sum_l = cx.c_bin(BinOp::Add, ul, kl)?;
+        let uh = cx.c_bin(BinOp::And, u, mh)?;
+        cx.c_bin(BinOp::Xor, sum_l, uh)
+    })?;
+    // Verify emitted SWAR matches every `Some` bit of `anchor` via `lane_sig_of`.
+    let mut check_memo = crate::hash::IdMap::default();
+    let mut check_budget = 64usize;
+    let Some(mut emitted_sig) = lane_sig_of(cx, swar, &mut check_memo, &mut check_budget) else {
+        super::discard(r, cx, before);
+        return Ok(None);
+    };
+    if let (Some(c_want), Some(c_got)) = (cond, emitted_sig.cond)
+        && c_want != c_got
+    {
+        if complementary_conds(cx, c_want, c_got) {
+            emitted_sig.swap_cond(c_want);
+        } else {
+            super::discard(r, cx, before);
+            return Ok(None);
+        }
+    }
+    for (i, slot) in anchor.iter().enumerate().take(usize::from(w)) {
+        let Some(want) = *slot else { continue };
+        let got = if ((flip_out >> i) & 1) != 0 {
+            emitted_sig.bits[i].invert()
+        } else {
+            emitted_sig.bits[i]
+        };
+        if got != want {
+            super::discard(r, cx, before);
+            return Ok(None);
+        }
+    }
+    Ok(Some((swar, flip_out)))
+}
+
+/// Bit-level fallback for [`packed_lane_add`]: analyzes `n` (`w <= 64`) via [`lane_sig_of`]
+/// and, when every bit is a constant or aligned passthrough/modular-lane addition over a single
+/// `(base, cond)`, synthesizes one canonical SWAR adder via [`emit_swar_from_anchor`].
+pub(super) fn pack_via_lane_sig(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+) -> Result<Option<Step>, Stop> {
+    use crate::engine::dispatch::bit;
+    let w = cx.wid(n);
+    if !(8..=64).contains(&w) {
+        return Ok(None);
+    }
+    let ops = cx.meta[n as usize].ops;
+    if ops & (bit(OpCode::Add) | bit(OpCode::Sub)) == 0 {
+        return Ok(None);
+    }
+    if cx.meta[n as usize].tree <= 12 {
+        return Ok(None);
+    }
+    let mut memo = crate::hash::IdMap::default();
+    let mut budget = 128usize;
+    let Some(sig) = lane_sig_of(cx, n, &mut memo, &mut budget) else {
+        return Ok(None);
+    };
+    r.meter
+        .charge(Counter::PassWork, (128 - budget) as u64 + 1)?;
+    if sig.has_opaque() || !sig.has_add() {
+        return Ok(None);
+    }
+    let Some(base) = sig.base else {
+        return Ok(None);
+    };
+    let wmask = u64::MAX >> (64 - w);
+    let mut anchor: [Option<BitLane>; 64] = [None; 64];
+    let mut live_mask = 0u64;
+    let mut const_ones = 0u64;
+    for i in 0..usize::from(w) {
+        match sig.bits[i] {
+            BitLane::Const(false) => {}
+            BitLane::Const(true) => const_ones |= 1u64 << i,
+            b @ (BitLane::Pass { .. } | BitLane::AddBit { has_top: true, .. }) => {
+                anchor[i] = Some(b);
+                live_mask |= 1u64 << i;
+            }
+            _ => return Ok(None),
+        }
+    }
+    if live_mask == 0 {
+        return Ok(None);
+    }
+    let before = cx.len() as u32;
+    let Some((swar_id, flip_out)) = emit_swar_from_anchor(r, cx, w, base, sig.cond, &anchor)?
+    else {
+        super::discard(r, cx, before);
+        return Ok(None);
+    };
+    let flip = flip_out & live_mask;
+    let e = r.build(cx, |cx| {
+        let mut cur = if live_mask == wmask {
+            swar_id
+        } else {
+            let mk = cx.mk_const_u64(w, live_mask)?;
+            cx.c_bin(BinOp::And, swar_id, mk)?
+        };
+        if flip == wmask && live_mask == wmask {
+            cur = cx.c_un(UnOp::Not, cur)?;
+        } else if flip != 0 {
+            let fk = cx.mk_const_u64(w, flip)?;
+            cur = cx.c_bin(BinOp::Xor, cur, fk)?;
+        }
+        if const_ones != 0 {
+            let ck = cx.mk_const_u64(w, const_ones)?;
+            cur = cx.c_bin(BinOp::Or, cur, ck)?;
+        }
+        Ok(cur)
+    })?;
+    let mut stops = Vec::new();
+    if base < before && !cx.is_const(base) {
+        stops.push(base);
+    }
+    if let Some(c) = sig.cond
+        && c < before
+        && !cx.is_const(c)
+    {
+        stops.push(c);
+    }
+    finish(r, cx, PassKind::Bitwise, n, e, before, &stops, Fin::FINAL).map(Some)
+}
+
+/// Returns `true` when `n` is a bare canonical SWAR carry-barrier adder
+/// `((u & L) + K) ^ (u & H)` (optionally wrapped in constant `Xor` and/or constant `Add`/`Sub`)
+/// with `L & H == 0`, `K & !L == 0`, and `u` a base/select-XOR expression.
+/// Such expressions are irreducible lane-wise modular byte/word adds, not linear/poly MBAs.
+#[cfg(feature = "mba")]
+pub(super) fn is_bare_swar_add(cx: &Context, n: u32) -> bool {
+    let w = cx.wid(n);
+    if !(16..=64).contains(&w) {
+        return false;
+    }
+    let simple_base = |id: u32| -> Option<u32> {
+        let un = cx.node(id);
+        let is_const_sel = |sid: u32| -> bool {
+            let sn = cx.node(sid);
+            sn.op == OpCode::Select && cx.is_const(sn.b) && cx.is_const(sn.c)
+        };
+        match un.op {
+            OpCode::Sym => Some(id),
+            OpCode::Xor => {
+                if cx.node(un.a).op == OpCode::Sym && (cx.is_const(un.b) || is_const_sel(un.b)) {
+                    Some(un.a)
+                } else if cx.node(un.b).op == OpCode::Sym
+                    && (cx.is_const(un.a) || is_const_sel(un.a))
+                {
+                    Some(un.b)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+    let is_multi_lane_mask = |m: u64| -> bool {
+        if m == 0 {
+            return false;
+        }
+        let shifted = m >> m.trailing_zeros();
+        // Multi-lane carry-barrier mask: not a single contiguous bitfield `(1 << k) - 1`.
+        shifted != u64::MAX && !shifted.wrapping_add(1).is_power_of_two()
+    };
+    // Inner half of a bare multi-lane SWAR adder: `(u & L) + K` where `L` has internal
+    // carry-barrier 0-bits, `K & !L == 0`, `K & L != 0`, and `u` is a simple base/select-XOR.
+    {
+        let nn = cx.node(n);
+        if nn.op == OpCode::Add
+            && let Some((lo_and, k)) = match (
+                cx.const_val(nn.a).and_then(|v| v.to_u64()),
+                cx.const_val(nn.b).and_then(|v| v.to_u64()),
+            ) {
+                (None, Some(k)) => Some((nn.a, k)),
+                (Some(k), None) => Some((nn.b, k)),
+                _ => None,
+            }
+        {
+            let ln = cx.node(lo_and);
+            if ln.op == OpCode::And
+                && let Some((u_lo, ml)) = match (
+                    cx.const_val(ln.a).and_then(|v| v.to_u64()),
+                    cx.const_val(ln.b).and_then(|v| v.to_u64()),
+                ) {
+                    (None, Some(m)) => Some((ln.a, m)),
+                    (Some(m), None) => Some((ln.b, m)),
+                    _ => None,
+                }
+                && is_multi_lane_mask(ml)
+                && (k & !ml) == 0
+                && (k & ml) != 0
+                && simple_base(u_lo).is_some()
+            {
+                return true;
+            }
+        }
+    }
+    let mut cur = n;
+    for _ in 0..4 {
+        let nd = cx.node(cur);
+        match nd.op {
+            OpCode::Add | OpCode::Sub | OpCode::Xor | OpCode::And | OpCode::Or => {
+                match (cx.is_const(nd.a), cx.is_const(nd.b)) {
+                    (false, true) => cur = nd.a,
+                    (true, false) => cur = nd.b,
+                    _ => break,
+                }
+            }
+            OpCode::Not | OpCode::Neg => cur = nd.a,
+            _ => break,
+        }
+    }
+    let cn = cx.node(cur);
+    if cn.op != OpCode::Xor {
+        return false;
+    }
+    let check_pair = |add_side: u32, hi_side: u32| -> bool {
+        let an = cx.node(add_side);
+        if an.op != OpCode::Add {
+            return false;
+        }
+        let Some((lo_and, k)) = (match (
+            cx.const_val(an.a).and_then(|v| v.to_u64()),
+            cx.const_val(an.b).and_then(|v| v.to_u64()),
+        ) {
+            (None, Some(k)) => Some((an.a, k)),
+            (Some(k), None) => Some((an.b, k)),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let ln = cx.node(lo_and);
+        let hn = cx.node(hi_side);
+        if ln.op != OpCode::And || hn.op != OpCode::And {
+            return false;
+        }
+        let Some((u_lo, ml)) = (match (
+            cx.const_val(ln.a).and_then(|v| v.to_u64()),
+            cx.const_val(ln.b).and_then(|v| v.to_u64()),
+        ) {
+            (None, Some(m)) => Some((ln.a, m)),
+            (Some(m), None) => Some((ln.b, m)),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let Some((u_hi, mh)) = (match (
+            cx.const_val(hn.a).and_then(|v| v.to_u64()),
+            cx.const_val(hn.b).and_then(|v| v.to_u64()),
+        ) {
+            (None, Some(m)) => Some((hn.a, m)),
+            (Some(m), None) => Some((hn.b, m)),
+            _ => None,
+        }) else {
+            return false;
+        };
+        if ml == 0 || mh == 0 || (ml & mh) != 0 || (k & !ml) != 0 {
+            return false;
+        }
+        simple_base(u_lo).is_some() && simple_base(u_lo) == simple_base(u_hi)
+    };
+    check_pair(cn.a, cn.b) || check_pair(cn.b, cn.a)
 }
 
 #[cfg(test)]

@@ -217,6 +217,9 @@ pub(crate) struct Scratch {
     bitpos_none: crate::hash::IdSet<u32>,
     /// `(node, k, exact_prefix)` triples where `simplify_prefix` found no smaller modulo-`2^k` form.
     prefix_none: crate::hash::IdSet<(u32, u16, bool)>,
+    /// Set once `solve_lane_linear_mba` collapses a sum in this call so its immediate bitwise
+    /// parent can pack into one canonical SWAR adder before `Phase::Mba` runs.
+    lane_solved: bool,
     /// Reusable workspace for bit-position arbitrary-mask linear MBA proving & normalization.
     bitpos: super::bitpos_mba::LinearWorkspace,
 }
@@ -3009,7 +3012,14 @@ fn solve_select_coeff_mba(
             OpCode::Select if cx.is_const(nd.b) && cx.is_const(nd.c) => {
                 selects.push(id);
             }
-            OpCode::Add | OpCode::Sub | OpCode::Neg | OpCode::Mul => {
+            OpCode::Add
+            | OpCode::Sub
+            | OpCode::Neg
+            | OpCode::Mul
+            | OpCode::And
+            | OpCode::Or
+            | OpCode::Xor
+            | OpCode::Not => {
                 spine.push(id);
                 stack.extend(nd.children());
             }
@@ -3242,6 +3252,565 @@ fn solve_masked_linear_mba(
     Ok(Some(step))
 }
 
+/// Collapses a linear combination `bias + Σ coeff_r * t_r` (width `8..=64`) whose terms are
+/// bitwise/masked/concatenated/shifted-byte/SWAR per-lane modular additions over a single
+/// `(base, cond)` word into `const + k * ((S & live) ^ xor_mask)` where `S` is either an
+/// existing node in the sum or one synthesized canonical SWAR word.
+fn solve_lane_linear_mba(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+) -> Result<Option<Step>, Stop> {
+    use super::bitwise::{
+        BitLane, LaneSig, complementary_conds, emit_swar_from_anchor, extract_mod_add_lane,
+        lane_sig_of,
+    };
+
+    if !matches!(cx.node(n).op, OpCode::Add | OpCode::Sub) {
+        return Ok(None);
+    }
+    if r.chain_parent
+        .get(&n)
+        .is_some_and(|&p| matches!(cx.node(p).op, OpCode::Add | OpCode::Sub | OpCode::Neg))
+    {
+        return Ok(None);
+    }
+    let w = cx.wid(n);
+    if !(8..=64).contains(&w) {
+        return Ok(None);
+    }
+    let Some((bias_bv, mut terms)) = flatten_top_linear(cx, n) else {
+        return Ok(None);
+    };
+    if terms.len() < 2 {
+        return Ok(None);
+    }
+    let wmask = u64::MAX >> (64 - w);
+    let mut bias = bias_bv.to_u64().unwrap_or(0) & wmask;
+
+    // Align unmasked linear terms `v` with a shifted sibling `other = v + K` (or `v - K`)
+    // appearing inside bitwise masks of the same sum (e.g. `-%1 * W + (%2 & M) * W'` where
+    // `%2 = %1 + 0x3100000000000000`).
+    let mut shifted_of: IdMap<u32, (u32, u64)> = IdMap::default();
+    let mut scan_seen: IdMap<u32, ()> = IdMap::default();
+    let mut scan_stack: Vec<u32> = terms.iter().map(|&(id, _)| id).collect();
+    while let Some(id) = scan_stack.pop() {
+        if scan_seen.insert(id, ()).is_some() || scan_seen.len() > 64 {
+            continue;
+        }
+        let nd = cx.node(id);
+        match nd.op {
+            OpCode::And | OpCode::Or | OpCode::Xor | OpCode::Not => {
+                scan_stack.extend(nd.children());
+            }
+            OpCode::Add if cx.wid(id) == w => {
+                if let Some((a, c)) = match (
+                    cx.const_val(nd.a).and_then(|v| v.to_u64()),
+                    cx.const_val(nd.b).and_then(|v| v.to_u64()),
+                ) {
+                    (None, Some(c)) => Some((nd.a, c & wmask)),
+                    (Some(c), None) => Some((nd.b, c & wmask)),
+                    _ => None,
+                } {
+                    shifted_of.entry(a).or_insert((id, c));
+                }
+            }
+            OpCode::Sub if cx.wid(id) == w => {
+                if let Some(c) = cx.const_val(nd.b).and_then(|v| v.to_u64()) {
+                    shifted_of
+                        .entry(nd.a)
+                        .or_insert((id, (c & wmask).wrapping_neg() & wmask));
+                }
+            }
+            _ => {}
+        }
+    }
+    for (t_id, coeff_bv) in &mut terms {
+        if let Some(&(other, delta)) = shifted_of.get(t_id)
+            && other != *t_id
+        {
+            let c = coeff_bv.to_u64().unwrap_or(0) & wmask;
+            bias = bias.wrapping_sub(c.wrapping_mul(delta)) & wmask;
+            *t_id = other;
+        }
+    }
+
+    let mut memo: IdMap<u32, LaneSig> = IdMap::default();
+    let mut budget = 1024usize;
+    let mut sigs: Vec<(LaneSig, u64)> = Vec::with_capacity(terms.len());
+    let mut any_add = false;
+    for &(t_id, coeff_bv) in &terms {
+        let Some(mut sig) = lane_sig_of(cx, t_id, &mut memo, &mut budget) else {
+            return Ok(None);
+        };
+        let mut coeff = coeff_bv.to_u64().unwrap_or(0) & wmask;
+        let tz = if coeff == 0 {
+            u32::from(w)
+        } else {
+            coeff.trailing_zeros().min(u32::from(w))
+        };
+        let live_hi = usize::from(w).saturating_sub(tz as usize);
+        // Align right-shifted terms whose multiplier has enough trailing zeros:
+        // `(t >>u d) * (k << d) == ((t >>u d) << d) * k (mod 2^w)`.
+        if tz > 0 && live_hi > 0 {
+            let mut shift_opt: Option<Option<u16>> = None;
+            for (i, &bi) in sig.bits.iter().enumerate().take(live_hi) {
+                let sb = match bi {
+                    BitLane::Const(_) => continue,
+                    BitLane::Pass { src_bit, .. } | BitLane::AddBit { src_bit, .. } => {
+                        u16::from(src_bit)
+                    }
+                    BitLane::Opaque => {
+                        shift_opt = Some(None);
+                        break;
+                    }
+                };
+                if sb <= i as u16 {
+                    shift_opt = Some(None);
+                    break;
+                }
+                let d = sb - i as u16;
+                match shift_opt {
+                    None => shift_opt = Some(Some(d)),
+                    Some(Some(prev)) if prev == d => {}
+                    _ => {
+                        shift_opt = Some(None);
+                        break;
+                    }
+                }
+            }
+            if let Some(Some(d)) = shift_opt
+                && u32::from(d) <= tz
+                && d < w
+            {
+                let d_us = usize::from(d);
+                let wu = usize::from(w);
+                let mut shifted = [BitLane::Const(false); 64];
+                shifted[d_us..wu].copy_from_slice(&sig.bits[..(wu - d_us)]);
+                sig.bits = shifted;
+                coeff >>= u32::from(d);
+            }
+        }
+        let tz2 = if coeff == 0 {
+            u32::from(w)
+        } else {
+            coeff.trailing_zeros().min(u32::from(w))
+        };
+        let live_hi2 = usize::from(w).saturating_sub(tz2 as usize);
+        sig.bits[live_hi2..usize::from(w)].fill(BitLane::Const(false));
+        if sig.has_opaque() {
+            return Ok(None);
+        }
+        any_add |= sig.has_add();
+        sigs.push((sig, coeff));
+    }
+    r.meter
+        .charge(Counter::PassWork, (1024 - budget) as u64 + 1)?;
+    if !any_add {
+        return Ok(None);
+    }
+
+    // Align every term onto one `(base, cond)` pair.
+    let mut common_base: Option<u32> = None;
+    let mut common_cond: Option<u32> = None;
+    for (sig, _) in &mut sigs {
+        match (common_base, sig.base) {
+            (None, b) => common_base = b,
+            (Some(_), None) => {}
+            (Some(b1), Some(b2)) if b1 == b2 => {}
+            _ => return Ok(None),
+        }
+        match (common_cond, sig.cond) {
+            (None, c) => common_cond = c,
+            (Some(_), None) => {}
+            (Some(c1), Some(c2)) if c1 == c2 => {}
+            (Some(c1), Some(c2)) if complementary_conds(cx, c1, c2) => {
+                sig.cond = Some(c1);
+                for slot in sig.bits.iter_mut().take(usize::from(w)) {
+                    *slot = slot.swap_cond();
+                }
+            }
+            _ => return Ok(None),
+        }
+    }
+    let Some(base) = common_base else {
+        return Ok(None);
+    };
+
+    // Accumulate exact per-bit coefficients over the single lane anchor. If a bit sees both a
+    // `Pass` and an `AddBit` (e.g. a high partial lane `y_p` with an even multiplier alongside
+    // `u_p = (y_p + c) mod 2^p`), park the `Pass` terms in `pass_anchor`/`pass_coeff` and resolve
+    // them via `k * y_p == k * u_p - k * c (mod 2^w)` below.
+    let mut anchor: [Option<BitLane>; 64] = [None; 64];
+    let mut bit_coeff = [0u64; 64];
+    let mut pass_anchor: [Option<BitLane>; 64] = [None; 64];
+    let mut pass_coeff = [0u64; 64];
+    let mut has_parked_pass = false;
+    let mut const_total = bias;
+    for (sig, coeff) in &sigs {
+        for i in 0..usize::from(w) {
+            match sig.bits[i] {
+                BitLane::Const(false) => {}
+                BitLane::Const(true) => {
+                    const_total = const_total.wrapping_add(coeff.wrapping_shl(i as u32)) & wmask;
+                }
+                b @ (BitLane::Pass { .. } | BitLane::AddBit { has_top: true, .. }) => {
+                    match anchor[i] {
+                        None => {
+                            anchor[i] = Some(b);
+                            bit_coeff[i] = bit_coeff[i].wrapping_add(*coeff) & wmask;
+                        }
+                        Some(anc) => match b.rel_to(anc) {
+                            Some(false) => {
+                                bit_coeff[i] = bit_coeff[i].wrapping_add(*coeff) & wmask;
+                            }
+                            Some(true) => {
+                                const_total =
+                                    const_total.wrapping_add(coeff.wrapping_shl(i as u32)) & wmask;
+                                bit_coeff[i] = bit_coeff[i].wrapping_sub(*coeff) & wmask;
+                            }
+                            None => {
+                                // Park `Pass` alongside an `AddBit` anchor for high-lane resolution.
+                                let (add_b, add_c, p_b, p_c) = match (anc, b) {
+                                    (BitLane::AddBit { .. }, BitLane::Pass { .. }) => {
+                                        (anc, bit_coeff[i], b, *coeff)
+                                    }
+                                    (BitLane::Pass { .. }, BitLane::AddBit { .. }) => {
+                                        (b, *coeff, anc, bit_coeff[i])
+                                    }
+                                    _ => return Ok(None),
+                                };
+                                anchor[i] = Some(add_b);
+                                bit_coeff[i] = add_c;
+                                has_parked_pass = true;
+                                match pass_anchor[i] {
+                                    None => {
+                                        pass_anchor[i] = Some(p_b);
+                                        pass_coeff[i] = pass_coeff[i].wrapping_add(p_c) & wmask;
+                                    }
+                                    Some(pa) => match p_b.rel_to(pa) {
+                                        Some(false) => {
+                                            pass_coeff[i] = pass_coeff[i].wrapping_add(p_c) & wmask;
+                                        }
+                                        Some(true) => {
+                                            const_total = const_total
+                                                .wrapping_add(p_c.wrapping_shl(i as u32))
+                                                & wmask;
+                                            pass_coeff[i] = pass_coeff[i].wrapping_sub(p_c) & wmask;
+                                        }
+                                        None => return Ok(None),
+                                    },
+                                }
+                            }
+                        },
+                    }
+                }
+                BitLane::AddBit { has_top: false, .. } | BitLane::Opaque => return Ok(None),
+            }
+        }
+    }
+
+    // Resolve parked `Pass` terms on high partial lanes `[s..s+p)` (`s + p < w`) when their
+    // combined lane coefficient `k_pass` is divisible by `2^(w - (s + p))`:
+    // `k_pass * y_p == k_pass * u_p - k_pass * (c_eff << s) (mod 2^w)`.
+    if has_parked_pass {
+        let wu = usize::from(w);
+        let mut anchor_bits = [BitLane::Opaque; 64];
+        for i in 0..wu {
+            if let Some(b) = anchor[i] {
+                anchor_bits[i] = b;
+            }
+        }
+        let mut s = 0usize;
+        while s < wu {
+            if pass_anchor[s].is_none() {
+                s += 1;
+                continue;
+            }
+            // Find the highest parked `Pass` bit within the same `<= 7`-bit partial lane.
+            let mut hi_parked = s;
+            for (idx, slot) in pass_anchor
+                .iter()
+                .enumerate()
+                .take(wu.min(s + 8))
+                .skip(s + 1)
+            {
+                if slot.is_some() {
+                    hi_parked = idx;
+                }
+            }
+            // Look back up to 7 bits for the start of the `AddBit` lane ending at `hi_parked`.
+            let lane_start = (s.saturating_sub(7)..=s).find_map(|st| {
+                let want_len = hi_parked - st + 1;
+                if want_len < 2 || st + want_len >= wu {
+                    return None;
+                }
+                let (p, pre_eff, c_eff, flip_mask) =
+                    extract_mod_add_lane(&anchor_bits, st, w, want_len, true)?;
+                (p == want_len).then_some((st, p, pre_eff, c_eff, flip_mask))
+            });
+            let Some((st, p, pre_eff, c_eff, flip_mask)) = lane_start else {
+                return Ok(None);
+            };
+            let rem = wu - (st + p);
+            if rem == 0 || rem > 8 {
+                return Ok(None);
+            }
+            // Re-align every `Pass` bit in `st..st+p` onto `y_p = (base ^ pre_eff)[st..st+p]`.
+            let even_mask = (1u64 << rem) - 1;
+            let mut lane_pc = [0u64; 8];
+            let mut k_cand: Option<u64> = None;
+            // First find `k_cand` from the lowest parked bit in `st..st+p` (widest modulus).
+            for (j, slot) in lane_pc.iter_mut().enumerate().take(p) {
+                let idx = st + j;
+                let Some(BitLane::Pass {
+                    src_bit,
+                    flip0,
+                    flip1,
+                }) = pass_anchor[idx]
+                else {
+                    continue;
+                };
+                if usize::from(src_bit) != idx || flip0 != flip1 {
+                    return Ok(None);
+                }
+                let want = ((pre_eff >> j) & 1) != 0;
+                let mut pc = pass_coeff[idx] & wmask;
+                if flip0 != want {
+                    const_total = const_total.wrapping_add(pc.wrapping_shl(idx as u32)) & wmask;
+                    pc = pc.wrapping_neg() & wmask;
+                }
+                *slot = pc;
+                if k_cand.is_none() {
+                    k_cand = Some(pc);
+                }
+            }
+            let Some(k_pass) = k_cand else {
+                return Ok(None);
+            };
+            if (k_pass & even_mask) != 0 {
+                return Ok(None);
+            }
+            // Add `0 == k_pass * (u_p - c_eff - y_p) (mod 2^w)`:
+            // - on parked bits, `-k_pass * y_p[j]` cancels `lane_pc[j] * y_p[j]`;
+            // - on unparked bits (`anchor[idx]` is `Pass`), `-k_pass * y_p[j]` folds into `bit_coeff`;
+            // - `+k_pass * u_p[j]` adds `+k_pass` to `bit_coeff[idx]` when `flip_mask[j] == 0`,
+            //   or `+k_pass * (1 - anchor[idx])` when `flip_mask[j] == 1`.
+            let mut extra_from_anchor = [0u64; 8];
+            let mut extra_const = 0u64;
+            for j in 0..p {
+                let idx = st + j;
+                if pass_anchor[idx].is_some() {
+                    if ((lane_pc[j].wrapping_sub(k_pass)).wrapping_shl(idx as u32) & wmask) != 0 {
+                        return Ok(None);
+                    }
+                } else {
+                    let BitLane::Pass {
+                        src_bit,
+                        flip0,
+                        flip1,
+                    } = anchor_bits[idx]
+                    else {
+                        return Ok(None);
+                    };
+                    if usize::from(src_bit) != idx || flip0 != flip1 {
+                        return Ok(None);
+                    }
+                    let want = ((pre_eff >> j) & 1) != 0;
+                    if flip0 == want {
+                        extra_from_anchor[j] = k_pass.wrapping_neg() & wmask;
+                    } else {
+                        extra_from_anchor[j] = k_pass;
+                        extra_const =
+                            extra_const.wrapping_sub(k_pass.wrapping_shl(idx as u32)) & wmask;
+                    }
+                }
+            }
+            for (j, &extra_c) in extra_from_anchor.iter().enumerate().take(p) {
+                let idx = st + j;
+                let (add_c, add_k) = if ((flip_mask >> j) & 1) == 0 {
+                    (k_pass, 0u64)
+                } else {
+                    (
+                        k_pass.wrapping_neg() & wmask,
+                        k_pass.wrapping_shl(idx as u32),
+                    )
+                };
+                bit_coeff[idx] = bit_coeff[idx].wrapping_add(extra_c).wrapping_add(add_c) & wmask;
+                extra_const = extra_const.wrapping_add(add_k) & wmask;
+                pass_anchor[idx] = None;
+                pass_coeff[idx] = 0;
+            }
+            const_total = const_total
+                .wrapping_add(extra_const)
+                .wrapping_sub(k_pass.wrapping_mul(c_eff.wrapping_shl(st as u32)))
+                & wmask;
+            s = st + p;
+        }
+        if pass_anchor.iter().any(Option::is_some) {
+            return Ok(None);
+        }
+    }
+
+    let vanishes_i = |c: u64, i: usize| -> bool { (c.wrapping_shl(i as u32) & wmask) == 0 };
+    let first_live = (0..usize::from(w)).find(|&i| !vanishes_i(bit_coeff[i], i));
+    let Some(first_i) = first_live else {
+        // Pure constant!
+        let before = cx.len() as u32;
+        let e = r.build(cx, |cx| cx.mk_const_u64(w, const_total & wmask))?;
+        return super::finish(r, cx, PassKind::LinearMba, n, e, before, &[], Fin::FINAL).map(Some);
+    };
+
+    type LaneCand = ((u8, u8, u8), u64, u64, u64);
+    let c0 = bit_coeff[first_i] & wmask;
+    let cands = [1u64, wmask, c0, c0.wrapping_neg() & wmask];
+    let mut best: Option<LaneCand> = None;
+    for k_cand in cands {
+        if k_cand == 0 {
+            continue;
+        }
+        let mut live_mask = 0u64;
+        let mut neg_mask = 0u64;
+        let mut ok = true;
+        for (i, &bc) in bit_coeff.iter().enumerate().take(usize::from(w)) {
+            if vanishes_i(bc, i) {
+                continue;
+            }
+            if vanishes_i(bc.wrapping_sub(k_cand), i) {
+                live_mask |= 1u64 << i;
+            } else if vanishes_i(bc.wrapping_add(k_cand), i) {
+                live_mask |= 1u64 << i;
+                neg_mask |= 1u64 << i;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok || live_mask == 0 {
+            continue;
+        }
+        let non_unit = u8::from(k_cand != 1 && k_cand != wmask);
+        let is_neg = u8::from(k_cand == wmask);
+        let has_xor = u8::from(neg_mask != 0);
+        let score = (non_unit, is_neg, has_xor);
+        if best.is_none_or(|b| score < b.0) {
+            best = Some((score, k_cand, live_mask, neg_mask));
+        }
+    }
+    let Some((_, k_cand, live_mask, neg_mask)) = best else {
+        return Ok(None);
+    };
+    let const_out = const_total.wrapping_sub(k_cand.wrapping_mul(neg_mask)) & wmask;
+
+    // Mask `anchor` down to `live_mask` bits only.
+    let mut live_anchor: [Option<BitLane>; 64] = [None; 64];
+    for i in 0..usize::from(w) {
+        if ((live_mask >> i) & 1) != 0 {
+            live_anchor[i] = anchor[i];
+        }
+    }
+
+    // Prefer reusing an existing node in `memo` (e.g. `%2` in `7ca`/`77c`) that already matches
+    // `live_anchor` bit-for-bit up to a constant XOR mask `flip_e`.
+    let mut existing_match: Option<(u32, u64, u32)> = None;
+    for (&cand_id, cand_sig) in &memo {
+        if cx.wid(cand_id) != w || cand_sig.base != Some(base) {
+            continue;
+        }
+        let swap = match (common_cond, cand_sig.cond) {
+            (None, None) | (Some(_), None) => false,
+            (Some(c1), Some(c2)) if c1 == c2 => false,
+            (Some(c1), Some(c2)) if complementary_conds(cx, c1, c2) => true,
+            _ => continue,
+        };
+        let mut flip_e = 0u64;
+        let mut matched = true;
+        for (i, slot) in live_anchor.iter().enumerate().take(usize::from(w)) {
+            let Some(want) = *slot else { continue };
+            let got = if swap {
+                cand_sig.bits[i].swap_cond()
+            } else {
+                cand_sig.bits[i]
+            };
+            match got.rel_to(want) {
+                Some(false) => {}
+                Some(true) => flip_e |= 1u64 << i,
+                None => {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if matched {
+            let tree = cx.meta[cand_id as usize].tree;
+            if existing_match.is_none_or(|(_, _, best_tree)| tree < best_tree) {
+                existing_match = Some((cand_id, flip_e, tree));
+            }
+        }
+    }
+
+    let before = cx.len() as u32;
+    let mut stops: Vec<u32> = Vec::new();
+    let (anchor_node, flip_anchor) = if let Some((eid, flip_e, _)) = existing_match {
+        if !cx.is_const(eid) {
+            stops.push(eid);
+        }
+        (eid, flip_e)
+    } else {
+        let Some((swar_id, flip_out)) =
+            emit_swar_from_anchor(r, cx, w, base, common_cond, &live_anchor)?
+        else {
+            super::discard(r, cx, before);
+            return Ok(None);
+        };
+        if base < before && !cx.is_const(base) {
+            stops.push(base);
+        }
+        if let Some(c) = common_cond
+            && c < before
+            && !cx.is_const(c)
+        {
+            stops.push(c);
+        }
+        (swar_id, flip_out)
+    };
+
+    let disjoint_const = k_cand == 1 && (const_out & live_mask) == 0;
+    let final_xor = ((neg_mask ^ (flip_anchor & live_mask)) & live_mask)
+        | if disjoint_const { const_out } else { 0 };
+    let emit_const = if disjoint_const { 0 } else { const_out };
+    let core = r.build(cx, |cx| {
+        let masked = if live_mask == wmask {
+            anchor_node
+        } else {
+            let mk = cx.mk_const_u64(w, live_mask)?;
+            cx.c_bin(BinOp::And, anchor_node, mk)?
+        };
+        if final_xor == 0 {
+            Ok(masked)
+        } else if final_xor == wmask {
+            cx.c_un(UnOp::Not, masked)
+        } else {
+            let xk = cx.mk_const_u64(w, final_xor)?;
+            cx.c_bin(BinOp::Xor, masked, xk)
+        }
+    })?;
+    let width = cx.width_of(n);
+    let e = linear::emit(
+        r,
+        cx,
+        &linear::Form::of(
+            BitVec::wrapping_from_u64(width, emit_const),
+            &[(core, BitVec::wrapping_from_u64(width, k_cand))],
+        ),
+    )?;
+    if e == n {
+        super::discard(r, cx, before);
+        return Ok(None);
+    }
+    super::finish(r, cx, PassKind::LinearMba, n, e, before, &stops, Fin::FINAL).map(Some)
+}
+
 /// `(var, mask, coeff, is_xor)` residual term from [`masked_linear_form`].
 type MaskedResidual = (u32, BitVec, BitVec, bool);
 
@@ -3316,8 +3885,50 @@ fn masked_linear_form(
     let mut stops: Vec<u32> = Vec::new();
     let mut var_map: IdMap<u32, (usize, bool)> = IdMap::default();
     let mut zext_masks: IdMap<u32, BitVec> = IdMap::default();
+    let mut add_or_masks: IdMap<u32, BitVec> = IdMap::default();
+    let mut var_kz: Vec<BitVec> = Vec::new();
+    let mut var_ko: Vec<BitVec> = Vec::new();
+    let mut var_hi_add: Vec<Option<(u32, u64)>> = Vec::new();
     let eff_mask = if k <= 64 { u64::MAX >> (64 - k) } else { 0 };
     let mut masks: Vec<BitVec> = Vec::new();
+    fn syntactic_low_zeros(cx: &Context, id: u32, depth: u8) -> u16 {
+        let w = cx.wid(id);
+        if depth == 0 || w == 0 || w > 64 {
+            return 0;
+        }
+        if let Some(v) = cx.const_val(id).and_then(|c| c.to_u64()) {
+            return if v == 0 {
+                w
+            } else {
+                (v.trailing_zeros() as u16).min(w)
+            };
+        }
+        let nd = cx.node(id);
+        match nd.op {
+            OpCode::And => syntactic_low_zeros(cx, nd.a, depth - 1).max(syntactic_low_zeros(
+                cx,
+                nd.b,
+                depth - 1,
+            )),
+            OpCode::Or | OpCode::Xor | OpCode::Add | OpCode::Sub => syntactic_low_zeros(
+                cx,
+                nd.a,
+                depth - 1,
+            )
+            .min(syntactic_low_zeros(cx, nd.b, depth - 1)),
+            OpCode::Neg => syntactic_low_zeros(cx, nd.a, depth - 1),
+            OpCode::Shl => {
+                let s = cx
+                    .const_val(nd.b)
+                    .and_then(|c| c.to_u64())
+                    .map_or(0, |v| (v as u16).min(w));
+                syntactic_low_zeros(cx, nd.a, depth - 1)
+                    .saturating_add(s)
+                    .min(w)
+            }
+            _ => 0,
+        }
+    }
     // Unpack `(zext<wb>(extract<lo, len>(x)), coeff)` where `2^lo | coeff` into
     // `(x, Some(mask(lo, len)), coeff >>u lo)`, since `(zext(extract<lo, len>(x)) << lo)` is
     // `x & (((1 << len) - 1) << lo)`.
@@ -3428,12 +4039,57 @@ fn masked_linear_form(
             let mapped = if let Some(&existing) = var_map.get(&wide_id) {
                 existing
             } else {
-                let form = (wb <= 64 && k <= 64)
-                    .then(|| flatten_affine(cx, wide_id, k))
-                    .flatten();
-                let runs = (wb <= super::shuffle::MAX_WIDTH)
-                    .then(|| super::shuffle::bit_runs_of(cx, wide_id, 24))
-                    .flatten();
+                // Split `x + K` where `x` has `tz` syntactic low zeros and `K` has both low
+                // bits below `tz` and high bits at/above `tz`:
+                // `x + K == (x + (K & !lowmask(tz))) | (K & lowmask(tz))`, where the high-bit
+                // atom `x + hi_k` also has `tz` low zeros (and complements `(!hi_k) - x`).
+                let mut split_hi: Option<(u32, u64, u64, u16)> = None;
+                if wb <= 64 && k <= 64 && cx.node(wide_id).op == OpCode::Add {
+                    let wn = cx.node(wide_id);
+                    if let Some((x, kv)) = match (
+                        cx.const_val(wn.a).and_then(|v| v.to_u64()),
+                        cx.const_val(wn.b).and_then(|v| v.to_u64()),
+                    ) {
+                        (None, Some(kv)) => Some((wn.a, kv)),
+                        (Some(kv), None) => Some((wn.b, kv)),
+                        _ => None,
+                    } {
+                        let tz = syntactic_low_zeros(cx, x, 4);
+                        if tz > 0 && tz < wb {
+                            let lom = (1u64 << tz) - 1;
+                            let lo_k = kv & lom;
+                            let hi_k = (kv & !lom) & eff_mask;
+                            if lo_k != 0 && hi_k != 0 {
+                                split_hi = Some((x, hi_k, lo_k, tz));
+                            }
+                        }
+                    }
+                }
+                let form = if let Some((x, hi_k, _, _)) = split_hi {
+                    flatten_affine(cx, x, k).map(|(p, b)| (p, b.wrapping_add(hi_k) & eff_mask))
+                } else {
+                    (wb <= 64 && k <= 64)
+                        .then(|| flatten_affine(cx, wide_id, k))
+                        .flatten()
+                };
+                if let Some((_, _, lo_k, _)) = split_hi {
+                    let lom_bv = BitVec::wrapping_from_u64(w, lo_k);
+                    let vm = BitVec::bin_unchecked(BinOp::And, &lom_bv, &low);
+                    if !vm.is_zero() && vm != low && !masks.contains(&vm) {
+                        if masks.len() >= MAX_MASKED_PARTS {
+                            return Ok(None);
+                        }
+                        masks.push(vm);
+                    }
+                    add_or_masks.insert(id, lom_bv);
+                }
+                let runs = if split_hi.is_some() {
+                    None
+                } else {
+                    (wb <= super::shuffle::MAX_WIDTH)
+                        .then(|| super::shuffle::bit_runs_of(cx, wide_id, 24))
+                        .flatten()
+                };
                 let mut matched = None;
                 if let Some((pi, bi)) = &form {
                     for (vi, existing) in var_forms.iter().enumerate() {
@@ -3481,10 +4137,62 @@ fn masked_linear_form(
                         vars.push(wide_id);
                         var_forms.push(form);
                         var_runs.push(runs);
+                        let kz_bv = if let Some((_, _, _, tz)) = split_hi {
+                            let km = BitVec::wrapping_from_u64(w, (1u64 << tz) - 1);
+                            let vm = BitVec::bin_unchecked(BinOp::And, &km, &low);
+                            if !vm.is_zero() && vm != low && !masks.contains(&vm) {
+                                if masks.len() >= MAX_MASKED_PARTS {
+                                    return Ok(None);
+                                }
+                                masks.push(vm);
+                            }
+                            km
+                        } else {
+                            let tz = syntactic_low_zeros(cx, wide_id, 4);
+                            if tz > 0 && tz < wb && wb <= 64 {
+                                let km = BitVec::wrapping_from_u64(w, (1u64 << tz) - 1);
+                                let vm = BitVec::bin_unchecked(BinOp::And, &km, &low);
+                                if !vm.is_zero() && vm != low && !masks.contains(&vm) {
+                                    if masks.len() >= MAX_MASKED_PARTS {
+                                        return Ok(None);
+                                    }
+                                    masks.push(vm);
+                                }
+                                km
+                            } else {
+                                BitVec::zero(w)
+                            }
+                        };
+                        var_kz.push(kz_bv);
+                        var_ko.push(BitVec::zero(w));
+                        var_hi_add.push(split_hi.map(|(x, hi_k, _, _)| (x, hi_k)));
                         (vi, false)
                     }
                 };
-                var_map.insert(wide_id, m);
+                // Propagate syntactic low-zero/low-one mask from a split `x + (hi_k | lo_k)` atom
+                // onto its matched variable `vars[vi]` (known-0 if `!comp`, known-1 if `comp`).
+                if let Some((_, _, _, tz)) = split_hi {
+                    let (vi, comp) = m;
+                    let km = BitVec::wrapping_from_u64(w, (1u64 << tz) - 1);
+                    let vm = BitVec::bin_unchecked(BinOp::And, &km, &low);
+                    let target = if comp {
+                        &mut var_ko[vi]
+                    } else {
+                        &mut var_kz[vi]
+                    };
+                    if target.is_zero() {
+                        if !vm.is_zero() && vm != low && !masks.contains(&vm) {
+                            if masks.len() >= MAX_MASKED_PARTS {
+                                return Ok(None);
+                            }
+                            masks.push(vm);
+                        }
+                        *target = km;
+                    }
+                }
+                if split_hi.is_none() {
+                    var_map.insert(wide_id, m);
+                }
                 if !stops.contains(&wide_id) {
                     stops.push(wide_id);
                 }
@@ -3573,9 +4281,25 @@ fn masked_linear_form(
             }
         } else {
             let (j, comp) = var_map[&id];
+            let kz = &var_kz[j];
+            let ko = &var_ko[j];
+            let nkz = BitVec::un_unchecked(UnOp::Not, kz);
+            let om = add_or_masks.get(&id);
             for c in 0..corners {
-                let bit_on = ((c >> j) & 1 == 1) ^ comp;
-                vals[base + c] = if bit_on { ones } else { zero };
+                let mut v = if ((c >> j) & 1) == 1 { ones } else { zero };
+                if !kz.is_zero() {
+                    v = BitVec::bin_unchecked(BinOp::And, &v, &nkz);
+                }
+                if !ko.is_zero() {
+                    v = BitVec::bin_unchecked(BinOp::Or, &v, ko);
+                }
+                if comp {
+                    v = BitVec::un_unchecked(UnOp::Not, &v);
+                }
+                if let Some(m) = om {
+                    v = BitVec::bin_unchecked(BinOp::Or, &v, m);
+                }
+                vals[base + c] = v;
             }
         }
     }
@@ -3666,6 +4390,7 @@ fn masked_linear_form(
         // Try folding single-variable fixed bits into `const_part` first.
         let mut folded_by_known = false;
         if vars.len() == 1
+            && var_hi_add[j].is_none()
             && let (Some(bits), fin) = super::known(r, cx, var)?
             && fin.rel.is_none()
         {
@@ -3811,6 +4536,41 @@ fn masked_linear_form(
 
     if !masked_terms.is_empty() && masks.len() < 2 {
         return Ok(None);
+    }
+
+    // Materialize `x + hi_k` only for split-add variables that actually survived into the output.
+    if var_hi_add.iter().any(Option::is_some) {
+        let mut repl: IdMap<u32, u32> = IdMap::default();
+        for (j, &orig_var) in vars.iter().enumerate() {
+            let Some((x, hi_k)) = var_hi_add[j] else {
+                continue;
+            };
+            let used = affine_terms.iter().any(|&(v, _)| v == orig_var)
+                || masked_terms.iter().any(|&(v, _, _, _)| v == orig_var);
+            if !used {
+                continue;
+            }
+            let built = r.build(cx, |cx| {
+                let hk = cx.mk_const_u64(wb, hi_k)?;
+                cx.c_bin(BinOp::Add, x, hk)
+            })?;
+            repl.insert(orig_var, built);
+            if !stops.contains(&x) {
+                stops.push(x);
+            }
+        }
+        if !repl.is_empty() {
+            for (v, _) in &mut affine_terms {
+                if let Some(&nv) = repl.get(v) {
+                    *v = nv;
+                }
+            }
+            for (v, _, _, _) in &mut masked_terms {
+                if let Some(&nv) = repl.get(v) {
+                    *v = nv;
+                }
+            }
+        }
     }
 
     Ok(Some((
@@ -4164,6 +4924,14 @@ fn solve(
     {
         return Ok((step, None));
     }
+    if commit && r.linear_mba.lane_solved && matches!(op, OpCode::And | OpCode::Or | OpCode::Xor) {
+        if let Some(step @ Step::To(..)) = super::bitwise::packed_lane_add(r, cx, n)? {
+            return Ok((step, None));
+        }
+        if let Some(step @ Step::To(..)) = super::bitwise::pack_via_lane_sig(r, cx, n)? {
+            return Ok((step, None));
+        }
+    }
     if !(is_linear(op) || is_bitwise(op)) || !interior(cx, n, Mode::Linear) {
         return Ok((Step::Normal(Fin::FINAL), None));
     }
@@ -4178,6 +4946,14 @@ fn solve(
         && matches!(op, OpCode::Add | OpCode::Sub)
         && let Some(step @ Step::To(..)) = solve_masked_linear_mba(r, cx, n)?
     {
+        r.linear_mba.lane_solved = true;
+        return Ok((step, None));
+    }
+    if commit
+        && matches!(op, OpCode::Add | OpCode::Sub)
+        && let Some(step @ Step::To(..)) = solve_lane_linear_mba(r, cx, n)?
+    {
+        r.linear_mba.lane_solved = true;
         return Ok((step, None));
     }
     let Some(mut reg) = region(cx, n, &mut r.linear_mba) else {
@@ -5435,5 +6211,238 @@ let %19 = %11 + (%8 | %10) - %9 - %0 * 0x223dab214e6d6bba - 3988;
                 .and_then(|v| v.to_u64()),
             Some(0xed)
         );
+    }
+
+    #[cfg(all(feature = "mba", feature = "prove"))]
+    #[test]
+    fn swar_split_masks_and_mixed_byte_lane_mbas_canonicalize_within_budget() {
+        use crate::engine::{Budget, End, Engine, Run, Strategy, Verify};
+        use crate::mba::MbaConfig;
+        use crate::{Bounded, ParseOptions, Width};
+
+        let verify = Verify {
+            sampled_points: 64,
+            unproven_points: 64,
+            ..Verify::default()
+        };
+        let engine = Engine::builder()
+            .builtin()
+            .strategy(
+                Strategy::deobfuscate()
+                    .with_mba(MbaConfig::default().with_opaque_sweep(true))
+                    .with_words_proved(false),
+            )
+            .verify(verify)
+            .build()
+            .unwrap();
+        let o64 = ParseOptions::width(Width::W64);
+        let prove_cfg = crate::prove::Config::default()
+            .with_simplify(false)
+            .with_max_conflicts(4000);
+
+        // 1. Generalized SWAR carry-free low-bit + MSB splice (`0x7e`/`0x81`, `0x78`/`0x87`, high-byte post-add).
+        let split_swar = "\
+            let %0 = x ^ 0xf3ded3ba14a56123; \
+            (((%0 & 0x7f7e7f787f7e7e) + 0x61660f5837160e ^ %0 & 0xff80818087808181) \
+             + 0xb100000000000000 ^ 0x4b5b82f5482d923a) + 408";
+        let mut cx = Context::new();
+        let e1 = cx.parse(split_swar, &o64).unwrap();
+        let out1 = engine
+            .run(
+                &mut cx,
+                &[e1],
+                Run::default().with_per_call(Budget::fuel(200_000)),
+            )
+            .unwrap();
+        assert_eq!(out1.roots[0].end, End::Completed);
+        assert_eq!(out1.stats.rejected, 0);
+        assert!(
+            matches!(cx.dag_size(&[out1.roots[0].expr], 64).unwrap(), Bounded::Exact(n) if n <= 14)
+        );
+        let d1 = cx.display(out1.roots[0].expr).to_string();
+        assert!(
+            d1.contains("0x7f7f7f7f7f7f7f7f") && d1.contains("0x8080808080808080"),
+            "{d1}"
+        );
+        let eq1 = cx.eq(e1, out1.roots[0].expr).unwrap();
+        assert!(matches!(
+            crate::prove::valid(&mut cx, eq1, &prove_cfg).unwrap(),
+            crate::prove::Outcome::Proved(_)
+        ));
+        // Bare canonical SWAR adder should spend zero MBA solver calls when re-run.
+        let rerun1 = engine
+            .run(
+                &mut cx,
+                &[out1.roots[0].expr],
+                Run::default().with_per_call(Budget::fuel(200_000)),
+            )
+            .unwrap();
+        assert_eq!(rerun1.roots[0].end, End::Completed);
+        assert_eq!(rerun1.stats.mba.calls, 0);
+
+        // 2. Weighted linear MBA over split-mask SWAR + sub-byte masked adds (66 -> 14 nodes).
+        let weighted_swar = "\
+            let %0 = x ^ 0x73ded3ba14a56123; \
+            let %1 = (%0 & 0x7f7e7f787f7e7e) + 0x61660f5837160e ^ %0 & 0xff80818087808181; \
+            let %2 = %1 + 0x3100000000000000; \
+            let %3 = x ^ 0x14a56123; \
+            (%2 & 0x14a47d0a11506d05) * 0x71c71c72fa851fe8 \
+              + (((%3 & 0x787f7e7e) + 0x5837160e ^ %3 & 0x87808181) & 0xffffffffe68e80e0) * 0x2f684bda930ccd4d \
+              + (%2 & 0xa68200c0) * 0x425ed0986778529b \
+              + (%2 & 0x4b5b82f50821121a) * 0x71c71c72fa851fe6 \
+              + (x & 32768 ^ (((x ^ 0x14006123) & 0x78007e7e) + 0x5800160e & 0x400c8020 ^ (x ^ 0xff25e123) + 0xb70000 & 0xc0000)) * 0x425ed09867785299 \
+              - %1 * 0x71c71c72fa851fe7 + 0x145b82f5482d93f2";
+        let e2 = cx.parse(weighted_swar, &o64).unwrap();
+        let out2 = engine
+            .run(
+                &mut cx,
+                &[e2],
+                Run::default().with_per_call(Budget::fuel(200_000)),
+            )
+            .unwrap();
+        assert_eq!(out2.roots[0].end, End::Completed);
+        assert_eq!(out2.stats.rejected, 0);
+        assert!(
+            matches!(cx.dag_size(&[out2.roots[0].expr], 64).unwrap(), Bounded::Exact(n) if n <= 16)
+        );
+        // Prove exact equality against the ground-truth canonical SWAR pointer decode via SAT
+        // without simplifier assistance (the raw 64-bit mul sum exceeds unsimplified SAT conflicts,
+        // and was already step-verified by `Verify` above).
+        let want2 = cx
+            .parse(
+                "let %0 = x ^ 0x73ded3ba14a56123; \
+                 (((%0 & 0x7f7f7f7f7f7f7f7f) + 0x3161660f5837160e ^ %0 & 0x8080808080808080) \
+                  ^ 0x4b5b82f5482d923a) + 0x1b8",
+                &o64,
+            )
+            .unwrap();
+        let eq2 = cx.eq(out2.roots[0].expr, want2).unwrap();
+        assert!(matches!(
+            crate::prove::valid(&mut cx, eq2, &prove_cfg).unwrap(),
+            crate::prove::Outcome::Proved(_)
+        ));
+
+        // 3. Mixed shifted-byte modular adds + 32-bit SWAR + 2-bit nonlinear multiplier select guard.
+        let mixed_sel = "\
+            let %0 = (v & 24) * 0x3dd2facba7a1e91d == (v & 16) * 0xdd2facba7a1e91e; \
+            let %1 = select(%0, 0x73c1d33a14258123:64, 0x73d7d33a14252123) ^ x; \
+            let %2 = select(%0, 0x14258023:64, 0x14252023) ^ x; \
+            (((%1 + 0x660000000000 & 0xfe0000000000 \
+              | (%1 + 0x8f00000000 & 0xff00000000 \
+                | (%1 + 0x4000000000000 & 0xff010000000000 \
+                  | (%2 & 0xff0000007f7f7f7f) + 0x5837163f ^ %2 & 0x80808080 ^ 32768))) \
+              ^ 0x7300000000000100) + 0x3100000000000000 ^ 0x4bec82f548ad9285) + 72";
+        let e3 = cx.parse(mixed_sel, &o64).unwrap();
+        let out3 = engine
+            .run(
+                &mut cx,
+                &[e3],
+                Run::default().with_per_call(Budget::fuel(200_000)),
+            )
+            .unwrap();
+        assert_eq!(out3.roots[0].end, End::Completed);
+        assert_eq!(out3.stats.rejected, 0);
+        assert!(
+            matches!(cx.dag_size(&[out3.roots[0].expr], 64).unwrap(), Bounded::Exact(n) if n <= 22)
+        );
+        let d3 = cx.display(out3.roots[0].expr).to_string();
+        assert!(
+            !d3.contains('*'),
+            "expected multiplier-free guard and canonical SWAR: {d3}"
+        );
+        let eq3 = cx.eq(e3, out3.roots[0].expr).unwrap();
+        assert!(matches!(
+            crate::prove::valid(&mut cx, eq3, &prove_cfg).unwrap(),
+            crate::prove::Outcome::Proved(_)
+        ));
+
+        // 4. Right-shifted multiplier + high-slice even-multiplier mod-2^7 linear cancellation +
+        //    parked-pass resolution + low-zero add-OR split.
+        let hi_slice_mba = "\
+            let %0 = trunc<1>(v >>u 4); \
+            let %1 = 0x8ffffffffffff - (select(%0, 0x1600000000a000:64, 0) ^ x ^ 0x8c282cc5ebdadedc); \
+            let %2 = %1 + 0xfff7008f00000000; \
+            let %3 = %1 + 0xfff7660000000000; \
+            let %4 = ((x ^ 0x73c1d33a14258123) & 0xff00000000000000) + 0x3100000000000000; \
+            let %5 = %4 & 0x7f00000000000000; \
+            let %6 = %5 * 107; \
+            let %7 = %1 & 0xff000000000000; \
+            let %8 = (x & 0x7f00000000000000 ^ 0x7300000000000000) * 0x198bc405d5430f6a; \
+            let %9 = (x & 0x7e7f00000000 ^ 0x523a00000000) + 0x660f00000000 ^ x & 0x818000000000; \
+            let %10 = ((%7 | x & 0xff00000000000000) ^ 0xcff000000000000) + 0x4f00ffffffffffff; \
+            let %11 = %10 | 0xe89cf89b98d2daf; \
+            (((x & 0x7f7f7f7f ^ select(%0, 0x14250123:64, 0x14252123)) + 0x5837163e ^ (x & 0x80808080 ^ select(%0, 32768:64, 0)) ^ 0xffffffff7fff7fff) \
+              & ((%2 >>u 30 & 1020 | %3 >>u 30 & 0x3fc00) * 0x51ec2bdb00000000 \
+                - (%2 & 0x7600000000 | %3 & 0x300000000000) * 0x42260d2674f3e43 \
+                - (%2 & 0x8900000000 | %3 & 0xcf0000000000) * 0xf2553ef1cee9cb7 \
+                + (%4 & 0x80005e0fe420b2ba) * 0x63e072a0b4e2be89 \
+                + ((%6 | %7) - %8 + 0xb600000000000000 & 0x717600004672d250) * 0xc456c9cd119836a \
+                + ((%8 + (%9 ^ 0x49ff7e7fffffffff) ^ %7) - %6 & 0xe89cf89b98d2daf) * 0x2cfe012104c73db0 \
+                + %7 * 0x24a6ee0e3b4392cf + %5 * 0x51c57ff2c5309185 \
+                + (x & 0x7800000000000000 ^ 0x7000000000000000) * 10 \
+                + (x & 0x700000000000000 ^ 0x300000000000000) * 0x3e7df03f4a52d04a \
+                - (%11 & (%9 ^ 0xffff7e7fffffffff)) * 0x8d131effcd1dce9 \
+                - (%10 | 0xf17630764672d250) * 0x7b584e8d2f9daae0 \
+                - %11 * 0x4943aedf5ceb0cdf - (%9 ^ 0x8e894e09b98d2daf) * 0x1c007a1edd334e11 \
+                + 0x174473033f5fd856 ^ 0xf17630764672d250) ^ 0xb4ec7d0a37526db5) + 40";
+        let e4 = cx.parse(hi_slice_mba, &o64).unwrap();
+        let out4 = engine
+            .run(
+                &mut cx,
+                &[e4],
+                Run::default().with_per_call(Budget::fuel(200_000)),
+            )
+            .unwrap();
+        assert_eq!(out4.roots[0].end, End::Completed);
+        assert_eq!(out4.stats.rejected, 0);
+        assert!(
+            matches!(cx.dag_size(&[out4.roots[0].expr], 64).unwrap(), Bounded::Exact(n) if n <= 20)
+        );
+        assert!(
+            out4.stats.mba.calls <= 4,
+            "expected minimal MBA calls, got {}",
+            out4.stats.mba.calls
+        );
+        let want4 = cx
+            .parse(
+                "let %0 = select(extract<4, 1>(v), 0x73c1d33a14258123:64, 0x73d7d33a14252123) ^ x; \
+                 (((%0 & 0x7f7f7f7f7f7f7f7f) + 0x3109660f5837163e ^ %0 & 0x8080808080808080) \
+                  ^ 0x4b13827548ad124a) + 40",
+                &o64,
+            )
+            .unwrap();
+        let eq4 = cx.eq(out4.roots[0].expr, want4).unwrap();
+        assert!(matches!(
+            crate::prove::valid(&mut cx, eq4, &prove_cfg).unwrap(),
+            crate::prove::Outcome::Proved(_)
+        ));
+
+        // 5. Low-zero add-OR split `~(A | 0x00ff.. | B) + (~A & (B ^ 0x00ff..))`.
+        let low_zero_split = "\
+            let %0 = select(extract<4, 1>(v), 0x73c1d33a14258123:64, 0x73d7d33a14252123) ^ x; \
+            let %1 = (x ^ 0xf300000000000000) & 0xff00000000000000; \
+            let %2 = %0 + 0x9000000000000; \
+            (~(%0 + 0x8f00000000 & 0xff00000000 | %0 + 0x660000000000 & 0xff0000000000) \
+             & ~(%1 + 0xb1ff000000000000 | %2) + (0x4effffffffffffff - %1 & (%2 ^ 0xff000000000000)) \
+             & ((%0 & 0x7f7f7f7f) + 0x5837163e ^ %0 & 0x80808080 ^ 0xffffffff7fff7fff) \
+             ^ 0xb4ec7d0a37526db5) + 169";
+        let e5 = cx.parse(low_zero_split, &o64).unwrap();
+        let out5 = engine
+            .run(
+                &mut cx,
+                &[e5],
+                Run::default().with_per_call(Budget::fuel(200_000)),
+            )
+            .unwrap();
+        assert_eq!(out5.roots[0].end, End::Completed);
+        assert_eq!(out5.stats.rejected, 0);
+        assert!(
+            matches!(cx.dag_size(&[out5.roots[0].expr], 64).unwrap(), Bounded::Exact(n) if n <= 20)
+        );
+        let eq5 = cx.eq(e5, out5.roots[0].expr).unwrap();
+        assert!(matches!(
+            crate::prove::valid(&mut cx, eq5, &prove_cfg).unwrap(),
+            crate::prove::Outcome::Proved(_)
+        ));
     }
 }

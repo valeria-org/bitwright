@@ -1888,6 +1888,523 @@ fn exhaustive_mask_cases(
     Ok(None)
 }
 
+/// Exact truth-table collapse for a 1-bit predicate whose entire cone depends on at most a few
+/// live input bits (`<= 4` bits across 1–2 sources for any `>= 5`-node cone, or `<= 8` bits of
+/// 1 source for heavier `>= 14`-node predicates such as 8-bit carry/bit-table guards).
+///
+/// Catches both small-domain nonlinear multiplier equalities like
+/// `(v & 24) * C1 == (v & 16) * C2 -> (v & 24) == 0` and standalone narrow-width predicates
+/// `P(trunc<8>(x)) -> trunc<8>(x) == K`.
+fn small_support_pred(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    root: u32,
+) -> Result<Option<Step>, Stop> {
+    const MAX_NODES: usize = 192;
+    let rn = cx.node(root);
+    if rn.width != 1
+        || cx.meta[root as usize].tree < 5
+        || !matches!(rn.op, OpCode::Eq | OpCode::Ne | OpCode::And | OpCode::Or)
+        || (matches!(rn.op, OpCode::Eq | OpCode::Ne) && cx.wid(rn.a) < 16)
+    {
+        return Ok(None);
+    }
+
+    enum LeafKind {
+        /// `And(src, m)` -> `(val_of(src) & m)`
+        AndMask(usize, u64),
+        /// `Extract(src, lo, len)` -> `((val_of(src) >> lo) & low_mask(len))`
+        Extract(usize, u32, u64),
+        /// `LShr(src, s)` -> `(val_of(src) >> s)`
+        LShr(usize, u32),
+        /// Generic node `id` with `<= 4` unknown bits (`unk_mask`, `known_one`)
+        KnownBits(usize, u64),
+    }
+
+    let mut sources: Vec<(u32, u64)> = Vec::new(); // (src_node, union_mask)
+    let mut leaves: IdMap<u32, LeafKind> = IdMap::default();
+    let mut order: Vec<u32> = Vec::new();
+    let mut seen: IdMap<u32, bool> = IdMap::default();
+    let mut stack: Vec<(u32, bool)> = vec![(root, false)];
+    let mut fin = Fin::FINAL;
+
+    let add_source = |sources: &mut Vec<(u32, u64)>, src: u32, mask: u64| -> Option<usize> {
+        if let Some(pos) = sources.iter().position(|&(s, _)| s == src) {
+            sources[pos].1 |= mask;
+            Some(pos)
+        } else if sources.len() < 2 {
+            let pos = sources.len();
+            sources.push((src, mask));
+            Some(pos)
+        } else {
+            None
+        }
+    };
+
+    let pure_op = |op: OpCode| -> bool {
+        matches!(
+            op,
+            OpCode::Const
+                | OpCode::Add
+                | OpCode::Sub
+                | OpCode::Mul
+                | OpCode::Neg
+                | OpCode::Not
+                | OpCode::And
+                | OpCode::Or
+                | OpCode::Xor
+                | OpCode::Shl
+                | OpCode::LShr
+                | OpCode::AShr
+                | OpCode::RotL
+                | OpCode::RotR
+                | OpCode::Extract
+                | OpCode::Concat
+                | OpCode::Zext
+                | OpCode::Sext
+                | OpCode::Select
+                | OpCode::Eq
+                | OpCode::Ne
+                | OpCode::Ult
+                | OpCode::Ule
+                | OpCode::Slt
+                | OpCode::Sle
+                | OpCode::Popcnt
+                | OpCode::Clz
+                | OpCode::Ctz
+                | OpCode::Bswap
+                | OpCode::BitRev
+        )
+    };
+
+    while let Some((id, ready)) = stack.pop() {
+        if ready {
+            order.push(id);
+            continue;
+        }
+        if seen.contains_key(&id) {
+            continue;
+        }
+        if seen.len() >= MAX_NODES {
+            return Ok(None);
+        }
+        let w = cx.wid(id);
+        if w == 0 || w > 64 {
+            return Ok(None);
+        }
+        seen.insert(id, true);
+        let nd = cx.node(id);
+        if cx.is_const(id) {
+            order.push(id);
+            continue;
+        }
+        // Check direct narrow-bit-mask leaves BEFORE descending.
+        if id != root {
+            if nd.op == OpCode::And
+                && let Some((src, m)) = match (
+                    cx.const_val(nd.a).and_then(|v| v.to_u64()),
+                    cx.const_val(nd.b).and_then(|v| v.to_u64()),
+                ) {
+                    (None, Some(m)) => Some((nd.a, m & (u64::MAX >> (64 - w)))),
+                    (Some(m), None) => Some((nd.b, m & (u64::MAX >> (64 - w)))),
+                    _ => None,
+                }
+                && m != 0
+                && m.count_ones() <= 8
+                && cx.wid(src) <= 64
+                && (w > 8 || cx.node(src).op == OpCode::Sym)
+                && matches!(
+                    cx.node(src).op,
+                    OpCode::Sym
+                        | OpCode::Add
+                        | OpCode::Sub
+                        | OpCode::Mul
+                        | OpCode::LShr
+                        | OpCode::AShr
+                        | OpCode::Shl
+                        | OpCode::Zext
+                        | OpCode::Sext
+                        | OpCode::Select
+                        | OpCode::Extract
+                )
+            {
+                let Some(s_idx) = add_source(&mut sources, src, m) else {
+                    return Ok(None);
+                };
+                leaves.insert(id, LeafKind::AndMask(s_idx, m));
+                order.push(id);
+                continue;
+            }
+            if nd.op == OpCode::Extract
+                && w <= 8
+                && cx.wid(nd.a) <= 64
+                && (cx.wid(nd.a) > 8 || cx.node(nd.a).op == OpCode::Sym)
+            {
+                let sw = cx.wid(nd.a);
+                let lo = nd.b;
+                if lo + u32::from(w) <= u32::from(sw)
+                    && matches!(
+                        cx.node(nd.a).op,
+                        OpCode::Sym
+                            | OpCode::Zext
+                            | OpCode::Sext
+                            | OpCode::Shl
+                            | OpCode::LShr
+                            | OpCode::AShr
+                            | OpCode::Select
+                    )
+                {
+                    let lm = u64::MAX >> (64 - w);
+                    let m = lm << lo;
+                    let Some(s_idx) = add_source(&mut sources, nd.a, m) else {
+                        return Ok(None);
+                    };
+                    leaves.insert(id, LeafKind::Extract(s_idx, lo, lm));
+                    order.push(id);
+                    continue;
+                }
+            }
+            if nd.op == OpCode::LShr
+                && let Some(sh) = cx.const_val(nd.b).and_then(|v| v.to_u64())
+                && sh < u64::from(w)
+                && u64::from(w) - sh <= 8
+                && cx.node(nd.a).op == OpCode::Sym
+            {
+                let rem = (u64::from(w) - sh) as u16;
+                let m = (u64::MAX >> (64 - rem)) << sh;
+                let Some(s_idx) = add_source(&mut sources, nd.a, m) else {
+                    return Ok(None);
+                };
+                leaves.insert(id, LeafKind::LShr(s_idx, sh as u32));
+                order.push(id);
+                continue;
+            }
+        }
+        if !pure_op(nd.op) {
+            let full_m = u64::MAX >> (64 - w);
+            let (kb, f_kb) = super::known_words(r, cx, id)?;
+            fin = fin.and(f_kb);
+            let (unk, ko) = match kb {
+                Some([z, o]) => (full_m & !(z | o), o & full_m),
+                None => (full_m, 0),
+            };
+            if unk == 0 || unk.count_ones() > 8 {
+                return Ok(None);
+            }
+            if ko != 0 && sources.iter().any(|&(s, _)| s == id) {
+                return Ok(None);
+            }
+            let Some(s_idx) = add_source(&mut sources, id, unk) else {
+                return Ok(None);
+            };
+            leaves.insert(id, LeafKind::KnownBits(s_idx, ko));
+            order.push(id);
+            continue;
+        }
+        stack.push((id, true));
+        for c in nd.children() {
+            if !seen.contains_key(&c) {
+                stack.push((c, false));
+            }
+        }
+    }
+
+    if sources.is_empty() || order.len() < 5 {
+        return Ok(None);
+    }
+    let has_wide_eq = order.iter().any(|&id| {
+        let n = cx.node(id);
+        matches!(n.op, OpCode::Eq | OpCode::Ne) && cx.wid(n.a) >= 16
+    });
+    if !has_wide_eq {
+        return Ok(None);
+    }
+    let has_mul = order.iter().any(|&id| cx.node(id).op == OpCode::Mul);
+    if (!has_mul || matches!(rn.op, OpCode::And | OpCode::Or)) && order.len() < 16 {
+        return Ok(None);
+    }
+    let total_bits: u32 = sources.iter().map(|&(_, m)| m.count_ones()).sum();
+    if total_bits == 0 || total_bits > 8 {
+        return Ok(None);
+    }
+    if sources.len() > 1 && total_bits > 4 {
+        return Ok(None);
+    }
+
+    let cases = 1usize << total_bits;
+    let work = ((order.len() * cases) as u64 / 4).max(1);
+    r.meter.charge(Counter::PassWork, work)?;
+
+    // Build bit-position tables for each source mask.
+    let mut bit_pos: Vec<(usize, u16)> = Vec::with_capacity(total_bits as usize);
+    for (s_idx, &(_, mask)) in sources.iter().enumerate() {
+        let mut rem = mask;
+        while rem != 0 {
+            let b = rem.trailing_zeros() as u16;
+            rem &= rem - 1;
+            bit_pos.push((s_idx, b));
+        }
+    }
+
+    let mut slot_of: IdMap<u32, usize> = IdMap::default();
+    for (idx, &id) in order.iter().enumerate() {
+        slot_of.insert(id, idx);
+    }
+    let mut vals = vec![0u64; order.len()];
+    let mut table = vec![false; cases];
+    let mut hits = 0usize;
+
+    let sext_u64 = |v: u64, w: u16| -> i64 {
+        let sh = 64 - u32::from(w);
+        ((v << sh) as i64) >> sh
+    };
+
+    for (assign, out_slot) in table.iter_mut().enumerate().take(cases) {
+        let mut src_vals = [0u64; 2];
+        for (bit_k, &(s_idx, b)) in bit_pos.iter().enumerate() {
+            if ((assign >> bit_k) & 1) != 0 {
+                src_vals[s_idx] |= 1u64 << b;
+            }
+        }
+        for (idx, &id) in order.iter().enumerate() {
+            if let Some(lk) = leaves.get(&id) {
+                vals[idx] = match *lk {
+                    LeafKind::AndMask(s_idx, m) => src_vals[s_idx] & m,
+                    LeafKind::Extract(s_idx, lo, lm) => (src_vals[s_idx] >> lo) & lm,
+                    LeafKind::LShr(s_idx, sh) => src_vals[s_idx] >> sh,
+                    LeafKind::KnownBits(s_idx, ko) => src_vals[s_idx] | ko,
+                };
+                continue;
+            }
+            if let Some(cv) = cx.const_val(id) {
+                vals[idx] = cv.to_u64().unwrap_or(0);
+                continue;
+            }
+            let nd = cx.node(id);
+            let w = nd.width;
+            let wm = u64::MAX >> (64 - w);
+            let va = vals[slot_of[&nd.a]];
+            let out = match nd.op {
+                OpCode::Not => !va,
+                OpCode::Neg => va.wrapping_neg(),
+                OpCode::Zext => va,
+                OpCode::Sext => {
+                    let sw = cx.wid(nd.a);
+                    sext_u64(va, sw) as u64
+                }
+                OpCode::Extract => (va >> nd.b) & wm,
+                OpCode::Popcnt => u64::from((va & wm).count_ones()),
+                OpCode::Clz => {
+                    u64::from(((va & wm).leading_zeros()).saturating_sub(64 - u32::from(w)))
+                }
+                OpCode::Ctz => u64::from((va & wm).trailing_zeros().min(u32::from(w))),
+                OpCode::Bswap => (va & wm).swap_bytes() >> (64 - w),
+                OpCode::BitRev => (va & wm).reverse_bits() >> (64 - w),
+                OpCode::Select => {
+                    if (va & 1) != 0 {
+                        vals[slot_of[&nd.b]]
+                    } else {
+                        vals[slot_of[&nd.c]]
+                    }
+                }
+                op => {
+                    let vb = vals[slot_of[&nd.b]];
+                    match op {
+                        OpCode::Add => va.wrapping_add(vb),
+                        OpCode::Sub => va.wrapping_sub(vb),
+                        OpCode::Mul => va.wrapping_mul(vb),
+                        OpCode::And => va & vb,
+                        OpCode::Or => va | vb,
+                        OpCode::Xor => va ^ vb,
+                        OpCode::Shl => {
+                            if vb >= u64::from(w) {
+                                0
+                            } else {
+                                va << vb
+                            }
+                        }
+                        OpCode::LShr => {
+                            if vb >= u64::from(w) {
+                                0
+                            } else {
+                                va >> vb
+                            }
+                        }
+                        OpCode::AShr => {
+                            let sh = vb.min(u64::from(w - 1));
+                            (sext_u64(va, w) >> sh) as u64
+                        }
+                        OpCode::RotL | OpCode::RotR => {
+                            let s = (vb % u64::from(w)) as u32;
+                            if s == 0 {
+                                va
+                            } else if op == OpCode::RotL {
+                                (va << s) | (va >> (u32::from(w) - s))
+                            } else {
+                                (va >> s) | (va << (u32::from(w) - s))
+                            }
+                        }
+                        OpCode::Concat => {
+                            let lw = cx.wid(nd.b);
+                            (va << lw) | vb
+                        }
+                        OpCode::Eq => u64::from(va == vb),
+                        OpCode::Ne => u64::from(va != vb),
+                        OpCode::Ult => u64::from(va < vb),
+                        OpCode::Ule => u64::from(va <= vb),
+                        OpCode::Slt => {
+                            let cw = cx.wid(nd.a);
+                            u64::from(sext_u64(va, cw) < sext_u64(vb, cw))
+                        }
+                        OpCode::Sle => {
+                            let cw = cx.wid(nd.a);
+                            u64::from(sext_u64(va, cw) <= sext_u64(vb, cw))
+                        }
+                        _ => return Ok(None),
+                    }
+                }
+            };
+            vals[idx] = out & wm;
+        }
+        let bit = (vals[order.len() - 1] & 1) != 0;
+        *out_slot = bit;
+        hits += usize::from(bit);
+    }
+
+    let before = cx.len() as u32;
+    let stops: Vec<u32> = sources
+        .iter()
+        .map(|&(s, _)| s)
+        .filter(|&s| s < before && !cx.is_const(s))
+        .collect();
+
+    // 1. Constant result (`false` or `true`).
+    if hits == 0 || hits == cases {
+        let e = bool_const(r, cx, hits == cases)?;
+        return finish(r, cx, PassKind::Compares, root, e, before, &[], fin).map(Some);
+    }
+
+    // Drop irrelevant input bits so emitted comparisons only test live bits.
+    let active: Vec<usize> = (0..bit_pos.len())
+        .filter(|&k| (0..cases).any(|a| (a & (1 << k)) == 0 && table[a] != table[a | (1 << k)]))
+        .collect();
+    if active.is_empty() {
+        return Ok(None);
+    }
+    let act_cases = 1usize << active.len();
+    let mut act_hits: Vec<usize> = Vec::new();
+    let mut act_misses: Vec<usize> = Vec::new();
+    for ra in 0..act_cases {
+        let mut full_a = 0usize;
+        for (j, &orig_k) in active.iter().enumerate() {
+            if ((ra >> j) & 1) != 0 {
+                full_a |= 1 << orig_k;
+            }
+        }
+        if table[full_a] {
+            act_hits.push(ra);
+        } else {
+            act_misses.push(ra);
+        }
+    }
+
+    let emit_eq_assign =
+        |r: &mut Runner<'_, '_>, cx: &mut Context, ra: usize, want_eq: bool| -> Result<u32, Stop> {
+            let mut per_src = [0u64; 2];
+            let mut per_mask = [0u64; 2];
+            for (j, &orig_k) in active.iter().enumerate() {
+                let (s_idx, b) = bit_pos[orig_k];
+                per_mask[s_idx] |= 1u64 << b;
+                if ((ra >> j) & 1) != 0 {
+                    per_src[s_idx] |= 1u64 << b;
+                }
+            }
+            let mut parts: Vec<u32> = Vec::with_capacity(2);
+            for (s_idx, &(src, _)) in sources.iter().enumerate() {
+                let m = per_mask[s_idx];
+                if m == 0 {
+                    continue;
+                }
+                let v = per_src[s_idx];
+                let sw = cx.wid(src);
+                let full_m = u64::MAX >> (64 - sw);
+                let cmp_node = r.build(cx, |cx| {
+                    if m.count_ones() == 1 {
+                        let bit = m.trailing_zeros() as u16;
+                        let ex = cx.c_extract(src, bit, 1)?;
+                        let set = (v != 0) == want_eq;
+                        if set { Ok(ex) } else { cx.c_un(UnOp::Not, ex) }
+                    } else {
+                        let op = if want_eq { CmpOp::Eq } else { CmpOp::Ne };
+                        if m == full_m {
+                            let kv = cx.mk_const_u64(sw, v)?;
+                            cx.c_cmp(op, src, kv)
+                        } else if (m & (m + 1)) == 0 {
+                            let len = m.count_ones() as u16;
+                            let tr = cx.c_extract(src, 0, len)?;
+                            let kv = cx.mk_const_u64(len, v)?;
+                            cx.c_cmp(op, tr, kv)
+                        } else {
+                            let km = cx.mk_const_u64(sw, m)?;
+                            let masked = cx.c_bin(BinOp::And, src, km)?;
+                            let kv = cx.mk_const_u64(sw, v)?;
+                            cx.c_cmp(op, masked, kv)
+                        }
+                    }
+                })?;
+                parts.push(cmp_node);
+            }
+            if parts.len() == 1 {
+                Ok(parts[0])
+            } else {
+                let op = if want_eq { BinOp::And } else { BinOp::Or };
+                r.build(cx, |cx| cx.c_bin(op, parts[0], parts[1]))
+            }
+        };
+
+    let emitted = if act_hits.len() == 1 {
+        Some(emit_eq_assign(r, cx, act_hits[0], true)?)
+    } else if act_misses.len() == 1 {
+        Some(emit_eq_assign(r, cx, act_misses[0], false)?)
+    } else if active.len() <= 3 {
+        let mut tt = 0u8;
+        for row in 0..8usize {
+            let mut ra = 0usize;
+            for j in 0..active.len() {
+                if ((row >> j) & 1) != 0 {
+                    ra |= 1 << j;
+                }
+            }
+            if act_hits.contains(&ra) {
+                tt |= 1u8 << row;
+            }
+        }
+        let mut bit_atoms = Vec::with_capacity(active.len());
+        for &orig_k in &active {
+            let (s_idx, b) = bit_pos[orig_k];
+            let src = sources[s_idx].0;
+            bit_atoms.push(r.build(cx, |cx| cx.c_extract(src, b, 1))?);
+        }
+        Some(super::bitwise::emit(r, cx, tt, &bit_atoms)?)
+    } else if act_hits.len() == 2 && order.len() >= 12 {
+        let a = emit_eq_assign(r, cx, act_hits[0], true)?;
+        let b = emit_eq_assign(r, cx, act_hits[1], true)?;
+        Some(r.build(cx, |cx| cx.c_bin(BinOp::Or, a, b))?)
+    } else if act_misses.len() == 2 && order.len() >= 12 {
+        let a = emit_eq_assign(r, cx, act_misses[0], false)?;
+        let b = emit_eq_assign(r, cx, act_misses[1], false)?;
+        Some(r.build(cx, |cx| cx.c_bin(BinOp::And, a, b))?)
+    } else {
+        None
+    };
+
+    let Some(e) = emitted else {
+        super::discard(r, cx, before);
+        return Ok(None);
+    };
+    finish(r, cx, PassKind::Compares, root, e, before, &stops, fin).map(Some)
+}
+
 /// Sign test on a sign-extension bit hack `((y ^ 2^(k-1)) - 2^(k-1)) <s 0` (or `0 <=s ...`)
 /// where bits `k..w` of `y` are known zero: this is exact `extract<k-1, 1>(y)` (or its negation).
 fn sign_extend_sign_test(
@@ -2844,6 +3361,14 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             }
         };
         return finish(r, cx, PassKind::Compares, n, e, before, &atoms, fin);
+    }
+    if r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(n)))
+        && let Some(step) = small_support_pred(r, cx, n)?
+    {
+        match step {
+            Step::Normal(_) => {}
+            done => return Ok(done),
+        }
     }
     // A test of one bit through a mask: `(x & 2^k) != 0` is bit k of x.
     if let Some((x, k, set)) = bit_test(cx, n) {
@@ -6572,5 +7097,117 @@ mod extra_tests {
                 cx.display(simp)
             );
         }
+    }
+
+    #[test]
+    fn small_support_predicates_conjunct_propagation_and_nested_rotate_collapse() {
+        let engine = crate::engine::Engine::builder()
+            .builtin()
+            .strategy(crate::engine::Strategy::deobfuscate())
+            .build()
+            .unwrap();
+        let prover = crate::prove::Simplifiers::new();
+        let cfg = crate::prove::Config::default().with_simplify_fuel(1 << 16);
+        let mut cx = Context::new();
+        let o64 = ParseOptions::width(Width::W64);
+
+        // 1. 2-bit nonlinear multiplier equalities collapse directly.
+        let p_2bit = cx
+            .parse(
+                "(v & 24) * 0x3dd2facba7a1e91d == (v & 16) * 0xdd2facba7a1e91e",
+                &o64,
+            )
+            .unwrap();
+        let s_2bit = engine.simplify(&mut cx, p_2bit).unwrap().expr;
+        let want_2bit = cx.parse("(v & 24) == 0", &o64).unwrap();
+        let eq_2bit = cx.eq(s_2bit, want_2bit).unwrap();
+        assert!(matches!(
+            crate::prove::valid_under_with(&mut cx, eq_2bit, None, &cfg, &prover).unwrap(),
+            crate::prove::Outcome::Proved(_)
+        ));
+        assert!(matches!(
+            cx.dag_size(&[s_2bit], 32).unwrap(),
+            crate::expr::Bounded::Exact(n) if n <= 5
+        ));
+
+        let p_2bit_shift = cx
+            .parse(
+                "let %0 = (x >>u 3) & 3; \
+                 %0 * 0x8b414c79af49f84 + (%0 * 4 ^ 0x3dd2facb5695c3cb) * 0xc22d0531e6bd27e0 \
+                   + 0x19b17f00c7c54688 == 0x1806cc42c",
+                &o64,
+            )
+            .unwrap();
+        let s_2bit_shift = engine.simplify(&mut cx, p_2bit_shift).unwrap().expr;
+        let eq_2bit_shift = cx.eq(p_2bit_shift, s_2bit_shift).unwrap();
+        assert!(matches!(
+            crate::prove::valid_under_with(&mut cx, eq_2bit_shift, None, &cfg, &prover).unwrap(),
+            crate::prove::Outcome::Proved(_)
+        ));
+        assert!(
+            !cx.display(s_2bit_shift).to_string().contains('*'),
+            "expected multiplier-free 2-bit predicate, got `{}`",
+            cx.display(s_2bit_shift)
+        );
+
+        // 2. 8-bit carry-counting bit-table predicate reduces standalone AND folds under sibling conjunct `x & 0xffffffff == 84`.
+        let bit_table_pred = "\
+            let %0 = trunc<8>(x5 & 1) == 0; \
+            let %1 = extract<1, 1>(x5); \
+            let %2 = extract<2, 1>(x5); \
+            let %3 = trunc<8>(x5) + 108; \
+            let %4 = extract<3, 1>(%3); \
+            let %5 = select(%2, select(%4, 0x81e5dc5b37cd2caa:64, 0), select(%4, 0x34d0bddbc2cd6652:64, 0xb2eae1808b0039a8)); \
+            let %6 = %5 + select(%0, select(%1, 0x7098b1ffb15545fa:64, 0), select(%1, 0x4fcf333c7cab72ad:64, 0xdf36813ccb562cb3)); \
+            let %7 = extract<4, 1>(%3); \
+            let %8 = extract<5, 1>(%3); \
+            let %9 = extract<6, 1>(%3); \
+            let %10 = -128 <=u %3; \
+            let %11 = select(%7, select(%8, 0xd5057c4389ca79b4:64, 0xfaa0e25aae9f34ce), select(%8, 0xda6499e8db2b44e6:64, 0)); \
+            let %12 = select(%9, select(%10, 0xb856fe22abaea798:64, 0xab25c7771c504a74), select(%3 <u -128, 0:64, 0xd3136ab8f5e5d24)); \
+            let %13 = %6 + %11 + %12; \
+            let %14 = %13 + 0x768c224dd2984b32; \
+            (select(%0, 0, zext<64>(%1) + 3) + select(%2, 0, zext<64>(%4) + 1) + zext<64>(%6 <u %5) \
+              + select(%7, select(%8, 6:64, 1), zext<64>(%8) << 2) \
+              + select(%9, select(%10, 8:64, 3), zext<64>(%10) * 5) \
+              + zext<64>((~%8 & %10 | %9) & %7 | (%3 & 96 == 96)) \
+              + zext<64>(%13 <u %12 + %11) + zext<64>(0xde46f73e03dc1b4e <=u %13) \
+              + zext<64>(%14 <u 0x54d3198bd6746680) + 47 ^ 56 | %14 ^ 0x2ee320707e46f2ca == 0)";
+        let p_alone = cx.parse(bit_table_pred, &o64).unwrap();
+        let s_alone = engine.simplify(&mut cx, p_alone).unwrap().expr;
+        let want_alone = cx.parse("trunc<8>(x5) == 84:8", &o64).unwrap();
+        let eq_alone = cx.eq(s_alone, want_alone).unwrap();
+        assert!(matches!(
+            crate::prove::valid_under_with(&mut cx, eq_alone, None, &cfg, &prover).unwrap(),
+            crate::prove::Outcome::Proved(_)
+        ));
+        assert!(matches!(
+            cx.dag_size(&[s_alone], 32).unwrap(),
+            crate::expr::Bounded::Exact(n) if n <= 5
+        ));
+
+        let conj_src = format!("{bit_table_pred} & (x5 & 0xffffffff == 84)");
+        let p_conj = cx.parse(&conj_src, &o64).unwrap();
+        let s_conj = engine.simplify(&mut cx, p_conj).unwrap().expr;
+        let want_conj = cx.parse("trunc<32>(x5) == 84:32", &o64).unwrap();
+        let eq_conj = cx.eq(s_conj, want_conj).unwrap();
+        assert!(matches!(
+            crate::prove::valid_under_with(&mut cx, eq_conj, None, &cfg, &prover).unwrap(),
+            crate::prove::Outcome::Proved(_)
+        ));
+        assert!(matches!(
+            cx.dag_size(&[s_conj], 32).unwrap(),
+            crate::expr::Bounded::Exact(n) if n <= 4
+        ));
+
+        // 3. Nested constant rotate over shift-or/xor folds at construction; nested `rotl` folds via `core.shift`.
+        let sym_x = cx.parse("x", &o64).unwrap();
+        let r_or = cx.parse("rotl(x << 35 | x >>u 29, 29)", &o64).unwrap();
+        assert_eq!(r_or, sym_x);
+        let r_xor = cx.parse("rotl(x << 35 ^ x >>u 29, 5)", &o64).unwrap();
+        let want_rot = cx.parse("rotl(x, 40)", &o64).unwrap();
+        assert_eq!(r_xor, want_rot);
+        let r_nest = cx.parse("rotl(rotl(x, 19), 45)", &o64).unwrap();
+        assert_eq!(engine.simplify(&mut cx, r_nest).unwrap().expr, sym_x);
     }
 }

@@ -2428,6 +2428,24 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         return Ok(step);
     }
     let mut pre_declined = Fin::FINAL;
+    // Absorb a trailing high-byte constant add into an inner SWAR/lane adder
+    // (e.g. `((%0 & 0x7f7e7f787f7e7e) + C ^ %0 & 0xff80818087808181) + 0xb100000000000000`).
+    if matches!(op, OpCode::Add | OpCode::Sub)
+        && let Some((inner, c_bv)) = match (op, cx.const_val(node.a), cx.const_val(node.b)) {
+            (OpCode::Add, None, Some(c)) => Some((node.a, c)),
+            (OpCode::Add, Some(c), None) => Some((node.b, c)),
+            (OpCode::Sub, None, Some(c)) => Some((node.a, BitVec::un_unchecked(UnOp::Neg, &c))),
+            _ => None,
+        }
+        && crate::facts::known::trailing_zeros(&c_bv) >= 8
+        && matches!(cx.node(inner).op, OpCode::Xor | OpCode::Or)
+        && let Some(step) = super::bitwise::packed_lane_add(r, cx, n)?
+    {
+        match step {
+            Step::Normal(f) => pre_declined = pre_declined.and(f),
+            done => return Ok(done),
+        }
+    }
     // Borrow-free subtraction: whenever `b <=_bitwise a` at every bit (`known_zero(b) | known_one(a)
     // == all_ones`, covering both constant supersets `c - b` and general `(x | mask) - (y & mask)`),
     // `a - b == a ^ b` at any width with zero borrows.

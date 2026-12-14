@@ -4062,6 +4062,12 @@ fn step_with(
     if let Some(&fin) = r.mba.step_done.get(&(n, side)) {
         return Ok(Step::Normal(fin));
     }
+    // A bare canonical SWAR carry-barrier adder `((u & L) + K) ^ (u & H)` (plus optional
+    // outer constant XOR/Add) is an irreducible per-lane modular add, not a polynomial/linear MBA.
+    if super::bitwise::is_bare_swar_add(cx, n) {
+        r.mba.step_done.insert((n, side), Fin::FINAL);
+        return Ok(Step::Normal(Fin::FINAL));
+    }
     let unshrunk = count(r).not_smaller;
     let held = count(r).unsupported;
     let out = ask(r, cx, cfg, n, n, None, depth(r))?;
@@ -5095,7 +5101,9 @@ fn ask(
 /// non-constant summands whose variable sets are pairwise disjoint. Each proper summand has
 /// already been simplified bottom-up on its own, and independent summands over `Z/2^w` (`w >= 2`)
 /// have identically zero cross-derivatives and cannot cancel or merge across disjoint variables.
-fn is_separable_sum(m: &crate::mba::MbaExpr) -> bool {
+/// For degree `<= 1`, also requires every summand to vanish at the all-zero input so constant
+/// biases (e.g. `~a + ~b`) can never cancel across disjoint variables.
+fn is_separable_sum(m: &crate::mba::MbaExpr, require_zero_origin: bool) -> bool {
     use crate::mba::MOp;
     let nvars = m.vars().len();
     if !(3..=64).contains(&nvars) || !m.width().is_some_and(|w| w.bits() >= 2) {
@@ -5109,6 +5117,11 @@ fn is_separable_sum(m: &crate::mba::MbaExpr) -> bool {
         return false;
     }
     let mut var_mask = vec![0u64; nodes.len()];
+    let mut zval: Vec<crate::BitVec> = if require_zero_origin {
+        Vec::with_capacity(nodes.len())
+    } else {
+        Vec::new()
+    };
     for (i, nd) in nodes.iter().enumerate() {
         var_mask[i] = match nd.op {
             MOp::Const(_) => 0,
@@ -5124,6 +5137,66 @@ fn is_separable_sum(m: &crate::mba::MbaExpr) -> bool {
                 var_mask[nd.args[0] as usize] | var_mask[nd.args[1] as usize]
             }
         };
+        if require_zero_origin {
+            let v = match nd.op {
+                MOp::Const(c) => c,
+                MOp::Var(_) => crate::BitVec::zero(nd.width),
+                MOp::Neg => {
+                    crate::BitVec::un_unchecked(crate::UnOp::Neg, &zval[nd.args[0] as usize])
+                }
+                MOp::Not => {
+                    crate::BitVec::un_unchecked(crate::UnOp::Not, &zval[nd.args[0] as usize])
+                }
+                MOp::Shl(k) => {
+                    let sh = crate::BitVec::wrapping_from_u64(nd.width, u64::from(k));
+                    crate::BitVec::bin_unchecked(BinOp::Shl, &zval[nd.args[0] as usize], &sh)
+                }
+                MOp::LShr(k) => {
+                    let sh = crate::BitVec::wrapping_from_u64(nd.width, u64::from(k));
+                    crate::BitVec::bin_unchecked(BinOp::LShr, &zval[nd.args[0] as usize], &sh)
+                }
+                MOp::Zext => zval[nd.args[0] as usize]
+                    .zext(nd.width)
+                    .unwrap_or_else(|_| crate::BitVec::zero(nd.width)),
+                MOp::Sext => zval[nd.args[0] as usize]
+                    .sext(nd.width)
+                    .unwrap_or_else(|_| crate::BitVec::zero(nd.width)),
+                MOp::Trunc => zval[nd.args[0] as usize]
+                    .trunc(nd.width)
+                    .unwrap_or_else(|_| crate::BitVec::zero(nd.width)),
+                MOp::Add => crate::BitVec::bin_unchecked(
+                    BinOp::Add,
+                    &zval[nd.args[0] as usize],
+                    &zval[nd.args[1] as usize],
+                ),
+                MOp::Sub => crate::BitVec::bin_unchecked(
+                    BinOp::Sub,
+                    &zval[nd.args[0] as usize],
+                    &zval[nd.args[1] as usize],
+                ),
+                MOp::Mul => crate::BitVec::bin_unchecked(
+                    BinOp::Mul,
+                    &zval[nd.args[0] as usize],
+                    &zval[nd.args[1] as usize],
+                ),
+                MOp::And => crate::BitVec::bin_unchecked(
+                    BinOp::And,
+                    &zval[nd.args[0] as usize],
+                    &zval[nd.args[1] as usize],
+                ),
+                MOp::Or => crate::BitVec::bin_unchecked(
+                    BinOp::Or,
+                    &zval[nd.args[0] as usize],
+                    &zval[nd.args[1] as usize],
+                ),
+                MOp::Xor => crate::BitVec::bin_unchecked(
+                    BinOp::Xor,
+                    &zval[nd.args[0] as usize],
+                    &zval[nd.args[1] as usize],
+                ),
+            };
+            zval.push(v);
+        }
     }
     let mut stack = vec![root_idx];
     let mut seen_vars = 0u64;
@@ -5139,6 +5212,9 @@ fn is_separable_sum(m: &crate::mba::MbaExpr) -> bool {
             MOp::Const(c) if c.is_zero() => {}
             MOp::Const(_) => return false,
             _ => {
+                if require_zero_origin && !zval[idx].is_zero() {
+                    return false;
+                }
                 let vm = var_mask[idx];
                 if vm == 0 || (seen_vars & vm) != 0 {
                     return false;
@@ -5200,7 +5276,7 @@ fn ask_with_answers(
         }
     };
     let shape = m.shape();
-    if reading.is_none() && shape.degree >= 2 && is_separable_sum(&m) {
+    if is_separable_sum(&m, shape.degree < 2) {
         return Ok(Step::Normal(Fin::FINAL));
     }
     // Mixed fragments, and polynomials (a product of two non-constants) for a solver that asks

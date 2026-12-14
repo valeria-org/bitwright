@@ -3283,9 +3283,18 @@ impl Question {
                 // When assumptions are present and simplifying the goal alone did not decide it,
                 // simplify the joint counterexample `!goal & c1 & c2 & ...` within the remaining
                 // allowance so guard/field specialization and cross-conjunct MBA cancellation see
-                // both the goal and its assumptions together.
+                // both the goal and its assumptions together. Skip when the simplified goal
+                // already hit a budget cap and contains an opaque guard that the post-simplify
+                // opaque check will isolate immediately.
+                let skip_joint_opaque = cfg.opaque_checks
+                    && !env.escalated
+                    && !cfg.certificate
+                    && env.opaque != 0
+                    && matches!(out.end, crate::engine::End::BudgetTerminated(_))
+                    && opaque::find(cx, s, assumptions, 1)?.is_some();
                 if !proved
                     && !cons.is_empty()
+                    && !skip_joint_opaque
                     && !matches!(
                         out.end,
                         crate::engine::End::BudgetTerminated(crate::engine::Exhausted::Deadline)

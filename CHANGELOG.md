@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.34.4
+
+- Generalized SWAR carry-free low-bit and MSB splice canonicalization in `bitwise` and `linear` so split masks (`0x7e`/`0x81`, `0x78`/`0x87`), trailing-zero shifted byte adds, top-of-word post-adds, and 1-bit `select`-keyed byte lanes pack into a single canonical SWAR adder.
+- Added per-bit canonical lane-add semantics and `solve_lane_linear_mba` in `bitwise` and `linear_mba` to collapse mixed shifted-byte modular adds, masked/unshifted sub-byte slices, and SWAR adders under weighted linear MBA polynomials into one canonical SWAR adder without hitting MBA step limits.
+- Extended `context` guarded-branch rebuilding with shallow fixed-bit folding across masked/shifted/extracted fragments, and added `small_support_pred` in `compares` to collapse narrow-bit-support equalities (including 2-bit nonlinear multiplier comparisons and 8-bit carry-counting bit-table predicates) via exact truth-table evaluation.
+- Prevented premature MBA budget cutoffs on bare/masked canonical SWAR adders and degree-1 separable sums in `mba`, folded nested `rotl((x << s) | (x >>u (W - s)), k)` directly in `expr::build`, and skipped redundant counterexample re-simplification in `prove` when an opaque guard is already present.
+
 ## 0.34.3
 
 - Extended integer-word lifting (`words`) to recover exact 1-bit XOR carry differences without opaque `band` atoms, fold compound sign-bit and modular two-value equality carries, simplify opposite-sign and equal-shift floor pairs, and coalesce multi-level constant `select` trees across ripple-borrow/carry limbs into a single word-width `select` tree.

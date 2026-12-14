@@ -1062,15 +1062,107 @@ fn resize_bv(v: &BitVec, w: Width) -> BitVec {
     }
 }
 
+/// Reads `(fixed_mask, fixed_val)` directly from a constant or a masked-constant wrapper
+/// produced by [`put_in`] (`(x & keep) | val`, `x & keep`, `x | val`).
+fn fixed_bits_shallow(cx: &Context, id: u32) -> Option<(BitVec, BitVec)> {
+    let w = cx.width_of(id);
+    if let Some(v) = cx.const_val(id) {
+        return Some((BitVec::ones(w), v));
+    }
+    let n = cx.node(id);
+    match n.op {
+        OpCode::And => match (cx.const_val(n.a), cx.const_val(n.b)) {
+            (None, Some(k)) | (Some(k), None) => Some((bv_not(&k), BitVec::zero(w))),
+            _ => None,
+        },
+        OpCode::Or => {
+            let (inner, val) = match (cx.const_val(n.a), cx.const_val(n.b)) {
+                (None, Some(v)) => (n.a, v),
+                (Some(v), None) => (n.b, v),
+                _ => return None,
+            };
+            let in_n = cx.node(inner);
+            if in_n.op == OpCode::And
+                && let Some(keep) = match (cx.const_val(in_n.a), cx.const_val(in_n.b)) {
+                    (None, Some(k)) | (Some(k), None) => Some(k),
+                    _ => None,
+                }
+            {
+                let fixed = bv_or(&bv_not(&keep), &val);
+                return Some((fixed, val));
+            }
+            Some((val, val))
+        }
+        _ => None,
+    }
+}
+
 /// Collapses multi-node affine (`Add`/`Sub`/`Neg`/`Not`) and `Xor` cancellations introduced by
 /// relational substitution (e.g. `(x + -5) + 5 -> x`, `x - (x + -5) -> 5`, `(x ^ c1) ^ x -> c1`,
-/// `(y + 7) - y != 7 -> false`) in O(1) without waiting for a later linear/xor pass.
+/// `(y + 7) - y != 7 -> false`) and folds bit-slices/masks/shifts over `(x & keep) | val`
+/// bit-fact wrappers to constants in O(1) without waiting for later passes.
 fn simplify_rebuilt(cx: &mut Context, id: u32) -> Result<u32, Error> {
     if cx.is_const(id) {
         return Ok(id);
     }
     let nd = cx.node(id);
     match nd.op {
+        OpCode::Extract => {
+            if let Some((fixed, val)) = fixed_bits_shallow(cx, nd.a) {
+                let target_w = cx.width_of(id);
+                let lo = nd.b as u16;
+                if let (Ok(fm), Ok(fv)) = (fixed.extract(lo, target_w), val.extract(lo, target_w))
+                    && fm.is_ones()
+                {
+                    return cx.mk_const(&fv);
+                }
+            }
+        }
+        OpCode::And => {
+            let pair = match (cx.const_val(nd.a), cx.const_val(nd.b)) {
+                (None, Some(m)) => Some((nd.a, m)),
+                (Some(m), None) => Some((nd.b, m)),
+                _ => None,
+            };
+            if let Some((a, m)) = pair
+                && let Some((fixed, val)) = fixed_bits_shallow(cx, a)
+                && bv_and(&fixed, &m) == m
+            {
+                return cx.mk_const(&bv_and(&val, &m));
+            }
+        }
+        OpCode::Or => {
+            let pair = match (cx.const_val(nd.a), cx.const_val(nd.b)) {
+                (None, Some(m)) => Some((nd.a, m)),
+                (Some(m), None) => Some((nd.b, m)),
+                _ => None,
+            };
+            if let Some((a, m)) = pair
+                && let Some((fixed, val)) = fixed_bits_shallow(cx, a)
+                && bv_or(&fixed, &m).is_ones()
+            {
+                return cx.mk_const(&bv_or(&val, &m));
+            }
+        }
+        OpCode::LShr | OpCode::Shl => {
+            if let Some(s) = cx.const_val(nd.b).and_then(|v| v.to_u64())
+                && s < u64::from(nd.width)
+                && let Some((fixed, val)) = fixed_bits_shallow(cx, nd.a)
+            {
+                let s32 = s as u32;
+                let w = cx.width_of(id);
+                let (fm, fv) = if nd.op == OpCode::LShr {
+                    let hi_zeros = bv_not(&low_mask(w, u32::from(nd.width) - s32));
+                    (bv_or(&bv_lshr(&fixed, s32), &hi_zeros), bv_lshr(&val, s32))
+                } else {
+                    let lo_zeros = low_mask(w, s32);
+                    (bv_or(&bv_shl(&fixed, s32), &lo_zeros), bv_shl(&val, s32))
+                };
+                if fm.is_ones() {
+                    return cx.mk_const(&fv);
+                }
+            }
+        }
         OpCode::Add | OpCode::Sub => {
             let (bx, sx, ox) = peel_affine_side(cx, nd.a);
             let (by, sy, oy) = peel_affine_side(cx, nd.b);
