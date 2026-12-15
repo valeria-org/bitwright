@@ -256,6 +256,8 @@ fn translated_roots_need_no_sat_search() -> Result<(), Error> {
         ("12*x*x+10*x==108*y*y+246*y+138", "trunc<63>(x-3*y)==3"),
         ("2*x*x+4*x*y-6*y*y+3*x+49*y==65", "x+3*y==5"),
         ("x*x-2*x*y-3*y*y-3*x-11*y==10", "(x+y == -2) | (x-3*y == 5)"),
+        ("3*x*x+18*x==0x7fffffffffffffe5", "0:1"),
+        ("x*x+x*y+y*y-12*x-15*y!=0x7fffffffffffffc1", "1:1"),
     ] {
         let mut cx = Context::new();
         let opts = ParseOptions::width(Width::W64);
@@ -269,5 +271,90 @@ fn translated_roots_need_no_sat_search() -> Result<(), Error> {
         );
         assert!(q.stats().simplification.decided);
     }
+    Ok(())
+}
+
+#[test]
+fn odd_valuation_after_translation() -> Result<(), Error> {
+    for e in [compares(), Engine::standard()] {
+        for bits in [16, 17, 32, 63, 64, 65, 127, 128, 257, 512] {
+            // Largest odd index below the observed width.
+            let k = (bits - 2) | 1;
+            for (p, value) in [
+                (format!("3*x*x+18*x == (1<<{k})-27"), false),
+                (format!("x*x+x*y+y*y-12*x-15*y != (1<<{k})-63"), true),
+                (format!("7*(x+3*y-5)*(x+3*y-5) == 1<<{k}"), false),
+                // Strip one common bit before testing the target's valuation.
+                (
+                    format!("2*x*x+2*x*y+2*y*y-24*x-30*y == (1<<{})-126", k - 1),
+                    false,
+                ),
+            ] {
+                let mut cx = Context::new();
+                let input = cx.parse(&p, &ParseOptions::width(Width::new(bits)?))?;
+                let out = e.simplify(&mut cx, input)?;
+                assert_eq!(out.end, End::Completed);
+                assert!(out.relies_on.is_none());
+                assert_eq!(
+                    out.expr,
+                    cx.bool(value)?,
+                    "W{bits} {p} -> {}",
+                    cx.display(out.expr)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn translated_valuation_requires_the_exact_residual() -> Result<(), Error> {
+    let e = compares();
+    for bits in 3..=6 {
+        let inputs = [
+            // A residual linear term or symbolic product can absorb the target.
+            "3*(x+1)*(x+1)+2*y==2",
+            "3*(x+1)*(x+1)+2*y*y==2",
+            "3*(x+1)*(x+1)+y*(x+1)==2",
+            "y*(x+1)*(x+1)==2",
+            "x*x+x*y+y*y==0",
+            "x*x+x*y+y*y==4",
+            "x*x+x*y+y*y!=2",
+            "(3*x*x+2)&5==0",
+            "extract<1,2>(3*x*x)==extract<1,2>(2)",
+            "trunc<2>(3*x*x+2)==0",
+            "((x*x+x*y+y*y+4)&3)==0",
+        ]
+        .map(str::to_owned);
+        exhaustive(&e, Width::new(bits)?, &inputs)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn contradiction_respects_budget_and_fold_veto() -> Result<(), Error> {
+    use bitwright::engine::Hooks;
+    struct Veto;
+    impl Hooks for Veto {
+        fn fold_known(&self, _: &Context, _: Expr) -> bool {
+            false
+        }
+    }
+    let engine = compares();
+    let mut cx = Context::new();
+    let opts = ParseOptions::width(Width::W64);
+    let lhs = cx.parse("x*x+x*y+y*y-12*x-15*y", &opts)?;
+    let pred = cx.parse("x*x+x*y+y*y-12*x-15*y==0x7fffffffffffffc1", &opts)?;
+    let tiny = Run::default().with_per_call(Budget::default().with_pass_work(1));
+    assert!(matches!(
+        engine.run(&mut cx, &[pred], tiny)?.roots[0].end,
+        End::BudgetTerminated(_)
+    ));
+    let veto = Run::default().with_hooks(&Veto);
+    assert_eq!(engine.run(&mut cx, &[pred], veto)?.roots[0].expr, pred);
+    let out = engine.run(&mut cx, &[pred, lhs], Run::default())?;
+    assert_eq!(out.roots[0].expr, cx.bool(false)?);
+    assert_eq!(out.roots[1].expr, lhs);
+    assert_eq!(engine.simplify(&mut cx, pred)?.expr, cx.bool(false)?);
     Ok(())
 }

@@ -43,6 +43,8 @@ pub(super) mod div_rem;
 mod modular;
 mod valuation;
 mod word;
+#[cfg(feature = "prove")]
+pub(crate) use word::WordQuadratic;
 pub(in crate::engine) use word::{paired_rotations, rotations_first};
 
 pub(super) const PREDICATES: u128 = {

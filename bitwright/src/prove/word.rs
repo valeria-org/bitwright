@@ -3,6 +3,7 @@
 use super::{Config, Context, Error, Expr, OpCode, split};
 
 mod counts;
+mod identity;
 
 /// One round can recover counts and rotations from SMT-LIB encodings and
 /// fold their comparisons. Accept only complete unconditional constants.
@@ -94,10 +95,27 @@ pub(crate) fn constant(
     // a partly recovered goal into the caller's assertions.
     let lowered = input.ops & bit(Select) != 0 && counts::candidate(cx, n, input.tree);
     let ordinary = worth_it && input.tree <= MAX_TREE;
-    if !ordinary && !lowered {
+    let proposed = if input.ops & bit(Mul) != 0 && input.tree <= counts::MAX_TREE {
+        identity::Trial::candidate(cx, n)
+    } else {
+        None
+    };
+    if !ordinary && !lowered && proposed.is_none() {
         return Ok(None);
     }
     let mut budget = split::share(&allowance.remaining(), SHARE).min(&Budget::fuel(FUEL));
+    if let Some(trial) = proposed {
+        let mut meter = crate::engine::budget::Meter::new(budget, deadline);
+        let result = trial.check(cx, &mut meter);
+        allowance.spend(&meter.spent);
+        budget = budget.saturating_sub(&meter.spent);
+        if let Some(value) = result {
+            return Ok(Some(value ^ (p != id)));
+        }
+        if !ordinary && !lowered {
+            return Ok(None);
+        }
+    }
     let goal = if lowered {
         match counts::recover(cx, n, p != id, &mut budget, allowance, deadline)? {
             Some(i) if cx.meta[i as usize].tree <= MAX_TREE => i,

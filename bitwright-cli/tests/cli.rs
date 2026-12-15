@@ -731,3 +731,82 @@ fn track7_cli_saturate_cases_version_and_flags() {
     ]);
     assert_eq!((code, out.trim()), (0, "sat"), "{err}");
 }
+
+#[test]
+fn scoped_zero_tests_replay_with_one_gate() {
+    use bitwright::{Context, ParseOptions, Width, smtlib};
+    use std::io::Write;
+    use std::process::Stdio;
+
+    // Export the original predicates without pinning a counterexample.
+    fn definitions(name: &str) -> String {
+        let row = include_str!("../../bitwright-bench/src/word_extensions.tsv")
+            .lines()
+            .find(|row| row.split_once('\t').is_some_and(|(key, _)| key == name))
+            .unwrap();
+        let fields = row.split('\t').collect::<Vec<_>>();
+        let [_, "inclusion", bits, _, text] = fields.as_slice() else {
+            panic!("bad inclusion row for {name}");
+        };
+        let mut cx = Context::new();
+        let width = Width::new(bits.parse().unwrap()).unwrap();
+        let root = cx.parse(text, &ParseOptions::width(width)).unwrap();
+        smtlib::export(&mut cx, &[root]).unwrap()
+    }
+
+    let mut script = String::from("(set-logic QF_BV)\n");
+    let mut expected = String::new();
+    // Reuse the same names at three widths. A popped contradiction must
+    // restore both the SAT answer and a model of the original assertion.
+    for _ in 0..2 {
+        for (case, sat) in [
+            ("inclusion-dense3-64-sat", true),
+            ("inclusion-prefix-127-unsat", false),
+            ("inclusion-dense4-32-sat", true),
+        ] {
+            script.push_str("(push 1)\n");
+            script.push_str(&definitions(case));
+            script.push_str("\n(assert (= root0 #b0))\n(check-sat)\n");
+            if sat {
+                script.push_str("(push 1)\n(assert false)\n(check-sat)\n(pop 1)\n");
+                script.push_str("(check-sat)\n(get-value (root0))\n");
+                expected.push_str("sat\nunsat\nsat\n((root0 #b0))\n");
+            } else {
+                expected.push_str("unsat\n");
+            }
+            script.push_str("(pop 1)\n(check-sat)\n");
+            expected.push_str("sat\n");
+        }
+    }
+
+    // The incremental quick attempt has its own search budget.
+    let mut child = bin()
+        .args([
+            "solve",
+            "-",
+            "--no-quick",
+            "--strict",
+            "--gates",
+            "1",
+            "--conflicts",
+            "1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+}

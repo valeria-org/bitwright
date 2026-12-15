@@ -13,6 +13,8 @@ pub(super) mod casts;
 pub(super) mod classes;
 pub(super) mod compares;
 #[cfg(feature = "prove")]
+pub(crate) use compares::WordQuadratic;
+#[cfg(feature = "prove")]
 pub(crate) use compares::div_rem::conflict as div_rem_conflict;
 #[cfg(feature = "prove")]
 pub(crate) use linear_mba::directed_zero_pair;

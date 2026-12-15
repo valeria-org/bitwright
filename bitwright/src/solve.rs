@@ -986,7 +986,7 @@ impl Solver {
             let start = old.unwrap_or(&[]);
             let mut best_seed: Option<Model> = None;
             let mut probed = if self.cfg.probes > 0 {
-                match repair(cx, es, start)? {
+                match repair(cx, es, start, deadline)? {
                     Some(m) => Some(m),
                     None => match probe_with_best(cx, es, self.cfg.probes)? {
                         ProbeHit::Solved(m) => Some(m),
@@ -4957,6 +4957,7 @@ fn repair(
     cx: &mut Context,
     es: &[Expr],
     start: &[(crate::SymbolKey, BitVec)],
+    deadline: Option<Deadline<'_>>,
 ) -> Result<Option<Model>, Error> {
     // Each step evaluates part of the question: fewer of them for a large one.
     let size = match cx.dag_size(es, REPAIR_WORK)? {
@@ -4996,6 +4997,10 @@ fn repair(
             return Ok(Some(r.model));
         };
         if !r.make(cx, es[k], true)? {
+            // Only small problems received the full repair budget.
+            if size <= REPAIR_WORK / REPAIR_STEPS {
+                return r.by_coordinate(cx, es, es[k], deadline);
+            }
             return Ok(None);
         }
     }
@@ -5026,6 +5031,8 @@ fn local_search(
         Err(why) => Ok(Err(why)),
     }
 }
+
+mod coordinate;
 
 struct Repair {
     model: Model,

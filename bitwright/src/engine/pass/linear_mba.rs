@@ -6655,7 +6655,7 @@ let %19 = %11 + (%8 | %10) - %9 - %0 * 0x223dab214e6d6bba - 3988;
         ));
     }
 
-    #[cfg(feature = "prove")]
+    #[cfg(all(feature = "prove", feature = "mba"))]
     #[test]
     fn swar_cse_canonicalization_and_low_zero_mul_linear_mbas() {
         use crate::engine::{Budget, End, Engine, Run, Strategy};

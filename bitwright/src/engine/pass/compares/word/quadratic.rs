@@ -9,6 +9,10 @@ use crate::facts::known::{bv_lshr, bv_shl, trailing_zeros};
 use crate::invert::mul_inverse;
 use crate::{Error, Width};
 use residue::Op;
+#[cfg(feature = "prove")]
+mod identity;
+#[cfg(feature = "prove")]
+pub(crate) use identity::WordQuadratic;
 
 fn add(a: BitVec, b: BitVec) -> BitVec {
     BitVec::bin_unchecked(BinOp::Add, &a, &b)
@@ -195,7 +199,29 @@ fn affine(mut p: Form, leaves: &mut [u32], rounds: u32) -> Option<(Test, Option<
     Some((root, Some(other)))
 }
 
-fn factor(mut p: Form, leaves: &mut [u32]) -> Option<Test> {
+// Keep the fixed-size coefficients on the stack, as in the affine branch.
+#[allow(clippy::large_enum_variant)]
+enum Factor {
+    Empty,
+    Roots(Test),
+}
+
+/// For an odd multiple of a square, or a homogeneous quadratic odd
+/// on every primitive pair, every nonzero value has even valuation.
+/// Removing 2^j from the argument(s) removes 2^(2j) from the result.
+/// A zero residue still has roots, including at odd word widths.
+fn even_valuation(delta: BitVec, roots: impl FnOnce() -> Test) -> Option<Factor> {
+    if delta.is_zero() {
+        Some(Factor::Roots(roots()))
+    } else if !trailing_zeros(&delta).is_multiple_of(2) {
+        Some(Factor::Empty)
+    } else {
+        None
+    }
+}
+
+/// None declines. The empty set proves the equality impossible.
+fn factor(mut p: Form, leaves: &mut [u32]) -> Option<Factor> {
     let w = p[0].width();
     let bits = w.bits();
     if p[0].bit(0) != Some(true) {
@@ -223,10 +249,8 @@ fn factor(mut p: Form, leaves: &mut [u32]) -> Option<Test> {
         let inv = mul_inverse(&sub(mul(aa, cc), mul(b, b)))?;
         let u = mul(inv, sub(mul(cc, d), mul(b, e)));
         let v = mul(inv, sub(mul(aa, e), mul(b, d)));
-        if add(mul(u, add(mul(a, u), mul(b, v))), mul(c, mul(v, v))) != f {
-            return None;
-        }
-        return Some(Test {
+        let q = add(mul(u, add(mul(a, u), mul(b, v))), mul(c, mul(v, v)));
+        return even_valuation(sub(f, q), || Test {
             scale: low(zero),
             offset: low(sub(zero, u)),
             target: Some(low(sub(zero, v))),
@@ -248,7 +272,10 @@ fn factor(mut p: Form, leaves: &mut [u32]) -> Option<Test> {
     let e = sub(e, mul(b, v));
     let f = sub(f, mul(a, mul(v, v)));
     if c.is_zero() {
-        return (e.is_zero() && f.is_zero()).then(|| Test {
+        if !e.is_zero() {
+            return None;
+        }
+        return even_valuation(f, || Test {
             scale: low(sub(zero, u)),
             offset: low(sub(zero, v)),
             target: None,
@@ -303,11 +330,11 @@ fn factor(mut p: Form, leaves: &mut [u32]) -> Option<Test> {
             sub(zero, h).limbs(),
         ))
     };
-    Some(Test {
+    Some(Factor::Roots(Test {
         scale: low(scale),
         offset: low(offset),
         target,
-    })
+    }))
 }
 
 fn magnitude(x: BitVec) -> BitVec {
@@ -485,10 +512,10 @@ pub(super) fn reduce(
         // constructing the roots and one per possible reversal.
         r.meter
             .charge(Counter::PassWork, 128 + 12 * u64::from(steps))?;
-        let Some(pair) = affine(p, &mut leaves, steps) else {
+        let Some((test, other)) = affine(p, &mut leaves, steps) else {
             return Ok(None);
         };
-        pair
+        (Factor::Roots(test), other)
     } else {
         let Some(test) = factor(p, &mut leaves) else {
             return Ok(None);
@@ -499,6 +526,9 @@ pub(super) fn reduce(
     let y = leaves.get(1).copied().unwrap_or(x);
     let before = cx.len() as u32;
     let result = r.build(cx, |cx| {
+        let Factor::Roots(test) = test else {
+            return cx.mk_const(&BitVec::from_bool(cmp == CmpOp::Ne));
+        };
         let mut emit = |test| emit_test(cx, cmp, x, y, test, lifted);
         let left = emit(test)?;
         if let Some(other) = other {

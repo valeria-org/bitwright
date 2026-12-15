@@ -36,11 +36,11 @@ commands:
         run an SMT-LIB 2 script as a solver (`-`: from standard input, each command answered
         as it arrives, so a program may drive it through a pipe): `sat`,
         `unsat` or `unknown` for each check-sat, models, values and unsatisfiable cores as
-        the script asks, `(error ...)` for a command that fails. --conflicts is the
-        search budget of a check (unlimited without it) and --gates the most gates its
-        circuit may have (4,000,000 without it; a check that needs more answers `unknown`); --no-simplify answers with the
-        circuit alone, --no-quick without the quick attempt before the simplifier
-        (--quick-conflicts is that attempt's budget). --timeout answers `unknown` for a check
+        the script asks, `(error ...)` for a command that fails. --conflicts sets the main
+        search budget (default 1,000,000) and --gates limits its circuit (default 4,000,000).
+        --no-simplify disables the prover's simplifier. Model probes can still answer.
+        --no-quick disables the preliminary search. --quick-conflicts sets that search's
+        budget (default 1,000). --timeout answers `unknown` for a check
         still searching after that many milliseconds. --cadical gives the long searches
         to CaDiCaL (in a build with the `cadical` feature). --strict simplifies without the
         limb-arithmetic pass, the one that commits what it derived without a proof, and
