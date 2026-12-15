@@ -217,6 +217,27 @@ Each zero-based index selects a disjoint slice of the same seeded shuffle.
 Combine the logs with one header before scoring. Each shard starts new
 processes, so the session histories differ from the single-session run.
 
+**Strict word proofs.** The [holdout generator](word_holdouts.py) recreates
+475 fixed questions. The [label checker](word_holdout_labels.py) evaluates
+245 SAT witnesses and checks 230 UNSAT arguments by family-specific
+algebra. It does not consult the solver. Use Python 3.10 or later with
+assertions enabled.
+
+```bash
+out=$(mktemp -d)
+python3 -B -S compare/word_holdouts.py "$out/holdouts"
+python3 -B -S compare/word_holdouts.py --check --validate-labels "$out/holdouts"
+python3 -B -S compare/run_word_holdouts.py "$out/holdouts" target/release/bitwright "$out/results.tsv"
+```
+
+The [runner](run_word_holdouts.py) performs two fresh-process passes with
+`--strict --gates 1 --conflicts 1 --quick-conflicts 1`. There is no
+internal deadline. Each process has a 20-second external limit. The CLI
+receives the original query and three metadata requests. Expected labels
+and witnesses stay out of the input. A wrong answer fails the run.
+Use a new report path for each binary. These are development controls,
+including related spellings, and are separate from the timed comparisons.
+
 **Identities.** `versus-smt --facts` runs the fact sets of [`facts/`](facts) instead: 580
 bit-vector identities and 71 floating-point ones, written from textbook mathematics and IEEE
 754, without mixed boolean-arithmetic ones.
