@@ -2,7 +2,8 @@
 //! Samples suggest a model. Only evaluation of the original slice can accept it.
 
 use super::{
-    BinOp, BitVec, Context, Deadline, Error, Expr, Model, Repair, UnOp, eval_in, holds, odd_inverse,
+    BinOp, BitVec, Context, Deadline, Error, Expr, Model, Repair, RepairResult, UnOp, odd_inverse,
+    satisfies_declared,
 };
 use crate::expr::OpCode;
 
@@ -13,11 +14,11 @@ impl Repair {
         es: &[Expr],
         failed: Expr,
         deadline: Option<Deadline<'_>>,
-    ) -> Result<Option<Model>, Error> {
+    ) -> Result<RepairResult, Error> {
         use OpCode::{Eq, Ne, Xor};
         let root = cx.node(failed.index());
         if !matches!(root.op, Eq | Ne | Xor) || cx.wid(root.a) != 1 {
-            return Ok(None);
+            return Ok(RepairResult::Miss);
         }
         let (l, r) = (cx.node(root.a), cx.node(root.b));
         if !matches!(l.op, Eq | Ne)
@@ -27,7 +28,7 @@ impl Repair {
             || cx.wid(l.a) <= 1
             || cx.wid(l.a) != cx.wid(r.a)
         {
-            return Ok(None);
+            return Ok(RepairResult::Miss);
         }
 
         // Reserve one origin, then at most one sample, inversion and replay
@@ -40,13 +41,25 @@ impl Repair {
             || es.len() > super::REPAIRS
             // Extension calls, floats and arrays follow the core operations.
             || es.iter().any(|e| cx.meta[e.index() as usize].ops >= 1u128 << OpCode::Ext1o0 as u8)
-            || expired()
         {
-            return Ok(None);
+            return Ok(RepairResult::Miss);
         }
-        let words = [l.a, l.b, r.a, r.b].map(|i| cx.handle(i));
+        // Poll only for admitted trials. The final evaluation can cross the
+        // deadline even when its model is valid.
+        let finish = |result| {
+            if expired() {
+                RepairResult::Deadline
+            } else {
+                result
+            }
+        };
+        if expired() {
+            return Ok(RepairResult::Deadline);
+        }
+        let words = [l.a, l.b, r.a, r.b];
         let difference = |cx: &mut Context, model: &Model| -> Result<_, Error> {
-            let v = eval_in(cx, &words, model)?;
+            // Repair already covers every symbol with at most four entries.
+            let v = cx.eval_ids(&words, model.as_slice())?;
             Ok((
                 BitVec::apply_bin(BinOp::Sub, &v[0], &v[1])?,
                 BitVec::apply_bin(BinOp::Sub, &v[2], &v[3])?,
@@ -58,11 +71,11 @@ impl Repair {
         }
         let (f, g) = difference(cx, &self.model)?;
         if f.is_zero() && g.is_zero() {
-            return Ok(None);
+            return Ok(finish(RepairResult::Miss));
         }
         for i in 0..self.model.len() {
             if expired() {
-                return Ok(None);
+                return Ok(RepairResult::Deadline);
             }
             self.model[i].1 = BitVec::one(width);
             let (f1, g1) = difference(cx, &self.model)?;
@@ -85,12 +98,23 @@ impl Repair {
             let neg = BitVec::apply_un(UnOp::Neg, &base)?;
             self.model[i].1 = BitVec::apply_bin(BinOp::Mul, &neg, &inv)?;
             // The samples need not be affine or respect declared known bits.
-            if !expired() && holds(cx, es, &self.model)? {
-                return Ok(Some(self.model));
+            if expired() {
+                return Ok(RepairResult::Deadline);
+            }
+            // Validate every declaration and assertion. This complete model
+            // lets us check only the symbols of this slice, even in a large
+            // persistent context.
+            if self.model.iter().all(|(k, v)| satisfies_declared(cx, k, v))
+                && cx
+                    .eval(es, self.model.as_slice())?
+                    .iter()
+                    .all(|v| !v.is_zero())
+            {
+                return Ok(finish(RepairResult::Solved(self.model)));
             }
             self.model[i].1 = zero;
         }
-        Ok(None)
+        Ok(finish(RepairResult::Miss))
     }
 }
 
@@ -112,7 +136,61 @@ mod tests {
             partial: false,
             steps,
         };
-        repair.by_coordinate(cx, es, es[0], stop).unwrap()
+        match repair.by_coordinate(cx, es, es[0], stop).unwrap() {
+            RepairResult::Solved(m) => Some(m),
+            RepairResult::Miss => None,
+            RepairResult::Deadline if stop.is_some() => None,
+            RepairResult::Deadline => panic!("no deadline was configured"),
+        }
+    }
+
+    #[test]
+    fn expired_coordinate_trial_neither_restarts_sampling_nor_keeps_a_model() {
+        use crate::prove::Unknown;
+        use std::cell::Cell;
+
+        struct Ticks(Cell<u64>);
+        impl crate::engine::Clock for Ticks {
+            fn now_ticks(&self) -> u64 {
+                self.0.set(self.0.get() + 1);
+                self.0.get()
+            }
+        }
+
+        let mut cx = Context::new();
+        let o = ParseOptions::width(Width::W64);
+        // All ones solves the first query in the generic probe. The second
+        // finds a model on its first coordinate, just before the last poll.
+        let fallback = cx.parse("(5*(x&y) == -5) != (7*(x&y) == 40)", &o).unwrap();
+        let direct = cx
+            .parse("(5*((x^y)&~z) == 40) != (7*((x^y)&~z) == 40)", &o)
+            .unwrap();
+        let nonmatch = cx.parse("(x&y) == -1", &o).unwrap();
+        let clock = Ticks(Cell::new(0));
+        assert!(attempt(&mut cx, &[nonmatch], 100, Some(Deadline::new(&clock, 1))).is_none());
+        assert_eq!(clock.0.get(), 0);
+
+        let cfg = Config::default().with_quick(None).with_probes(1);
+        for (e, limit) in [
+            (fallback, 2),
+            (fallback, 4),
+            (fallback, 5),
+            (direct, 4),
+            (direct, 5),
+        ] {
+            let mut s = Solver::new(cfg.clone());
+            s.assert(&cx, e).unwrap();
+            let clock = Ticks(Cell::new(0));
+            let stop = Deadline::new(&clock, limit);
+            assert_eq!(
+                s.check_within(&mut cx, &[], Some(stop)).unwrap(),
+                Status::Unknown(Unknown::Deadline)
+            );
+            assert_eq!(clock.0.get(), limit);
+            assert!(s.model().is_none());
+            assert_eq!(s.check(&mut cx).unwrap(), Status::Sat);
+            assert_eq!(s.decided_by(), Some(DecidedBy::Probe));
+        }
     }
 
     #[test]
@@ -167,7 +245,7 @@ mod tests {
         assert!(attempt(&mut cx, &[trap], 100, None).is_none());
         let open = goal(&mut cx, "+ y");
         let m = attempt(&mut cx, &[open], 100, None).unwrap();
-        assert!(holds(&mut cx, &[open], &m).unwrap());
+        assert!(crate::solve::holds(&mut cx, &[open], &m).unwrap());
         let blocked = cx.parse("y == 0", &o).unwrap();
         assert!(attempt(&mut cx, &[open, blocked], 100, None).is_none());
         let y = cx.parse("y", &o).unwrap();

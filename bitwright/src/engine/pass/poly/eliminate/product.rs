@@ -1,6 +1,6 @@
 //! Factor replacement for signed products and chains longer than the
 //! polynomial expansion supports. Every equality is used at its own width.
-use super::{CLAUSES, Context, MAX_EQUATIONS, OpCode, Trial, bit};
+use super::{CLAUSES, Context, DEPTH, MAX_EQUATIONS, MAX_LEAVES, OpCode, Trial, bit};
 use crate::hash::IdMap;
 
 // Entries count unpaired occurrences: positive on the left, negative on
@@ -78,6 +78,124 @@ impl Link {
     }
 }
 
+struct Products {
+    target: u32,
+    links: [Option<Link>; CLAUSES],
+    pending: u16,
+}
+
+impl Products {
+    fn read(cx: &Context, ids: &[u32], goals: u16, ops: u128) -> Option<Self> {
+        if !goals.is_power_of_two() {
+            return None;
+        }
+        let target = ids[goals.trailing_zeros() as usize];
+        let goal = cx.node(target);
+        let a = cx.meta[goal.a as usize];
+        let b = cx.meta[goal.b as usize];
+        // An ordinary n-link chain has a product of n+1 factors at each
+        // endpoint. A signed chain can need this path even when short.
+        let signed = ops & bit(OpCode::Neg) != 0;
+        let min_tree = if signed { 5 } else { 2 * MAX_EQUATIONS + 3 };
+        let product = bit(OpCode::Sym) | bit(OpCode::Mul) | bit(OpCode::Neg);
+        if a.tree.min(b.tree) < min_tree
+            || a.tree.max(b.tree) > 4 * CLAUSES as u32
+            || (a.ops | b.ops) & !product != 0
+        {
+            return None;
+        }
+
+        // Fixed-depth classification, at most two signed pairs per
+        // equation. Declined shapes keep ordinary polynomial treatment.
+        let mut links = [None; CLAUSES];
+        let mut pending = 0u16;
+        for (i, &id) in ids.iter().enumerate() {
+            let n = cx.node(id);
+            if n.op == OpCode::Eq && cx.wid(n.a) == cx.wid(goal.a) {
+                links[i] = Some(Link::read(cx, id)?);
+                pending |= 1 << i;
+            }
+        }
+        if pending.count_ones() < 2 {
+            return None;
+        }
+        Some(Self {
+            target,
+            links,
+            pending,
+        })
+    }
+
+    // The polynomial reader treats signs and depth-limited products as
+    // opaque atoms. A factor on only one side of the goal needs a premise
+    // containing that atom: otherwise setting it to zero and every other
+    // formal atom to one satisfies the chosen rows but separates the sides.
+    // This excludes an ordinary proof, never a concrete solution.
+    fn beyond_polynomial(&self, cx: &Context, ids: &[u32]) -> bool {
+        // A bounded header probe only. No polynomial, coefficient,
+        // heap allocation or search branch is evaluated here.
+        fn collect(
+            cx: &Context,
+            id: u32,
+            depth: u8,
+            side: u8,
+            atoms: &mut [(u32, u8, u16)],
+        ) -> Option<()> {
+            let n = cx.node(id);
+            if depth > 0 && n.op == OpCode::Mul {
+                collect(cx, n.a, depth - 1, side, atoms)?;
+                return collect(cx, n.b, depth - 1, side, atoms);
+            }
+            let slot = atoms.iter_mut().find(|e| e.1 == 0 || e.0 == id)?;
+            slot.0 = id;
+            slot.1 |= side;
+            Some(())
+        }
+        let goal = cx.node(self.target);
+        let mut atoms = [(0u32, 0u8, 0u16); MAX_LEAVES];
+        if collect(cx, goal.a, DEPTH, 1, &mut atoms).is_none()
+            || collect(cx, goal.b, DEPTH, 2, &mut atoms).is_none()
+        {
+            // The ordinary reader cannot construct this goal.
+            return true;
+        }
+        for (i, &id) in ids.iter().enumerate() {
+            if self.pending & (1 << i) == 0 {
+                continue;
+            }
+            let mut mark = |key| {
+                if let Some((_, _, owners)) = atoms.iter_mut().find(|e| e.0 == key) {
+                    *owners |= 1 << i;
+                }
+            };
+            let eq = cx.node(id);
+            for root in [eq.a, eq.b] {
+                let n = cx.node(root);
+                if n.op == OpCode::Mul {
+                    // Link::read accepted only signed symbols here.
+                    mark(n.a);
+                    mark(n.b);
+                } else {
+                    mark(root);
+                }
+            }
+        }
+        let mut required = 0u16;
+        for (_, sides, owners) in atoms {
+            if sides == 0 || sides == 3 {
+                continue;
+            }
+            if owners == 0 {
+                return true;
+            }
+            if owners.is_power_of_two() {
+                required |= owners;
+            }
+        }
+        required.count_ones() > MAX_EQUATIONS
+    }
+}
+
 impl Trial {
     fn read_product(
         &mut self,
@@ -113,46 +231,35 @@ impl Trial {
         Some(degree)
     }
 
-    pub(super) fn substitute_products(
+    pub(super) fn search_with_products(
         &mut self,
         cx: &Context,
         ids: &[u32],
         ops: u128,
     ) -> Option<Vec<usize>> {
-        if self.left == 0 || !self.goals.is_power_of_two() {
+        if self.left == 0 {
             return None;
         }
-        let goal = cx.node(ids[self.goals.trailing_zeros() as usize]);
-        let a = cx.meta[goal.a as usize];
-        let b = cx.meta[goal.b as usize];
-        // An ordinary n-link chain has a product of n+1 factors at each
-        // endpoint. A signed chain can need this path even when short.
-        let signed = ops & bit(OpCode::Neg) != 0;
-        let min_tree = if signed { 5 } else { 2 * MAX_EQUATIONS + 3 };
-        let product = bit(OpCode::Sym) | bit(OpCode::Mul) | bit(OpCode::Neg);
-        if a.tree.min(b.tree) < min_tree
-            || a.tree.max(b.tree) > 4 * CLAUSES as u32
-            || (a.ops | b.ops) & !product != 0
-        {
-            return None;
-        }
-
-        // Fixed-depth classification, at most two signed pairs per
-        // equation. Declined shapes keep ordinary polynomial treatment.
-        let mut links = [None; CLAUSES];
-        let mut pending = 0u16;
-        for (i, &id) in ids.iter().enumerate() {
-            let n = cx.node(id);
-            if n.op == OpCode::Eq && cx.wid(n.a) == cx.wid(goal.a) {
-                links[i] = Some(Link::read(cx, id)?);
-                pending |= 1 << i;
+        let Some(plan) = Products::read(cx, ids, self.goals, ops) else {
+            return self.search(cx, ids);
+        };
+        // Preserve the original search and cost whenever it can close
+        // this goal. Only its unused allowance is available on a miss.
+        let setup = ids.len() + 10 * plan.pending.count_ones() as usize;
+        if self.left < setup as u64 || !plan.beyond_polynomial(cx, ids) {
+            let result = self.search(cx, ids);
+            if result.is_some() || self.exhausted || self.left == 0 || self.goals == 0 {
+                return result;
             }
         }
-        if pending.count_ones() < 2 {
-            return None;
-        }
+        let Products {
+            target,
+            links,
+            mut pending,
+        } = plan;
+        let goal = cx.node(target);
         // Six signed term nodes and four index insertions per link.
-        self.charge(ids.len() + 10 * pending.count_ones() as usize)?;
+        self.charge(setup)?;
         let mut d = Difference::default();
         let a = self.read_product(cx, goal.a, 1, &mut d)?;
         let b = self.read_product(cx, goal.b, -1, &mut d)?;

@@ -358,3 +358,44 @@ fn contradiction_respects_budget_and_fold_veto() -> Result<(), Error> {
     assert_eq!(engine.simplify(&mut cx, pred)?.expr, cx.bool(false)?);
     Ok(())
 }
+
+#[cfg(feature = "prove")]
+#[test]
+fn expiry_on_the_last_simplifier_poll_cannot_cache_a_proof() -> Result<(), Error> {
+    use bitwright::engine::{Clock, Deadline};
+    use bitwright::prove::Unknown;
+    use bitwright::solve::{Answers, Solver, Status, Tier};
+    use std::cell::Cell;
+
+    struct Ticks(Cell<u64>);
+    impl Clock for Ticks {
+        fn now_ticks(&self) -> u64 {
+            let tick = self.0.get() + 1;
+            self.0.set(tick);
+            tick
+        }
+    }
+
+    // Calibrate on a fresh context so neither run inherits any cached work.
+    let run = |limit| -> Result<_, Error> {
+        let mut cx = Context::new();
+        let p = cx.parse("3*x*x+18*x==0x7fffffe5", &ParseOptions::width(Width::W32))?;
+        let mut solver = Solver::default().with_answers(Answers::new());
+        solver.assert(&cx, p)?;
+        let clock = Ticks(Cell::new(0));
+        let deadline = Deadline::new(&clock, limit).with_check_every(1);
+        let status = solver.check_within(&mut cx, &[], Some(deadline))?;
+        Ok((cx, solver, status, clock.0.get()))
+    };
+    let (_, reference, status, last) = run(u64::MAX)?;
+    assert_eq!(status, Status::Unsat);
+    assert_eq!(reference.tier(), Some(Tier::Simplifier));
+    assert_ne!(last, 0);
+
+    let (mut cx, mut solver, status, _) = run(last)?;
+    assert_eq!(status, Status::Unknown(Unknown::Deadline));
+    assert!(solver.answers().unwrap().is_empty());
+    assert_eq!(solver.check(&mut cx)?, Status::Unsat);
+    assert_eq!(solver.tier(), Some(Tier::Simplifier));
+    Ok(())
+}

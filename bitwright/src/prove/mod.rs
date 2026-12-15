@@ -2149,7 +2149,22 @@ impl Question {
             array_model: None,
         };
         let decided = |mut q: Question, o: Outcome| {
-            q.outcome = Some(o);
+            // A stopped walk can already have folded the last node. Check
+            // the deadline before publishing any early proof or model,
+            // including results from alternate simplification attempts.
+            q.outcome = Some(
+                if !matches!(o, Outcome::Unknown(_))
+                    && env.deadline.is_some_and(|d| d.clock.now_ticks() >= d.at)
+                {
+                    if q.stats.simplification.decided {
+                        q.stats.simplification.decided = false;
+                        q.stats.simplification.stopped = Some(crate::engine::Exhausted::Deadline);
+                    }
+                    Outcome::Unknown(Unknown::Deadline)
+                } else {
+                    o
+                },
+            );
             Ok(q)
         };
         // Exact original constraints, including masks, signed/unsigned bounds and strides.

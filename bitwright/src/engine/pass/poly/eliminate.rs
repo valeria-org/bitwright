@@ -538,10 +538,7 @@ pub(crate) fn conflict(
         exhausted: false,
         goals,
     };
-    let ids = &ids[..count];
-    let result = trial
-        .substitute_products(cx, ids, ops)
-        .or_else(|| trial.search(cx, ids));
+    let result = trial.search_with_products(cx, &ids[..count], ops);
     allowance.spend(&Budget::ZERO.with_pass_work(limit - trial.left));
     result
 }
@@ -675,6 +672,63 @@ mod tests {
             ids.push(ids[0]);
             assert!(conflict(&cx, &ids, &[], &mut allowance).is_none());
             assert_eq!(allowance.spent(), spent);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn signed_pairs_and_competing_links_keep_the_polynomial_budget() -> Result<(), Error> {
+        fn check(rows: &[String], units: u64, first: usize) -> Result<(), Error> {
+            let mut cx = Context::new();
+            let opts = ParseOptions::width(Width::W64);
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(cx.parse(row, &opts)?.index());
+            }
+            let mut allowance = Allowance::new(Budget::ZERO.with_pass_work(units * 8));
+            assert_eq!(
+                conflict(&cx, &ids[..1], &ids[1..], &mut allowance),
+                Some((first..ids.len()).collect()),
+                "{rows:?}"
+            );
+            Ok(())
+        }
+
+        // These are the previous pair and chain search costs. Trying
+        // substitutions first would spend the budget on the wrong square.
+        check(
+            &[
+                "(-a)*x==y*y".into(),
+                "b*x==z*z".into(),
+                "(-a)*z*z!=y*y*b".into(),
+            ],
+            56,
+            0,
+        )?;
+        check(
+            &[
+                "(-c)*v==y*y".into(),
+                "a*x==y*y".into(),
+                "(-b)*x==z*z".into(),
+                "a*z*z!=y*y*(-b)".into(),
+            ],
+            67,
+            1,
+        )?;
+        for (links, units) in [(5, 227), (6, 274), (7, 322), (8, 374)] {
+            let mut rows = vec!["(-decoy)*g==y*y".into(), "a*x==y*y".into()];
+            let mut prev = "x".to_string();
+            let mut left = "a".to_string();
+            let mut right = "y*y".to_string();
+            for i in 2..links {
+                rows.push(format!("b{i}*{prev}==c{i}*u{i}"));
+                prev = format!("u{i}");
+                left.push_str(&format!("*c{i}"));
+                right.push_str(&format!("*b{i}"));
+            }
+            rows.push(format!("b{links}*{prev}==z*z"));
+            rows.push(format!("{left}*z*z!={right}*b{links}"));
+            check(&rows, units, 1)?;
         }
         Ok(())
     }

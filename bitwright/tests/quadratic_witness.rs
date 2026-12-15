@@ -128,6 +128,38 @@ fn preserve_zero_sentinels_precision_and_root_order() -> Result<(), Error> {
 }
 
 #[test]
+fn large_shift_counts_and_narrow_products_keep_their_precision() -> Result<(), Error> {
+    let w = Width::new(65)?;
+    let opts = ParseOptions::width(w);
+    let mut cx = Context::new();
+    // The full count 2^64 + 1 shifts every bit out. Reading only its low
+    // limb would add 2*y to x before taking the product.
+    let a = cx.parse("trunc<11>((x+(y<<18446744073709551617))*y)==0", &opts)?;
+    let correct = cx.parse("ctz(x)+ctz(y)>=u11", &opts)?;
+    prove(&mut cx, a, correct)?;
+    let wrong = cx.parse("ctz(x+2*y)+ctz(y)>=u11", &opts)?;
+    reject(&mut cx, a, wrong, w, 0, 1)?;
+
+    // At full width this shift survives construction. It disappears
+    // only when projected to 67 bits. A shift capped at 64 would remain.
+    let w = Width::new(129)?;
+    let opts = ParseOptions::width(w);
+    let mut cx = Context::new();
+    let a = cx.parse("trunc<67>(x*y+(y*y<<68))==0", &opts)?;
+    let correct = cx.parse("ctz(x)+ctz(y)>=u67", &opts)?;
+    prove(&mut cx, a, correct)?;
+    let wrong = cx.parse("ctz(x+(y<<64))+ctz(y)>=u67", &opts)?;
+    reject(&mut cx, a, wrong, w, 0, 1)?;
+
+    // Extending the seven-bit result cannot restore bit seven of x*y.
+    let mut cx = Context::new();
+    let opts = ParseOptions::width(Width::W8);
+    let a = cx.parse("zext<8>(trunc<7>(x*y))==0", &opts)?;
+    let b = cx.parse("ctz(x)+ctz(y)>=u8", &opts)?;
+    reject(&mut cx, a, b, Width::W8, 128, 1)
+}
+
+#[test]
 fn a_clipped_zero_path_is_not_a_full_count() -> Result<(), Error> {
     let w = Width::W8;
     let mut cx = Context::new();
