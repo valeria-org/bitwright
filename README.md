@@ -139,8 +139,11 @@ unsat
 
 ### Deobfuscate and solve (CLI)
 
-`bitwright simplify` runs the deobfuscation strategy with the MBA solver and proves every answer
-it prints; `bitwright solve` runs SMT-LIB 2 scripts against the same solver:
+`bitwright simplify` runs the deobfuscation strategy with the MBA solver.
+`bitwright solve` runs SMT-LIB 2 scripts. In the prover's simplifier,
+`solve --strict` skips the limb-arithmetic pass and `solve --proved-words`
+requires proofs for its rewrites. For a fresh check under either policy,
+omit custom `--rules` and previously saved `--answers`.
 
 ```text
 $ bitwright simplify '(x & y) * (x | y) + (x & ~y) * (~x & y)'

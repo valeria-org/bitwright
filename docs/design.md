@@ -1393,11 +1393,18 @@ sharing and host checks.
   word preserves the first differing bit. A safely clipped sum of trailing
   zero counts gives the count for a product. Correcting a translated
   comparison requires the wrap flags for both operands.
-- **Zero sets and guards.** A bounded linear MBA signature can prove
-  equal zero sets without requiring equal word values. A separate
-  polynomial trial derives a contradiction only if a combination of two
-  original equations exactly reproduces the tested difference up to sign.
-  See the [derivations and boundary cases](word-predicate-research.md).
+- **Zero sets and guards.** Paired linear MBA signatures can prove zero-set
+  equality or inclusion through 128 bits, including comparisons whose word
+  values differ. A proposed quadratic zero set can use affine roots or the sum
+  of two full-width trailing-zero counts. The prover checks the proposal
+  against the original polynomial at the observed precision.
+- **Modular conflicts.** The polynomial trial can combine two equations
+  or reduce a difference by multiples of up to eight premises. The product
+  trial can substitute equal signed factor pairs from longer chains. It
+  preserves multiplicity, never divides a premise by a shared factor and
+  records original assertion and assumption indices. Both searches share
+  the polynomial conflict allowance. See the [derivations and boundary
+  cases](word-predicate-research.md) and [word proof examples](word-residuals.md).
 
 With simplification enabled, `prove::Question` can try one round of `Linear`,
 `Shuffle` and `Compares` on selected small predicates. It skips this round
@@ -1405,7 +1412,10 @@ for nonempty assumptions, supplied checked pairs, escalations and lane
 subproofs. The round needs 4,096 node visits left and gets at most one
 sixteenth of the remaining allowance, capped by `Budget::fuel(2048)`.
 The round proves validity only on a completed rewrite to true without reliance.
-Refutations require a model checked against the original question. Separate
+Refutations require a model checked against the original question. For small
+comparisons of two equalities, the solver can try an odd-slope coordinate
+root during model repair. Sampling only proposes the assignment. The solver
+checks each declared bit and each original assertion in the slice. Separate
 quotient/remainder and polynomial conflict checks can use scoped premises.
 Each gets at most one eighth of the remaining pass work, capped at 512 units.
 Certificate requests bypass both shortcuts and retain the original circuit.
