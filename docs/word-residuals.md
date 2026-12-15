@@ -1,5 +1,8 @@
 # Closing the 57 word-proof misses from 0.36.0
 
+This report records the first follow-up. The [next comparison](word-variants.md)
+uses its final solver as the baseline.
+
 The [candidate](https://github.com/valeria-org/bitwright/commit/dad50dc3fac3d50acc2b1d070d3cffd42e13201d) decided all 345 additional queries in both modes. All 2,070 replies were timely and correct. This includes all 57 historical misses and every previous majority. The [release](https://github.com/valeria-org/bitwright/releases/tag/v0.36.0) is a separate build at `a6cef76`. Both binaries print 0.36.0.
 
 ## Same queries, four solvers
