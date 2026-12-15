@@ -37,6 +37,9 @@ use crate::expr::{Context, OpCode};
 use crate::hash::IdMap;
 use crate::ops::{BinOp, UnOp};
 
+mod zero_set;
+pub(super) use zero_set::reduce_predicate;
+
 /// The most atoms (the signature has 2^t entries).
 pub(crate) const MAX_ATOMS: usize = 8;
 

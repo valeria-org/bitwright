@@ -10,7 +10,15 @@ cargo run --release -p bitwright-bench -- facts simplify    # names containing "
 cargo run --release -p bitwright-bench -- --quick           # a tenth of the iterations, 3 samples
 cargo run --release -p bitwright-bench -- --corpus-diff     # MBA defaults against the signature solver
 cargo run --release -p bitwright-bench -- --prover-budgets  # the prover's simplification under budgets
+cargo run --release -p bitwright-bench -- --word-predicates target/words
+cargo run --release -p bitwright-bench -- --word-batches
+cargo run --release -p bitwright-bench --example word_corpus -- target/corpus-words
 ```
+
+The [word-predicate benchmark](word-predicates.md) separates simplification of an
+input, proof of a conjecture and verification of the actual rewrite. It includes
+matched and unmatched cases, identical SMT-LIB inputs for three tools, and
+instructions for reproducing the native, in-process and command-line measurements.
 
 ## Round-two validity handoff
 

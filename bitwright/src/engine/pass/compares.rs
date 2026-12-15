@@ -38,7 +38,96 @@ use crate::{BitVec, Width};
 
 mod byte_tests;
 mod columns;
+mod counts;
+pub(super) mod div_rem;
 mod modular;
+mod valuation;
+mod word;
+pub(in crate::engine) use word::{paired_rotations, rotations_first};
+
+pub(super) const PREDICATES: u128 = {
+    use crate::engine::dispatch::bit;
+    bit(OpCode::Eq)
+        | bit(OpCode::Ne)
+        | bit(OpCode::Slt)
+        | bit(OpCode::Sle)
+        | bit(OpCode::Ult)
+        | bit(OpCode::Ule)
+};
+
+/// Only mark paths containing a predicate or a count observation. At
+/// width one a parity observation can already be a bare XOR.
+/// Build lazily and once for the current batch, independent of the active
+/// root. Two visited sets distinguish ordinary and retained occurrences.
+fn word_is_retained(r: &mut Runner<'_, '_>, cx: &Context, id: u32) -> Result<bool, Stop> {
+    use crate::engine::dispatch::bit;
+    const OBSERVATIONS: u128 =
+        PREDICATES | bit(OpCode::Ctz) | bit(OpCode::Popcnt) | bit(OpCode::Xor);
+    if let Some(held) = &r.life.live.opaque_words {
+        return Ok(held.contains(id));
+    }
+    let mut held = super::Marks::default();
+    let mut seen = super::Marks::default();
+    let mut stack = Vec::new();
+    r.meter
+        .charge(Counter::PassWork, r.life.live_roots.len() as u64)?;
+    for &root in &r.life.live_roots {
+        if cx.meta[root as usize].ops & OpCode::EXT_OPS_MASK != 0 {
+            stack.push((root, false));
+        }
+    }
+    while let Some((i, opaque)) = stack.pop() {
+        let ops = cx.meta[i as usize].ops;
+        let fresh = if opaque {
+            ops & OBSERVATIONS != 0 && held.insert(i)
+        } else {
+            ops & OpCode::EXT_OPS_MASK != 0 && seen.insert(i)
+        };
+        if !fresh {
+            continue;
+        }
+        r.meter.charge(Counter::PassWork, 1)?;
+        let locked = opaque || cx.is_opaque_call(i);
+        stack.extend(cx.node(i).children().map(|child| (child, locked)));
+    }
+    let retained = held.contains(id);
+    r.life.live.opaque_words = Some(held);
+    Ok(retained)
+}
+
+/// A comparison replaced by new operations may pay in isolation and
+/// lose when another output holds a subterm. Recheck that cost on reuse.
+/// An opaque call keeps the comparison itself, even in a single root.
+#[allow(clippy::too_many_arguments)]
+fn finish_word(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    id: u32,
+    e: u32,
+    before: u32,
+    atoms: &[u32],
+    mut fin: Fin,
+    tie: bool,
+) -> Result<Step, Stop> {
+    if !super::alone(r) {
+        if cx.registry().is_some() && word_is_retained(r, cx, id)? {
+            super::discard(r, cx, before);
+            r.stats
+                .passes
+                .entry(PassKind::Compares.name())
+                .or_default()
+                .rejected_cost += 1;
+            return Ok(Step::Normal(Fin::PROVISIONAL));
+        }
+        if cx.registry().is_some() || !cx.is_const(e) {
+            fin = fin.and(Fin::PROVISIONAL);
+        }
+    }
+    r.scratch.word_cost = true;
+    let result = super::finish_with(r, cx, PassKind::Compares, id, e, before, atoms, fin, tie);
+    r.scratch.word_cost = false;
+    result
+}
 
 /// The most intervals an interval set keeps before its node is treated as opaque.
 const MAX_INTERVALS: usize = 8;
@@ -3218,6 +3307,15 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
     if matches!(node.op, OpCode::RotL | OpCode::RotR) {
         return lift_rotation_count(r, cx, n);
     }
+    if let Some(value) = counts::parity(cx, n)
+        && r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(n)))
+    {
+        let before = cx.len() as u32;
+        let e = r.build(cx, |cx| {
+            cx.mk_const(&BitVec::wrapping_from_u64(cx.width_of(n), value))
+        })?;
+        return finish_word(r, cx, n, e, before, &[], Fin::FINAL, false);
+    }
     if node.width == 1
         && let Some(step) = byte_tests::reduce(r, cx, n)?
     {
@@ -3233,6 +3331,33 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
     } else {
         Fin::FINAL
     };
+    if matches!(node.op, OpCode::Ctz | OpCode::Eq | OpCode::Ne)
+        && cx.meta[n as usize].ops & super::super::dispatch::bit(OpCode::Ctz) != 0
+        && let Some(step) = valuation::reduce(r, cx, n)?
+    {
+        match step {
+            Step::Normal(fin) => cut_fin = cut_fin.and(fin.unchanged()),
+            done => return Ok(done),
+        }
+    }
+    if node.width == 1
+        && matches!(node.op, OpCode::Eq | OpCode::Ne | OpCode::And | OpCode::Or)
+        && let Some(step) = word::reduce(r, cx, n)?
+    {
+        match step {
+            Step::Normal(fin) => cut_fin = cut_fin.and(fin.unchanged()),
+            done => return Ok(done),
+        }
+    }
+    if node.width == 1 && matches!(node.op, OpCode::Eq | OpCode::Ne | OpCode::Xor) {
+        let before = cx.len() as u32;
+        if let Some((e, atoms)) = super::linear_mba::reduce_predicate(r, cx, n)? {
+            match finish_word(r, cx, n, e, before, &atoms, Fin::FINAL, false)? {
+                Step::Normal(fin) => cut_fin = cut_fin.and(fin.unchanged()),
+                done => return Ok(done),
+            }
+        }
+    }
     if let Some(step) = modular::reduce(r, cx, n)? {
         match step {
             Step::Normal(fin) => cut_fin = cut_fin.and(fin),
@@ -3416,7 +3541,9 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             || node.op.as_cmp().is_some()
             || float_cmp(node.op))
     {
-        return Ok(Step::Normal(Fin::FINAL));
+        // A word-sized Ctz rewrite can lose on cost only because a sibling
+        // keeps the difference alive. Retry it when the set of roots changes.
+        return Ok(Step::Normal(cut_fin));
     }
     if matches!(node.op, OpCode::And | OpCode::Or)
         && r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(n)))
@@ -3482,25 +3609,27 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             let c = bool_const(r, cx, decided)?;
             return finish(r, cx, PassKind::Compares, n, c, before, &[], Fin::FINAL);
         }
-        let popcnt_arg = |cx: &Context, id: u32| -> Option<u32> {
-            let mut cur = id;
-            for _ in 0..3 {
-                let pn = cx.node(cur);
-                if pn.op == OpCode::Popcnt {
-                    return Some(pn.a);
-                }
-                // At widths 1 and 2, the maximum count sets the sign bit.
-                if pn.op == OpCode::Zext || (pn.op == OpCode::Sext && cx.wid(pn.a) > 2) {
-                    cur = pn.a;
-                } else {
-                    break;
-                }
+        let (pop_a, pop_b) = (counts::arg(cx, node.a), counts::arg(cx, node.b));
+        if matches!(cmp, CmpOp::Eq | CmpOp::Ne)
+            && pop_a.is_some() != pop_b.is_some()
+            && let Some(step) = counts::balance(r, cx, n, cmp, pop_a, pop_b)?
+        {
+            match step {
+                Step::Normal(fin) => cut_fin = cut_fin.and(fin.unchanged()),
+                done => return Ok(done),
             }
-            None
-        };
-        let pop_cmp = if let (Some(x), Some(c)) = (popcnt_arg(cx, node.a), cx.const_val(node.b)) {
+        }
+        if let (Some(x), Some(y)) = (pop_a, pop_b)
+            && let Some(step) = counts::reduce(r, cx, n, cmp, x, y)?
+        {
+            match step {
+                Step::Normal(fin) => cut_fin = cut_fin.and(fin.unchanged()),
+                done => return Ok(done),
+            }
+        }
+        let pop_cmp = if let (Some(x), Some(c)) = (pop_a, cx.const_val(node.b)) {
             Some((x, c, false))
-        } else if let (Some(c), Some(x)) = (cx.const_val(node.a), popcnt_arg(cx, node.b)) {
+        } else if let (Some(c), Some(x)) = (cx.const_val(node.a), pop_b) {
             Some((x, c, true))
         } else {
             None
@@ -5247,21 +5376,61 @@ const MAX_ARM: usize = 64;
 
 /// Whether `e` reads `c` among at most [`MAX_ARM`] nodes made after `c`.
 fn reads(cx: &Context, e: u32, c: u32) -> bool {
+    reads_work(cx, e, c).0
+}
+
+fn reads_work(cx: &Context, e: u32, c: u32) -> (bool, u64) {
+    let mut work = 0;
     let mut seen = crate::hash::IdMap::<u32, ()>::default();
     let mut todo = vec![e];
     while let Some(v) = todo.pop() {
+        work += 1;
         if v == c {
-            return true;
+            return (true, work);
         }
         if v < c || seen.insert(v, ()).is_some() || cx.is_opaque_call(v) {
             continue;
         }
         if seen.len() > MAX_ARM {
-            return false;
+            return (false, work);
         }
         todo.extend(cx.node(v).children());
     }
-    false
+    (false, work)
+}
+
+/// An equality that will be rewritten in terms of other values may also
+/// specialize its selected arm. Use the original expression while it is visible.
+pub(in crate::engine) fn arm_first(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    id: u32,
+) -> Result<Option<(u32, Fin)>, Stop> {
+    let n = cx.node(id);
+    let p = cx.node(n.a);
+    let arm = match p.op {
+        OpCode::Eq => n.b,
+        OpCode::Ne => n.c,
+        _ => return Ok(None),
+    };
+    if !cx.const_val(p.b).is_some_and(|v| v.is_zero())
+        || cx.is_const(arm)
+        || cx.meta[p.a as usize].ops & crate::engine::dispatch::bit(OpCode::Mul) == 0
+        || cx.meta[arm as usize].ops & crate::engine::dispatch::bit(OpCode::Mul) == 0
+        // The visit frame resumes at this node after walking each child.
+        || r.first.insert(id, None).is_some()
+    {
+        return Ok(None);
+    }
+    let (uses, work) = reads_work(cx, arm, p.a);
+    r.meter.charge(Counter::PassWork, work)?;
+    if !uses {
+        return Ok(None);
+    }
+    Ok(match super::step(r, cx, PassKind::Compares, id)? {
+        Step::To(to, fin) => Some((to, fin)),
+        _ => None,
+    })
 }
 
 /// `select(c, t, f)` that is one of its values for every input (see

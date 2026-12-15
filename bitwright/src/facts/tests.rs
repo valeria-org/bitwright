@@ -138,6 +138,38 @@ fn constraint_predicates_preserve_original_seeds_and_handle_scope_checks() {
 }
 
 #[test]
+fn equality_propagates_through_either_member() -> Result<(), Error> {
+    for representative_first in [true, false] {
+        let mut cx = Context::new();
+        let w = Width::W8;
+        if representative_first {
+            cx.symbol("z", w)?;
+        }
+        let x = cx.symbol("x", w)?;
+        let y = cx.symbol("y", w)?;
+        let both = cx.bin(BinOp::And, x, y)?;
+        let z = cx.symbol("z", w)?;
+        let equal = cx.cmp(CmpOp::Eq, z, both)?;
+        let ones = Facts::constant(&BitVec::ones(w));
+        let fixed = (z, ones);
+        let same = (equal, Facts::constant(&BitVec::from_bool(true)));
+        for [a, b] in [[fixed, same], [same, fixed]] {
+            let mut scope = Assumptions::new();
+            let first = scope.assume(&mut cx, a.0, a.1)?;
+            let second = scope.assume(&mut cx, b.0, b.1)?;
+            for operand in [x, y] {
+                let (f, rel) = cx.facts_under(operand, &scope)?.unwrap();
+                assert_eq!(f, ones);
+                assert!(rel.may_use(first) && rel.may_use(second));
+                assert_eq!(cx.facts(operand)?, Facts::top(w));
+            }
+            assert!(!scope.is_truncated());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn declaration_changes_refresh_constraint_propagation_and_preserve_seed_ids() {
     let mut cx = Context::new();
     let x = cx.symbol("x", Width::W8).unwrap();
@@ -2034,6 +2066,87 @@ fn precision_for_masked_counts_signed_products_and_divisions() {
 
 // ----- backward transfer and constraints --------------------------------------------------------
 
+#[test]
+fn signed_dividend_preimages_at_small_widths() {
+    for bits in 1..=4 {
+        let w = width(bits);
+        let vals = all_values(bits);
+        for op in [BinOp::SDiv, BinOp::SRem] {
+            for d in &vals {
+                for q in &vals {
+                    let result = super::backward::backward(
+                        &TOp::Bin(op),
+                        &Facts::constant(q),
+                        &[&Facts::top(w), &Facts::constant(d)],
+                    );
+                    let mut possible = false;
+                    for x in &vals {
+                        let produces = BitVec::apply_bin(op, x, d).unwrap() == *q;
+                        possible |= produces;
+                        let accepts =
+                            result.is_some_and(|out| out[0].is_none_or(|f| f.contains(x)));
+                        if op == BinOp::SDiv || !q.is_zero() || d.is_zero() {
+                            assert_eq!(accepts, produces, "{op:?} x={x} d={d} result={q}");
+                        } else {
+                            assert!(!produces || accepts);
+                        }
+                    }
+                    assert_eq!(result.is_some(), possible, "{op:?} d={d} result={q}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn signed_division_backward_handles_zero_overflow_and_wide_values() {
+    for bits in [1, 2, 8, 63, 64, 65, 127, 128, 129, 511, 512] {
+        let w = width(bits);
+        let (zero, one, min, ones) = (
+            BitVec::zero(w),
+            BitVec::one(w),
+            BitVec::smin(w),
+            BitVec::ones(w),
+        );
+        let input = |op, result, d| {
+            super::backward::backward(
+                &TOp::Bin(op),
+                &Facts::constant(&result),
+                &[&Facts::top(w), &Facts::constant(&d)],
+            )
+            .map(|out| out[0].unwrap_or_else(|| Facts::top(w)))
+        };
+        assert!(input(BinOp::SDiv, zero, zero).is_none());
+        assert_eq!(input(BinOp::SDiv, min, ones), Some(Facts::constant(&min)));
+        assert_eq!(input(BinOp::SRem, min, zero), Some(Facts::constant(&min)));
+        assert!(input(BinOp::SRem, min, min).is_none());
+        let signed_one = input(BinOp::SDiv, one, zero).unwrap();
+        assert_eq!(signed_one.contains(&zero), bits == 1);
+        assert!(signed_one.contains(&min));
+        assert_eq!(
+            input(BinOp::SDiv, ones, zero).unwrap().contains(&min),
+            bits == 1
+        );
+        let unknown = super::backward::backward(
+            &TOp::Bin(BinOp::SDiv),
+            &Facts::constant(&zero),
+            &[&Facts::top(w), &Facts::top(w)],
+        )
+        .unwrap();
+        assert!(!unknown[0].unwrap().contains(&min));
+        assert!(!unknown[1].unwrap().contains(&zero));
+        if bits >= 8 {
+            let v = |i| BitVec::wrapping_from_i128(w, i);
+            let f = input(BinOp::SDiv, v(2), v(-3)).unwrap();
+            assert_eq!(f.srange, SRange::new(v(-8), v(-6)).unwrap());
+            let f = input(BinOp::SRem, v(-1), v(3)).unwrap();
+            assert!(f.contains(&v(-4)) && f.contains(&v(-7)));
+            assert!(!f.contains(&v(-3)) && !f.contains(&v(2)));
+            assert!(input(BinOp::SDiv, min, v(4)).is_none());
+        }
+    }
+}
+
 /// Checks `backward(op, r, ins)` against every operand tuple inside `ins` whose result is in `r`.
 fn check_backward(op: &TOp, r: &Facts, ins: &[&Facts]) {
     let out = super::backward::backward(op, r, ins);
@@ -3611,4 +3724,43 @@ fn narrow_word_transfers_match_wide_transfers_across_widths() {
             }
         }
     }
+}
+
+#[test]
+fn a_representative_refinement_reaches_chained_members() -> Result<(), Error> {
+    for fact_first in [false, true] {
+        for term_first in [false, true] {
+            let mut cx = Context::new();
+            let w = Width::W8;
+            if !term_first {
+                cx.symbol("z", w)?;
+            }
+            let x = cx.symbol("x", w)?;
+            let y = cx.symbol("y", w)?;
+            let both = cx.and(x, y)?;
+            let z = cx.symbol("z", w)?;
+            let a = cx.symbol("a", w)?;
+            let za = cx.eq(z, a)?;
+            let ab = cx.eq(a, both)?;
+            let mut scope = Assumptions::new();
+            let ones = Facts::constant(&BitVec::ones(w));
+            let one = Facts::constant(&BitVec::one(Width::W1));
+            let mut seeds = [(za, one), (ab, one), (z, ones)];
+            if fact_first {
+                seeds.rotate_right(1);
+            }
+            for (expr, f) in seeds {
+                scope.assume(&mut cx, expr, f)?;
+            }
+            for operand in [x, y] {
+                let (f, rel) = cx.facts_under(operand, &scope)?.unwrap();
+                assert_eq!(f, ones);
+                assert!(scope.constraints().all(|(id, _, _)| rel.may_use(id)));
+                assert_eq!(cx.facts(operand)?, Facts::top(w));
+            }
+            assert!(!scope.is_infeasible());
+            assert!(!scope.is_truncated());
+        }
+    }
+    Ok(())
 }

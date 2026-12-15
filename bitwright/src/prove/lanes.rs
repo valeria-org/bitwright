@@ -16,7 +16,7 @@ use crate::hash::IdMap;
 use crate::ops::{BinOp, CmpOp, UnOp};
 use crate::{BitVec, SymbolKey, Width};
 
-use super::{Config, Env, Model, Outcome, Question, split};
+use super::{Config, Env, Model, Outcome, Question, Unknown, split};
 
 const CANDIDATE_WIDTHS: [u16; 5] = [8, 16, 32, 64, 128];
 const MAX_CANDIDATE_WIDTHS: usize = 3;
@@ -29,7 +29,8 @@ const MAX_UNIQUE_TEMPLATES: usize = 8;
 /// and deduplicating isomorphic lane templates.
 ///
 /// Returns `Ok(Some(Outcome::Proved(None) | Outcome::Refuted(_)))` when conclusively decided and
-/// verified, or `Ok(None)` to fall back to the full-word prover.
+/// verified, or `Ok(None)` to fall back to the full-word prover. A deadline
+/// stops the parent question as well as the current lane.
 pub(crate) fn try_prove(
     cx: &mut Context,
     q: &Question,
@@ -165,11 +166,10 @@ fn try_prove_ne(
             ..*env
         };
         for (goal_e, lcons) in seen {
-            if matches!(
-                prove_template(&mut canon_cx, goal_e, &lcons, &sub_cfg, &sub_env)?,
-                Outcome::Proved(_)
-            ) {
-                return Ok(Some(Outcome::Proved(None)));
+            match prove_template(&mut canon_cx, goal_e, &lcons, &sub_cfg, &sub_env)? {
+                Outcome::Proved(_) => return Ok(Some(Outcome::Proved(None))),
+                stop @ Outcome::Unknown(Unknown::Deadline) => return Ok(Some(stop)),
+                _ => {}
             }
         }
     }
@@ -255,6 +255,7 @@ fn try_lane_width(
                 }
                 return Ok(None);
             }
+            stop @ Outcome::Unknown(Unknown::Deadline) => return Ok(Some(stop)),
             Outcome::Unknown(_) => return Ok(None),
         }
     }
@@ -273,7 +274,9 @@ fn sub_config(cfg: &Config, unique_templates: usize) -> Config {
         max_propagations: if cfg.max_propagations == u64::MAX {
             u64::MAX
         } else {
-            (cfg.max_propagations / k).max(16_384)
+            (cfg.max_propagations / k)
+                .max(16_384)
+                .min(cfg.max_propagations)
         },
         certificate: false,
         ..*cfg

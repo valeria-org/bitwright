@@ -1,0 +1,156 @@
+//! A small word-level trial before building a search circuit or linking the
+//! full simplifier. On a miss, keep the original goal, including its scope.
+use super::{Config, Context, Error, Expr, OpCode, split};
+
+/// One round can recover counts and rotations from SMT-LIB encodings and
+/// fold their comparisons. Accept only complete unconditional constants.
+pub(crate) fn constant(
+    cx: &mut Context,
+    id: u32,
+    cfg: &Config,
+    allowance: &mut crate::engine::Allowance,
+    deadline: Option<crate::engine::Deadline<'_>>,
+) -> Result<Option<bool>, Error> {
+    use crate::engine::{Budget, End, Engine, Phase, Run, Sharing, Strategy};
+    use OpCode::*;
+    const FUEL: u64 = 2048;
+    const SHARE: u64 = 16;
+    // A partial allowance already covers small native predicates.
+    // Reserve the full trial only for larger, lowered SMT terms.
+    const MIN_FUEL: u64 = 256;
+    let bit = |op: OpCode| 1u128 << op as u8;
+    let input = cx.meta[id as usize];
+    if cfg.certificate
+        || !cfg.simplify
+        || allowance.remaining().node_visits < MIN_FUEL * SHARE
+        || input.tree > 1024
+        // The core bit-vector operations precede extension calls, floats
+        // and arrays in the operator mask.
+        || input.ops >= bit(Ext1o0)
+    {
+        return Ok(None);
+    }
+    // A conservative profitability test on cached op sets. Only the passes
+    // determine whether a reduction applies.
+    let candidate = |i, nested| {
+        let n = cx.node(i);
+        let ops = cx.meta[i as usize].ops;
+        let has = |op| ops & bit(op) != 0;
+        if nested
+            && (has(UDiv) && has(URem) || has(SDiv) && has(SRem))
+            && (matches!(n.op, And | Or)
+                || matches!(n.op, Eq | Ne) && matches!(cx.node(n.a).op, Or | Concat))
+        {
+            return true;
+        }
+        if !matches!(n.op, Eq | Ne | Ule | Ult | Slt | Sle) || cx.wid(n.a) <= 1 {
+            return false;
+        }
+        let count = |x: u32| {
+            let set = cx.meta[x as usize].ops;
+            let fields = bit(Add) | bit(Extract) | bit(Zext);
+            let term = |i| {
+                let t = cx.node(i);
+                t.op == Add || t.op == Zext && cx.wid(t.a) == 1
+            };
+            let sum = cx.node(x);
+            set & bit(Popcnt) != 0
+                || set & fields == fields && sum.op == Add && term(sum.a) && term(sum.b)
+        };
+        count(n.a) && count(n.b)
+            || nested
+                && matches!(n.op, Eq | Ne)
+                && (has(Xor) && (has(RotL) || has(RotR) || has(Shl) && has(LShr))
+                    || has(Mul)
+                        && cx.node(n.a).op != Sym
+                        && cx.node(n.b).op != Sym
+                        && (has(Add) || has(Sub) || has(And) || has(Or) || has(Xor)))
+    };
+    let n = cx.node(id);
+    let p = if n.op == Not { n.a } else { id };
+    let n = cx.node(p);
+    let worth_it = match n.op {
+        Eq | Ne if cx.wid(n.a) == 1 => candidate(n.a, true) || candidate(n.b, true),
+        Eq | Ne if input.ops & bit(Ctz) != 0 => {
+            // A word-valued count compared with another count, a clipped
+            // sum, or a sum limited by its remaining headroom.
+            let observed = |i, other| {
+                let t = cx.node(i);
+                t.op == Ctz
+                    && matches!(cx.node(t.a).op, Neg | Mul | Shl | Sub | Xor | Or)
+                    && matches!(cx.node(other).op, Ctz | Select | Add)
+            };
+            observed(n.a, n.b) || observed(n.b, n.a)
+        }
+        Ule | Ult | Slt | Sle => candidate(p, false),
+        _ => false,
+    };
+    if !worth_it {
+        return Ok(None);
+    }
+    static FOLD: std::sync::LazyLock<Engine> = std::sync::LazyLock::new(|| {
+        let strategy = Strategy::new(
+            "predicates",
+            vec![Phase::Linear, Phase::Shuffle, Phase::Compares],
+        )
+        .with_sharing(Sharing::Ignored)
+        .with_max_rounds(1);
+        Engine::builder()
+            .strategy(strategy)
+            .build()
+            .expect("fixed passes")
+    });
+    let run = Run {
+        per_call: split::share(&allowance.remaining(), SHARE).min(&Budget::fuel(FUEL)),
+        allowance: Some(allowance),
+        deadline,
+        ..Default::default()
+    };
+    let out = FOLD.run(cx, &[cx.handle(id)], run)?.roots[0];
+    if out.end != End::Completed || !out.changed || !out.relies_on.is_none() {
+        return Ok(None);
+    }
+    Ok(cx.as_const(out.expr)?.map(|v| !v.is_zero()))
+}
+
+/// Identify a contradictory subset of the original counterexample
+/// clauses. A failed trial leaves the unsimplified clauses available.
+pub(super) fn conflict(
+    cx: &Context,
+    ops: u128,
+    units: &[u32],
+    external: &[u32],
+    allowance: &mut crate::engine::Allowance,
+) -> Option<Vec<usize>> {
+    crate::engine::pass::div_rem_conflict(cx, ops, units, external, allowance)
+        .or_else(|| crate::engine::pass::polynomial_conflict(cx, units, external, allowance))
+}
+
+/// Original indices of contradictory assertions before incremental
+/// search. Larger slices get the prover's ordinary clause pass.
+pub(crate) fn early_core(
+    cx: &mut Context,
+    assertions: &[Expr],
+    cfg: &Config,
+    allowance: &mut crate::engine::Allowance,
+    deadline: Option<crate::engine::Deadline<'_>>,
+) -> Result<Option<Vec<usize>>, Error> {
+    const MAX_CLAUSES: usize = 16;
+    if cfg.certificate || !cfg.simplify {
+        return Ok(None);
+    }
+    if let [e] = assertions {
+        let value = constant(cx, e.index(), cfg, allowance, deadline)?;
+        return Ok((value == Some(false)).then(|| vec![0]));
+    }
+    if !(3..=MAX_CLAUSES).contains(&assertions.len()) {
+        return Ok(None);
+    }
+    let mut ids = [0; MAX_CLAUSES];
+    let mut ops = 0;
+    for (i, &e) in assertions.iter().enumerate() {
+        ids[i] = e.index();
+        ops |= cx.meta[ids[i] as usize].ops;
+    }
+    Ok(conflict(cx, ops, &ids[..assertions.len()], &[], allowance))
+}

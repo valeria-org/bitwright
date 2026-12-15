@@ -149,6 +149,39 @@ answers, and the median and 95th-percentile time. With `VERSUS_SMT_DUMP=DIR`, ev
 script, each solver's answer as printed and each answer as bitwright reads it are written to
 `DIR`.
 
+**Word predicates.** Run `versus-smt --terms DIR` on the exported inputs from
+`bitwright-bench --word-predicates DIR`. Add `--deobfuscate` to use the MBA
+strategy. Use `--word-terms DIR` to isolate one round of Linear, Shuffle and
+Compares. All three modes time parsing and simplifying the left side in fresh
+contexts. [The benchmark report](../docs/word-predicates.md) also explains how
+to use [word_predicates.py](word_predicates.py) for fresh-process decisions
+and for checking actual rewrites against their inputs.
+
+**Persistent solver sessions.** To exclude startup, run the
+[persistent driver](word_predicates_persistent.py) from the repository root
+with the same export and baseline as the fresh-process comparison.
+
+```sh
+out=target/words
+python3 compare/word_predicates_persistent.py "$out/inputs" "$out/native.tsv" \
+  --bitwright target/release/bitwright --baseline /path/to/bitwright-0.34.5 \
+  --z3 z3 --bitwuzla bitwuzla --runs 3 --timeout-ms 1000 > "$out/persistent.tsv"
+```
+
+Each repeat warms one process per solver and sends one query at a time in
+the same shuffled case order as the fresh driver. The measured exchange includes
+pipes, parsing, solving and a push/pop scope. A timeout restarts that solver
+before its next query. Startup and warmup stay outside the timer. Use
+`--groups near other` for the original 288 controls. The expanded solver
+now matches some of them. Use `--groups near` for the 48 original near misses.
+Compare the sum of each tool's per-case median `capped_ns` values. Timeouts and unknowns cost the full
+limit. Count a case as solved when a majority of its replies match the
+expected answer. Wrong answers or malformed replies fail the run.
+
+The [reproduction guide](../docs/word-predicates.md#reproduce-the-comparison)
+covers paired runs, the [summary script](word_predicates_report.py), the
+bundled questions and [additional controls](examples/word_controls.rs).
+
 **Identities.** `versus-smt --facts` runs the fact sets of [`facts/`](facts) instead: 580
 bit-vector identities and 71 floating-point ones, written from textbook mathematics and IEEE
 754, without mixed boolean-arithmetic ones.

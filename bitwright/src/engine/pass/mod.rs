@@ -12,6 +12,10 @@ pub(super) mod casts;
 #[cfg(feature = "prove")]
 pub(super) mod classes;
 pub(super) mod compares;
+#[cfg(feature = "prove")]
+pub(crate) use compares::div_rem::conflict as div_rem_conflict;
+#[cfg(feature = "prove")]
+pub(crate) use poly::eliminate::conflict as polynomial_conflict;
 mod conditions;
 pub(crate) mod context;
 #[cfg(feature = "prove")]
@@ -357,6 +361,9 @@ impl Counts {
 /// The commit rule's scratch (see [`shrinks`]).
 #[derive(Default)]
 pub(crate) struct Scratch {
+    /// Word predicates may replace all uses of two products or counts.
+    /// Only those cost checks need cached equivalents of sibling terms.
+    word_cost: bool,
     /// The region of the node being replaced.
     region: Marks,
     /// Nodes a candidate needs, visited.
@@ -1052,12 +1059,101 @@ fn constant_arms(cx: &Context, n: u32) -> Option<(u32, [u32; 3], [u32; 3])> {
     Some((guard?, yes, no))
 }
 
+/// Fold exact relations between a remainder and its divisor. The range facts
+/// of the two operands separately lose this correlation for a varying divisor.
+fn fold_remainder(r: &mut Runner<'_, '_>, cx: &mut Context, id: u32) -> Result<Option<Step>, Stop> {
+    use crate::{BinOp, BitVec};
+    let n = cx.node(id);
+    // The builder spells udiv(r,d) == 0 as r <u d, and != 0 as d <=u r.
+    let (a, divisor) = if n.op == OpCode::Ule {
+        (cx.node(n.b), n.a)
+    } else {
+        (cx.node(n.a), n.b)
+    };
+    let signed = matches!(n.op, OpCode::SDiv | OpCode::SRem);
+    let (rem, op) = if signed {
+        (OpCode::SRem, BinOp::SRem)
+    } else {
+        (OpCode::URem, BinOp::URem)
+    };
+    let mut fin = Fin::FINAL;
+    let dividend = if n.op == rem && a.op == rem {
+        // If d divides c, reducing x by c preserves its residue modulo d.
+        // Signed reduction also preserves x's sign or gives zero. Test the
+        // actual constants, as a wrapped product need not be a multiple.
+        let (Some(c), Some(d)) = (cx.const_val(a.b), cx.const_val(n.b)) else {
+            return Ok(None);
+        };
+        if d.is_zero() || !BitVec::bin_unchecked(op, &c, &d).is_zero() {
+            return Ok(None);
+        }
+        Some(a.a)
+    } else {
+        // x - rem(x,d) is representable and divisible by d, including signed
+        // MIN / -1. At d = 0, rem(x,0) = x and the difference is zero.
+        let inner = if n.op == rem {
+            if a.op != OpCode::Sub {
+                return Ok(None);
+            }
+            let sub = cx.node(a.b);
+            if sub.a != a.a {
+                return Ok(None);
+            }
+            sub
+        } else {
+            a
+        };
+        if inner.op != rem || !compares::div_rem::same_divisor(cx, signed, divisor, inner.b) {
+            return Ok(None);
+        }
+        if n.op != rem {
+            // |rem(x,d)| < |d| only for d != 0. Both division operators
+            // return a nonzero value at zero. Retain the guard's reliance.
+            let (d, proof) = facts(r, cx, divisor)?;
+            let Some(d) = d else {
+                return Ok(Some(Step::Normal(proof.unchanged())));
+            };
+            if d.contains(&BitVec::zero(d.width())) {
+                return Ok(None);
+            }
+            fin = proof;
+        }
+        None
+    };
+    if let Some(h) = r.hooks
+        && !h.fold_known(cx, cx.handle(id))
+    {
+        r.stats.hook_vetoes += 1;
+        return Ok(Some(Step::Normal(Fin::FINAL)));
+    }
+    let before = cx.len() as u32;
+    let (e, atoms): (_, &[_]) = match dividend {
+        Some(x) => (r.build(cx, |cx| cx.c_bin(op, x, n.b))?, &[x, n.b]),
+        None => {
+            let value = if n.op == OpCode::Ult {
+                BitVec::from_bool(true)
+            } else {
+                BitVec::zero(cx.width_of(id))
+            };
+            (r.build(cx, |cx| cx.mk_const(&value))?, &[])
+        }
+    };
+    finish(r, cx, PassKind::FactFold, id, e, before, atoms, fin).map(Some)
+}
+
 /// Fact folding: a node whose facts pin one value becomes that constant, and a node equated to a
 /// canonical peer by the run's assumptions (full-width or under a projected mask) folds to that
 /// peer while recording its constraint reliance.
 fn fold(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
     if cx.const_val(n).is_some() {
         return Ok(Step::Normal(Fin::FINAL));
+    }
+    if matches!(
+        cx.node(n).op,
+        OpCode::UDiv | OpCode::SDiv | OpCode::URem | OpCode::SRem | OpCode::Ult | OpCode::Ule
+    ) && let Some(step) = fold_remainder(r, cx, n)?
+    {
+        return Ok(step);
     }
     let (f, fin) = facts(r, cx, n)?;
     if let Some(v) = f.and_then(|f| f.as_constant()) {
@@ -1312,6 +1408,11 @@ fn refresh_opaque(r: &mut Runner<'_, '_>, cx: &Context) -> Result<(), Stop> {
 pub(crate) struct Others {
     /// The entry of `live_roots` they were counted for.
     active: Option<usize>,
+    /// Outputs have no incoming edge of their own. Retain them even when
+    /// the region accounts for every parent edge.
+    roots: Marks,
+    /// Cached equivalents retained for word predicates only.
+    word_aliases: Marks,
     /// The nodes the other roots reach, and how many.
     reach: Marks,
     nodes: u32,
@@ -1335,6 +1436,8 @@ pub(crate) struct Live {
     /// active root reaches the same subgraph by an ordinary path too.
     opaque: Vec<u32>,
     opaque_reach: Marks,
+    /// Candidate predicates reachable under an opaque reader for this root batch.
+    opaque_words: Option<Marks>,
     /// Counted nodes outside the base, and base nodes no longer counted.
     counted: Marks,
     uncounted: Marks,
@@ -1361,6 +1464,15 @@ impl Live {
     /// `new` too, now and as they are counted or stop counting. Not when the chain of
     /// replacements from `new` is long or leads back to `old`.
     pub(crate) fn replace(&mut self, old: u32, new: u32) {
+        // An earlier phase can factor a node that is also in another
+        // output. Its replacement will still be needed by that output.
+        if self.others.active.is_some() && self.others.nodes != 0 {
+            if self.others.reach.contains(old) || self.others.roots.contains(old) {
+                self.others.roots.insert(new);
+            } else if self.others.word_aliases.contains(old) {
+                self.others.word_aliases.insert(new);
+            }
+        }
         self.arrived.push(new);
         let mut at = new;
         for _ in 0..Self::MAX_HEIRS {
@@ -1394,6 +1506,7 @@ impl Live {
     /// Drops the other roots' part (they changed: it is counted again when next needed).
     pub(crate) fn forget_others(&mut self) {
         self.others.active = None;
+        self.opaque_words = None;
     }
 
     #[inline]
@@ -1490,6 +1603,8 @@ fn others_hold(r: &mut Runner<'_, '_>, cx: &Context) -> Result<bool, Exhausted> 
         // (For no root until it is counted whole: a budget may stop the count.)
         o.active = None;
         // (Sized as they grow: often the other roots reach nothing.)
+        o.roots.clear();
+        o.word_aliases.clear();
         o.reach.clear();
         o.uses.begin(0);
         o.nodes = 0;
@@ -1501,12 +1616,77 @@ fn others_hold(r: &mut Runner<'_, '_>, cx: &Context) -> Result<bool, Exhausted> 
             .filter(|&(k, _)| k != r.active)
             .map(|(_, &i)| i)
             .collect();
+        for &root in &stack {
+            o.roots.insert(root);
+        }
+        // A sibling may still spell a shared operand as it appeared before
+        // Local or Linear. Account for cached replacements when costing a
+        // word predicate, including a replacement computed during this walk.
+        // Other passes continue to use only the live spelling.
+        use super::dispatch::bit;
+        let compares_words = |&root: &u32| {
+            let ops = cx.meta[root as usize].ops;
+            // Opposite bounds can turn into an equality later in the round.
+            const WORDS: u128 = bit(OpCode::Mul)
+                | bit(OpCode::Popcnt)
+                | bit(OpCode::RotL)
+                | bit(OpCode::RotR)
+                | bit(OpCode::UDiv)
+                | bit(OpCode::SDiv);
+            ops & bit(OpCode::Ctz) != 0 || (ops & WORDS != 0 && ops & compares::PREDICATES != 0)
+        };
+        let mut local = None;
+        let mut linear = None;
+        let mut casts = None;
+        if !stack.is_empty() && r.life.live_roots.get(r.active).is_some_and(compares_words) {
+            for (phase, memo) in r.inner.phases.iter().zip(&cx.memo.phases) {
+                match phase {
+                    super::PhaseImpl::Local(..) if local.is_none() && linear.is_none() => {
+                        local = Some(&memo.result);
+                    }
+                    super::PhaseImpl::Pass(PassKind::Linear) if linear.is_none() => {
+                        linear = Some(&memo.result);
+                    }
+                    super::PhaseImpl::Pass(PassKind::Casts) if linear.is_some() => {
+                        casts = Some(&memo.result);
+                        break;
+                    }
+                    super::PhaseImpl::Pass(PassKind::Compares) if linear.is_some() => break,
+                    _ => {}
+                }
+            }
+        }
         while let Some(i) = stack.pop() {
             if !o.reach.insert(i) {
                 continue;
             }
             r.meter.charge(Counter::PassWork, 1)?;
             o.nodes += 1;
+            if let Some(linear) = linear {
+                let mut at = i;
+                if let Some(v) = local.and_then(|table| table.get(at))
+                    && v != at
+                {
+                    o.word_aliases.insert(v);
+                    at = v;
+                }
+                if let Some(v) = linear.get(at)
+                    && v != at
+                {
+                    o.word_aliases.insert(v);
+                    at = v;
+                }
+                if let Some(casts) = casts
+                    && matches!(
+                        cx.node(at).op,
+                        OpCode::Extract | OpCode::Zext | OpCode::Sext | OpCode::Concat
+                    )
+                    && let Some(v) = casts.get(at)
+                    && v != at
+                {
+                    o.word_aliases.insert(v);
+                }
+            }
             for c in cx.node(i).children() {
                 o.uses.add(c);
                 stack.push(c);
@@ -1620,6 +1800,14 @@ fn dying_in(
     // depend on it (a constant rewrites nothing further, so nothing is undone by it).
     let uses = |sc: &Scratch, live: &Live, i: u32| {
         if shared && cx.node(i).op != OpCode::Const {
+            // Another root is a use even when it adds no parent edge.
+            // None keeps this subgraph alive for the shared cost check.
+            if live.others.nodes != 0
+                && (live.others.roots.contains(i)
+                    || sc.word_cost && live.others.word_aliases.contains(i))
+            {
+                return None;
+            }
             live.uses(i)
         } else {
             sc.local.get(i)

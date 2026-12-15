@@ -13,6 +13,9 @@ use crate::hash::IdMap;
 use crate::ops::BinOp;
 use crate::{BitVec, Width};
 
+#[cfg(feature = "prove")]
+pub(super) mod eliminate;
+
 /// The most leaves per polynomial width.
 const MAX_LEAVES: usize = 24;
 

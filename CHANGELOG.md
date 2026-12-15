@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.35.0
+
+### Behavior changes
+
+Review simplified-expression snapshots when upgrading from 0.34.5. On the
+[376-query corpus](docs/word-predicate-results.tsv), 118 results got smaller
+and four changed spelling at the same size. None grew. The engine proved
+54 more identities and refuted three more conjectures without losing a
+decision. All 23 [bundled obfuscated inputs](docs/word-predicates.md#bundled-obfuscated-expressions)
+kept their simplified forms.
+
+- Simplify [word predicates](docs/design.md#82-word-level-predicates) using quotient and remainder reconstruction, modular quadratic factorization, homogeneous zero tests, population-count inclusion and XORs of rotations.
+- Reduce translated and weighted quadratic zero tests to low-bit constraints when the center and cancellation conditions hold.
+- Compare linear MBA zero sets, preserve the first differing bit across multiple words, pair counts across partial bit permutations, and simplify clipped counts, translated order tests and masked rotations. [Worked examples](docs/word-predicate-research.md) give the conditions and counterexamples.
+- Derive contradictions from two modular equations or split division constraints with the original premise indices. Try bounded word proofs before circuit search, validate sampled counterexamples against the original question and keep the certificate path for certificate requests.
+
+### Fixes and validation
+
+- Fix an unsound double scaling in `mba::opaque_predicate::distribute_matching_prods` when a product fails to factor. Recheck costs when cached expressions gain or lose shared outputs. Make demanded-bit candidates independent of the order in which the caller built unrelated nodes.
+- Propagate signed division and remainder constraints, including zero and minimum divisors. Forward facts through merged equalities. Respect deadlines and propagation limits on packed-lane proofs.
+- Add [reproducible benchmarks](docs/word-predicates.md) covering native decisions, fresh and persistent SMT sessions, simplification without a target, repeated batches and nonmatches. The native run decides all 376 test queries at the original limits.
+
 ## 0.34.5
 
 - Unified SWAR byte-adder canonicalization across `packed_lane_add` and `emit_swar_from_anchor` in `bitwise` by reusing compatible live pre-XORed base nodes (including per-lane polarity reversal and carry-free low/MSB flip absorption) and canonicalizing free bits to `pre0 = 0`, ensuring equivalent high/low and subtracted-byte SWAR forms CSE to the same node.

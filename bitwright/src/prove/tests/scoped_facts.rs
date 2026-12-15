@@ -608,3 +608,86 @@ fn selected_word_comparisons_keep_width_and_guard_polarity() {
         );
     }
 }
+
+#[test]
+fn empty_scope_uses_the_same_word_trial_and_deadline() {
+    use crate::engine::{Clock, Deadline};
+    use std::cell::Cell;
+
+    struct Ticks(Cell<u64>);
+    impl Clock for Ticks {
+        fn now_ticks(&self) -> u64 {
+            let at = self.0.get();
+            self.0.set(at + 1);
+            at
+        }
+    }
+
+    let cfg = Config::default()
+        .with_samples(0)
+        .with_enumeration_work(0)
+        .with_algebra_work(0)
+        .with_simplify_fuel(32768)
+        .with_max_nodes(1)
+        .with_max_conflicts(0)
+        .with_max_propagations(0)
+        .with_escalation(false);
+    let scope = Assumptions::new();
+    let attempt = |scope: Option<&Assumptions>, limit| {
+        let mut cx = Context::new();
+        let p = cx
+            .parse(
+                "(popcnt(x & y) == popcnt(x | y)) == (x == y)",
+                &ParseOptions::width(Width::W32),
+            )
+            .unwrap();
+        let clock = Ticks(Cell::new(0));
+        let env = Env {
+            deadline: Some(Deadline::new(&clock, limit).with_check_every(1)),
+            ..Env::process()
+        };
+        let q = Question::build(&mut cx, p, scope, &[], &cfg, env).unwrap();
+        let cost = q.stats().simplification;
+        assert_eq!(cost.spent, cost.spent.min(&cfg.simplify_budget));
+        let proved = match q.outcome() {
+            Some(Outcome::Proved(None)) => true,
+            Some(Outcome::Unknown(Unknown::Deadline)) => false,
+            other => panic!("unexpected word outcome {other:?}"),
+        };
+        assert_eq!(proved, clock.0.get() <= limit);
+        (proved, cost.spent, clock.0.get())
+    };
+    for limit in [0, 1, 2, 4, 8, 32, u64::MAX] {
+        let bare = attempt(None, limit);
+        assert_eq!(bare, attempt(Some(&scope), limit));
+        if limit == u64::MAX {
+            assert!(bare.0);
+        }
+    }
+}
+
+#[test]
+fn a_scoped_word_theorem_does_not_transfer_to_an_empty_scope() {
+    let mut cx = Context::new();
+    let options = ParseOptions::width(Width::W4);
+    let odd = cx.parse("trunc<1>(z)", &options).unwrap();
+    let claim = cx
+        .parse("(x*(x+z)==y*(y+z)) == ((x==y)|(x+y==-z))", &options)
+        .unwrap();
+    let mut scope = Assumptions::new();
+    scope.assume_true(&mut cx, odd).unwrap();
+    let empty = Assumptions::new();
+    let cfg = Config::default().with_simplify_fuel(32768);
+    for scoped in [true, false, true, false] {
+        let a = if scoped { &scope } else { &empty };
+        let mut q = Question::valid_under(&mut cx, claim, Some(a), &cfg).unwrap();
+        match q.solve(&mut cx, cfg.limits()).unwrap() {
+            Outcome::Proved(_) if scoped => {}
+            Outcome::Refuted(m) if !scoped => {
+                let v = cx.eval(&[claim, odd], &m[..]).unwrap();
+                assert!(v[0].is_zero() && v[1].is_zero());
+            }
+            other => panic!("unexpected result with scoped={scoped}: {other:?}"),
+        }
+    }
+}

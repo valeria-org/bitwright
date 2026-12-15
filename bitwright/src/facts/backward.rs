@@ -297,6 +297,122 @@ fn unary(op: UnOp, r: &Facts, x: &Facts) -> Operands {
     Some([out, None, None])
 }
 
+fn magnitude(v: &BitVec) -> BitVec {
+    if v.msb() {
+        BitVec::un_unchecked(UnOp::Neg, v)
+    } else {
+        *v
+    }
+}
+
+/// Dividend of a signed quotient. Magnitudes are unsigned so |MIN| fits.
+fn sdiv_left(r: &Facts, y: &Facts) -> Option<Option<Facts>> {
+    let w = r.width();
+    let (zero, one) = (BitVec::zero(w), BitVec::one(w));
+    let (min, max) = (BitVec::smin(w), BitVec::smax(w));
+    if let Some(d) = y.as_constant() {
+        if d.is_zero() {
+            // Division by zero returns 1 for negative inputs, -1 otherwise.
+            // These are the same bit pattern at width one.
+            return Some(match (r.contains(&one), r.contains(&BitVec::ones(w))) {
+                (false, false) => return None,
+                (true, false) => Some(in_srange(min, BitVec::ones(w))?),
+                (false, true) => Some(in_srange(zero, max)?),
+                (true, true) => None,
+            });
+        }
+        if d.is_ones() {
+            return Some(Some(negated(r))); // Includes MIN / -1 = MIN.
+        }
+        if d == one {
+            return Some(Some(*r));
+        }
+        if let Some(q) = r.as_constant() {
+            let divisor = magnitude(&d);
+            let slack = sub(&divisor, &one);
+            if q.is_zero() {
+                return Some(Some(in_srange(sub(&zero, &slack), slack)?));
+            }
+            // |q||d| <= |x| <= |q||d| + |d| - 1. Reject overflow before
+            // adding slack. Both the lower bound and |d| are at most |MIN|.
+            let negative = q.msb() != d.msb();
+            let limit = if negative { min } else { max };
+            let mag = magnitude(&q);
+            let lo = mul(&mag, &divisor);
+            if ult(&limit, &lo) || !BitVec::bin_unchecked(BinOp::UMulHi, &mag, &divisor).is_zero() {
+                return None;
+            }
+            let hi = add(&lo, &slack);
+            let hi = if ult(&limit, &hi) { limit } else { hi };
+            return Some(Some(if negative {
+                in_srange(sub(&zero, &hi), sub(&zero, &lo))?
+            } else {
+                in_srange(lo, hi)?
+            }));
+        }
+    }
+    // A nonzero quotient fixes the dividend sign when the divisor is
+    // strictly one-sided, except at MIN / -1.
+    if r.as_constant() == Some(zero) {
+        return Some(Some(in_srange(add(&min, &one), max)?));
+    }
+    if r.as_constant() == Some(min) && w != Width::W1 {
+        return Some(Some(Facts::constant(&min)));
+    }
+    if (r.srange.hi().msb() || slt(&zero, &r.srange.lo()))
+        && (y.srange.hi().msb() || slt(&zero, &y.srange.lo()))
+        && !(r.contains(&min) && y.contains(&BitVec::ones(w)))
+    {
+        let negative = r.srange.hi().msb() != y.srange.hi().msb();
+        return Some(Some(if negative {
+            in_srange(min, BitVec::ones(w))?
+        } else {
+            in_srange(one, max)?
+        }));
+    }
+    Some(None)
+}
+
+/// A nonzero signed remainder has the dividend's sign and no greater magnitude.
+fn srem_left(r: &Facts, y: &Facts) -> Option<Option<Facts>> {
+    let w = r.width();
+    let zero = BitVec::zero(w);
+    let divisor = y.as_constant().map(|d| magnitude(&d));
+    let r = if let Some(d) = divisor {
+        if d.is_zero() {
+            return Some(Some(*r));
+        }
+        let max = sub(&d, &BitVec::one(w));
+        r.meet(&in_srange(sub(&zero, &max), max)?)?
+    } else {
+        *r
+    };
+    let mut f = if r.srange.hi().msb() {
+        in_srange(BitVec::smin(w), r.srange.hi())?
+    } else if slt(&zero, &r.srange.lo()) {
+        in_srange(r.srange.lo(), BitVec::smax(w))?
+    } else {
+        Facts::top(w)
+    };
+    if let Some(d) = divisor {
+        if let (Some(v), Some(m)) = (r.as_constant(), d.to_u64())
+            && !v.is_zero()
+        {
+            // Both encodings have the same sign, so their unsigned
+            // difference is still a multiple of the divisor.
+            let u = f.urange.meet_class(super::range::rem(&v, m), m)?;
+            f = f.meet_urange(&u)?;
+        } else {
+            let mask = low_mask(w, super::known::trailing_zeros(&d));
+            f = f.meet_known(&KnownBits::from_masks(
+                bv_and(&r.known.known_zero(), &mask),
+                bv_and(&r.known.known_one(), &mask),
+            ))?;
+        }
+    }
+    Some((f != Facts::top(w)).then_some(f))
+}
+
 /// Operand facts for `x op y ∈ r`, learning about `x` from `y` (the caller also asks with the
 /// operands swapped, for commutative operators).
 fn binary_left(op: BinOp, r: &Facts, x: &Facts, y: &Facts) -> Option<Option<Facts>> {
@@ -369,6 +485,8 @@ fn binary_left(op: BinOp, r: &Facts, x: &Facts, y: &Facts) -> Option<Option<Fact
             }
             learned
         }
+        BinOp::SDiv => sdiv_left(r, y)?,
+        BinOp::SRem => srem_left(r, y)?,
         BinOp::UDiv => {
             if let Some(d) = y.as_constant() {
                 if d.is_zero() {
@@ -587,6 +705,14 @@ fn binary(op: BinOp, r: &Facts, x: &Facts, y: &Facts) -> Operands {
             Some(c) => const_minus(&c, r),
             None => low_bits_of(r, x, |a, b| sub(b, a)),
         }),
+        // Zero cannot be the divisor if neither totalized result is allowed.
+        BinOp::SDiv
+            if !r.contains(&BitVec::one(x.width()))
+                && !r.contains(&BitVec::ones(x.width()))
+                && y.contains(&BitVec::zero(x.width())) =>
+        {
+            Some(in_urange(BitVec::one(x.width()), BitVec::ones(x.width()))?)
+        }
         BinOp::Pdep => Some(from_masks(BitVec::zero(x.width()), r.known.known_one())?),
         _ => None,
     };

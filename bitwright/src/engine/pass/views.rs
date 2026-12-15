@@ -251,6 +251,38 @@ pub(super) fn other_roots_reach(r: &Runner<'_, '_>, cx: &Context) -> IdMap<u32, 
     reach
 }
 
+// Each bit of the result describes the value at a full-word assignment
+// of zeros and ones. At each position a symbol chooses
+// zero or all ones. The sparse choice often exposes distinct tests for
+// all-zero fields that agree on ordinary dense input words.
+fn endpoints(cx: &Context, i: u32, left: &mut u32) -> Option<u64> {
+    *left = left.checked_sub(1)?;
+    let n = cx.node(i);
+    Some(match n.op {
+        OpCode::Sym if cx.declared_at(i).is_none() => {
+            let h = cx.meta[i as usize].shash;
+            h & h.rotate_left(31)
+        }
+        OpCode::Const => {
+            let v = cx.const_val(i)?;
+            if v.is_zero() {
+                0
+            } else if v.is_ones() {
+                u64::MAX
+            } else {
+                return None;
+            }
+        }
+        OpCode::Extract | OpCode::Sext => endpoints(cx, n.a, left)?,
+        OpCode::Not => !endpoints(cx, n.a, left)?,
+        OpCode::And => endpoints(cx, n.a, left)? & endpoints(cx, n.b, left)?,
+        OpCode::Or => endpoints(cx, n.a, left)? | endpoints(cx, n.b, left)?,
+        OpCode::Xor | OpCode::Ne => endpoints(cx, n.a, left)? ^ endpoints(cx, n.b, left)?,
+        OpCode::Eq => !(endpoints(cx, n.a, left)? ^ endpoints(cx, n.b, left)?),
+        _ => return None,
+    })
+}
+
 /// At a settled root (`1..=512` bits), discover and merge full-word and bitwise-complement
 /// equivalences across the DAG.
 pub(super) fn merge(
@@ -338,6 +370,9 @@ pub(super) fn merge(
     }
     let mut reps: IdMap<u32, u32> = IdMap::default();
     let mut merge_fin = Fin::FINAL;
+    // A declaration can restrict which assignments are legal. Keep the
+    // normal proof path and work budget in any such context.
+    let screen = meta.ops & VIEWS != 0 && cx.declaration_revision == 0;
     for (a, b, is_comp) in pairs {
         if reps.contains_key(&b)
             || (!is_comp
@@ -345,6 +380,18 @@ pub(super) fn merge(
                 && r.hooks.is_some_and(|h| !h.fold_known(cx, cx.handle(b))))
         {
             continue;
+        }
+        // A disagreement discards one candidate. Agreement never
+        // authorizes a merge and all six proof tiers remain available.
+        if screen && !is_comp && cx.wid(a) == 1 {
+            const LIMIT: u32 = 48;
+            let mut left = LIMIT;
+            let differs = endpoints(cx, a, &mut left)
+                .is_some_and(|x| endpoints(cx, b, &mut left).is_some_and(|y| x != y));
+            r.meter.charge(Counter::PassWork, u64::from(LIMIT - left))?;
+            if differs {
+                continue;
+            }
         }
         let mark = cx.len() as u32;
         let cand_a = if is_comp {
@@ -400,4 +447,81 @@ pub(super) fn merge(
         super::discard(r, cx, before);
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+    use crate::{KnownBits, SymbolKey, Width};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn packed_endpoints_follow_symbol_keys_and_declarations() {
+        let mut cx = Context::new();
+        let w = Width::new(65).unwrap();
+        let keys = [SymbolKey::from(0u64), SymbolKey::from("#0")];
+        let x = cx.symbol(keys[0].clone(), w).unwrap();
+        let y = cx.symbol(keys[1].clone(), w).unwrap();
+        let low = cx.trunc(x, Width::W8).unwrap();
+        let wide = cx.sext(low, w).unwrap();
+        let eq = cx.cmp(CmpOp::Eq, wide, y).unwrap();
+        let id = cx.id(eq).unwrap();
+        let packed = endpoints(&cx, id, &mut 48).unwrap();
+        for lane in 0..64 {
+            let env: BTreeMap<_, _> = [x, y]
+                .iter()
+                .zip(&keys)
+                .map(|(&e, key)| {
+                    let h = cx.structural_hash(e).unwrap();
+                    let v = if (h & h.rotate_left(31)) >> lane & 1 == 0 {
+                        BitVec::zero(w)
+                    } else {
+                        BitVec::ones(w)
+                    };
+                    (key.clone(), v)
+                })
+                .collect();
+            let value = cx.eval(&[eq], &env).unwrap()[0];
+            assert_eq!(packed >> lane & 1, value.to_u64().unwrap());
+        }
+        let mut left = 1;
+        assert_eq!(endpoints(&cx, id, &mut left), None);
+        assert_eq!(left, 0);
+        cx.declare_known(x, KnownBits::constant(&BitVec::one(w)))
+            .unwrap();
+        assert_eq!(endpoints(&cx, id, &mut 48), None);
+        cx.declare_known(x, KnownBits::unknown(w)).unwrap();
+        assert_eq!(endpoints(&cx, id, &mut 48), Some(packed));
+    }
+
+    #[test]
+    fn zero_fields_can_disagree_despite_dense_samples() {
+        let mut cx = Context::new();
+        let w = Width::W64;
+        let x = cx.symbol("x", w).unwrap();
+        let y = cx.symbol("y", w).unwrap();
+        let zero = cx.zero(Width::W32).unwrap();
+        let mut field = |word, offset| {
+            let lo = cx.extract(word, offset, Width::W32).unwrap();
+            cx.cmp(CmpOp::Eq, lo, zero).unwrap()
+        };
+        let a = field(x, 0);
+        let b = field(y, 0);
+        let hi = field(x, 32);
+        let sig = |e| endpoints(&cx, cx.id(e).unwrap(), &mut 48).unwrap();
+        assert_ne!(sig(a), sig(b));
+        // Every endpoint gives the same answer on both halves of a word.
+        // Agreement must still take the normal proof path.
+        assert_eq!(sig(a), sig(hi));
+        let root = cx.bin(crate::BinOp::And, a, hi).unwrap();
+        let out = crate::engine::Engine::standard()
+            .simplify(&mut cx, root)
+            .unwrap()
+            .expr;
+        for value in [0, 1, 1u64 << 32, u64::MAX] {
+            let env = BTreeMap::from([(SymbolKey::from("x"), BitVec::wrapping_from_u64(w, value))]);
+            let result = cx.eval(&[out], &env).unwrap()[0];
+            assert_eq!(result.is_zero(), value != 0);
+        }
+    }
 }

@@ -3657,6 +3657,32 @@ fn shuffle_is_sound_and_idempotent() {
 }
 
 #[test]
+fn shared_shift_operands_recheck_a_warm_rotation_rewrite() {
+    let eng = engine(vec![Phase::Shuffle]);
+    let opts = ParseOptions::width(Width::new(24).unwrap());
+    for (op, a, b) in [
+        (BinOp::And, "rotr(x, a)", "y >>u a"),
+        (
+            BinOp::Or,
+            "trunc<8>(x << urem(a, 24))",
+            "trunc<8>(x >>u (24 - urem(a, 24)))",
+        ),
+    ] {
+        let mut cx = Context::new();
+        let a = cx.parse(a, &opts).unwrap();
+        let b = cx.parse(b, &opts).unwrap();
+        let root = cx.bin(op, a, b).unwrap();
+        assert_ne!(eng.simplify(&mut cx, root).unwrap().expr, root);
+        for roots in [[root, a, b], [a, b, root]] {
+            let out = eng.run(&mut cx, &roots, Run::default()).unwrap();
+            for (r, original) in out.roots.iter().zip(roots) {
+                assert_eq!(r.expr, original);
+            }
+        }
+    }
+}
+
+#[test]
 fn shuffle_fixtures() {
     let eng = engine(vec![Phase::Shuffle]);
     let same = |src: &str, want: &str, w: u16| {
@@ -3676,6 +3702,60 @@ fn shuffle_fixtures() {
     same("((x >>u 8) << 8) | (x & 0xff)", "x", 32);
     // Rotation spelled with shifts and a disjoint or.
     same("(x << 8) | (x >>u 24)", "rotl(x, 8)", 32);
+    // A reduced count and its exact complement work even at irregular widths.
+    for op in ["|", "^", "+"] {
+        same(
+            &format!("let s = urem(k, 24); (x << s) {op} (x >>u (24 - s))"),
+            "rotl(x, k)",
+            24,
+        );
+    }
+    same(
+        "let s = urem(k, 7); (x << (s ^ 7)) ^ (x >>u s)",
+        "rotr(x, k)",
+        7,
+    );
+    same(
+        "let s = urem(k, 24); trunc<8>(x << s) | trunc<8>(x >>u (24 - s))",
+        "trunc<8>(rotl(x, k))",
+        24,
+    );
+    same(
+        "let s = urem(k, 6); (x << s) | (x >>u urem(6 - s, 6))",
+        "rotl(x, k)",
+        6,
+    );
+    // Both counts can be zero after the second remainder. XOR and addition fail there.
+    // An unbounded count can overshift, and 6 XOR s need not equal 6 - s.
+    for text in [
+        "let s = urem(k, 6); (x << s) ^ (x >>u urem(6 - s, 6))",
+        "let s = urem(k, 6); (x << s) + (x >>u urem(6 - s, 6))",
+        "(x << k) | (x >>u (6 - k))",
+        "let s = urem(k, 6); (x << s) | (x >>u (6 ^ s))",
+    ] {
+        same(text, text, 6);
+    }
+    // Logical masks remove the wrapped bits, including the whole word
+    // on an overshift. The output must retain the logical shift count.
+    same("rotr(x, k) & (y >>u k)", "(x & y) >>u k", 64);
+    same("(y << k) & rotl(x, k)", "(x & y) << k", 24);
+    same("rotr(x, 5) & (y >>u 5)", "(x & y) >>u 5", 24);
+    same("rotr(x, urem(k, 24)) & (y >>u k)", "(x & y) >>u k", 24);
+    same(
+        "rotl(x, k) & (y << urem(k, 24))",
+        "(x & y) << urem(k, 24)",
+        24,
+    );
+    same("rotr(x, k) & (y >>u (k & 31))", "(x & y) >>u (k & 31)", 32);
+    for text in [
+        "rotr(x, k) & (y >>s k)",
+        "rotl(x, k) & (y >>u k)",
+        "rotr(x, a) & (y >>u b)",
+        "rotr(x, urem(k, 23)) & (y >>u k)",
+        "rotr(x, k & 23) & (y >>u k)",
+    ] {
+        same(text, text, 24);
+    }
     // Byte swap spelled with masks and shifts.
     same(
         "(x << 24) | ((x & 0xff00) << 8) | ((x >>u 8) & 0xff00) | (x >>u 24)",
@@ -5386,7 +5466,16 @@ fn invert_cancels_and_solves_permutation_polynomials() {
         64,
     );
     check_to(&eng, "2 * x * x + x == 2 * y * y + y", "x == y", 64);
-    check_to(&eng, "x * x + x == y * y + y", "x * x + x == y * y + y", 17);
+    // Invert cannot cancel this map. Compares keeps both preimages:
+    // y is either x or its bitwise complement.
+    let invert = engine(vec![Phase::Invert]);
+    check_to(
+        &invert,
+        "x * x + x == y * y + y",
+        "x * x + x == y * y + y",
+        17,
+    );
+    check_to(&eng, "x * x + x == y * y + y", "-(x ^ y) <=u 1", 17);
     // Solved: 2·72115² + 72115 = 5, and 2·0x26c89aff803319b3² + … = 5, modulo the width.
     check_to(&eng, "2 * x * x + x == 5", "x == 72115", 17);
     check_to(&eng, "2 * x * x + x == 5", "x == 0x26c89aff803319b3", 64);
@@ -5405,6 +5494,12 @@ fn invert_cancels_and_solves_permutation_polynomials() {
     );
     check_to(
         &eng,
+        "trunc<17>(x * x + x) == trunc<17>(y * y + y)",
+        "-trunc<17>(x ^ y) <=u 1",
+        64,
+    );
+    check_to(
+        &invert,
         "trunc<17>(x * x + x) == trunc<17>(y * y + y)",
         "trunc<17>(x * x + x) == trunc<17>(y * y + y)",
         64,
@@ -10989,6 +11084,35 @@ fn masked_linear_mba_above_thirty_two_bit_classes() {
     let zero = cx.constant_u64(Width::W64, 0).unwrap();
     assert_eq!(out.expr, zero, "got {}", cx.display(out.expr));
     assert!(equivalent(&mut cx, e, out.expr, &mut rng));
+}
+
+#[test]
+fn compare_equal_rotations_by_the_same_count() {
+    let eng = engine(vec![Phase::Compares]);
+    for bits in [6, 24, 64, 127, 512] {
+        let o = ParseOptions::width(Width::new(bits).unwrap());
+        for (src, want) in [
+            ("rotl(x, a) == rotl(y, a)", "x == y"),
+            ("rotr(x, x+y) != rotr(y, x+y)", "x != y"),
+        ] {
+            let mut cx = Context::new();
+            let e = cx.parse(src, &o).unwrap();
+            let want = cx.parse(want, &o).unwrap();
+            assert_eq!(eng.simplify(&mut cx, e).unwrap().expr, want);
+        }
+    }
+    let o = ParseOptions::width(Width::new(6).unwrap());
+    for src in [
+        "rotl(x, a) == rotr(y, a)",
+        "rotl(x, a) == rotl(y, b)",
+        "rotl(x, x) == rotl(y, y)",
+        "rotl(x, -a) == rotr(y, a)",
+    ] {
+        let mut cx = Context::new();
+        let e = cx.parse(src, &o).unwrap();
+        let invalid = cx.parse("x == y", &o).unwrap();
+        assert_ne!(eng.simplify(&mut cx, e).unwrap().expr, invalid);
+    }
 }
 
 #[test]

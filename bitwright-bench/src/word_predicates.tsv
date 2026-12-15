@@ -1,0 +1,48 @@
+name	valid	target	invalid	valid_group	invalid_group
+classic_sum	(x ^ y) + 2 * (x & y)	x + y	(x ^ y) + (x & y)	other	other
+classic_mul	(x & y) * (x | y) + (x & ~y) * (~x & y)	x * y	(x & y) * (x | y) - (x & ~y) * (~x & y)	other	other
+classic_odd	x * (z | 1) == y * (z | 1)	x == y	x * z == y * z	other	other
+ctz_odd	ctz(x * (y | 1))	ctz(x)	ctz(x * y)	other	other
+ctz_shift	ctz((x ^ (x << 3)) * (y | 1))	ctz(x)	ctz((x ^ (x >>u 3)) * (y | 1))	other	other
+clz_shift	clz(x ^ (x >>u 3))	clz(x)	clz(x ^ (x << 3))	other	other
+ctz_translate	ctz((x + z) ^ (y + z))	ctz(x ^ y)	ctz((x + z) ^ (y - z))	other	other
+ctz_diff	ctz(x - y)	ctz(x ^ y)	ctz(x + y)	other	other
+ctz_product	ctz(x * y)	umin(ctz(x) + ctz(y), {w})	ctz(x * (y | 1))	other	other
+triangular	(x + 2 * x * x) == (y + 2 * y * y)	x == y	(x + x * x) == (y + y * y)	other	replay
+triangular_mask	((x + 2 * (x ^ z)) & {mask}) == ((y + 2 * (y ^ z)) & {mask})	((x ^ y) & {mask}) == 0	((x + (x ^ z)) & {mask}) == ((y + (y ^ z)) & {mask})	other	other
+count_subset	popcnt(x & y) == popcnt(x | y)	x == y	popcnt(x) == popcnt(y)	counts	near
+count_disjoint	popcnt(x ^ y) == popcnt(x | y)	(x & y) == 0	popcnt(x ^ y) == popcnt(x & y)	counts	near
+count_order	popcnt(x & y) <=u popcnt(x)	1:1	popcnt(x | y) <=u popcnt(x)	counts	replay
+count_sum	popcnt(x ^ y) + 2 * popcnt(x & y) - popcnt(y)	popcnt(x)	popcnt(x ^ y) + popcnt(x & y) - popcnt(y)	other	other
+count_decrement	popcnt(x - 1) - popcnt(x & (x - 1))	ctz(x)	popcnt(x - 2) - popcnt(x & (x - 2))	other	other
+count_bound	popcnt(x) + ctz(x) <=u {w}	1:1	popcnt(x) + ctz(x) <u {w}	other	other
+count_parity	popcnt(x ^ rotl(x, y)) & 1	0	popcnt(x ^ (x << y)) & 1	other	other
+square_distance	x * x + y * y == 2 * x * y	((x ^ y) & {half}) == 0	x * x + y * y == x * y	other	replay
+square_binary	x * x + x * y + y * y == 0	((x | y) & {half}) == 0	x * x + 3 * y * y == 0	scaling	replay
+square_triple	x * x + y * y + z * z == 0	((x | y | z) & {half}) == 0	x * x + y * y + 3 * z * z == 0	scaling	replay
+square_xor	(x * x ^ (3 * y * y)) == 0	((x | y) & {half}) == 0	(x * x ^ (y * y)) == 0	scaling	replay
+square_roots	x * x + x == y * y + y	((x ^ y) + 1) <=u 1	x * x == y * y	quadratic	near
+odd_roots	x * (x + (z | 1)) == y * (y + (z | 1))	(x == y) | (x + y == -(z | 1))	x * (x + z) == y * (y + z)	quadratic	near
+div_reconstruct	udiv(x, y) * y + urem(x, y)	x	udiv(x, y) * y - urem(x, y)	other	other
+div_distributed	(udiv(x, y) + z) * y + urem(x, y)	x + z * y	(udiv(x, y) + z) * y - urem(x, y)	other	other
+div_pair	(udiv(x, z) == udiv(y, z)) & (urem(x, z) == urem(y, z))	x == y	udiv(x, z) == udiv(y, z)	division	near
+div_signed_pair	(sdiv(x, z) == sdiv(y, z)) & (srem(x, z) == srem(y, z))	x == y	srem(x, z) == srem(y, z)	division	near
+div_rounddown	urem(x - urem(x, y), y)	0	urem(x - urem(x, y + 1), y)	other	other
+div_nonzero	udiv(urem(x, y | 1), y | 1)	0	udiv(urem(x, y), y)	other	other
+div_nesting	urem(urem(x, 21), 7)	urem(x, 7)	urem(urem(x, 22), 7)	other	other
+rotate_odd_xor	(x ^ rotl(x, a) ^ rotl(x, b)) == 0	x == 0	(x ^ rotl(x, a)) == 0	rotations	near
+rotate_period	rotl(x, y | 1) == x	(x + 1) <=u 1	rotl(x, y) == x	other	other
+rotate_reverse	bitrev(rotl(bitrev(x), y))	rotr(x, y)	bitrev(rotr(bitrev(x), y))	other	other
+rotate_mask	rotr(x, z) & (y >>u z)	(x & y) >>u z	rotr(x, z) & (y >>s z)	other	other
+funnel_mask	((x >>u z) | (y << ({w} - z))) & (~0 >>u z)	x >>u z	((x >>u z) | (y << ({top} - z))) & (~0 >>u z)	other	other
+order_carry	((x + z) <u (y + z)) ^ add_carry(x, z) ^ add_carry(y, z)	x <u y	((x + z) <u (y + z)) ^ add_carry(x, z)	other	other
+order_overflow	((x + z) <s (y + z)) ^ sadd_overflow(x, z) ^ sadd_overflow(y, z)	x <s y	((x + z) <s (y + z)) ^ sadd_overflow(x, z)	other	other
+order_sign	((x - y) <s 0) ^ ssub_overflow(x, y)	x <s y	(x - y) <s 0	other	other
+order_mask	(x & ~y) <u (y & ~x)	x <u y	(x & ~z) <u (y & ~x)	other	other
+order_product	smin(x, y) * smax(x, y)	x * y	smin(x, y) * umax(x, y)	other	other
+order_sat	add_sat_u(x, y) - x	umin(y, ~x)	x + y - x	other	other
+div_reversed	(urem(y,z)==urem(x,z)) & (udiv(x,z)==udiv(y,z))	x == y	(urem(y,z+1)==urem(x,z+1)) & (udiv(x,z)==udiv(y,z))	extra	near
+div_distinct	(sdiv(x,z)!=sdiv(y,z)) | (srem(y,z)!=srem(x,z))	x != y	(udiv(x,z)!=udiv(y,z)) | (srem(y,z)!=srem(x,z))	extra	near
+count_strict	popcnt((x & y) & z) <u popcnt(x & y)	((x & y) & z) != (x & y)	popcnt((x & y) ^ z) <u popcnt(x & y)	extra	near
+rotate_five	(rotl(x,x) ^ x ^ rotr(x,y) ^ rotl(x,z) ^ rotr(x,x+y)) != 0	x != 0	(rotl(x,x) ^ x ^ rotr(x,y) ^ rotl(x,z) ^ rotr(y,x+y)) != 0	extra	near
+square_fourth	x*x*x*x + y*y*y*y == 0	((x | y) & {quarter}) == 0	x*x*x*x + y*y*y == 0	extra	near

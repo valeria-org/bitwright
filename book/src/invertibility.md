@@ -173,8 +173,8 @@ for (input, simplified) in [
     ("x * (2 * x + 1) == y * (2 * y + 1)", "x == y"),
     // 2·72115² + 72115 = 5 modulo 2^17.
     ("2 * x * x + x == 5", "x == 72115"),
-    // x² + x is always even: no bijection, nothing cancelled.
-    ("x * x + x == y * y + y", "x * x + x == y * y + y"),
+    // x² + x is always even. The two preimages are x and its complement.
+    ("x * x + x == y * y + y", "-(x ^ y) <=u 1"),
 ] {
     let e = cx.parse(input, &o)?;
     let want = cx.parse(simplified, &o)?;
@@ -186,6 +186,11 @@ let want = cx.parse("trunc<17>(a) == trunc<17>(b)", &o)?;
 assert_eq!(engine.simplify(&mut cx, e)?.expr, want);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+The last quadratic uses a separate comparison rule. The difference factors
+as `(x − y)(x + y + 1)`. Exactly one factor is odd, so the product vanishes
+modulo the word size's power of two exactly when the other factor vanishes.
+Thus `x ^ y` is zero or all ones. Negating it gives zero or one.
 
 That covers xorshift steps like `x ^ (x << 13)`; the mixer's `S`, whose low half reads only the
 high half, which it leaves alone; T-functions, where bit `i` reads only lower bits; and block

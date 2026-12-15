@@ -60,8 +60,10 @@ use crate::{BitVec, Facts, FnEnv, KnownBits, SRange, SymbolId, Truth, URange, Wi
 pub struct Config {
     /// The prover's configuration for the deciding attempt.
     pub prove: prove::Config,
-    /// The quick attempt before it, if any: by default the circuit alone (no simplifier, no
-    /// sweeping) under 1,000 conflicts and 50,000 circuit nodes, which settles most
+    /// The quick attempt before it, if any. Before incremental search,
+    /// simplification may decide a word predicate or a small conjunction within the prover's budget.
+    /// The quick circuit itself defaults to no simplifier or sweeping, with
+    /// 1,000 conflicts and 50,000 circuit nodes. This settles most
     /// satisfiable path conditions for a fraction of what simplifying them first costs.
     pub quick: Option<prove::Config>,
     /// How many assignments a question is evaluated at before any search (none: no such
@@ -925,14 +927,14 @@ impl Solver {
         }
         // Answers from elsewhere, by what the slice is (not where it is): a model is
         // checked, an "unsatisfiable" is taken on the slice's hashes.
-        let named = match (&self.answers, has_arrays) {
+        let mut named = match (&self.answers, has_arrays) {
             (Some(_), false) => Some(Answers::key(cx, es)?),
             _ => None,
         };
         let mut skip_kept = false;
         let mut kept_budget: Option<u64> = None;
         if let (Some(answers), Some(name)) = (&self.answers, &named) {
-            match answers.exact.get(&name.0) {
+            match answers.exact.get(&name.exact) {
                 Some(Some(m)) if holds(cx, es, m)? => {
                     let m = complete(cx, es, m)?;
                     if caching {
@@ -964,7 +966,7 @@ impl Solver {
             }
             // A shape the kept circuit has never decided after several misses where a later
             // stage succeeded: not tried again.
-            let seen = answers.strategy.get(&name.1);
+            let seen = answers.strategy.get(&name.shape);
             skip_kept = seen.is_some_and(|s| s.kept == 0 && s.later >= LEARNED_AFTER);
             // A shape the kept circuit has decided several times, and other stages too: it
             // is given a few times the most conflicts it ever took there, not the whole
@@ -1037,6 +1039,40 @@ impl Solver {
                 None,
             ));
         }
+        let mut own = self.cfg.prove;
+        let can_search = |quick: &prove::Config| {
+            quick.max_nodes > 0 && quick.max_conflicts > 0 && quick.max_propagations > 0
+        };
+        // This trial neither reads nor changes the kept circuit. Learning
+        // to skip a search should not skip a cheap contradiction check.
+        if let Some(quick) = self.cfg.quick
+            && self.cfg.incremental
+            && !has_arrays
+            && !quick.certificate
+            && self.cfg.simplifier.is_none()
+            && self.cfg.backend.is_none()
+            && can_search(&quick)
+        {
+            let mut allowance = crate::engine::Allowance::new(own.simplify_budget);
+            let core = prove::word::early_core(cx, es, &own, &mut allowance, deadline)?;
+            own.simplify_budget = allowance.remaining();
+            if passed(deadline) {
+                return Ok((Err(Unknown::Deadline), None, DecidedBy::Prover, None, None));
+            }
+            if let Some(core) = core {
+                return self.finish_slice(
+                    cx,
+                    es,
+                    caching,
+                    key,
+                    named,
+                    prove::IncrementalAnswer::Unsat(core),
+                    None,
+                    DecidedBy::Prover,
+                    Tier::Simplifier,
+                );
+            }
+        }
         // The quick attempt on the kept circuit stands in for the one on a new circuit.
         // Decide and return BEFORE doing prover-only preprocessing (equations, unconstrained,
         // Hensel, host simplifier, conjunction), so incremental hits pay none of that cost.
@@ -1067,6 +1103,11 @@ impl Solver {
                 Some(b) => quick.with_max_conflicts(quick.max_conflicts.min(b)),
                 None => quick,
             };
+            if let Some(name) = &mut named {
+                // A zero limit disables search. Such a call supplies
+                // no evidence about the circuit in a later session.
+                name.tried_kept = can_search(&quick);
+            }
             if let Some((decided, arr_m)) = self.kept_attempt(cx, es, &quick)? {
                 return self.finish_slice(
                     cx,
@@ -1333,13 +1374,9 @@ impl Solver {
         };
         let all = conjunction(cx, &left)?;
         // With another search to follow, the prover's own stops early.
-        let own = match &self.cfg.backend {
-            Some(_) => {
-                let cap = self.cfg.prove.max_conflicts.min(self.cfg.backend_after);
-                self.cfg.prove.with_max_conflicts(cap)
-            }
-            None => self.cfg.prove,
-        };
+        if self.cfg.backend.is_some() {
+            own.max_conflicts = own.max_conflicts.min(self.cfg.backend_after);
+        }
         let attempts = [
             (
                 self.cfg.quick.filter(|_| !self.cfg.incremental),
@@ -1425,7 +1462,7 @@ impl Solver {
         es: &[Expr],
         caching: bool,
         key: Vec<Expr>,
-        named: Option<(Vec<(u64, u64)>, u64)>,
+        named: Option<SliceKey>,
         decided: prove::IncrementalAnswer,
         arr_model: Option<crate::ArrayModel>,
         by: DecidedBy,
@@ -3255,6 +3292,14 @@ pub struct Answers {
     strategy: HashMap<u64, Decided>,
 }
 
+/// Only an attempted search supplies evidence for the strategy table.
+/// A word-level proof before that search can still be cached exactly.
+struct SliceKey {
+    exact: Vec<(u64, u64)>,
+    shape: u64,
+    tried_kept: bool,
+}
+
 /// How often the kept circuit decided slices of a shape, and how often a later stage did.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 struct Decided {
@@ -3296,7 +3341,7 @@ impl Answers {
 
     /// The names of a slice: its assertions' hashes (plus any declared known-bit axioms on its
     /// symbols), and its shape.
-    fn key(cx: &mut Context, es: &[Expr]) -> Result<(Vec<(u64, u64)>, u64), Error> {
+    fn key(cx: &mut Context, es: &[Expr]) -> Result<SliceKey, Error> {
         let shapes = cx.shape_hashes(es)?;
         let mut name = Vec::with_capacity(es.len());
         for (&e, &shape) in es.iter().zip(&shapes) {
@@ -3330,19 +3375,23 @@ impl Answers {
         for &(_, s) in &name {
             shape = crate::hash::combine(shape, s);
         }
-        Ok((name, shape))
+        Ok(SliceKey {
+            exact: name,
+            shape,
+            tried_kept: false,
+        })
     }
 
     fn learn(
         &mut self,
-        (name, shape): (Vec<(u64, u64)>, u64),
+        key: SliceKey,
         answer: &Option<Model>,
         by: DecidedBy,
         conflicts: Option<u64>,
     ) {
         // (An assignment that happened to satisfy says nothing of the searches.)
-        if by != DecidedBy::Probe {
-            let d = self.strategy.entry(shape).or_default();
+        if key.tried_kept && by != DecidedBy::Probe {
+            let d = self.strategy.entry(key.shape).or_default();
             match by {
                 DecidedBy::Incremental => {
                     d.kept = d.kept.saturating_add(1);
@@ -3357,7 +3406,7 @@ impl Answers {
         let portable =
             (answer.iter().flatten()).all(|(k, _)| !matches!(k, crate::SymbolKey::Fresh(_)));
         if portable {
-            self.exact.insert(name, answer.clone());
+            self.exact.insert(key.exact, answer.clone());
         }
     }
 

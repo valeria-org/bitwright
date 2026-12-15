@@ -741,6 +741,37 @@ fn results_are_independent_of_hash_seed_and_history_smoke() {
 }
 
 #[test]
+fn demanded_candidates_are_independent_of_unrelated_arena_nodes() {
+    // At width two the shift is identically zero. Whether the mask is
+    // removed must be independent of other construction in this context.
+    let simplified = |padding| {
+        let mut cx = Context::new();
+        for i in 0..padding {
+            cx.symbol(format!("unrelated{i}"), Width::W16).unwrap();
+        }
+        let x = cx.symbol("x", w(4)).unwrap();
+        let v = cx.trunc(x, w(2)).unwrap();
+        let reversed = cx.un(UnOp::BitRev, v).unwrap();
+        let shifted = cx.bin(BinOp::Shl, reversed, v).unwrap();
+        let k = cx.symbol("k", w(2)).unwrap();
+        let masked = cx.and(shifted, k).unwrap();
+        let root = cx.bin(BinOp::LShr, masked, k).unwrap();
+        let out = Engine::standard().simplify(&mut cx, root).unwrap();
+        cx.display(out.expr).to_string()
+    };
+    assert_eq!(simplified(0), simplified(5));
+
+    // These small DAGs exercised three different signature collisions
+    // when the sampler used arena indices for opaque operations.
+    for seed in [0x184, 0x17ea, 0x3c7e] {
+        let expected = fingerprint(Size::Smoke, seed, 0, 1, false);
+        for prefix in [2 + seed, 17, 81] {
+            assert_eq!(fingerprint(Size::Smoke, seed, 0, prefix, false), expected);
+        }
+    }
+}
+
+#[test]
 #[ignore = "heavy: run with --release -- --ignored"]
 fn results_are_independent_of_hash_seed_and_history_heavy() {
     determinism(Size::Heavy);
