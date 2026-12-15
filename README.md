@@ -289,6 +289,16 @@ and IDA.
 
 ## Benchmarks
 
+### Word-level decisions
+
+The [0.37.0 solver comparison](docs/word-variants.md) covers 779 selected bit-vector
+questions in fresh and persistent CLI sessions. Bitwright gave the expected answer
+in all 4,674 trials with a one-second cutoff. The report includes comparisons
+with Z3 and Bitwuzla on 385 of the questions, per-query results, overhead on
+unrelated expressions and [the 57 misses from 0.36.0](docs/word-residuals.md).
+
+### Earlier simplification measurements
+
 Snapshot measured on **bitwright 0.30.2** (one performance core of an Intel Core Ultra 7 265,
 Linux, Rust 1.98). In every comparison, each tool's output is parsed into bitwright, measured in
 canonical DAG nodes (shared subterms counted once), and checked against the input at 64 points—no
