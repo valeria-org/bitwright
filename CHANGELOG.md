@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.37.0
+
+### Behavior changes
+
+Review simplified-expression snapshots and work limits when upgrading from 0.36.0. This release adds word-level proofs and can return a checked model earlier. The search budgets and separate certificate path are unchanged.
+
+- Prove modular quadratic identities using affine roots, trailing-zero sums, parity and translated square residues.
+- Substitute signed factor pairs and prove powered differences while retaining the original coefficient and premise indices.
+- Compare linear mixed Boolean-arithmetic zero sets through 128 bits. Use remaining repair work to try even-slope roots and translated quadratic models. Check all declared bits and original assertions before accepting an assignment.
+- Stop expired proof and repair attempts before caching their results. Retain the previous proof thresholds for short signed products. Correct the CLI budget help.
+
+### Measurements
+
+- The [345-query comparison](docs/word-residuals.md) recovered all 57 misses from 0.36.0, including two persistent-session regressions.
+- The [final comparison](docs/word-variants.md) covered 376 original, 18 bundled, 345 additional and 40 new queries. The release solver answered all 4,674 trials correctly within the one-second limit, across fresh processes and persistent sessions. The four-way comparisons with Z3 and Bitwuzla covered the 345 and 40 groups. These workloads target the word rules.
+- The final changes preserved output and stopping states on 2,752 nonmatches. The report includes costs on near misses and cases that slowed down.
+
 ## 0.36.0
 
 ### Behavior changes
