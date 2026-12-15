@@ -5235,22 +5235,7 @@ pub(super) fn packed_lane_add(
             cx.c_bin(BinOp::Xor, comb, rp)
         }
     })?;
-    let mut stops = Vec::new();
-    if let Some((u, _)) = reused_u {
-        if u < before && !cx.is_const(u) {
-            stops.push(u);
-        }
-    } else {
-        if base < before && !cx.is_const(base) {
-            stops.push(base);
-        }
-        if let Some(cond) = sel_cond
-            && cond < before
-            && !cx.is_const(cond)
-        {
-            stops.push(cond);
-        }
-    }
+    let stops = collect_swar_stops(cx, before, base, sel_cond, reused_u.map(|(u, _)| u));
     super::finish_with(
         r,
         cx,
@@ -5263,6 +5248,42 @@ pub(super) fn packed_lane_add(
         single_canon,
     )
     .map(Some)
+}
+
+/// Collects every pre-existing non-constant node kept alive by a synthesized SWAR adder
+/// (`base`, optional `cond`, and `reused_u` together with its passthrough subtree down to
+/// `base`/`cond`), so `region` never counts a surviving base or selector as dying under
+/// `Sharing::Ignored`.
+fn collect_swar_stops(
+    cx: &Context,
+    before: u32,
+    base: u32,
+    cond: Option<u32>,
+    reused_u: Option<u32>,
+) -> Vec<u32> {
+    let mut stops = Vec::new();
+    let mut push_stop = |id: u32| {
+        if id < before && !cx.is_const(id) && !stops.contains(&id) {
+            stops.push(id);
+        }
+    };
+    push_stop(base);
+    if let Some(c) = cond {
+        push_stop(c);
+    }
+    if let Some(u) = reused_u {
+        let mut stack = vec![u];
+        while let Some(cur) = stack.pop() {
+            if cur >= before || cx.is_const(cur) || stops.contains(&cur) {
+                continue;
+            }
+            stops.push(cur);
+            if cur != base && Some(cur) != cond && stops.len() < 32 {
+                stack.extend(cx.node(cur).children());
+            }
+        }
+    }
+    stops
 }
 
 /// Canonical per-bit semantics of a bit inside a width `<= 64` word built from bitwise ops,
@@ -7162,15 +7183,15 @@ pub(super) fn emit_swar_from_anchor(
 
     let before = cx.len() as u32;
     let swar = r.build(cx, |cx| {
-        let u = if let Some(uid) = reused_id {
-            uid
+        let (u, uh_src) = if let Some(uid) = reused_id {
+            (uid, uid)
         } else {
             let base_w = if cx.wid(base) > w {
                 cx.c_extract(base, 0, w)?
             } else {
                 base
             };
-            match cond {
+            let u = match cond {
                 Some(c) if pre0_all != pre1_all => {
                     let k1 = cx.mk_const_u64(w, pre1_all)?;
                     let k0 = cx.mk_const_u64(w, pre0_all)?;
@@ -7182,14 +7203,21 @@ pub(super) fn emit_swar_from_anchor(
                     cx.c_bin(BinOp::Xor, base_w, k0)?
                 }
                 _ => base_w,
-            }
+            };
+            let uh_src =
+                if (pre0_all & mask_h) == 0 && (cond.is_none() || (pre1_all & mask_h) == 0) {
+                    base_w
+                } else {
+                    u
+                };
+            (u, uh_src)
         };
         let ml = cx.mk_const_u64(w, mask_l)?;
         let kl = cx.mk_const_u64(w, emit_konst)?;
         let mh = cx.mk_const_u64(w, mask_h)?;
         let ul = cx.c_bin(BinOp::And, u, ml)?;
         let sum_l = cx.c_bin(BinOp::Add, ul, kl)?;
-        let uh = cx.c_bin(BinOp::And, u, mh)?;
+        let uh = cx.c_bin(BinOp::And, uh_src, mh)?;
         cx.c_bin(BinOp::Xor, sum_l, uh)
     })?;
     // Verify emitted SWAR matches every `Some` bit of `anchor` via `lane_sig_of`.
@@ -7302,22 +7330,7 @@ pub(super) fn pack_via_lane_sig(
         }
         Ok(cur)
     })?;
-    let mut stops = Vec::new();
-    if let Some(u) = reused_u {
-        if u < before && !cx.is_const(u) {
-            stops.push(u);
-        }
-    } else {
-        if base < before && !cx.is_const(base) {
-            stops.push(base);
-        }
-        if let Some(c) = sig.cond
-            && c < before
-            && !cx.is_const(c)
-        {
-            stops.push(c);
-        }
-    }
+    let stops = collect_swar_stops(cx, before, base, sig.cond, reused_u);
     finish(r, cx, PassKind::Bitwise, n, e, before, &stops, Fin::FINAL).map(Some)
 }
 
@@ -7521,6 +7534,68 @@ mod tests {
             let p = prune_wide(&ids, reference(tt, &to, &ids));
             assert_eq!(p.atoms(), &to[..]);
             assert_eq!(p.tt, tt, "{to:?}");
+        }
+    }
+
+    #[test]
+    fn canonical_swar_byte_add_has_no_equal_size_churn() {
+        use crate::engine::{Engine, Sharing, Strategy};
+        use crate::{Bounded, Context, Expr, ParseOptions, Width};
+
+        let size_of = |cx: &mut Context, e: Expr| match cx.dag_size(&[e], 1024).unwrap() {
+            Bounded::Exact(n) | Bounded::AtLeast(n) => n,
+        };
+
+        for sharing in [Sharing::Roots, Sharing::Ignored] {
+            let engine = Engine::builder()
+                .builtin()
+                .strategy(Strategy::deobfuscate().with_sharing(sharing))
+                .build()
+                .unwrap();
+
+            // Canonical bare SWAR adders (both K1 & mask_h == 0 and K1 & mask_h != 0) must be
+            // fixed points with zero equal-size churn.
+            for src in [
+                "(((v36:64 ^ 0x732c2c3a1024205c) & 0x7f7f7f7f7f7f7f7f) + 0x31271a0f7837164a ^ v36 & 0x8080808080808080 ^ 0x4b7dfd75acad938d) + 12",
+                "extract<58, 1>((((v405:64 ^ 0x73c1d33a14258123) & 0x7f7f7f7f7f7f7f) + 0x4b660f5a37160e ^ v405 & 0xff80808080808080 ^ 0x7380808000000000) + 0x44e45c61c6a9083)",
+            ] {
+                let mut cx = Context::new();
+                let e = cx.parse(src, &ParseOptions::width(Width::W64)).unwrap();
+                let out = engine.simplify(&mut cx, e).unwrap();
+                assert_eq!(
+                    out.expr, e,
+                    "equal-size SWAR churn under {sharing:?}: {}",
+                    cx.display(out.expr)
+                );
+            }
+
+            // Non-canonical SWAR where the outer XOR matches `K1 & mask_h` still shrinks by
+            // eliminating the outer XOR.
+            let mut cx = Context::new();
+            let shrink_src = "((v:64 ^ 0x8182838485868788) & 0x7f7f7f7f7f7f7f7f) + 0x1112131415161718 ^ v & 0x8080808080808080 ^ 0x8080808080808080";
+            let e = cx.parse(shrink_src, &ParseOptions::width(Width::W64)).unwrap();
+            let before_nodes = size_of(&mut cx, e);
+            let out = engine.simplify(&mut cx, e).unwrap();
+            assert!(
+                size_of(&mut cx, out.expr) < before_nodes,
+                "expected shrink under {sharing:?}, got {}",
+                cx.display(out.expr)
+            );
+
+            // Multi-lane split byte-add still collapses cleanly into a single SWAR adder.
+            let mut cx = Context::new();
+            let split_src = "concat(extract<24, 8>(x:32) + 0x11, concat(extract<16, 8>(x) + 0x22, concat(extract<8, 8>(x) + 0x33, trunc<8>(x) + 0x44)))";
+            let e = cx.parse(split_src, &ParseOptions::width(Width::W32)).unwrap();
+            let before_nodes = size_of(&mut cx, e);
+            let out = engine.simplify(&mut cx, e).unwrap();
+            assert!(
+                size_of(&mut cx, out.expr) < before_nodes,
+                "expected SWAR collapse under {sharing:?}, got {}",
+                cx.display(out.expr)
+            );
+            // Second pass must be idempotent.
+            let out2 = engine.simplify(&mut cx, out.expr).unwrap();
+            assert_eq!(out2.expr, out.expr);
         }
     }
 }

@@ -24,7 +24,7 @@ const MAX_NEST: u32 = 64;
 pub(super) const MAX_WORK: u64 = 1 << 23;
 /// How many scratch nodes or terms are a unit of pass work: each is about 15 ns, half of what
 /// the passes charge a unit for.
-const PER_UNIT: u64 = 2;
+pub(super) const PER_UNIT: u64 = 2;
 
 /// A candidate was given up: it grew past what it replaces, or left the pass's bounds.
 pub(super) enum Halt {

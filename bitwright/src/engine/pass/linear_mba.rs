@@ -5052,9 +5052,12 @@ fn has_bitpos_candidate(cx: &Context, root: u32) -> bool {
     let mut non_uniform_bw = 0u32;
     let mut has_mul_in_bw = false;
     while let Some((id, in_bw)) = stack.pop() {
+        if non_const_terms >= 2 && (has_mul_in_bw || non_uniform_bw >= 2) {
+            return true;
+        }
         steps += 1;
-        if steps > 32 {
-            return false;
+        if steps > 128 {
+            break;
         }
         let n = cx.node(id);
         match n.op {
@@ -5084,6 +5087,12 @@ fn has_bitpos_candidate(cx: &Context, root: u32) -> bool {
                         stack.push((other, false));
                     } else {
                         non_const_terms += 1;
+                        if matches!(
+                            cx.node(other).op,
+                            OpCode::And | OpCode::Or | OpCode::Xor | OpCode::Not
+                        ) {
+                            stack.push((other, true));
+                        }
                     }
                 } else if !in_bw {
                     non_const_terms += 1;
@@ -5558,7 +5567,33 @@ pub(super) fn simplify_prefix(
         }
         return Ok(None);
     };
+    let try_bitpos_prefix = |r: &mut Runner<'_, '_>, cx: &mut Context| -> Result<Option<u32>, Stop> {
+        if !has_bitpos_candidate(cx, n) {
+            return Ok(None);
+        }
+        let cap = (r.meter.left_in(|b| b.pass_work) / 16).min(1 << 11);
+        if cap < 64 {
+            return Ok(None);
+        }
+        let bcfg = super::bitpos_mba::LinearConfig::default().with_max_work(cap);
+        let mut work = 0u64;
+        r.linear_mba.bitpos.proof_cut = false;
+        let res = super::bitpos_mba::normalize_linear_mod_engine(
+            cx,
+            n,
+            k,
+            &bcfg,
+            &mut r.linear_mba.bitpos,
+            &mut work,
+        )
+        .map_err(Stop::Error)?;
+        r.meter.charge(Counter::PassWork, work)?;
+        Ok(res.filter(|&e| e != n))
+    };
     if !reg.mixed || !reg.lifts.is_empty() || reg.atoms.is_empty() || reg.order.len() < 3 {
+        if let Some(e) = try_bitpos_prefix(r, cx)? {
+            return Ok(Some(e));
+        }
         r.linear_mba.prefix_none.insert((n, k, exact_prefix));
         return Ok(None);
     }
@@ -5567,6 +5602,9 @@ pub(super) fn simplify_prefix(
     merge_complement_atoms_at(cx, &mut reg, k);
     let t = reg.atoms.len();
     if t == 0 || t > MAX_ATOMS {
+        if let Some(e) = try_bitpos_prefix(r, cx)? {
+            return Ok(Some(e));
+        }
         return Ok(None);
     }
     let kmask = u64::MAX >> (64 - k);
@@ -5747,6 +5785,9 @@ pub(super) fn simplify_prefix(
         return Ok(None);
     };
     if est.saturating_add(1) >= reg.order.len() as u32 {
+        if let Some(e) = try_bitpos_prefix(r, cx)? {
+            return Ok(Some(e));
+        }
         r.linear_mba.prefix_none.insert((n, k, exact_prefix));
         return Ok(None);
     }

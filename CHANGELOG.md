@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.37.1
+
+- Added post-Möbius carry-free affine-peer (`AddChunk`) elimination, full carry-suffix slot reservation, `Zext(Select)` base equivalence, and `normalize_linear_mod_id` fallback in `decide_linear_equal_id` in `bitpos_mba`, collapsing multi-peer SWAR-lane linear MBAs and proving their equivalences directly.
+- Unified rotation/shift-equivalent and low-zero masked/narrowed/negated multiplier peers (`x * (-M) - K`, `((x & -256) ^ K) * M`, `rotl`/`lshr` slices, and narrow affine sums) with canonical signed group coefficients and power-of-two shift emission in `bitpos_mba`.
+- Enabled modular non-constant emission (`valid_bits < root_w`) in `bitpos_mba` and `linear_mba::simplify_prefix`, and fixed `has_bitpos_candidate` early exit on large sums.
+- Scaled `Words` pass per-call, per-question, and lost-work caps to `meter.limit.pass_work` (marking truncated legs provisional and excluding them from `words_quiet`) so bounded-fuel runs do not starve later passes.
+- Recovered offset-shifted `select`-based and arithmetic/XOR `sext` idioms in `casts` and `linear` (`const_select_arms`, `selected_sext`, `sext_idiom`, `concat_sign_extend`, `merge_sext_pairs`, and `Select` constant absorption).
+- Fixed SWAR stop-set accounting (`collect_swar_stops`) and fresh high-lane masking in `bitwise` to eliminate equal-size SWAR churn under `Sharing::Ignored`.
+
 ## 0.37.0
 
 ### Behavior changes

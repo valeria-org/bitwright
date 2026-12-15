@@ -108,6 +108,30 @@ const SECOND_SLACK: u64 = 1 << 14;
 /// The most work of later questions whose answers were not taken, in a call: past it none
 /// is asked (the plain forms are not what reads the call's XORs).
 const MAX_LOST: u64 = 1 << 23;
+
+/// Per-call scratch-work cap for `Words`: at most 25% of the caller's `pass_work` budget
+/// (converted to scratch-work units via [`write::PER_UNIT`]), clamped to [`MAX_WORK`].
+fn call_work_cap(r: &Runner<'_, '_>) -> u64 {
+    (r.meter.limit.pass_work / 4)
+        .saturating_mul(write::PER_UNIT)
+        .min(MAX_WORK)
+}
+
+/// Per-question scratch-work cap for `Words`: at most 12.5% of the caller's `pass_work`
+/// budget, clamped to [`write::MAX_WORK`].
+fn leg_work_cap(r: &Runner<'_, '_>) -> u64 {
+    (r.meter.limit.pass_work / 8)
+        .saturating_mul(write::PER_UNIT)
+        .min(write::MAX_WORK)
+}
+
+/// Per-call scratch-work cap on discarded secondary legs: at most 6.25% of the caller's
+/// `pass_work` budget, clamped to [`MAX_LOST`].
+fn lost_work_cap(r: &Runner<'_, '_>) -> u64 {
+    (r.meter.limit.pass_work / 16)
+        .saturating_mul(write::PER_UNIT)
+        .min(MAX_LOST)
+}
 /// Alternations between word arithmetic (`+`/`-`/`*`) and bitwise mixing (`^`/`rotl`/`rotr`)
 /// at which a cone is lifted over a shallow frontier rather than all at once.
 const ARX_FRONTIER_TRIGGER: u16 = 6;
@@ -514,9 +538,35 @@ fn quiet_key(cx: &Context, lift: &lift::Lift, nodes: &[u32], limit: u64) -> Opti
     Some(out.into_boxed_slice())
 }
 
-/// One question: the search over `nodes` with the forms of `lift`, in `build`, within
-/// `limit` of work when one is given. Nodes in `frontier` are treated as opaque leaves.
+/// One question under unscaled caps (for direct unit tests of `leg`).
+#[cfg(test)]
 fn leg(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    lift: lift::Lift,
+    build: write::Build,
+    nodes: Vec<u32>,
+    frontier: &[u32],
+    limit: Option<u64>,
+) -> Result<Leg, Stop> {
+    leg_capped(
+        r,
+        cx,
+        lift,
+        build,
+        nodes,
+        frontier,
+        limit,
+        MAX_WORK,
+        write::MAX_WORK,
+    )
+}
+
+/// One question: the search over `nodes` with the forms of `lift`, in `build`, within
+/// `limit` of work when one is given, further bounded by `call_cap` and `leg_cap`. Nodes in
+/// `frontier` are treated as opaque leaves.
+#[allow(clippy::too_many_arguments)]
+fn leg_capped(
     r: &mut Runner<'_, '_>,
     cx: &mut Context,
     mut lift: lift::Lift,
@@ -524,13 +574,32 @@ fn leg(
     nodes: Vec<u32>,
     frontier: &[u32],
     limit: Option<u64>,
+    call_cap: u64,
+    leg_cap: u64,
 ) -> Result<Leg, Stop> {
+    let requested = limit.unwrap_or(write::MAX_WORK).min(write::MAX_WORK);
+    let limit = requested
+        .min(leg_cap)
+        .min(call_cap.saturating_sub(r.words.work));
+    if limit == 0 {
+        return Ok(Leg {
+            build,
+            found: None,
+            kept_ref: None,
+            work: 0,
+            fin: if requested > 0 {
+                Fin::PROVISIONAL
+            } else {
+                Fin::FINAL
+            },
+            forked: false,
+            wordy: false,
+        });
+    }
     // The facts first, as the search reads them first: they are part of the question.
     for &n in &nodes {
         lift.learn(r, cx, n)?;
     }
-    let requested = limit.unwrap_or(write::MAX_WORK).min(write::MAX_WORK);
-    let limit = requested.min(MAX_WORK.saturating_sub(r.words.work));
     // A shortened question or a frontier window is not kept in the cross-call store.
     let key = if frontier.is_empty() && limit == requested {
         quiet_key(cx, &lift, &nodes, limit)
@@ -602,7 +671,7 @@ fn leg(
     r.words.work += work;
     let found = found?;
     let mut fin = lift.fin.unwrap_or(Fin::FINAL);
-    if limit < requested && work >= limit {
+    if limit < requested && (work >= limit || lift.alg.limited) {
         fin = fin.and(Fin::PROVISIONAL);
     }
     // What a found answer is over: nothing where it names a node it cannot be built again
@@ -662,7 +731,7 @@ pub(crate) fn asks_first(r: &Runner<'_, '_>, cx: &Context, n: u32) -> bool {
     r.words.turn
         && !r.words.covered.contains(n)
         && r.words.large < MAX_LARGE
-        && r.words.work < MAX_WORK
+        && r.words.work < call_work_cap(r)
         && !matches!(cx.node(n).op, OpCode::Const | OpCode::Sym)
         && !r.quarantined_passes.contains(&PassKind::Words)
 }
@@ -943,8 +1012,11 @@ fn answers(
     frontier: &[u32],
     with_sums: bool,
 ) -> Result<Answers, Stop> {
+    let call_cap = call_work_cap(r);
+    let leg_cap = leg_work_cap(r);
+    let lost_cap = lost_work_cap(r);
     let cap = (!frontier.is_empty()).then_some(FRONTIER_WORK);
-    let first = leg(
+    let first = leg_capped(
         r,
         cx,
         lift::Lift::default(),
@@ -952,51 +1024,71 @@ fn answers(
         nodes.clone(),
         frontier,
         cap,
+        call_cap,
+        leg_cap,
     )?;
     let mut fin = first.fin;
     let allow = match cap {
         Some(c) => (2 * first.work + SECOND_SLACK).min(c),
         None => 2 * first.work + SECOND_SLACK,
     };
-    // On a frontier window whose first leg already hit its cap, skip the secondary legs.
-    let saturated = cap.is_some_and(|c| first.work >= c);
+    // On a frontier window or budget-capped question whose first leg already hit its cap
+    // (or exhausted the per-call cap), skip the secondary legs.
+    let budget_saturated =
+        (leg_cap < write::MAX_WORK && first.work >= leg_cap) || r.words.work >= call_cap;
+    let saturated = cap.is_some_and(|c| first.work >= c) || budget_saturated;
+    if budget_saturated && (first.wordy || first.forked || with_sums) {
+        fin = fin.and(Fin::PROVISIONAL);
+    }
     let mut forked = !saturated && (first.forked || with_sums);
     let mut values = None;
-    if !saturated && first.wordy && r.words.lost < MAX_LOST {
-        let l = leg(
-            r,
-            cx,
-            lift::Lift::values(),
-            write::Build::default(),
-            nodes.clone(),
-            frontier,
-            Some(allow),
-        )?;
-        fin = fin.and(l.fin);
-        forked |= l.forked;
-        values = Some(l);
+    if !saturated && first.wordy {
+        if r.words.lost < lost_cap {
+            let l = leg_capped(
+                r,
+                cx,
+                lift::Lift::values(),
+                write::Build::default(),
+                nodes.clone(),
+                frontier,
+                Some(allow),
+                call_cap,
+                leg_cap,
+            )?;
+            fin = fin.and(l.fin);
+            forked |= l.forked;
+            values = Some(l);
+        } else if lost_cap < MAX_LOST && r.words.lost < MAX_LOST {
+            fin = fin.and(Fin::PROVISIONAL);
+        }
     }
     let mut sums = None;
-    if forked && r.words.lost < MAX_LOST {
-        let l = leg(
-            r,
-            cx,
-            lift::Lift::plain(),
-            write::Build::default(),
-            nodes,
-            frontier,
-            // (At their own answer the sums are asked as before there were atoms.)
-            if !frontier.is_empty() || !with_sums {
-                Some(allow)
-            } else {
-                None
-            },
-        )?;
-        fin = fin.and(l.fin);
-        if l.found.is_none() {
-            r.words.lost += l.work;
+    if forked {
+        if r.words.lost < lost_cap {
+            let l = leg_capped(
+                r,
+                cx,
+                lift::Lift::plain(),
+                write::Build::default(),
+                nodes,
+                frontier,
+                // (At their own answer the sums are asked as before there were atoms.)
+                if !frontier.is_empty() || !with_sums {
+                    Some(allow)
+                } else {
+                    None
+                },
+                call_cap,
+                leg_cap,
+            )?;
+            fin = fin.and(l.fin);
+            if l.found.is_none() {
+                r.words.lost += l.work;
+            }
+            sums = Some(l);
+        } else if lost_cap < MAX_LOST && r.words.lost < MAX_LOST {
+            fin = fin.and(Fin::PROVISIONAL);
         }
-        sums = Some(l);
     }
     let size = |l: &Leg| l.found.map(|f| f.1);
     let second = match (size(&first), values.as_ref().and_then(size)) {
@@ -1045,12 +1137,16 @@ fn chase(
                 break;
             }
         };
-        if r.words.work >= MAX_WORK {
+        let call_cap = call_work_cap(r);
+        if r.words.work >= call_cap {
+            if call_cap < MAX_WORK {
+                *fin = fin.and(Fin::PROVISIONAL);
+            }
             break;
         }
         from = Some((e, nodes.len()));
         if alone {
-            let l = leg(
+            let l = leg_capped(
                 r,
                 cx,
                 lift::Lift::plain(),
@@ -1058,6 +1154,8 @@ fn chase(
                 nodes,
                 &[],
                 None,
+                call_cap,
+                leg_work_cap(r),
             )?;
             *fin = fin.and(l.fin);
             let Some((root, _)) = l.found else {
@@ -1292,4 +1390,125 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &Context, n: u32) -> Result<Step,
         None => Fin::PROVISIONAL,
     };
     Ok(Step::Normal(fin))
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use crate::engine::{Budget, End, Engine, Exhausted, Phase, Run, Strategy, budget::Meter};
+    use crate::{ParseOptions, Width};
+
+    #[test]
+    fn scaled_work_caps_match_budget_and_never_overflow() {
+        let eng = Engine::builder()
+            .builtin()
+            .strategy(Strategy::new("words", vec![Phase::Words]))
+            .build()
+            .unwrap();
+        let make = |budget| Runner::new(&eng.inner, Meter::new(budget, None), None, None, None, &[]);
+
+        let r_unlim = make(Budget::UNLIMITED);
+        assert_eq!(call_work_cap(&r_unlim), MAX_WORK);
+        assert_eq!(leg_work_cap(&r_unlim), write::MAX_WORK);
+        assert_eq!(lost_work_cap(&r_unlim), MAX_LOST);
+
+        let r_zero = make(Budget::ZERO);
+        assert_eq!(call_work_cap(&r_zero), 0);
+        assert_eq!(leg_work_cap(&r_zero), 0);
+        assert_eq!(lost_work_cap(&r_zero), 0);
+
+        let r_default = make(Budget::default());
+        assert_eq!(call_work_cap(&r_default), 1 << 25);
+        assert_eq!(leg_work_cap(&r_default), write::MAX_WORK);
+        assert_eq!(lost_work_cap(&r_default), MAX_LOST);
+
+        let r_vulture = make(Budget::fuel(200_000));
+        assert_eq!(call_work_cap(&r_vulture), 1_600_000);
+        assert_eq!(leg_work_cap(&r_vulture), 800_000);
+        assert_eq!(lost_work_cap(&r_vulture), 400_000);
+    }
+
+    #[test]
+    fn words_stops_before_exhausting_fuel_200k_pass_work() {
+        let eng = Engine::builder()
+            .builtin()
+            .strategy(Strategy::new("words", vec![Phase::Words]))
+            .build()
+            .unwrap();
+        let mut cx = Context::new();
+        // Build a heavy weighted MBA with ~200 nodes that does not collapse in Words,
+        // forcing Words to run into its work cap under fuel = 200_000 (pass_work = 3_200_000).
+        let opts = ParseOptions::width(Width::W64);
+        let mut terms = Vec::new();
+        for i in 0..24u64 {
+            let c = (i * 2 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let a = format!("v{}", i % 6);
+            let b = format!("v{}", (i + 1) % 6);
+            let d = format!("v{}", (i + 2) % 6);
+            let term = match i % 4 {
+                0 => format!("{c:#x} * (({a} ^ {b}) + 2 * ({a} & {b}))"),
+                1 => format!("{c:#x} * (({a} | {b}) - ({a} & ~{d}))"),
+                2 => format!("{c:#x} * (({a} & {b}) ^ ({b} | {d}))"),
+                _ => format!("{c:#x} * (({a} + {b}) ^ ({a} & {d}))"),
+            };
+            terms.push(term);
+        }
+        let e = cx.parse(&terms.join(" + "), &opts).unwrap();
+
+        let out = eng
+            .run(&mut cx, &[e], Run::default().with_per_call(Budget::fuel(200_000)))
+            .unwrap();
+        assert_ne!(
+            out.roots[0].end,
+            End::BudgetTerminated(Exhausted::PassWork),
+            "Words must not exhaust pass_work under fuel(200_000): spent {}",
+            out.stats.pass_work
+        );
+        // 25% of 3_200_000 is 800_000; allow small per-iteration / cone-walk slack.
+        assert!(
+            out.stats.pass_work <= 1_000_000,
+            "Words spent too much pass_work under fuel(200_000): {}",
+            out.stats.pass_work
+        );
+    }
+
+    #[test]
+    fn budget_capped_leg_marks_provisional_and_skips_quiet_cache() {
+        let eng = Engine::builder()
+            .builtin()
+            .strategy(Strategy::new("words", vec![Phase::Words]))
+            .build()
+            .unwrap();
+        let mut cx = Context::new();
+        let opts = ParseOptions::width(Width::W16);
+        let terms: Vec<_> = (0..28).map(|i| format!("(v{i}:16 >>u 2)")).collect();
+        let a = cx.parse(&terms.join(" + "), &opts).unwrap().index();
+
+        let budget = Budget {
+            pass_work: 8_000,
+            ..Budget::UNLIMITED
+        };
+        let mut r = Runner::new(&eng.inner, Meter::new(budget, None), None, None, None, &[a]);
+        let nodes = cone(&mut r, &cx, a).ok().unwrap().unwrap();
+        let call_cap = call_work_cap(&r);
+        let leg_cap = leg_work_cap(&r);
+        let l = leg_capped(
+            &mut r,
+            &mut cx,
+            lift::Lift::default(),
+            write::Build::default(),
+            nodes,
+            &[],
+            None,
+            call_cap,
+            leg_cap,
+        )
+        .ok()
+        .unwrap();
+        assert!(!l.fin.done, "budget-truncated leg must be PROVISIONAL");
+        assert!(
+            eng.inner.words_quiet.kept.lock().unwrap().is_empty(),
+            "budget-truncated leg must not be cached in words_quiet"
+        );
+    }
 }

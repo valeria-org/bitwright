@@ -2765,9 +2765,9 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             }
         }
     }
-    // Fold constant-armed `select(c, K1, K2)` through `*` with a constant `K3` (preserving
-    // `select(c, off1, off2) + base` spellings).
-    if op == OpCode::Mul {
+    // Fold constant-armed `select(c, K1, K2)` through `*` and `<<` with a constant `K3`
+    // (preserving `select(c, off1, off2) + base` spellings for single-zero-arm adds).
+    if matches!(op, OpCode::Mul | OpCode::Shl) {
         let (na, nb) = (cx.node(node.a), cx.node(node.b));
         let sel_const = if na.op == OpCode::Select
             && cx.is_const(na.b)
@@ -2981,6 +2981,67 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         }
     }
     let form = form_of(r, cx, n)?;
+    // Single-term affine function of a constant-armed `select(c, c1, c0)`:
+    // `coeff * select(c, c1, c0) + konst == select(c, coeff*c1 + konst, coeff*c0 + konst)`.
+    // Handles `(select << s) + C`, `select * K + C`, `-select + C`, and `select + C` (preserving
+    // `select(c, off, 0) + base` when `coeff == 1` and neither new arm simplifies to `0` or `-1`).
+    if form.terms.len() == 1
+        && let (sel_id, coeff) = form.terms[0]
+        && cx.node(sel_id).op == OpCode::Select
+    {
+        let sn = cx.node(sel_id);
+        if let (Some(c1), Some(c0)) = (cx.const_val(sn.b), cx.const_val(sn.c)) {
+            let w = form.konst.width();
+            let one = BitVec::one(w);
+            let tv = BitVec::bin_unchecked(
+                BinOp::Add,
+                &BitVec::bin_unchecked(BinOp::Mul, &coeff, &c1),
+                &form.konst,
+            );
+            let fv = BitVec::bin_unchecked(
+                BinOp::Add,
+                &BitVec::bin_unchecked(BinOp::Mul, &coeff, &c0),
+                &form.konst,
+            );
+            let should_fold = tv == fv
+                || coeff != one
+                || tv.is_zero()
+                || fv.is_zero()
+                || tv.is_ones()
+                || fv.is_ones();
+            if should_fold {
+                let before = cx.len() as u32;
+                let e = r.build(cx, |cx| {
+                    if tv == fv {
+                        cx.mk_const(&tv)
+                    } else {
+                        let t = cx.mk_const(&tv)?;
+                        let f = cx.mk_const(&fv)?;
+                        cx.c_select(sn.a, t, f)
+                    }
+                })?;
+                let stops = if tv != fv && sn.a < before && !cx.is_const(sn.a) {
+                    vec![sn.a]
+                } else {
+                    Vec::new()
+                };
+                match super::finish_with(
+                    r,
+                    cx,
+                    PassKind::Linear,
+                    n,
+                    e,
+                    before,
+                    &stops,
+                    form.fin,
+                    true,
+                )? {
+                    Step::Normal(f) => declined = declined.and(f),
+                    step => return Ok(step),
+                }
+            }
+        }
+    }
     if matches!(op, OpCode::Add | OpCode::Sub)
         && form.terms.len() >= 2
         && let Some(step) = corrected_high_product(r, cx, n, &form)?
@@ -3078,6 +3139,12 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             Ok(step) => step,
             Err(f) => {
                 declined = declined.and(f);
+                if let Some(step) = merge_sext_pairs(r, cx, n, &form)? {
+                    match step {
+                        Step::To(x, fin) => return Ok(Step::To(x, fin)),
+                        Step::Normal(fin) => declined = declined.and(fin),
+                    }
+                }
                 // Limbs of one word, joined (see `limbs`).
                 match super::limbs::step(r, cx, n, &form)? {
                     Ok(s) => return Ok(s),
@@ -4791,6 +4858,96 @@ fn plain(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32, form: Form) -> Result
             }
         }
     }
+    // Likewise, if `form.konst` can absorb into a unit-coefficient constant-armed `Select`
+    // term (when neither original arm is 0, or folding zeros/ones an arm), fold `form.konst`
+    // into that `Select` to eliminate the additive constant and expose disjointness with
+    // sibling terms (e.g. `(zext(v) ^ C) + select(sign(v), K1, K2) + K3`).
+    if !form.konst.is_zero()
+        && (2..=16).contains(&form.terms.len())
+        && form
+            .terms
+            .iter()
+            .any(|&(t, _)| cx.node(t).op == OpCode::Select)
+    {
+        let w = form.konst.width();
+        let one = BitVec::one(w);
+        let mut candidates: Vec<(usize, bool, u32, BitVec, BitVec)> = Vec::new();
+        for (idx, &(t, coeff)) in form.terms.iter().enumerate() {
+            let neg_sel = if coeff == one {
+                false
+            } else if coeff.is_ones() {
+                true
+            } else {
+                continue;
+            };
+            let tn = cx.node(t);
+            if tn.op != OpCode::Select {
+                continue;
+            }
+            let (Some(c1), Some(c0)) = (cx.const_val(tn.b), cx.const_val(tn.c)) else {
+                continue;
+            };
+            let (kt, kf) = if neg_sel {
+                (
+                    BitVec::bin_unchecked(BinOp::Sub, &form.konst, &c1),
+                    BitVec::bin_unchecked(BinOp::Sub, &form.konst, &c0),
+                )
+            } else {
+                (
+                    BitVec::bin_unchecked(BinOp::Add, &c1, &form.konst),
+                    BitVec::bin_unchecked(BinOp::Add, &c0, &form.konst),
+                )
+            };
+            let zeroes = kt.is_zero() || kf.is_zero() || kt.is_ones() || kf.is_ones();
+            if !(zeroes || (!c1.is_zero() && !c0.is_zero())) {
+                continue;
+            }
+            let old_tz = crate::facts::known::trailing_zeros(&c1)
+                .min(crate::facts::known::trailing_zeros(&c0));
+            let new_tz = crate::facts::known::trailing_zeros(&kt)
+                .min(crate::facts::known::trailing_zeros(&kf));
+            let tz_gain = new_tz.saturating_sub(old_tz);
+            candidates.push((idx, zeroes, tz_gain, kt, kf));
+        }
+        candidates.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| cx.order(form.terms[a.0].0, form.terms[b.0].0))
+        });
+        for (idx, _, _, kt, kf) in candidates {
+            let (t, _) = form.terms[idx];
+            let cond = cx.node(t).a;
+            r.meter.charge(Counter::PassWork, 1)?;
+            let before = cx.len() as u32;
+            let folded = r.build(cx, |cx| {
+                let ct = cx.mk_const(&kt)?;
+                let cf = cx.mk_const(&kf)?;
+                cx.c_select(cond, ct, cf)
+            })?;
+            let mut new_terms: Vec<(u32, BitVec)> = Vec::with_capacity(form.terms.len());
+            let mut stops: Vec<u32> = Vec::with_capacity(form.terms.len());
+            for (j, &(tj, cj)) in form.terms.iter().enumerate() {
+                if j == idx {
+                    new_terms.push((folded, one));
+                    if cond < before && !cx.is_const(cond) {
+                        stops.push(cond);
+                    }
+                } else {
+                    new_terms.push((tj, cj));
+                    stops.push(tj);
+                }
+            }
+            stops.sort_unstable();
+            stops.dedup();
+            let mut new_form = Form::of(BitVec::zero(w), &new_terms);
+            new_form.fin = form.fin;
+            let e = emit(r, cx, &new_form)?;
+            match finish(r, cx, PassKind::Linear, n, e, before, &stops, new_form.fin)? {
+                Step::Normal(f) => absorb_declined = absorb_declined.and(f),
+                done => return Ok(done),
+            }
+        }
+    }
     let mut atoms: Vec<u32> = form.terms.iter().map(|t| t.0).collect();
     atoms.sort_unstable();
     // Detect whether `n` is a 3+-term `Add`/`Sub` tree containing a single-use disjoint `Or`
@@ -5831,6 +5988,209 @@ pub(super) fn by_sums(
     finish(r, cx, PassKind::Mba, n, e, before, &stops, form.fin).map(Some)
 }
 
+/// Merges linear terms `c1·zext<W>(x:k)` (or `c1·sext<W>(x:k)`) paired with one or more
+/// sign-bit-dependent terms (`select(sign(x), K_neg, K_pos)`, `zext<W>(sign(x))`, or
+/// `sext<W>(sign(x))`) whenever their combined sign-bit step matches `−c1·2^k` (for `zext -> sext`)
+/// or `+c1·2^k` (for `sext -> zext`) modulo `2^W`:
+/// `c1·zext(x) + Σ c_j·(k_pos_j + (k_neg_j − k_pos_j)·sign(x)) == c1·sext(x) + Σ c_j·k_pos_j`.
+fn merge_sext_pairs(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+    form: &Form,
+) -> Result<Option<Step>, Stop> {
+    if form.terms.len() < 2 {
+        return Ok(None);
+    }
+    let w = form.konst.width();
+    let wb = w.bits();
+    let sign_atom = |id: u32| -> Option<(u32, u16, BitVec, BitVec)> {
+        let sn = cx.node(id);
+        match sn.op {
+            OpCode::Select => {
+                let (kt, kf) = (cx.const_val(sn.b)?, cx.const_val(sn.c)?);
+                let (word, bit, neg) = crate::expr::field::bit_literal(cx, sn.a);
+                let (k_neg, k_pos) = if neg { (kt, kf) } else { (kf, kt) };
+                Some((word, bit, k_neg, k_pos))
+            }
+            OpCode::Zext if cx.wid(sn.a) == 1 => {
+                let (word, bit, neg) = crate::expr::field::bit_literal(cx, sn.a);
+                let (zero, one) = (BitVec::zero(w), BitVec::one(w));
+                let (k_neg, k_pos) = if neg { (one, zero) } else { (zero, one) };
+                Some((word, bit, k_neg, k_pos))
+            }
+            OpCode::Sext if cx.wid(sn.a) == 1 => {
+                let (word, bit, neg) = crate::expr::field::bit_literal(cx, sn.a);
+                let (zero, ones) = (BitVec::zero(w), BitVec::ones(w));
+                let (k_neg, k_pos) = if neg { (ones, zero) } else { (zero, ones) };
+                Some((word, bit, k_neg, k_pos))
+            }
+            _ => None,
+        }
+    };
+    let sign_terms: Vec<Option<(u32, u16, BitVec, BitVec)>> =
+        form.terms.iter().map(|&(t, _)| sign_atom(t)).collect();
+    let has_sign = sign_terms.iter().any(Option::is_some);
+    let mut consumed = vec![false; form.terms.len()];
+    let mut replacements: Vec<(bool, u32, BitVec)> = Vec::new();
+    let mut new_konst = form.konst;
+    let mut merged_pair = false;
+    if has_sign {
+        for (i, &(ext_id, c1)) in form.terms.iter().enumerate() {
+            if consumed[i] {
+                continue;
+            }
+            let en = cx.node(ext_id);
+            let to_sext = match en.op {
+                OpCode::Zext => true,
+                OpCode::Sext => false,
+                _ => continue,
+            };
+            let x = en.a;
+            let k = cx.wid(x);
+            if k < 2 || k >= wb {
+                continue;
+            }
+            let (sign_word, sign_bit) = {
+                let xn = cx.node(x);
+                if xn.op == OpCode::Extract {
+                    (xn.a, xn.b as u16 + k - 1)
+                } else {
+                    (x, k - 1)
+                }
+            };
+            let mut matched_js: Vec<usize> = Vec::new();
+            let mut total_step = BitVec::zero(w);
+            let mut total_base = BitVec::zero(w);
+            for (j, st) in sign_terms.iter().enumerate() {
+                if j == i || consumed[j] {
+                    continue;
+                }
+                let Some((word, bit, k_neg, k_pos)) = st else {
+                    continue;
+                };
+                let matches_sign =
+                    (*word == sign_word && *bit == sign_bit) || (*word == ext_id && *bit == k - 1);
+                if !matches_sign {
+                    continue;
+                }
+                let c2 = form.terms[j].1;
+                let diff = BitVec::bin_unchecked(BinOp::Sub, k_neg, k_pos);
+                let step_j = BitVec::bin_unchecked(BinOp::Mul, &c2, &diff);
+                let base_j = BitVec::bin_unchecked(BinOp::Mul, &c2, k_pos);
+                total_step = BitVec::bin_unchecked(BinOp::Add, &total_step, &step_j);
+                total_base = BitVec::bin_unchecked(BinOp::Add, &total_base, &base_j);
+                matched_js.push(j);
+            }
+            if matched_js.is_empty() {
+                continue;
+            }
+            r.meter
+                .charge(Counter::PassWork, matched_js.len() as u64)?;
+            let neg_two_k = crate::facts::known::high_mask(w, u32::from(wb - k));
+            let scaled = BitVec::bin_unchecked(BinOp::Mul, &c1, &neg_two_k);
+            let want = if to_sext {
+                scaled
+            } else {
+                BitVec::un_unchecked(UnOp::Neg, &scaled)
+            };
+            if total_step == want {
+                consumed[i] = true;
+                for j in matched_js {
+                    consumed[j] = true;
+                }
+                new_konst = BitVec::bin_unchecked(BinOp::Add, &new_konst, &total_base);
+                replacements.push((to_sext, x, c1));
+                merged_pair = true;
+            }
+        }
+    }
+    // Bias-XOR sign extension inside linear sums:
+    // `zext<W>(x:k) ^ (+2^(k-1)) == sext<W>(x:k) + 2^(k-1)` and
+    // `zext<W>(x:k) ^ (-2^(k-1)) == sext<W>(x:k) - 2^(k-1)` (`2 <= k < W`).
+    // Absorbing the `±2^(k-1)` bias into `form.konst` eliminates the `^` and `zext`.
+    for (i, &(atom, c1)) in form.terms.iter().enumerate() {
+        if consumed[i] {
+            continue;
+        }
+        let an = cx.node(atom);
+        if an.op != OpCode::Xor {
+            continue;
+        }
+        let Some((z_id, k_bv)) = (match (cx.const_val(an.a), cx.const_val(an.b)) {
+            (None, Some(k)) => Some((an.a, k)),
+            (Some(k), None) => Some((an.b, k)),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let zn = cx.node(z_id);
+        if zn.op != OpCode::Zext {
+            continue;
+        }
+        let x = zn.a;
+        let k = cx.wid(x);
+        if k < 2 || k >= wb {
+            continue;
+        }
+        let h_bv = crate::facts::known::bv_shl(&BitVec::one(w), u32::from(k - 1));
+        let neg_h_bv = BitVec::un_unchecked(UnOp::Neg, &h_bv);
+        let bias = if k_bv == h_bv {
+            h_bv
+        } else if k_bv == neg_h_bv {
+            neg_h_bv
+        } else {
+            continue;
+        };
+        let delta = BitVec::bin_unchecked(BinOp::Mul, &c1, &bias);
+        consumed[i] = true;
+        new_konst = BitVec::bin_unchecked(BinOp::Add, &new_konst, &delta);
+        replacements.push((true, x, c1));
+    }
+    if replacements.is_empty() {
+        return Ok(None);
+    }
+    let before = cx.len() as u32;
+    let mut new_terms: Vec<(u32, BitVec)> = Vec::with_capacity(form.terms.len());
+    let mut stops: Vec<u32> = Vec::with_capacity(form.terms.len());
+    for (idx, &(t, c)) in form.terms.iter().enumerate() {
+        if !consumed[idx] {
+            new_terms.push((t, c));
+            stops.push(t);
+        }
+    }
+    for (to_sext, x, c1) in replacements {
+        let ext = r.build(cx, |cx| {
+            if to_sext {
+                cx.c_sext(x, wb)
+            } else {
+                cx.c_zext(x, wb)
+            }
+        })?;
+        new_terms.push((ext, c1));
+        if x < before && !cx.is_const(x) {
+            stops.push(x);
+        }
+    }
+    stops.sort_unstable();
+    stops.dedup();
+    let mut new_form = Form::of(new_konst, &new_terms);
+    new_form.fin = form.fin;
+    let e = emit(r, cx, &new_form)?;
+    super::finish_with(
+        r,
+        cx,
+        PassKind::Linear,
+        n,
+        e,
+        before,
+        &stops,
+        form.fin,
+        merged_pair,
+    )
+    .map(Some)
+}
+
 #[cfg(all(test, feature = "prove"))]
 mod extra_tests {
     use crate::{Context, ParseOptions, Width};
@@ -5875,12 +6235,166 @@ mod extra_tests {
             "select(c == 0, ~x * 7 + y * 7 + 1, ~x * 4 + y * 4) == (~x + y) * select(c == 0, 7:64, 4)",
             // Non-subset subtraction is NOT xor
             "(a | b) - (c & d) == (a | b) ^ (c & d)",
+            // Mismatched sign-extension step must NOT fold to sext
+            "zext<32>(v:8) * 33 + select(v <u -128, 0x95e2362:32, 0x95e2360) * 8448 == sext<32>(v) * 33 + 0x95e2362 * 8448",
         ] {
             let e = cx.parse(text, &opt).unwrap();
             let out = crate::prove::valid_under_with(&mut cx, e, None, &cfg, &prover).unwrap();
             assert!(
                 matches!(out, crate::prove::Outcome::Refuted(_)),
                 "expected Refuted for {text}, got {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn linear_merges_offset_shifted_sext_selects() {
+        use crate::engine::{Budget, Engine, Run, Strategy};
+
+        let engine = Engine::builder()
+            .builtin()
+            .strategy(Strategy::deobfuscate())
+            .build()
+            .unwrap();
+        let cfg = crate::prove::Config::default().with_simplify_fuel(1 << 14);
+        let o32 = ParseOptions::width(Width::W32);
+
+        for (input, forbidden) in [
+            (
+                "(select(v:8 <u -128, 0x95e2362:32, 0x95e2361) << 8) + 0xa1dc9e00",
+                "0x95e2362",
+            ),
+            (
+                "zext<32>(v:8) + select(v <u -128, 0x5e236200:32, 0x5e236100) + 0xa1dc9e00",
+                "select",
+            ),
+            (
+                "zext<32>(v:8) * 33 + select(v <u -128, 0x95e2362:32, 0x95e2361) * 8448",
+                "select",
+            ),
+            (
+                "let %0 = (zext<32>(v231:8) | select(-128 <=u v231, 0x5e236100:32, 0x5e236200)) + 0xa1dc9e00; \
+                 let %1 = (zext<32>(v142:8) ^ 213) + select(-128 <=u v142, 0x40612fd5:32, 0xbf9ed0d5) + 0x7fffff2b ^ 0xbf9ed0d5; \
+                 let %2 = select(-128 <=u v239:8, 0x95e2361:32, 0x95e2362); \
+                 let %3 = zext<32>(v239); \
+                 let %4 = sext<32>(v258:8); \
+                 let %5 = zext<32>(v290:8) | -128; \
+                 (((%0 + (%1 * 0x1003f + 0x80000000)) * 0x1003f + (%2 << 8 | %3)) * 0x1003f + %4 + 0x734ae200) * 0x1003f + %5 ^ \
+                 %3 * 1089 + %1 * 0x121881 + %0 * 35937 + %2 * 0x44100 + %5 + %4 * 33 + 0x137b1e25",
+                "select",
+            ),
+        ] {
+            let mut cx = Context::new();
+            let e = cx.parse(input, &o32).unwrap();
+            let (out, deriv) = engine
+                .derive(&mut cx, e, Run::default().with_per_call(Budget::fuel(1 << 16)))
+                .unwrap();
+            let rendered = cx.display(out.expr).to_string();
+            assert!(
+                !rendered.contains(forbidden),
+                "expected `{forbidden}` eliminated for `{input}`, got: {rendered}"
+            );
+            let rep = deriv.check(&cfg).unwrap();
+            assert!(rep.certified() && rep.unproved.is_empty(), "{input}: {rep:?}");
+        }
+
+        // Full 0x180133390 DJB2 hash expressions (`ace7771886991fea`, `648e83230a553809`):
+        // all obfuscated `sext<32>(v:8)` selects (`0x5e236200` / `0x95e2362` / `0x40612fd5`)
+        // must vanish and the DAG must shrink dramatically.
+        for (label, input) in [
+            (
+                "ace7771886991fea",
+                "let %0 = select(v802:8 <u -128, 0x95e2362:32, 0x95e2361);\n\
+                 let %1 = (%0 << 8) + 0xa1dc9e00;\n\
+                 let %2 = zext<32>(v239:8);\n\
+                 let %3 = (zext<32>(v142:8) ^ 213) + select(-128 <=u v142, 0x40612fd5:32, 0xbf9ed0d5) + 0x7fffff2b ^ 0xbf9ed0d5;\n\
+                 let %4 = (zext<32>(v231:8) | select(-128 <=u v231, 0x5e236100:32, 0x5e236200)) + 0xa1dc9e00;\n\
+                 let %5 = select(-128 <=u v239, 0x95e2361:32, 0x95e2362);\n\
+                 let %6 = zext<32>(v290:8) | select(v290 <u -128, 0x5e236200:32, 0x5e236100);\n\
+                 let %7 = %6 + 0xa1dc9e00;\n\
+                 let %8 = (zext<32>(v390:8) - 128 & 255) - 128;\n\
+                 let %9 = zext<32>(v798:8) ^ select(v798 <u -128, 0:32, -256);\n\
+                 let %10 = sext<32>(v258:8);\n\
+                 let %11 = %2 * 0x2431020 + %3 * 0x9f479820 + %4 * 0x4aa51420 + %5 * 0x43102000 + %7 * 34848 + %8 * 1056 + (%9 << 5) + %10 * 0x118c20 + 0xd7676ca0;\n\
+                 let %12 = %1 & %11;\n\
+                 let %13 = zext<32>(v1875:8);\n\
+                 let %14 = select(v1875 <u -128, 0x5e236200:32, 0x5e236100);\n\
+                 let %15 = select(v1871:8 <u -128, 0x95e2362:32, 0x95e2361);\n\
+                 let %16 = zext<32>(v1871);\n\
+                 let %17 = zext<32>(v1055:8) | select(-128 <=u v1055, 0x5e236100:32, 0x5e236200);\n\
+                 let %18 = zext<32>(v1047:8) | select(-128 <=u v1047, 0x5e236100:32, 0x5e236200);\n\
+                 let %19 = (zext<32>(v1043:8) - 128 & 255) - 128;\n\
+                 let %20 = select(v1059:8 <u -128, 0x95e2362:32, 0x95e2361);\n\
+                 let %21 = zext<32>(v1059);\n\
+                 let %22 = (zext<32>(v1051:8) - 128 & 255) - 128;\n\
+                 let %23 = zext<32>(v802);\n\
+                 let %24 = zext<32>(v806:8);\n\
+                 let %25 = select(v806 <u -128, 0x95e2362:32, 0x95e2361);\n\
+                 let %26 = zext<32>(v1879:8);\n\
+                 let %27 = sext<32>(-128 <=u v1879) << 8;\n\
+                 zext<64>((((%12 & 0x3fffff00) - (%11 & 255) - (%11 & 0x3fffff00) - (%1 & 0x3fffff00) - %12) * 0x2e0e3bfc + %13 + %14 + %15 * 8448 + %16 * 33 + %17 * 1089 + %18 * 0x121881 + %19 * 0x25528a1 - %20 * 0x5c33f00 + %21 * 0x4cfa3cc1 - %2 * 0x744486df + %3 * 0x687e4561 + %4 * 0x32a9d41 - %5 * 0x4486df00 - %6 * 0x7d67431f - %8 * 0x7febdb3f - %9 * 0x3a2def5f - %10 * 0x2a4fa6ff + %22 * 35937 + %23 * 0x747c7101 - %0 * 0x75530300 - %24 * 0x13be2b1f + %25 * 0x41d4e100) * 33 + %26 + %27 + 0x191ab325 ^ ((((%22 + ((%19 + (((((%8 + (%7 + (((%4 + (%3 * 0x1003f + 0x80000000)) * 0x1003f + (%5 << 8 | %2)) * 0x1003f + %10 + 0x734ae200) * 0x1003f) * 0x1003f) * 0x1003f + %9) * 0x1003f + (%1 | %23)) * 0x1003f + %24 + (%25 << 8)) * 0x1003f + (%20 << 8 | %21) + 0x734ae200) * 0x1003f + 0x734ae200) * 0x1003f + %18 + 0xa1dc9e00) * 0x1003f) * 0x1003f + %17 + 0xa1dc9e00) * 0x1003f + (%15 << 8 | %16)) * 0x1003f + (%13 | %14) + 0x734ae200) * 0x1003f + (%27 | %26) + 0x734ae200) | 0x1100000000",
+            ),
+            (
+                "648e83230a553809",
+                "let %0 = zext<32>(v239:8);\n\
+                 let %1 = (zext<32>(v142:8) ^ 213) + select(-128 <=u v142, 0x40612fd5:32, 0xbf9ed0d5) + 0x7fffff2b ^ 0x3f9ed0d5;\n\
+                 let %2 = (zext<32>(v231:8) | select(-128 <=u v231, 0x5e236100:32, 0x5e236200)) + 0xa1dc9e00;\n\
+                 let %3 = select(-128 <=u v239, 0x95e2361:32, 0x95e2362);\n\
+                 let %4 = zext<32>(v290:8) | select(v290 <u -128, 0x5e236200:32, 0x5e236100);\n\
+                 let %5 = %4 + 0xa1dc9e00;\n\
+                 let %6 = (zext<32>(v390:8) - 128 & 255) - 128;\n\
+                 let %7 = zext<32>(v798:8) ^ select(v798 <u -128, 0:32, -256);\n\
+                 let %8 = sext<32>(v258:8);\n\
+                 let %9 = %0 * 0x2431020 + %1 * 0x9f479820 + %2 * 0x4aa51420 + %3 * 0x43102000 + %5 * 34848 + %6 * 1056 + (%7 << 5) + %8 * 0x118c20 + 0xd7676ca0;\n\
+                 let %10 = select(v802:8 <u -128, 0x95e2362:32, 0x95e2361);\n\
+                 let %11 = (%10 << 8) + 0xa1dc9e00;\n\
+                 let %12 = %9 & %11;\n\
+                 let %13 = zext<32>(v1875:8);\n\
+                 let %14 = select(v1875 <u -128, 0x5e236200:32, 0x5e236100);\n\
+                 let %15 = select(v1871:8 <u -128, 0x95e2362:32, 0x95e2361);\n\
+                 let %16 = zext<32>(v1871);\n\
+                 let %17 = zext<32>(v1055:8) | select(-128 <=u v1055, 0x5e236100:32, 0x5e236200);\n\
+                 let %18 = zext<32>(v1047:8) | select(-128 <=u v1047, 0x5e236100:32, 0x5e236200);\n\
+                 let %19 = (zext<32>(v1043:8) - 128 & 255) - 128;\n\
+                 let %20 = select(v1059:8 <u -128, 0x95e2362:32, 0x95e2361);\n\
+                 let %21 = zext<32>(v1059);\n\
+                 let %22 = (zext<32>(v1051:8) - 128 & 255) - 128;\n\
+                 let %23 = zext<32>(v802);\n\
+                 let %24 = zext<32>(v806:8);\n\
+                 let %25 = select(v806 <u -128, 0x95e2362:32, 0x95e2361);\n\
+                 zext<64>(~(((%12 & 0x3fffff00) - (%9 & 255) - (%9 & 0x3fffff00) - (%11 & 0x3fffff00) - %12) * 0xd1f1c404 - %13 - %14 - %15 * 8448 - %16 * 33 - %17 * 1089 - %18 * 0x121881 - %19 * 0x25528a1 + %20 * 0x5c33f00 - %21 * 0x4cfa3cc1 + %0 * 0x744486df - %1 * 0x687e4561 - %2 * 0x32a9d41 + %3 * 0x4486df00 + %4 * 0x7d67431f + %6 * 0x7febdb3f + %7 * 0x3a2def5f + %8 * 0x2a4fa6ff - %22 * 35937 - %23 * 0x747c7101 + %10 * 0x75530300 + %24 * 0x13be2b1f - %25 * 0x41d4e100 + 0x50b19d7a ^ (((%22 + ((%19 + (((((%6 + (%5 + (((%2 + %1 * 0x1003f) * 0x1003f + (%3 << 8 | %0)) * 0x1003f + %8 + 0x734ae200) * 0x1003f) * 0x1003f) * 0x1003f + %7) * 0x1003f + (%11 | %23)) * 0x1003f + %24 + (%25 << 8)) * 0x1003f + (%20 << 8 | %21) + 0x734ae200) * 0x1003f + 0x734ae200) * 0x1003f + %18) * 0x1003f + 0x734ae200) * 0x1003f + %17) * 0x1003f + (%15 << 8 | %16) + 0x734ae200) * 0x1003f + (%13 | %14) + 0x15278000)) | 0x1100000000",
+            ),
+        ] {
+            let mut cx = Context::new();
+            let e = cx.parse(input, &o32).unwrap();
+            let crate::Bounded::Exact(before_nodes) = cx.dag_size(&[e], 10_000).unwrap() else {
+                panic!("exact dag size expected");
+            };
+            let out = engine
+                .run(&mut cx, &[e], Run::default().with_per_call(Budget::fuel(200_000)))
+                .unwrap();
+            let simplified = out.roots[0].expr;
+            let crate::Bounded::Exact(after_nodes) = cx.dag_size(&[simplified], 10_000).unwrap()
+            else {
+                panic!("exact dag size expected");
+            };
+            let rendered = cx.display(simplified).to_string();
+            for bad in [
+                "0x5e236200",
+                "0x5e236100",
+                "0x95e2362",
+                "0x95e2361",
+                "0x40612fd5",
+                "select",
+            ] {
+                assert!(
+                    !rendered.contains(bad),
+                    "[{label}] unexpected `{bad}` left in output ({before_nodes} -> {after_nodes}):\n{rendered}"
+                );
+            }
+            assert!(
+                after_nodes * 2 < before_nodes + 30,
+                "[{label}] expected dramatic shrink, got {before_nodes} -> {after_nodes}"
             );
         }
     }
