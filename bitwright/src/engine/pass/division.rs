@@ -1232,6 +1232,210 @@ fn remainder(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, S
     Ok(Step::Normal(fin.unchanged()))
 }
 
+// ----- signed division by a power of two -------------------------------------------------------
+
+/// Whether `i` is the constant `s`.
+fn is_u64(cx: &Context, i: u32, s: u64) -> bool {
+    cx.const_val(i).and_then(|v| v.to_u64()) == Some(s)
+}
+
+/// `(y, true)` when the comparison `c` holds exactly where `y` is non-negative (as signed),
+/// `(y, false)` exactly where it is negative.
+fn sign_test(cx: &Context, c: u32) -> Option<(u32, bool)> {
+    let node = cx.node(c);
+    if node.op == OpCode::Not {
+        return sign_test(cx, node.a).map(|(y, nonneg)| (y, !nonneg));
+    }
+    if !matches!(
+        node.op,
+        OpCode::Ult | OpCode::Ule | OpCode::Slt | OpCode::Sle
+    ) {
+        return None;
+    }
+    let w = cx.width_of(node.a);
+    let smin = BitVec::smin(w);
+    let smax = BitVec::bin_unchecked(BinOp::Sub, &smin, &BitVec::one(w));
+    let (ka, kb) = (cx.const_val(node.a), cx.const_val(node.b));
+    let is = |k: &Option<BitVec>, v: &BitVec| k.as_ref() == Some(v);
+    let (zero, ones) = (BitVec::zero(w), BitVec::ones(w));
+    match node.op {
+        // `y <u 2^(W−1)`, `2^(W−1) − 1 <u y`.
+        OpCode::Ult if is(&kb, &smin) => Some((node.a, true)),
+        OpCode::Ult if is(&ka, &smax) => Some((node.b, false)),
+        // `2^(W−1) <=u y`, `y <=u 2^(W−1) − 1`.
+        OpCode::Ule if is(&ka, &smin) => Some((node.b, false)),
+        OpCode::Ule if is(&kb, &smax) => Some((node.a, true)),
+        // `y <s 0`, `−1 <s y`.
+        OpCode::Slt if is(&kb, &zero) => Some((node.a, false)),
+        OpCode::Slt if is(&ka, &ones) => Some((node.b, true)),
+        // `0 <=s y`, `y <=s −1`.
+        OpCode::Sle if is(&ka, &zero) => Some((node.b, true)),
+        OpCode::Sle if is(&kb, &ones) => Some((node.a, false)),
+        _ => None,
+    }
+}
+
+/// When the term `t` is `offset + select(y <s 0, 2^k − 1, 0)`: `y` and `offset`. The bias a
+/// compiler adds to round a signed quotient toward zero, as the sign's shifts
+/// (`(y >>s (W−1)) >>u (W−k)`, `(y >>s (W−1)) & (2^k − 1)`, `y >>u (W−1)` for `k = 1`) or a
+/// select of two constants on a sign test of `y`.
+fn bias_term(cx: &Context, t: u32, k: u32) -> Option<(u32, BitVec)> {
+    let width = cx.width_of(t);
+    let w = u32::from(width.bits());
+    let bias = crate::facts::known::low_mask(width, k);
+    let sign_of = |i: u32| {
+        let m = cx.node(i);
+        (m.op == OpCode::AShr && is_u64(cx, m.b, u64::from(w - 1))).then_some(m.a)
+    };
+    let tn = cx.node(t);
+    match tn.op {
+        OpCode::Select => {
+            let (y, nonneg) = sign_test(cx, tn.a)?;
+            let (kt, kf) = (cx.const_val(tn.b)?, cx.const_val(tn.c)?);
+            let (on_nonneg, on_neg) = if nonneg { (kt, kf) } else { (kf, kt) };
+            (BitVec::bin_unchecked(BinOp::Sub, &on_neg, &on_nonneg) == bias)
+                .then_some((y, on_nonneg))
+        }
+        // `y >>u (W−1)` is the sign itself: the bias for `k = 1`.
+        OpCode::LShr if is_u64(cx, tn.b, u64::from(w - k)) => sign_of(tn.a)
+            .or_else(|| (k == 1).then_some(tn.a))
+            .map(|y| (y, BitVec::zero(width))),
+        OpCode::And => {
+            let x = if cx.const_val(tn.b) == Some(bias) {
+                tn.a
+            } else if cx.const_val(tn.a) == Some(bias) {
+                tn.b
+            } else {
+                return None;
+            };
+            sign_of(x).map(|y| (y, BitVec::zero(width)))
+        }
+        _ => None,
+    }
+}
+
+/// `y`, with what it relied on, when the sum `u` is `y + select(y <s 0, 2^k − 1, 0)`: the
+/// dividend a compiler biases before an arithmetic shift (or a mask) by `k` so that the signed
+/// quotient rounds toward zero (see [`bias_term`]). The other terms of `u` and the bias term's
+/// offset must be `y`'s linear form exactly.
+fn biased_dividend(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    u: u32,
+    k: u32,
+) -> Result<Option<(u32, Fin)>, Stop> {
+    use super::forms::Parts;
+    let width = cx.width_of(u);
+    let w = u32::from(width.bits());
+    // `2^k` must be a positive divisor: below `2^(W−1)`.
+    if k == 0 || k + 2 > w || width.bits() > MAX_WIDTH {
+        return Ok(None);
+    }
+    if !matches!(cx.node(u).op, OpCode::Add | OpCode::Sub) {
+        return Ok(None);
+    }
+    let form = linear::form_of(r, cx, u)?;
+    let (konst, terms, fin) = {
+        let (k, t, f) = form.parts();
+        (*k, t.to_vec(), f)
+    };
+    let one = BitVec::one(width);
+    for (j, (t, c)) in terms.iter().enumerate() {
+        r.meter.charge(Counter::PassWork, 1)?;
+        if *c != one {
+            continue;
+        }
+        let Some((y, offset)) = bias_term(cx, *t, k) else {
+            continue;
+        };
+        if cx.width_of(y) != width || cx.is_const(y) {
+            continue;
+        }
+        let fy = linear::form_of(r, cx, y)?;
+        let (ky, mut ty, fyf) = {
+            let (k, t, f) = fy.parts();
+            (*k, t.to_vec(), f)
+        };
+        let mut rest: Vec<(u32, BitVec)> = terms
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != j)
+            .map(|(_, t)| *t)
+            .collect();
+        rest.sort_unstable_by_key(|t| t.0);
+        ty.sort_unstable_by_key(|t| t.0);
+        if BitVec::bin_unchecked(BinOp::Add, &konst, &offset) == ky && rest == ty {
+            return Ok(Some((y, fin.and(fyf))));
+        }
+    }
+    Ok(None)
+}
+
+/// `(y + bias) >>s k` is `sdiv(y, 2^k)`, and `(y + bias) & −2^k` is `sdiv(y, 2^k) << k`, for the
+/// bias that rounds the quotient toward zero (see [`biased_dividend`]): below zero the bias
+/// carries every non-zero remainder into the quotient, and at and above zero it is 0.
+fn signed_pow2(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Option<Step>, Stop> {
+    let node = cx.node(n);
+    let width = cx.width_of(n);
+    let (u, k, masked) = match node.op {
+        OpCode::AShr => {
+            let Some(k) = cx.const_val(node.b).and_then(|v| v.to_u64()) else {
+                return Ok(None);
+            };
+            if k >= u64::from(width.bits()) {
+                return Ok(None);
+            }
+            (node.a, k as u32, false)
+        }
+        OpCode::And => {
+            let Some(mask) = cx.const_val(node.b) else {
+                return Ok(None);
+            };
+            let m = (1..u32::from(width.bits())).find(|&m| {
+                mask == BitVec::un_unchecked(
+                    crate::UnOp::Not,
+                    &crate::facts::known::low_mask(width, m),
+                )
+            });
+            let Some(m) = m else {
+                return Ok(None);
+            };
+            (node.a, m, true)
+        }
+        _ => return Ok(None),
+    };
+    let Some((y, fin)) = biased_dividend(r, cx, u, k)? else {
+        return Ok(None);
+    };
+    let dv = crate::facts::known::bv_shl(&BitVec::one(width), k);
+    let before = cx.len() as u32;
+    let e = r.build(cx, |cx| {
+        let d = cx.mk_const(&dv)?;
+        let q = cx.c_bin(BinOp::SDiv, y, d)?;
+        if !masked {
+            return Ok(q);
+        }
+        let s = cx.mk_const(&BitVec::wrapping_from_u64(width, u64::from(k)))?;
+        cx.c_bin(BinOp::Shl, q, s)
+    })?;
+    r.explain_with(|| crate::engine::Explanation::Division {
+        dividend: cx.handle(y),
+        divisor: dv,
+        signed: true,
+    });
+    Ok(Some(finish_with(
+        r,
+        cx,
+        PassKind::Division,
+        n,
+        e,
+        before,
+        &[y],
+        fin,
+        false,
+    )?))
+}
+
 // ----- the pass --------------------------------------------------------------------------------
 
 /// The division pass at `n`.
@@ -1245,15 +1449,29 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             }),
             to => Ok(to),
         },
+        op @ (OpCode::AShr | OpCode::And) => {
+            let fin = match signed_pow2(r, cx, n)? {
+                Some(Step::Normal(f)) => f,
+                Some(to) => return Ok(to),
+                None => Fin::FINAL,
+            };
+            let rest = if op == OpCode::And {
+                masked_quotient(r, cx, n)?
+            } else {
+                quotient(r, cx, n)?
+            };
+            Ok(match rest {
+                Step::Normal(g) => Step::Normal(fin.and(g)),
+                to => to,
+            })
+        }
         OpCode::LShr
-        | OpCode::AShr
         | OpCode::UMulHi
         | OpCode::SMulHi
         | OpCode::Zext
         | OpCode::Sext
         | OpCode::Extract
         | OpCode::Neg => quotient(r, cx, n),
-        OpCode::And => masked_quotient(r, cx, n),
         _ => Ok(Step::Normal(Fin::FINAL)),
     }
 }
@@ -2218,6 +2436,77 @@ mod tests {
                     cx.extract(q, lo, width).unwrap()
                 }
             }
+        }
+    }
+
+    /// The biases a compiler rounds a signed quotient toward zero with (the sign's shifts, or a
+    /// select on a sign test) before an arithmetic shift by `k` make `sdiv(x, 2^k)`, and before
+    /// a mask by `−2^k`, subtracted from `x`, `srem(x, 2^k)`; with the select's offset taken by
+    /// the sum, the dividend is `x + 1`. A bias one short is no rounding toward zero.
+    #[test]
+    fn signed_power_of_two_quotients_and_remainders() {
+        let eng = deobfuscate();
+        let mut check = Rng(0x5d1);
+        let quotient = |cx: &Context, out: Expr, op: BinOp| match cx.view(out).unwrap() {
+            View::Bin(o, a, c) if o == op => Some((a, cx.as_const(c).unwrap().unwrap())),
+            _ => None,
+        };
+        for w in [8u32, 16, 32, 64] {
+            let top = 1u64 << (w - 1);
+            for k in [1u32, 3, w - 2] {
+                let d = 1u64 << k;
+                let mut biases = vec![
+                    format!("(x >>s {} >>u {})", w - 1, w - k),
+                    format!("select(x <s 0, {}:{w}, 0)", d - 1),
+                    format!("select(x <u {top:#x}, 0:{w}, {})", d - 1),
+                ];
+                if k == 1 {
+                    biases.push(format!("(x >>u {})", w - 1));
+                }
+                for b in &biases {
+                    for (src, op) in [
+                        (format!("(x:{w} + {b}) >>s {k}"), BinOp::SDiv),
+                        (
+                            format!("x:{w} - ((x + {b}) & {:#x})", d.wrapping_neg() & mask(w)),
+                            BinOp::SRem,
+                        ),
+                    ] {
+                        let mut cx = Context::new();
+                        let e = cx.parse(&src, &ParseOptions::width(Width::W64)).unwrap();
+                        let x = cx.symbol("x", Width::new(w as u16).unwrap()).unwrap();
+                        let out = eng.simplify(&mut cx, e).unwrap().expr;
+                        let got = quotient(&cx, out, op);
+                        assert_eq!(
+                            got.map(|(a, c)| (a, c.to_u64())),
+                            Some((x, Some(d))),
+                            "{src} -> {}",
+                            cx.display(out)
+                        );
+                        assert!(equivalent(&mut cx, e, out, &mut check), "{src}");
+                    }
+                }
+                if k >= 2 {
+                    let src = format!("(x:{w} + select(x <s 0, {}:{w}, 0)) >>s {k}", d - 2);
+                    let mut cx = Context::new();
+                    let e = cx.parse(&src, &ParseOptions::width(Width::W64)).unwrap();
+                    let out = eng.simplify(&mut cx, e).unwrap().expr;
+                    assert!(quotient(&cx, out, BinOp::SDiv).is_none(), "{src}");
+                    assert!(equivalent(&mut cx, e, out, &mut check), "{src}");
+                }
+            }
+            // (At 8 bits 128 is the most negative value: no positive divisor.)
+            if w == 8 {
+                continue;
+            }
+            let src = format!(
+                "x:{w} - (select(x + 1 <u {top:#x}, 1:{w}, 128) + x & {:#x}) + 1",
+                128u64.wrapping_neg() & mask(w)
+            );
+            let mut cx = Context::new();
+            let e = cx.parse(&src, &ParseOptions::width(Width::W64)).unwrap();
+            let out = eng.simplify(&mut cx, e).unwrap().expr;
+            assert_eq!(cx.display(out).to_string(), "srem(x + 1, 128)", "{src}");
+            assert!(equivalent(&mut cx, e, out, &mut check), "{src}");
         }
     }
 

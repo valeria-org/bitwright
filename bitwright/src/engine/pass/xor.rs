@@ -400,6 +400,15 @@ pub(super) fn emit(r: &mut Runner<'_, '_>, cx: &mut Context, form: &Form) -> Res
 pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
     let op = cx.node(n).op;
     let mut declined = Fin::FINAL;
+    // Bits of one word met as a parity before anything regroups them (see `parity`).
+    if matches!(op, OpCode::Xor | OpCode::Not) && cx.wid(n) == 1 {
+        let form = form_of(r, cx, n)?;
+        match parity(r, cx, n, &form)? {
+            Some(Step::Normal(f)) => declined = f,
+            Some(step) => return Ok(step),
+            None => {}
+        }
+    }
     // Multi-atom and cast-crossing GF(2)-affine maps through shifts, rotations, permutations,
     // slices, and extensions (see `gf2`).
     if super::gf2::can_root(cx, n) {
@@ -564,6 +573,67 @@ fn plain(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32, form: Form) -> Result
         2
     };
     let estimate = 2 * masked + t.saturating_sub(1) + konst;
+    // The constant goes into the arms of a select of two constants among the terms
+    // (`select(c, k1, k2) ^ x ^ k` is `select(c, k1 ^ k, k2 ^ k) ^ x`): where that select
+    // dies, the xor with the constant goes with it. Only where the other terms are read
+    // nowhere else: a word read again elsewhere keeps `x ^ k` as the base its other readers
+    // (lane sums, carry chains) are taken against, and new arms would split it.
+    let const_arms = |cx: &Context, a: u32| {
+        let nd = cx.node(a);
+        if nd.op != OpCode::Select {
+            return None;
+        }
+        Some((nd.a, cx.const_val(nd.b)?, cx.const_val(nd.c)?))
+    };
+    if !or
+        && !form.konst.is_zero()
+        && let Some(i) = form
+            .terms
+            .iter()
+            .position(|(a, m)| m.is_ones() && const_arms(cx, *a).is_some())
+        && let Some((cond, k1, k2)) = const_arms(cx, form.terms[i].0)
+        && {
+            super::refresh_uses(r, cx)?;
+            form.terms
+                .iter()
+                .enumerate()
+                .all(|(j, (a, _))| j == i || r.life.live.uses(*a).unwrap_or(0) <= 1)
+        }
+    {
+        let mut fatoms = atoms.clone();
+        for a in fatoms.iter_mut() {
+            if *a == form.terms[i].0 {
+                *a = cond;
+            }
+        }
+        fatoms.sort_unstable();
+        fatoms.dedup();
+        // The select and its two constants for the constant and its xor.
+        let festimate = 2 * masked + t.saturating_sub(1) + 3;
+        if worth_building(r, cx, n, &fatoms, festimate)?.is_none() {
+            let before = cx.len() as u32;
+            let k = form.konst;
+            let s = r.build(cx, |cx| {
+                let c1 = cx.mk_const(&bv_xor(&k1, &k))?;
+                let c2 = cx.mk_const(&bv_xor(&k2, &k))?;
+                cx.c_select(cond, c1, c2)
+            })?;
+            let mut folded = form.clone();
+            folded.terms[i].0 = s;
+            folded.konst = BitVec::zero(k.width());
+            folded.terms.sort_by_key(|t| t.0);
+            let e = emit(r, cx, &folded)?;
+            r.explain_with(|| crate::engine::Explanation::Xor {
+                konst: folded.konst,
+                terms: folded
+                    .terms
+                    .iter()
+                    .map(|&(a, m)| (cx.handle(a), m))
+                    .collect(),
+            });
+            return finish(r, cx, PassKind::Xor, n, e, before, &fatoms, form.fin);
+        }
+    }
     // A constant always commits (see `shrinks`).
     if !form.terms.is_empty()
         && let Some(f) = worth_building(r, cx, n, &atoms, estimate)?
@@ -578,6 +648,178 @@ fn plain(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32, form: Form) -> Result
         terms: form.terms.iter().map(|&(a, m)| (cx.handle(a), m)).collect(),
     });
     finish(r, cx, PassKind::Xor, n, e, before, &atoms, form.fin)
+}
+
+/// The word and the bits of it whose parity the bit `a` is: `extract<i, 1>(x)`, or
+/// `trunc<1>(popcnt(f))` of a field `f` of `x` (`x`, a slice of it, `x` under a mask).
+fn parity_bits(cx: &Context, a: u32) -> Option<(u32, BitVec)> {
+    let nd = cx.node(a);
+    if nd.op != OpCode::Extract || nd.width != 1 {
+        return None;
+    }
+    let lo = nd.b;
+    let src = cx.node(nd.a);
+    if src.op != OpCode::Popcnt || lo != 0 {
+        let w = cx.width_of(nd.a);
+        return (w.bits() <= 128).then(|| (nd.a, crate::facts::known::bv_shl(&BitVec::one(w), lo)));
+    }
+    let f = src.a;
+    let fv = cx.node(f);
+    match fv.op {
+        OpCode::Extract if cx.wid(fv.a) <= 128 => {
+            let w = cx.width_of(fv.a);
+            let run = crate::facts::known::low_mask(w, u32::from(fv.width));
+            Some((fv.a, crate::facts::known::bv_shl(&run, fv.b)))
+        }
+        OpCode::And => match (cx.const_val(fv.a), cx.const_val(fv.b)) {
+            (None, Some(m)) => Some((fv.a, m)),
+            (Some(m), None) => Some((fv.b, m)),
+            _ => None,
+        },
+        _ if fv.width <= 128 && !cx.is_const(f) => Some((f, BitVec::ones(cx.width_of(f)))),
+        _ => None,
+    }
+}
+
+/// A bit's xor over bits of one word is their parity: `trunc<1>(popcnt(f))` for the field `f`
+/// of those bits (the word, a slice of it, or the word under a mask), or the one bit left.
+/// Parities of one word meet there too (a bit read twice cancels).
+fn parity(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+    form: &Form,
+) -> Result<Option<Step>, Stop> {
+    use crate::facts::known::{leading_zeros, trailing_zeros};
+    if cx.wid(n) != 1 || form.terms.len() < 2 {
+        return Ok(None);
+    }
+    // The words, the bits of each the terms read (each once), and how many terms read it.
+    let mut groups: Vec<(u32, BitVec, u32, Vec<u32>)> = Vec::new();
+    let mut rest: Vec<u32> = Vec::new();
+    for &(a, _) in &form.terms {
+        match parity_bits(cx, a) {
+            Some((x, m)) => match groups.iter_mut().find(|g| g.0 == x) {
+                Some(g) => {
+                    g.1 = bv_xor(&g.1, &m);
+                    g.2 += 1;
+                    g.3.push(a);
+                }
+                None => groups.push((x, m, 1, vec![a])),
+            },
+            None => rest.push(a),
+        }
+    }
+    r.meter.charge(Counter::PassWork, form.terms.len() as u64)?;
+    for g in groups.iter().filter(|g| g.2 < 2) {
+        rest.extend(g.3.iter().copied());
+    }
+    groups.retain(|g| g.2 >= 2);
+    if groups.is_empty() {
+        return Ok(None);
+    }
+    // What each group's field is: the bit itself, the whole word, a run of it, or a mask.
+    enum Field {
+        None,
+        Bit(u32),
+        Whole,
+        Run(u16, u16),
+        Mask(BitVec),
+    }
+    let field_of = |cx: &Context, x: u32, m: &BitVec| -> Field {
+        let w = u32::from(cx.wid(x));
+        let ones = crate::facts::known::count_ones(m);
+        if ones == 0 {
+            return Field::None;
+        }
+        let lo = trailing_zeros(m);
+        let hi = w - leading_zeros(m);
+        if ones == 1 {
+            return Field::Bit(lo);
+        }
+        if hi - lo == ones {
+            if ones == w {
+                return Field::Whole;
+            }
+            return Field::Run(lo as u16, ones as u16);
+        }
+        Field::Mask(*m)
+    };
+    let mut estimate = 0u32;
+    let mut kept = 0u32;
+    for g in &groups {
+        let f = field_of(cx, g.0, &g.1);
+        estimate += match f {
+            Field::None => 0,
+            Field::Bit(_) => 1,
+            Field::Whole => 2,
+            Field::Run(..) => 3,
+            Field::Mask(_) => 4,
+        };
+        kept += u32::from(!matches!(f, Field::None));
+    }
+    let parts = kept + rest.len() as u32;
+    estimate += parts.saturating_sub(1);
+    if !form.konst.is_zero() {
+        estimate += 1;
+    }
+    let mut atoms: Vec<u32> = groups
+        .iter()
+        .map(|g| g.0)
+        .chain(rest.iter().copied())
+        .collect();
+    atoms.sort_unstable();
+    atoms.dedup();
+    if let Some(f) = worth_building(r, cx, n, &atoms, estimate)? {
+        return Ok(Some(Step::Normal(form.fin.and(f))));
+    }
+    let before = cx.len() as u32;
+    let mut acc: Option<u32> = None;
+    for g in &groups {
+        let x = g.0;
+        let t = match field_of(cx, x, &g.1) {
+            Field::None => continue,
+            Field::Bit(b) => r.build(cx, |cx| cx.c_extract(x, b as u16, 1))?,
+            field => r.build(cx, |cx| {
+                let f = match &field {
+                    Field::Run(lo, len) => cx.c_extract(x, *lo, *len)?,
+                    Field::Mask(m) => {
+                        let c = cx.mk_const(m)?;
+                        cx.c_bin(BinOp::And, x, c)?
+                    }
+                    _ => x,
+                };
+                let p = cx.c_un(UnOp::Popcnt, f)?;
+                cx.c_extract(p, 0, 1)
+            })?,
+        };
+        acc = Some(match acc {
+            None => t,
+            Some(a) => r.build(cx, |cx| cx.c_bin(BinOp::Xor, a, t))?,
+        });
+    }
+    for &t in &rest {
+        acc = Some(match acc {
+            None => t,
+            Some(a) => r.build(cx, |cx| cx.c_bin(BinOp::Xor, a, t))?,
+        });
+    }
+    let k = form.konst;
+    let e = match acc {
+        None => r.build(cx, |cx| cx.mk_const(&k))?,
+        Some(a) if k.is_zero() => a,
+        Some(a) => r.build(cx, |cx| cx.c_un(UnOp::Not, a))?,
+    };
+    Ok(Some(finish(
+        r,
+        cx,
+        PassKind::Xor,
+        n,
+        e,
+        before,
+        &atoms,
+        form.fin,
+    )?))
 }
 
 #[cfg(test)]
@@ -607,6 +849,54 @@ mod tests {
         let expr = cx.handle(root);
         let form = engine.xor_form(&mut cx, expr);
         assert_eq!(form.unwrap().terms.len(), 64);
+    }
+
+    fn deobfuscated(src: &str) -> (Context, crate::Expr, crate::Expr, String) {
+        let engine = Engine::builder()
+            .builtin()
+            .strategy(crate::engine::Strategy::deobfuscate())
+            .build()
+            .unwrap();
+        let mut cx = Context::new();
+        let e = cx
+            .parse(src, &crate::ParseOptions::width(Width::W32))
+            .unwrap();
+        let out = engine.simplify(&mut cx, e).unwrap().expr;
+        let text = cx.display(out).to_string();
+        (cx, e, out, text)
+    }
+
+    /// The constant of `select(c, k1, k2) ^ v ^ k` goes into the select's arms; bits of one
+    /// word xored together become their parity, and parities of one word meet.
+    #[test]
+    fn select_arms_take_the_constant_and_bits_become_parities() {
+        let mut rng = crate::testutil::Rng(0x9a71);
+        for (src, want) in [
+            (
+                "(select(c:1, 0x1234:16, 0x5678) ^ v:16 ^ 0xff00) + w:16",
+                "(select(c, -4812:16, -22152) ^ v) + w",
+            ),
+            (
+                "~(trunc<1>(v:32) ^ extract<1, 1>(v) ^ extract<2, 1>(v) ^ extract<3, 1>(v) ^ \
+                 extract<4, 1>(v) ^ extract<5, 1>(v) ^ extract<6, 1>(v) ^ extract<7, 1>(v))",
+                "~trunc<1>(popcnt(trunc<8>(v)))",
+            ),
+            (
+                "extract<3, 1>(v:32) ^ extract<9, 1>(v) ^ extract<20, 1>(v) ^ w:1",
+                "trunc<1>(popcnt(v & 0x100208)) ^ w",
+            ),
+            (
+                "trunc<1>(popcnt(v:32 & 0x100208)) ^ extract<9, 1>(v)",
+                "extract<20, 1>(v) ^ extract<3, 1>(v)",
+            ),
+        ] {
+            let (mut cx, e, out, text) = deobfuscated(src);
+            assert_eq!(text, want, "{src}");
+            assert!(
+                crate::engine::tests::equivalent(&mut cx, e, out, &mut rng),
+                "{src}"
+            );
+        }
     }
 
     #[test]

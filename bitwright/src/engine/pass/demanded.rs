@@ -3433,6 +3433,86 @@ pub(crate) fn dedup_root(
         sigs.insert(u, out);
     }
 
+    // A word read only on a low prefix may equal the low bits of a word read on more bits
+    // (a 32-bit hash lane is the low half of the 64-bit state; a sum read by `& 511` is the
+    // low 9 bits of a hash word). Every word up to 64 bits is also filed under the low
+    // prefixes demanded below the root, so such a reader finds it whatever it is read as.
+    const MAX_PREFIXES: usize = 8;
+    const MAX_WIDER_PROOFS: u32 = 32;
+    let pos: IdMap<u32, u32> = order
+        .iter()
+        .enumerate()
+        .map(|(i, &u)| (u, i as u32))
+        .collect();
+    let low_prefix_of = |u: u32| -> Option<u16> {
+        let w = cx.wid(u);
+        if w == 0 || w > 64 {
+            return None;
+        }
+        let m = read.get(&u)?;
+        let ones = crate::facts::known::count_ones(m);
+        let span = u32::from(w) - crate::facts::known::leading_zeros(m);
+        (ones > 0 && ones == span && ones < 64).then_some(ones as u16)
+    };
+    let mut prefixes: Vec<u16> = order.iter().filter_map(|&u| low_prefix_of(u)).collect();
+    prefixes.sort_unstable();
+    prefixes.dedup();
+    if prefixes.len() > MAX_PREFIXES {
+        prefixes.clear();
+    }
+    let mut wider: std::collections::HashMap<(u16, [u64; LANES]), Vec<u32>> =
+        std::collections::HashMap::new();
+    for &u in &order {
+        let w = cx.wid(u);
+        if u == root || w == 0 || w > 64 || cx.is_const(u) {
+            continue;
+        }
+        let Some(su) = sigs.get(&u) else {
+            continue;
+        };
+        for &k in prefixes.iter().filter(|&&k| k < w) {
+            let km = u64::MAX >> (64 - k);
+            let mut ks = [0u64; LANES];
+            for (dst, &src) in ks.iter_mut().zip(su.iter()) {
+                *dst = src & km;
+            }
+            if ks.iter().all(|&x| x == ks[0]) {
+                continue;
+            }
+            wider.entry((k, ks)).or_default().push(u);
+        }
+    }
+    r.meter
+        .charge(Counter::PassWork, (order.len() * prefixes.len()) as u64)?;
+    // Whether `from` reads `target`: only words after `target` in `order` can.
+    fn reaches(
+        r: &mut Runner<'_, '_>,
+        cx: &Context,
+        pos: &IdMap<u32, u32>,
+        from: u32,
+        target: u32,
+    ) -> Result<bool, Stop> {
+        let floor = pos[&target];
+        let mut stack = vec![from];
+        let mut seen: IdMap<u32, ()> = IdMap::default();
+        while let Some(x) = stack.pop() {
+            if x == target {
+                return Ok(true);
+            }
+            if seen.insert(x, ()).is_some() || cx.is_opaque_call(x) {
+                continue;
+            }
+            for c in cx.node(x).children() {
+                if pos.get(&c).is_some_and(|&p| p >= floor) {
+                    stack.push(c);
+                }
+            }
+        }
+        r.meter.charge(Counter::PassWork, seen.len() as u64)?;
+        Ok(false)
+    }
+    let mut wider_tried = 0u32;
+
     let before = cx.len() as u32;
     let mut buckets: std::collections::HashMap<(u16, u64, [u64; LANES]), Vec<u32>> =
         std::collections::HashMap::new();
@@ -3476,6 +3556,7 @@ pub(crate) fn dedup_root(
             continue;
         };
         let mut masked_sig = [0u64; LANES];
+        let mut narrow_sig = false;
         if w_v <= 64
             && let Some(mw) = m_v.to_u64()
             && let Some(&sv) = sigs.get(&v)
@@ -3483,6 +3564,7 @@ pub(crate) fn dedup_root(
             for (dst, &src) in masked_sig.iter_mut().zip(sv.iter()) {
                 *dst = src & mw;
             }
+            narrow_sig = true;
         } else if has_wide && let Some(vals) = r.demanded.view_sigs.get(&v) {
             for (k, slot) in masked_sig.iter_mut().enumerate() {
                 let sv = &vals[k % vals.len()];
@@ -3563,6 +3645,57 @@ pub(crate) fn dedup_root(
                 }
                 super::discard(r, cx, mark);
                 if proofs_tried >= MAX_DEDUP_PROOFS {
+                    break;
+                }
+            }
+        }
+        // No peer read on the same bits: the low bits of a word read on more of them.
+        if matched.is_none()
+            && reverse_matched.is_none()
+            && narrow_sig
+            && is_prefix
+            && wider_tried < MAX_WIDER_PROOFS
+            && let Some(cands) = wider.get(&(ones as u16, masked_sig))
+        {
+            // Only the low bits of a wider word: a peer of the same width read on other bits
+            // is the bucket's (a sum's terms aliased onto other terms' low bits would keep a
+            // later normalization from seeing them as one atom).
+            let picks: Vec<u32> = cands
+                .iter()
+                .copied()
+                .filter(|&u| u != v && cx.wid(u) > w_v && done.get(&u) != Some(&v_cur))
+                .take(3)
+                .collect();
+            for u_orig in picks {
+                if pos[&u_orig] > pos[&v] && reaches(r, cx, &pos, u_orig, v)? {
+                    continue;
+                }
+                let u_cur = done.get(&u_orig).copied().unwrap_or(u_orig);
+                let w_u = cx.wid(u_cur);
+                wider_tried += 1;
+                let mark = cx.len() as u32;
+                let u_at_v = match w_u.cmp(&w_v) {
+                    core::cmp::Ordering::Equal => u_cur,
+                    core::cmp::Ordering::Less => r.build(cx, |cx| cx.c_zext(u_cur, w_v))?,
+                    core::cmp::Ordering::Greater => {
+                        r.build(cx, |cx| cx.c_extract(u_cur, 0, w_v))?
+                    }
+                };
+                if let Some(pf) = prove_masked_equal(
+                    r,
+                    cx,
+                    u_at_v,
+                    v_cur,
+                    &m_v,
+                    Some(ones as u16),
+                    &mut circuit_questions,
+                )? {
+                    super::discard_but(r, cx, mark, u_at_v);
+                    matched = Some((u_at_v, pf));
+                    break;
+                }
+                super::discard(r, cx, mark);
+                if wider_tried >= MAX_WIDER_PROOFS {
                     break;
                 }
             }
@@ -4222,6 +4355,42 @@ mod tests {
         let e = cx.parse(src, &ParseOptions::width(width)).unwrap();
         let out = engine.simplify(&mut cx, e).unwrap();
         (cx, e, out.expr)
+    }
+
+    /// A 32-bit lane written out from the leaves is the low half of the 64-bit state it
+    /// follows (the FNV-1a step's multiplier is `0x1b3` on the low word): it becomes that
+    /// state's truncation, under the full 32 bits and under a 9-bit mask alike.
+    #[test]
+    fn narrow_lane_merges_into_low_bits_of_wider_word() {
+        let state = "let %0 = ((x:64 & 255 ^ 0xcbf29ce484222325) * 0x100000001b3 ^ \
+                     zext<64>(extract<8, 8>(x))) * 0x100000001b3;\n\
+                     let %1 = ((trunc<32>(x) & 255 ^ 0x84222325) * 435 ^ \
+                     zext<32>(extract<8, 8>(x))) * 435;\n";
+        let engine = Engine::builder()
+            .builtin()
+            .strategy(Strategy::deobfuscate())
+            .build()
+            .unwrap();
+        for root in [
+            "%0 >>u 33 ^ zext<64>(%1 ^ 0x1234567)",
+            "(%0 >>u 33 ^ zext<64>(%1)) & 511",
+        ] {
+            let mut cx = Context::new();
+            let e = cx
+                .parse(&format!("{state}{root}"), &ParseOptions::width(Width::W64))
+                .unwrap();
+            let out = engine.simplify(&mut cx, e).unwrap().expr;
+            let text = cx.display(out).to_string();
+            assert!(!text.contains("435"), "lane kept for {root}: {text}");
+            for xv in [0u64, u64::MAX, 0x8000_0000_0000_00ff, 0x0123_4567_89ab_cdef] {
+                let env = FnEnv(|_: &SymbolKey, w: Width| Some(BitVec::wrapping_from_u64(w, xv)));
+                assert_eq!(
+                    cx.eval(&[e], &env).unwrap(),
+                    cx.eval(&[out], &env).unwrap(),
+                    "x={xv:#x}: {text}"
+                );
+            }
+        }
     }
 
     #[test]

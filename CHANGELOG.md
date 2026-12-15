@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.37.4
+
+- Merged words read on a low prefix into the low bits of strictly wider words that agree there in `demanded` (a 32-bit hash lane becomes the truncation of the 64-bit state it follows).
+- Folded an xor constant into a select of two constants among the terms in `xor` when the other terms are read nowhere else.
+- Recognized signed division and remainder by a power of two from the bias that rounds toward zero (sign shifts or a select on a sign test) in `division`: `(y + bias) >>s k` is `sdiv(y, 2^k)`, and `y - ((y + bias) & -2^k)` is `srem(y, 2^k)`.
+- Rewrote xors of bits of one word as their parity, `trunc<1>(popcnt(...))`, in `xor`.
+
 ## 0.37.3
 
 - Relaxed demanded bits through carry-free non-constant `Add`/`Sub` using structural trailing-zero facts in `demanded`, dropping dead high-only terms under narrow extracts.
