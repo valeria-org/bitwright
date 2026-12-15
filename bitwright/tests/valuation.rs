@@ -146,7 +146,8 @@ fn retaining_the_xor_rechecks_shared_cost_after_a_memo_hit() -> Result<(), Error
         let opts = ParseOptions::width(Width::W64);
         let diff = cx.parse("(x+z)^(y+z)", &opts)?;
         let count = cx.ctz(diff)?;
-        assert!(e.simplify(&mut cx, count)?.changed);
+        let solo = cx.parse("ctz(x^y)", &opts)?;
+        assert_eq!(e.simplify(&mut cx, count)?.expr, solo);
         for roots in [[count, diff], [diff, count]] {
             let Bounded::Exact(before) = cx.dag_size(&roots, u32::MAX)? else {
                 unreachable!()
@@ -157,6 +158,7 @@ fn retaining_the_xor_rechecks_shared_cost_after_a_memo_hit() -> Result<(), Error
                 unreachable!()
             };
             assert!(after <= before);
+            assert_eq!(e.simplify(&mut cx, count)?.expr, solo);
         }
     }
     Ok(())
@@ -176,6 +178,7 @@ fn opaque_readers_keep_the_observed_count() -> Result<(), Error> {
     let out = e.run(&mut cx, &[p, reader], Run::default())?;
     assert_eq!(out.roots[0].expr, p);
     assert_eq!(out.roots[1].expr, reader);
+    assert!(e.simplify(&mut cx, p)?.changed);
     Ok(())
 }
 

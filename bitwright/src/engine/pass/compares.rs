@@ -3541,7 +3541,9 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             || node.op.as_cmp().is_some()
             || float_cmp(node.op))
     {
-        return Ok(Step::Normal(Fin::FINAL));
+        // A word-sized Ctz rewrite can lose on cost only because a sibling
+        // keeps the difference alive. Retry it when the set of roots changes.
+        return Ok(Step::Normal(cut_fin));
     }
     if matches!(node.op, OpCode::And | OpCode::Or)
         && r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(n)))
