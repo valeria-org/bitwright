@@ -5386,7 +5386,16 @@ fn invert_cancels_and_solves_permutation_polynomials() {
         64,
     );
     check_to(&eng, "2 * x * x + x == 2 * y * y + y", "x == y", 64);
-    check_to(&eng, "x * x + x == y * y + y", "x * x + x == y * y + y", 17);
+    // Invert cannot cancel this map. Compares keeps both preimages:
+    // y is either x or its bitwise complement.
+    let invert = engine(vec![Phase::Invert]);
+    check_to(
+        &invert,
+        "x * x + x == y * y + y",
+        "x * x + x == y * y + y",
+        17,
+    );
+    check_to(&eng, "x * x + x == y * y + y", "-(x ^ y) <=u 1", 17);
     // Solved: 2·72115² + 72115 = 5, and 2·0x26c89aff803319b3² + … = 5, modulo the width.
     check_to(&eng, "2 * x * x + x == 5", "x == 72115", 17);
     check_to(&eng, "2 * x * x + x == 5", "x == 0x26c89aff803319b3", 64);
@@ -5405,6 +5414,12 @@ fn invert_cancels_and_solves_permutation_polynomials() {
     );
     check_to(
         &eng,
+        "trunc<17>(x * x + x) == trunc<17>(y * y + y)",
+        "-trunc<17>(x ^ y) <=u 1",
+        64,
+    );
+    check_to(
+        &invert,
         "trunc<17>(x * x + x) == trunc<17>(y * y + y)",
         "trunc<17>(x * x + x) == trunc<17>(y * y + y)",
         64,

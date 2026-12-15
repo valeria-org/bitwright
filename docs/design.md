@@ -1297,6 +1297,66 @@ it, and gets sampled verification.
 
 ---
 
+### 8.2 Word-level predicates
+
+`Phase::Compares` can replace a predicate without representing the full
+value of its operands. These arguments use modular arithmetic at the observed
+width W. The emitted expression still goes through the pass's ordinary cost,
+sharing and host checks.
+
+- **Quotient and remainder.** For a common divisor d and signedness, equal
+  quotients and equal remainders imply equal dividends by `x = q*d + r`.
+  This still holds at d = 0 and signed minimum divided by −1. Equal dividends
+  imply both equalities. Negating the conjunction gives the dual disjunction.
+  Opposite weak bounds justify equality only in the same order. The proof
+  path retains both source indices when two separate bounds are needed.
+- **Quadratic equality.** The difference between `x*(a*x+c)` and
+  `y*(a*y+c)` is `(x-y)*(a*(x+y)+c)`. For odd c, either the first
+  factor is odd, or x+y is even and the second factor is odd. An odd factor
+  is a unit. The product vanishes exactly when at least one factor vanishes.
+  Even a makes the second factor odd everywhere. With a = c = 1, the roots
+  are x = y and x = ~y. The same derivation works for low slices, subtraction
+  and any common coefficient expression. When oddness uses an assumption,
+  the result records the reliance. A cost guard avoids introducing costly
+  mixed-width comparisons in strategies that run demanded bits.
+- **Population counts.** On sets of bit positions ordered by inclusion, full
+  population count is strictly increasing along proper inclusions. Given
+  A ⊆ B, equal counts mean A = B. The structural submask test runs first.
+  Aligned Boolean truth tables over at most six atoms and, where needed,
+  the existing constant-mask column classes provide another sufficient test.
+  Truncated counts are excluded. Signed order needs a nonnegative range.
+- **Rotation sums.** Fix an assignment, including any data-dependent counts.
+  At a power-of-two width the rotations commute and repeated squaring over
+  GF(2) gives `P^W = I` for their odd XOR sum P. P also fixes zero and all
+  ones. Thus P(x) = 0 means x = 0, and P(x) = P(y) means x = y only when
+  both sides use the same operator for that assignment. The recognizer
+  compares directions and counts modulo cancelling pairs and spends at most
+  64 walk steps. Different assignments may induce different operators.
+- **Homogeneous zero tests.** A positive degree d certifies that shifting
+  all inputs left by t shifts the output left by d·t. Products add degrees.
+  Add, subtract and bitwise AND, OR and XOR of equal degrees preserve that
+  degree. Set `s = ceil(W/d)` and `k = W - (s-1)*d`. If no tuple with
+  an odd component yields zero modulo `2^k`, the result is zero exactly when
+  every leaf has s low zero bits. Indeed the smallest trailing-zero count
+  t below s leaves a primitive tuple after division by `2^t`, and its
+  nonzero bit below k survives the shift because `d*t+k <= W`. If t is
+  at least s the entire result is shifted out. The residue compiler limits
+  each attempt to 32 nodes, three leaves and 4,096 combinations. A smaller
+  k can certify success too. A failed test provides no conclusion. Repeated
+  factors may be treated consistently as independent opaque words.
+
+The prover tries one bounded round of `Linear`, `Shuffle` and `Compares`
+on selected small goals. Only completed constants with no reliance can
+decide a goal this way. A miss leaves the original query available and
+debits the caller's allowance. The incremental solver can also recognize
+contradictory projection premises before the first circuit attempt.
+Skipping that attempt supplies no training evidence about search. Certificate
+requests retain the original circuit proof, and a sampled counterexample
+still has to satisfy the original constraints. See the [benchmark and
+validation report](word-predicates.md) for measurements and limitations.
+
+---
+
 ## 9. MBA (feature `mba`)
 
 ```rust

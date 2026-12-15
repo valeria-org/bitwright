@@ -59,6 +59,7 @@ mod sums;
 mod sweep;
 #[cfg(test)]
 mod tests;
+pub(crate) mod word;
 
 use crate::error::Error;
 use crate::expr::{Context, Expr, ExtCallKey, OpCode};
@@ -2386,6 +2387,21 @@ impl Question {
         if cfg.simplify && !cfg.certificate {
             let mut allowance = crate::engine::Allowance::new(cfg.simplify_budget);
             allowance.spend(&q.stats.simplification.spent);
+            if !env.escalated && assumptions.is_none() && pairs.is_empty() && !env.in_lane_proof {
+                let folded = word::constant(cx, goal_node, cfg, &mut allowance, env.deadline)?;
+                q.stats.simplification.spent = allowance.spent();
+                if env.deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
+                    q.stats.simplification.stopped = Some(crate::engine::Exhausted::Deadline);
+                    return decided(q, Outcome::Unknown(Unknown::Deadline));
+                }
+                // Refutations still need a model checked on q.root.
+                if folded == Some(true) {
+                    q.stats.rewritten = true;
+                    q.stats.simplification.ran = true;
+                    q.stats.simplification.decided = true;
+                    return decided(q, Outcome::Proved(None));
+                }
+            }
             let engine = (env.simplifiers).engine_of(cfg.strict, cfg.proved_words, env.escalated);
             if cfg.respell && !env.escalated {
                 let next = respelled::before_simplification(
@@ -2487,6 +2503,29 @@ impl Question {
                 Some(units) => units,
                 None => extract_counterexample_conjuncts(cx, goal_node, 128)?,
             };
+            if crate::engine::pass::div_rem_conflict(
+                cx,
+                cx.meta[root as usize].ops | cx.meta[goal_node as usize].ops,
+                &initial_units,
+                &cons[..external_constraints],
+                &mut allowance,
+            )
+            .is_some()
+            {
+                // Earlier preparation may have returned the original goal
+                // on a deadline. Do not cache a decision past that stop.
+                let expired = env.deadline.is_some_and(|d| d.clock.now_ticks() >= d.at);
+                q.stats.simplification = Simplification {
+                    ran: true,
+                    spent: allowance.spent(),
+                    stopped: expired.then_some(crate::engine::Exhausted::Deadline),
+                    decided: !expired,
+                };
+                if expired {
+                    return decided(q, Outcome::Unknown(Unknown::Deadline));
+                }
+                return decided(q, Outcome::Proved(None));
+            }
             if let Some(scope) = assumptions {
                 let before = initial_units.len();
                 if !split::prune_congruent(cx, scope, &mut initial_units, &mut allowance) {

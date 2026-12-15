@@ -13,6 +13,8 @@
 //! [`POINTS`] points: all zeros, all ones, one, the sign bit, then random values.
 //!
 //! Needs the feature `native-smt`, with `Z3_DIR` and `BITWUZLA_DIR` set (see the README).
+//! `--terms DIR` replays the .term exports of `bitwright-bench --word-predicates DIR`.
+//! `--word-terms DIR` measures just the one-round word strategy on the same inputs.
 //! `versus-smt [CASES]` runs CASES inputs per corpus (200 by default). With `--deobfuscate`,
 //! bitwright runs as `bitwright simplify` does: the deobfuscation strategy with the MBA service
 //! and the normal-form solver, on its own evidence. `versus-smt --facts` runs
@@ -604,7 +606,7 @@ enum Outcome {
 /// compared with `truth`, if given). With `VERSUS_SMT_DUMP=DIR`, the script, each solver's
 /// answer as it printed it, and each answer as bitwright reads it go to `DIR/CASE-TOOL.txt`.
 fn run(
-    engine: &Engine,
+    engine: impl Fn() -> Engine,
     tool: usize,
     script: &str,
     case: &str,
@@ -615,7 +617,7 @@ fn run(
     let mut last = None;
     for _ in 0..RUNS {
         let got = match tool {
-            0 => bitwright(engine, script).map(|(m, t)| (m, t, String::new())),
+            0 => bitwright(&engine(), script).map(|(m, t)| (m, t, String::new())),
             1 => z3(script).and_then(|(a, t)| Ok((Measured::read(script, &a)?, t, a))),
             _ => bitwuzla(script).and_then(|(a, t)| Ok((Measured::read(script, &a)?, t, a))),
         };
@@ -1109,7 +1111,7 @@ fn run_facts(engine: &Engine, proofs: Option<&str>, only: Option<&str>) {
             let row = rows.last_mut().expect("a row");
             row.cases += 1;
             for tool in 0..3 {
-                match run(engine, tool, &script, &case, seed, Some(&truth)) {
+                match run(|| engine.clone(), tool, &script, &case, seed, Some(&truth)) {
                     Outcome::Answer {
                         size,
                         micros: us,
@@ -1201,6 +1203,70 @@ fn percentile(sorted: &[f64], p: usize) -> f64 {
     sorted[(sorted.len() * p / 100).min(sorted.len() - 1)]
 }
 
+/// Run exactly the same input text through all three simplifiers. A .term
+/// file defines only the input, without the expected answer.
+fn run_terms(dir: &str, deobfuscate: bool, words: bool) {
+    // Use a fresh engine outside every timed region. Besides the MBA
+    // service, individual phases can remember previous questions.
+    let engine = || {
+        use bitwright::engine::{Phase, Sharing};
+        if words {
+            let strategy = Strategy::new(
+                "predicates",
+                vec![Phase::Linear, Phase::Shuffle, Phase::Compares],
+            )
+            .with_sharing(Sharing::Ignored)
+            .with_max_rounds(1);
+            Engine::builder().strategy(strategy).build().unwrap()
+        } else {
+            fresh_engine(deobfuscate)
+        }
+    };
+    let mut files = std::fs::read_dir(dir)
+        .expect("--terms DIR")
+        .map(|entry| entry.expect("directory entry").path())
+        .filter(|file| file.extension().is_some_and(|ext| ext == "term"))
+        .collect::<Vec<_>>();
+    files.sort();
+    assert!(!files.is_empty(), "expected .term inputs");
+    println!("case\ttool\tbefore\tafter\tmicros");
+    let mut errors = 0;
+    for (i, path) in files.iter().enumerate() {
+        let case = path.file_stem().unwrap().to_str().unwrap();
+        let script = std::fs::read_to_string(path).expect("input script");
+        let mut m = Measured::read(&script, "root0").expect("input parses");
+        let before = m.size(m.input);
+        for (t, tool) in TOOLS.iter().enumerate() {
+            match run(engine, t, &script, case, 0x5eed + i as u64, None) {
+                Outcome::Answer { size, micros, .. } => {
+                    println!("{case}\t{tool}\t{before}\t{size}\t{micros:.3}")
+                }
+                Outcome::Wrong | Outcome::Failed => errors += 1,
+            }
+        }
+    }
+    assert_eq!(errors, 0, "incorrect or failed answers");
+}
+
+fn fresh_engine(deobfuscate: bool) -> Engine {
+    if deobfuscate {
+        // The same MBA service as `bitwright simplify`.
+        let trust = MbaTrust::default().with_backend_certificates(false);
+        Engine::builder()
+            .builtin()
+            .strategy(Strategy::deobfuscate().with_mba(MbaConfig::default().with_trust(trust)))
+            .mba_solver(std::sync::Arc::new(NormalFormSolver::default()))
+            .build()
+            .expect("the engine builds")
+    } else {
+        Engine::builder()
+            .builtin()
+            .strategy(Strategy::standard())
+            .build()
+            .unwrap()
+    }
+}
+
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let proofs = match args.iter().position(|a| a == "--proofs") {
@@ -1227,22 +1293,21 @@ fn main() {
         .iter()
         .position(|a| a == "--deobfuscate")
         .map(|i| args.remove(i));
+    if let [option, dir] = args.as_slice()
+        && matches!(option.as_str(), "--terms" | "--word-terms")
+    {
+        let words = option == "--word-terms";
+        assert!(
+            !words || deobfuscate.is_none(),
+            "choose one simplification strategy"
+        );
+        run_terms(dir, deobfuscate.is_some(), words);
+        return;
+    }
+    let engine = fresh_engine(deobfuscate.is_some());
     let cases: u64 = args
         .first()
         .map_or(200, |a| a.parse().expect("CASES is a number"));
-    let engine = if deobfuscate.is_some() {
-        // As `bitwright simplify` runs: the MBA service with the normal-form solver, on
-        // bitwright's own evidence.
-        let trust = MbaTrust::default().with_backend_certificates(false);
-        Engine::builder()
-            .builtin()
-            .strategy(Strategy::deobfuscate().with_mba(MbaConfig::default().with_trust(trust)))
-            .mba_solver(std::sync::Arc::new(NormalFormSolver::default()))
-            .build()
-            .expect("the engine builds")
-    } else {
-        Engine::standard()
-    };
     if facts.is_some() {
         run_facts(&engine, proofs.as_deref(), only.as_deref());
         return;
@@ -1295,7 +1360,7 @@ fn main() {
                 std::fs::write(path, text).expect("--proofs names a writable directory");
                 continue;
             }
-            results.push([0, 1, 2].map(|t| run(&engine, t, &script, &case, seed, None)));
+            results.push([0, 1, 2].map(|t| run(|| engine.clone(), t, &script, &case, seed, None)));
         }
         if let Some(dir) = &proofs {
             println!("{name}: {cases} obligations in {dir}");

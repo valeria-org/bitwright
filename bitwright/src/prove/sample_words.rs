@@ -899,6 +899,69 @@ impl Program {
             })
     }
 
+    /// Small quadratic predicates have rare counterexamples just below the
+    /// threshold where squaring becomes zero. Try every nonempty subset of
+    /// the inputs at 2^floor((W-1)/2), the rest at zero. Change only free
+    /// wires in the first random batch. These points can only yield a model
+    /// through the usual constraint checks and replay on the original goal.
+    fn square_boundaries(&self, inputs: &mut [u64]) {
+        if !(2..=3).contains(&self.symbols.len())
+            || self.ops.len() > 32
+            || !matches!(
+                self.ops[self.goal].op,
+                Op::Compare(CmpOp::Eq | CmpOp::Ne, ..)
+            )
+        {
+            return;
+        }
+        // A sparse square can only hit the top one or two bits. Limit
+        // these probes to zero tests and preserve ordinary random lanes
+        // for comparisons against unrelated constants. An extract can make
+        // the observed word narrower than the multiplication itself.
+        let Some(width) = self.ops.iter().find_map(|i| {
+            let Op::Compare(CmpOp::Eq | CmpOp::Ne, a, b, w) = i.op else {
+                return None;
+            };
+            if w < 2 || !matches!(self.ops[b].op, Op::Constant(0)) {
+                return None;
+            }
+            let a = match self.ops[a].op {
+                Op::Extract(base, 0) => base,
+                _ => a,
+            };
+            matches!(
+                self.ops[a].op,
+                Op::Binary(BinOp::Add | BinOp::Sub | BinOp::Xor | BinOp::Mul, ..)
+            )
+            .then_some(w)
+        }) else {
+            return;
+        };
+        let boundary = (width - 1) / 2;
+        if !self.symbols.iter().any(|s| s.free & (1 << boundary) != 0)
+            || !self
+                .ops
+                .iter()
+                .any(|i| matches!(i.op, Op::Binary(BinOp::Mul, a, b) if a == b))
+        {
+            return;
+        }
+        // The three columns enumerate an input cube in lanes 41..47
+        // (41..43 for two symbols). The all-zero lane already exists.
+        let lanes = if self.symbols.len() == 2 {
+            0x0eu64
+        } else {
+            0xfe
+        };
+        for (symbol, column) in self.symbols.iter().zip([0xaau64, 0xcc, 0xf0]) {
+            for &(bit, wire) in &symbol.unknown {
+                let v = if bit == boundary { column } else { 0 };
+                let word = &mut inputs[wire as usize];
+                *word = (*word & !(lanes << 40)) | ((v & lanes) << 40);
+            }
+        }
+    }
+
     // Reorder sampling coordinates, never symbols or expression values. A wire identifies
     // one original unknown bit. Repeated/overlapping words share that same coordinate.
     fn prioritize_words(&mut self) {
@@ -1701,6 +1764,8 @@ fn sample_compiled(
                         }
                     }
                 }
+            } else {
+                program.square_boundaries(&mut inputs);
             }
             // A selector can take its fallback when *all* words are at their signed
             // extrema. Try the selected payload at an endpoint with independent

@@ -20,6 +20,7 @@
 //!   --validity-records DIR [--asked-only]  replay validity queries, optionally omitting recovery
 //!   --walk DIR        a walk's exported questions, a directory per boundary, each a batch
 //!                     (`--mode whole|split|eager|shared`, `--threads N`, `--no-deep`, `--answers FILE`)
+//!   --word-predicates [DIR]  time native word predicates and optionally export SMT-LIB
 //!   --prover-budgets  what budgeted word-level simplification settles and saves the prover
 //!   --mixers          staged mixer/fingerprint CSV (fixed budgets; FILTERs select cases)
 //!   --escalate        with --mixers: try small witnesses, then resume open native searches
@@ -45,6 +46,7 @@ mod prover_budgets;
 mod questions;
 mod suites;
 mod walk;
+mod word_predicates;
 mod workload;
 
 use std::process::ExitCode;
@@ -187,6 +189,19 @@ fn parse_args() -> Result<Options, String> {
 fn main() -> ExitCode {
     // Internal workers are separate processes for a meaningful per-fixture memory peak.
     let worker: Vec<String> = std::env::args().skip(1).collect();
+    if worker.first().is_some_and(|s| s == "--word-predicates") {
+        if worker.len() > 2 {
+            eprintln!("usage: bitwright-bench --word-predicates [DIR]");
+            return ExitCode::from(2);
+        }
+        return match word_predicates::report(worker.get(1).map(std::path::Path::new)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if worker
         .first()
         .is_some_and(|a| matches!(a.as_str(), "--sampled" | "--validity-records"))

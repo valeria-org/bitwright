@@ -12,6 +12,8 @@ pub(super) mod casts;
 #[cfg(feature = "prove")]
 pub(super) mod classes;
 pub(super) mod compares;
+#[cfg(feature = "prove")]
+pub(crate) use compares::div_rem::conflict as div_rem_conflict;
 mod conditions;
 pub(crate) mod context;
 #[cfg(feature = "prove")]
@@ -357,6 +359,9 @@ impl Counts {
 /// The commit rule's scratch (see [`shrinks`]).
 #[derive(Default)]
 pub(crate) struct Scratch {
+    /// Word predicates may replace all uses of two products or counts.
+    /// Only those cost checks need cached equivalents of sibling terms.
+    word_cost: bool,
     /// The region of the node being replaced.
     region: Marks,
     /// Nodes a candidate needs, visited.
@@ -1312,6 +1317,11 @@ fn refresh_opaque(r: &mut Runner<'_, '_>, cx: &Context) -> Result<(), Stop> {
 pub(crate) struct Others {
     /// The entry of `live_roots` they were counted for.
     active: Option<usize>,
+    /// Outputs have no incoming edge of their own. Retain them even when
+    /// the region accounts for every parent edge.
+    roots: Marks,
+    /// Cached Linear equivalents for word predicates only.
+    word_aliases: Marks,
     /// The nodes the other roots reach, and how many.
     reach: Marks,
     nodes: u32,
@@ -1335,6 +1345,8 @@ pub(crate) struct Live {
     /// active root reaches the same subgraph by an ordinary path too.
     opaque: Vec<u32>,
     opaque_reach: Marks,
+    /// Candidate predicates reachable under an opaque reader for this root batch.
+    opaque_words: Option<Marks>,
     /// Counted nodes outside the base, and base nodes no longer counted.
     counted: Marks,
     uncounted: Marks,
@@ -1361,6 +1373,14 @@ impl Live {
     /// `new` too, now and as they are counted or stop counting. Not when the chain of
     /// replacements from `new` is long or leads back to `old`.
     pub(crate) fn replace(&mut self, old: u32, new: u32) {
+        // An earlier phase can factor a node that is also in another
+        // output. Its replacement will still be needed by that output.
+        if self.others.active.is_some()
+            && self.others.nodes != 0
+            && (self.others.reach.contains(old) || self.others.roots.contains(old))
+        {
+            self.others.roots.insert(new);
+        }
         self.arrived.push(new);
         let mut at = new;
         for _ in 0..Self::MAX_HEIRS {
@@ -1394,6 +1414,7 @@ impl Live {
     /// Drops the other roots' part (they changed: it is counted again when next needed).
     pub(crate) fn forget_others(&mut self) {
         self.others.active = None;
+        self.opaque_words = None;
     }
 
     #[inline]
@@ -1490,6 +1511,8 @@ fn others_hold(r: &mut Runner<'_, '_>, cx: &Context) -> Result<bool, Exhausted> 
         // (For no root until it is counted whole: a budget may stop the count.)
         o.active = None;
         // (Sized as they grow: often the other roots reach nothing.)
+        o.roots.clear();
+        o.word_aliases.clear();
         o.reach.clear();
         o.uses.begin(0);
         o.nodes = 0;
@@ -1501,12 +1524,49 @@ fn others_hold(r: &mut Runner<'_, '_>, cx: &Context) -> Result<bool, Exhausted> 
             .filter(|&(k, _)| k != r.active)
             .map(|(_, &i)| i)
             .collect();
+        for &root in &stack {
+            o.roots.insert(root);
+        }
+        // A cached Linear result can introduce a factored product in a
+        // comparison without visiting the common operand. For a word
+        // candidate, retain the sibling's Linear result as well. Other
+        // passes still cost the live spelling alone.
+        use super::dispatch::bit;
+        let compares_words = |&root: &u32| {
+            let ops = cx.meta[root as usize].ops;
+            // Opposite bounds can turn into an equality later in the round.
+            const WORDS: u128 = bit(OpCode::Mul)
+                | bit(OpCode::Popcnt)
+                | bit(OpCode::RotL)
+                | bit(OpCode::RotR)
+                | bit(OpCode::UDiv)
+                | bit(OpCode::SDiv);
+            ops & WORDS != 0 && ops & compares::PREDICATES != 0
+        };
+        let linear =
+            if !stack.is_empty() && r.life.live_roots.get(r.active).is_some_and(compares_words) {
+                r.inner
+                    .phases
+                    .iter()
+                    .zip(&cx.memo.phases)
+                    .find_map(|(phase, memo)| {
+                        matches!(phase, super::PhaseImpl::Pass(PassKind::Linear))
+                            .then_some(&memo.result)
+                    })
+            } else {
+                None
+            };
         while let Some(i) = stack.pop() {
             if !o.reach.insert(i) {
                 continue;
             }
             r.meter.charge(Counter::PassWork, 1)?;
             o.nodes += 1;
+            if let Some(alias) = linear.and_then(|table| table.get(i))
+                && alias != i
+            {
+                o.word_aliases.insert(alias);
+            }
             for c in cx.node(i).children() {
                 o.uses.add(c);
                 stack.push(c);
@@ -1620,6 +1680,14 @@ fn dying_in(
     // depend on it (a constant rewrites nothing further, so nothing is undone by it).
     let uses = |sc: &Scratch, live: &Live, i: u32| {
         if shared && cx.node(i).op != OpCode::Const {
+            // Another root is a use even when it adds no parent edge.
+            // None keeps this subgraph alive for the shared cost check.
+            if live.others.nodes != 0
+                && (live.others.roots.contains(i)
+                    || sc.word_cost && live.others.word_aliases.contains(i))
+            {
+                return None;
+            }
             live.uses(i)
         } else {
             sc.local.get(i)

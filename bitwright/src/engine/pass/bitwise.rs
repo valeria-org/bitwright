@@ -499,11 +499,9 @@ fn wide_leaf(r: &Runner<'_, '_>, cx: &Context, i: u32) -> Wide {
     w
 }
 
-/// The wide description of bitwise node `i` from its operands' (`b` is `a` for `~`); over more
-/// than [`WIDE`] atoms, `i` is an atom.
-fn wide_op(r: &Runner<'_, '_>, cx: &Context, i: u32, a: Wide, b: Wide) -> Wide {
+/// Align both tables, treating shared atoms as the very same variable.
+fn align_wide(a: Wide, b: Wide, atoms: &mut [u32; 2 * WIDE]) -> Option<(&[u32], u64, u64)> {
     // The operands' atoms merged, in index order.
-    let mut atoms = [0u32; 2 * WIDE];
     let (mut n, mut x, mut y) = (0, a.atoms().iter().peekable(), b.atoms().iter().peekable());
     while let Some(&next) = match (x.peek(), y.peek()) {
         (Some(&&p), Some(&&q)) if p == q => {
@@ -518,13 +516,56 @@ fn wide_op(r: &Runner<'_, '_>, cx: &Context, i: u32, a: Wide, b: Wide) -> Wide {
         n += 1;
     }
     if n > WIDE {
-        return wide_leaf(r, cx, i);
+        return None;
     }
     let atoms = &atoms[..n];
-    let (ta, tb) = (
+    Some((
+        atoms,
         remap_wide(a.tt, a.atoms(), atoms),
         remap_wide(b.tt, b.atoms(), atoms),
-    );
+    ))
+}
+
+/// Whether the set bits of one word are a subset of the other's in either
+/// direction. Independent opaque inputs only make the test more conservative.
+pub(super) fn inclusion(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    x: u32,
+    y: u32,
+) -> Result<(bool, bool), Stop> {
+    if !wide_region_op(cx, x) && !wide_region_op(cx, y) {
+        return Ok((false, false));
+    }
+    let a = wide_of(r, cx, x)?;
+    let b = wide_of(r, cx, y)?;
+    let mut support = [0; 2 * WIDE];
+    let Some((atoms, tx, ty)) = align_wide(a, b, &mut support) else {
+        return Ok((false, false));
+    };
+    let direct = (tx & !ty == 0, ty & !tx == 0);
+    // Two masks need not realize all four bit pairs. On a miss, use the
+    // existing column partition to check just the combinations they admit.
+    if !direct.0
+        && !direct.1
+        && atoms.iter().filter(|&&id| cx.is_const(id)).nth(1).is_some()
+        && let Some(m) = masked(r, cx, &[x, y])?
+    {
+        return Ok((
+            m.classes.iter().all(|(_, t)| t[0] & !t[1] == 0),
+            m.classes.iter().all(|(_, t)| t[1] & !t[0] == 0),
+        ));
+    }
+    Ok(direct)
+}
+
+/// The wide description of bitwise node `i` from its operands' (`b` is `a` for `~`); over more
+/// than [`WIDE`] atoms, `i` is an atom.
+fn wide_op(r: &Runner<'_, '_>, cx: &Context, i: u32, a: Wide, b: Wide) -> Wide {
+    let mut merged = [0u32; 2 * WIDE];
+    let Some((atoms, ta, tb)) = align_wide(a, b, &mut merged) else {
+        return wide_leaf(r, cx, i);
+    };
     let tt = match cx.node(i).op {
         OpCode::Not => !ta,
         OpCode::And => ta & tb,
@@ -587,7 +628,9 @@ fn known_wide(r: &Runner<'_, '_>, cx: &Context, i: u32) -> Option<Wide> {
 /// The wide description of `root`, computing (iteratively) and caching those below it that
 /// [`known_wide`] does not give.
 fn wide_of(r: &mut Runner<'_, '_>, cx: &Context, root: u32) -> Result<Wide, Stop> {
-    if !super::alone(r) {
+    // Only canonical_cmp_leaf consults live uses. A multi-bit region
+    // never descends into a predicate.
+    if cx.wid(root) == 1 && !super::alone(r) {
         super::refresh_uses(r, cx)?;
     }
     if let Some(w) = known_wide(r, cx, root) {

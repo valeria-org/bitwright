@@ -149,6 +149,14 @@ answers, and the median and 95th-percentile time. With `VERSUS_SMT_DUMP=DIR`, ev
 script, each solver's answer as printed and each answer as bitwright reads it are written to
 `DIR`.
 
+**Word predicates.** Run `versus-smt --terms DIR` on the exported inputs from
+`bitwright-bench --word-predicates DIR`. Add `--deobfuscate` to use the MBA
+strategy. Use `--word-terms DIR` to isolate one round of Linear, Shuffle and
+Compares. All three modes time parsing and simplifying the left side in fresh
+contexts. [The benchmark report](../docs/word-predicates.md) also explains how
+to use [word_predicates.py](word_predicates.py) for fresh-process decisions
+and for checking actual rewrites against their inputs.
+
 **Identities.** `versus-smt --facts` runs the fact sets of [`facts/`](facts) instead: 580
 bit-vector identities and 71 floating-point ones, written from textbook mathematics and IEEE
 754, without mixed boolean-arithmetic ones.

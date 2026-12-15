@@ -67,3 +67,11 @@ fn shifted_slice_witness_includes_dead_inputs() -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[test]
+fn weighted_squares_have_sparse_joint_witnesses() -> Result<(), Error> {
+    check("(x*x+3*y*y == 0) == ((x|y)&0xffffffff == 0)", true)?;
+    check("(x*x+y*y+3*z*z == 0) == ((x|y|z)&0xffffffff == 0)", true)?;
+    check("(trunc<32>(x*x+3*y*y)==0) == (trunc<16>(x|y)==0)", true)?;
+    check("(x*x+y*y+z*z == 0) == ((x|y|z)&0xffffffff == 0)", false)
+}

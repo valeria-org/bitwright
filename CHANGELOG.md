@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.34.6
+
+- Simplify [five families of word predicates](docs/design.md#82-word-level-predicates) involving quotient and remainder pairs, quadratic equalities, ordered population counts, XORs of rotations and homogeneous zero tests.
+- Try inexpensive word proofs before circuit search, retain the original assertion indices for contradictory division constraints and replay sparse counterexamples against the original query. Certificate requests keep their existing proof path. Packed-lane proofs respect deadlines and propagation limits.
+- Fix a double application of some product coefficients when an attempted MBA factorization failed. Account for sibling outputs and their cached factorizations when costing shared rewrites.
+- Add a [replayable comparison](docs/word-predicates.md) with Z3 and Bitwuzla, including near misses and independent checks of the returned terms.
+
 ## 0.34.5
 
 - Unified SWAR byte-adder canonicalization across `packed_lane_add` and `emit_swar_from_anchor` in `bitwise` by reusing compatible live pre-XORed base nodes (including per-lane polarity reversal and carry-free low/MSB flip absorption) and canonicalizing free bits to `pre0 = 0`, ensuring equivalent high/low and subtracted-byte SWAR forms CSE to the same node.

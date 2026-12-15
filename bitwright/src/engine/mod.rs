@@ -2471,6 +2471,15 @@ impl Runner<'_, '_> {
                         self.explain = None;
                         first = pass::words::first(self, cx, n)?;
                     }
+                    if node.op == OpCode::Select
+                        && matches!(
+                            self.inner.phases[phase],
+                            PhaseImpl::Pass(pass::PassKind::Compares)
+                        )
+                    {
+                        self.explain = None;
+                        first = pass::compares::arm_first(self, cx, n)?;
+                    }
                     if let Some((r, fin)) = first {
                         stack.pop();
                         if pending.contains_key(&r) {
@@ -3545,6 +3554,18 @@ impl Runner<'_, '_> {
         // Preserve the alignment of the intact difference or of masked
         // offsets of one word, before the sweep and local rewrites.
         let node = cx.node(root);
+        let rotations = if whole.is_some()
+            && pass::compares::paired_rotations(cx, root)
+            && self.hooks.is_none()
+            && !self.quarantined_passes.contains(&pass::PassKind::Compares)
+        {
+            self.inner
+                .phases
+                .iter()
+                .position(|p| matches!(p, PhaseImpl::Pass(pass::PassKind::Compares)))
+        } else {
+            None
+        };
         let early = match node.op {
             OpCode::Eq | OpCode::Ne
                 if cx.meta[root as usize].tree >= 32
@@ -3569,10 +3590,12 @@ impl Runner<'_, '_> {
             }
             _ => None,
         };
-        if let Some(phase) = early {
+        for phase in [rotations, early].into_iter().flatten() {
             self.begin(cx, phase, root);
             let observer = self.observer.take();
-            let step = if node.op == OpCode::Extract {
+            let step = if Some(phase) == rotations {
+                pass::compares::rotations_first(self, cx, root)
+            } else if node.op == OpCode::Extract {
                 pass::step(self, cx, pass::PassKind::Compares, root)
             } else {
                 pass::linear_mba::comparison(self, cx, root)
@@ -3585,6 +3608,7 @@ impl Runner<'_, '_> {
                     self.emit_stage(cx, Stage::Whole, root, e);
                     cur = e;
                     fin = fin.and(f);
+                    break;
                 }
                 Ok(Step::Normal(_)) | Err(Stop::Exhausted(Exhausted::NewNodes)) => {}
                 Err(stop) => return Err((cur, fin, stop)),

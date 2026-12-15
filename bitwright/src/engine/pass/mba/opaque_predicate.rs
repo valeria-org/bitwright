@@ -872,44 +872,44 @@ fn distribute_matching_prods(
     } else {
         (1u64 << mod_bits) - 1
     };
-    let mut prod_factors: Vec<(usize, u32, u32)> = Vec::new();
-    for (idx, (id, k)) in parts.iter_mut().enumerate() {
-        if *k & mask == 0 {
+    // Scale only the proposed factors. The original term still contains
+    // that scale if the group fails to collapse or a product has no partner.
+    let mut prod_factors = Vec::new();
+    for (idx, &(id, k)) in parts.iter().enumerate() {
+        let n = cx.node(id);
+        if k & mask == 0 || n.op != OpCode::Mul {
             continue;
         }
-        let n = cx.node(*id);
-        if n.op == OpCode::Mul {
-            if let Some((v, fs)) = super::super::linear::scaled_factors(cx, *id)
-                && let &[fa, fb] = fs.as_slice()
-            {
-                *k = k.wrapping_mul(v.limbs()[0]) & mask;
-                if *k != 0 {
-                    prod_factors.push((idx, fa, fb));
-                }
-            } else {
-                prod_factors.push((idx, n.a, n.b));
-            }
+        let (a, b, weight) = if let Some((v, fs)) = super::super::linear::scaled_factors(cx, id)
+            && let &[a, b] = fs.as_slice()
+        {
+            (a, b, k.wrapping_mul(v.limbs()[0]) & mask)
+        } else {
+            (n.a, n.b, k)
+        };
+        if weight != 0 {
+            prod_factors.push((idx, a, b, weight));
         }
     }
     if prod_factors.len() >= 2 {
         let mut seen_v: Vec<u32> = Vec::new();
         let mut extra_v: Vec<(u32, u64)> = Vec::new();
-        for &(_, fa, fb) in &prod_factors {
+        for &(_, fa, fb, _) in &prod_factors {
             for v in [fa, fb] {
                 if seen_v.contains(&v) {
                     continue;
                 }
                 seen_v.push(v);
-                let members: Vec<(usize, u32)> = prod_factors
+                let members: Vec<_> = prod_factors
                     .iter()
-                    .filter_map(|&(idx, a, b)| {
+                    .filter_map(|&(idx, a, b, weight)| {
                         if parts[idx].1 & mask == 0 {
                             return None;
                         }
                         if a == v {
-                            Some((idx, b))
+                            Some((idx, b, weight))
                         } else if b == v {
-                            Some((idx, a))
+                            Some((idx, a, weight))
                         } else {
                             None
                         }
@@ -921,11 +921,11 @@ fn distribute_matching_prods(
                 let mut cbias = 0u64;
                 let mut cparts: Vec<(u32, u64)> = Vec::new();
                 let mut ok = true;
-                for &(idx, other) in &members {
+                for &(_, other, weight) in &members {
                     if terms_at(
                         cx,
                         other,
-                        parts[idx].1,
+                        weight,
                         &mut cbias,
                         &mut cparts,
                         32,
@@ -947,7 +947,7 @@ fn distribute_matching_prods(
                     continue;
                 };
                 let c = cbias.wrapping_add(val) & mask;
-                for &(idx, _) in &members {
+                for &(idx, _, _) in &members {
                     parts[idx].1 = 0;
                 }
                 if c != 0 {
