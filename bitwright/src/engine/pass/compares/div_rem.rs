@@ -10,7 +10,8 @@ pub(super) fn possible(ops: u128) -> bool {
     ops & UNSIGNED == UNSIGNED || ops & SIGNED == SIGNED
 }
 
-fn same_divisor(cx: &Context, signed: bool, d: u32, e: u32) -> bool {
+/// Signed remainders are insensitive to the divisor's sign.
+pub(in crate::engine::pass) fn same_divisor(cx: &Context, signed: bool, d: u32, e: u32) -> bool {
     if d == e {
         return true;
     }

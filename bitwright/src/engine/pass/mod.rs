@@ -14,6 +14,8 @@ pub(super) mod classes;
 pub(super) mod compares;
 #[cfg(feature = "prove")]
 pub(crate) use compares::div_rem::conflict as div_rem_conflict;
+#[cfg(feature = "prove")]
+pub(crate) use poly::eliminate::conflict as polynomial_conflict;
 mod conditions;
 pub(crate) mod context;
 #[cfg(feature = "prove")]
@@ -1057,12 +1059,101 @@ fn constant_arms(cx: &Context, n: u32) -> Option<(u32, [u32; 3], [u32; 3])> {
     Some((guard?, yes, no))
 }
 
+/// Fold exact relations between a remainder and its divisor. The range facts
+/// of the two operands separately lose this correlation for a varying divisor.
+fn fold_remainder(r: &mut Runner<'_, '_>, cx: &mut Context, id: u32) -> Result<Option<Step>, Stop> {
+    use crate::{BinOp, BitVec};
+    let n = cx.node(id);
+    // The builder spells udiv(r,d) == 0 as r <u d, and != 0 as d <=u r.
+    let (a, divisor) = if n.op == OpCode::Ule {
+        (cx.node(n.b), n.a)
+    } else {
+        (cx.node(n.a), n.b)
+    };
+    let signed = matches!(n.op, OpCode::SDiv | OpCode::SRem);
+    let (rem, op) = if signed {
+        (OpCode::SRem, BinOp::SRem)
+    } else {
+        (OpCode::URem, BinOp::URem)
+    };
+    let mut fin = Fin::FINAL;
+    let dividend = if n.op == rem && a.op == rem {
+        // If d divides c, reducing x by c preserves its residue modulo d.
+        // Signed reduction also preserves x's sign or gives zero. Test the
+        // actual constants, as a wrapped product need not be a multiple.
+        let (Some(c), Some(d)) = (cx.const_val(a.b), cx.const_val(n.b)) else {
+            return Ok(None);
+        };
+        if d.is_zero() || !BitVec::bin_unchecked(op, &c, &d).is_zero() {
+            return Ok(None);
+        }
+        Some(a.a)
+    } else {
+        // x - rem(x,d) is representable and divisible by d, including signed
+        // MIN / -1. At d = 0, rem(x,0) = x and the difference is zero.
+        let inner = if n.op == rem {
+            if a.op != OpCode::Sub {
+                return Ok(None);
+            }
+            let sub = cx.node(a.b);
+            if sub.a != a.a {
+                return Ok(None);
+            }
+            sub
+        } else {
+            a
+        };
+        if inner.op != rem || !compares::div_rem::same_divisor(cx, signed, divisor, inner.b) {
+            return Ok(None);
+        }
+        if n.op != rem {
+            // |rem(x,d)| < |d| only for d != 0. Both division operators
+            // return a nonzero value at zero. Retain the guard's reliance.
+            let (d, proof) = facts(r, cx, divisor)?;
+            let Some(d) = d else {
+                return Ok(Some(Step::Normal(proof.unchanged())));
+            };
+            if d.contains(&BitVec::zero(d.width())) {
+                return Ok(None);
+            }
+            fin = proof;
+        }
+        None
+    };
+    if let Some(h) = r.hooks
+        && !h.fold_known(cx, cx.handle(id))
+    {
+        r.stats.hook_vetoes += 1;
+        return Ok(Some(Step::Normal(Fin::FINAL)));
+    }
+    let before = cx.len() as u32;
+    let (e, atoms): (_, &[_]) = match dividend {
+        Some(x) => (r.build(cx, |cx| cx.c_bin(op, x, n.b))?, &[x, n.b]),
+        None => {
+            let value = if n.op == OpCode::Ult {
+                BitVec::from_bool(true)
+            } else {
+                BitVec::zero(cx.width_of(id))
+            };
+            (r.build(cx, |cx| cx.mk_const(&value))?, &[])
+        }
+    };
+    finish(r, cx, PassKind::FactFold, id, e, before, atoms, fin).map(Some)
+}
+
 /// Fact folding: a node whose facts pin one value becomes that constant, and a node equated to a
 /// canonical peer by the run's assumptions (full-width or under a projected mask) folds to that
 /// peer while recording its constraint reliance.
 fn fold(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
     if cx.const_val(n).is_some() {
         return Ok(Step::Normal(Fin::FINAL));
+    }
+    if matches!(
+        cx.node(n).op,
+        OpCode::UDiv | OpCode::SDiv | OpCode::URem | OpCode::SRem | OpCode::Ult | OpCode::Ule
+    ) && let Some(step) = fold_remainder(r, cx, n)?
+    {
+        return Ok(step);
     }
     let (f, fin) = facts(r, cx, n)?;
     if let Some(v) = f.and_then(|f| f.as_constant()) {
@@ -1542,7 +1633,7 @@ fn others_hold(r: &mut Runner<'_, '_>, cx: &Context) -> Result<bool, Exhausted> 
                 | bit(OpCode::RotR)
                 | bit(OpCode::UDiv)
                 | bit(OpCode::SDiv);
-            ops & WORDS != 0 && ops & compares::PREDICATES != 0
+            ops & bit(OpCode::Ctz) != 0 || (ops & WORDS != 0 && ops & compares::PREDICATES != 0)
         };
         let mut local = None;
         let mut linear = None;

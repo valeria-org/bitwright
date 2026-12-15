@@ -41,6 +41,7 @@ mod columns;
 mod counts;
 pub(super) mod div_rem;
 mod modular;
+mod valuation;
 mod word;
 pub(in crate::engine) use word::{paired_rotations, rotations_first};
 
@@ -54,10 +55,14 @@ pub(super) const PREDICATES: u128 = {
         | bit(OpCode::Ule)
 };
 
-/// Mark only predicate-containing paths below actual opaque readers.
+/// Only mark paths containing a predicate or a count observation. At
+/// width one a parity observation can already be a bare XOR.
 /// Build lazily and once for the current batch, independent of the active
 /// root. Two visited sets distinguish ordinary and retained occurrences.
 fn word_is_retained(r: &mut Runner<'_, '_>, cx: &Context, id: u32) -> Result<bool, Stop> {
+    use crate::engine::dispatch::bit;
+    const OBSERVATIONS: u128 =
+        PREDICATES | bit(OpCode::Ctz) | bit(OpCode::Popcnt) | bit(OpCode::Xor);
     if let Some(held) = &r.life.live.opaque_words {
         return Ok(held.contains(id));
     }
@@ -74,7 +79,7 @@ fn word_is_retained(r: &mut Runner<'_, '_>, cx: &Context, id: u32) -> Result<boo
     while let Some((i, opaque)) = stack.pop() {
         let ops = cx.meta[i as usize].ops;
         let fresh = if opaque {
-            ops & PREDICATES != 0 && held.insert(i)
+            ops & OBSERVATIONS != 0 && held.insert(i)
         } else {
             ops & OpCode::EXT_OPS_MASK != 0 && seen.insert(i)
         };
@@ -3302,6 +3307,15 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
     if matches!(node.op, OpCode::RotL | OpCode::RotR) {
         return lift_rotation_count(r, cx, n);
     }
+    if let Some(value) = counts::parity(cx, n)
+        && r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(n)))
+    {
+        let before = cx.len() as u32;
+        let e = r.build(cx, |cx| {
+            cx.mk_const(&BitVec::wrapping_from_u64(cx.width_of(n), value))
+        })?;
+        return finish_word(r, cx, n, e, before, &[], Fin::FINAL, false);
+    }
     if node.width == 1
         && let Some(step) = byte_tests::reduce(r, cx, n)?
     {
@@ -3317,6 +3331,15 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
     } else {
         Fin::FINAL
     };
+    if matches!(node.op, OpCode::Ctz | OpCode::Eq | OpCode::Ne)
+        && cx.meta[n as usize].ops & super::super::dispatch::bit(OpCode::Ctz) != 0
+        && let Some(step) = valuation::reduce(r, cx, n)?
+    {
+        match step {
+            Step::Normal(fin) => cut_fin = cut_fin.and(fin.unchanged()),
+            done => return Ok(done),
+        }
+    }
     if node.width == 1
         && matches!(node.op, OpCode::Eq | OpCode::Ne | OpCode::And | OpCode::Or)
         && let Some(step) = word::reduce(r, cx, n)?
@@ -3324,6 +3347,15 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         match step {
             Step::Normal(fin) => cut_fin = cut_fin.and(fin.unchanged()),
             done => return Ok(done),
+        }
+    }
+    if node.width == 1 && matches!(node.op, OpCode::Eq | OpCode::Ne | OpCode::Xor) {
+        let before = cx.len() as u32;
+        if let Some((e, atoms)) = super::linear_mba::reduce_predicate(r, cx, n)? {
+            match finish_word(r, cx, n, e, before, &atoms, Fin::FINAL, false)? {
+                Step::Normal(fin) => cut_fin = cut_fin.and(fin.unchanged()),
+                done => return Ok(done),
+            }
         }
     }
     if let Some(step) = modular::reduce(r, cx, n)? {
@@ -3575,23 +3607,16 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             let c = bool_const(r, cx, decided)?;
             return finish(r, cx, PassKind::Compares, n, c, before, &[], Fin::FINAL);
         }
-        let popcnt_arg = |cx: &Context, id: u32| -> Option<u32> {
-            let mut cur = id;
-            for _ in 0..3 {
-                let pn = cx.node(cur);
-                if pn.op == OpCode::Popcnt {
-                    return Some(pn.a);
-                }
-                // At widths 1 and 2, the maximum count sets the sign bit.
-                if pn.op == OpCode::Zext || (pn.op == OpCode::Sext && cx.wid(pn.a) > 2) {
-                    cur = pn.a;
-                } else {
-                    break;
-                }
+        let (pop_a, pop_b) = (counts::arg(cx, node.a), counts::arg(cx, node.b));
+        if matches!(cmp, CmpOp::Eq | CmpOp::Ne)
+            && pop_a.is_some() != pop_b.is_some()
+            && let Some(step) = counts::balance(r, cx, n, cmp, pop_a, pop_b)?
+        {
+            match step {
+                Step::Normal(fin) => cut_fin = cut_fin.and(fin.unchanged()),
+                done => return Ok(done),
             }
-            None
-        };
-        let (pop_a, pop_b) = (popcnt_arg(cx, node.a), popcnt_arg(cx, node.b));
+        }
         if let (Some(x), Some(y)) = (pop_a, pop_b)
             && let Some(step) = counts::reduce(r, cx, n, cmp, x, y)?
         {

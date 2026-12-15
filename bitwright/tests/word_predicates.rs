@@ -178,6 +178,131 @@ fn common_shifts_and_odd_rotations() -> Result<(), Error> {
 }
 
 #[test]
+fn expanded_square_distances_and_centers() -> Result<(), Error> {
+    for e in [compares(), Engine::standard()] {
+        for bits in [3u16, 8, 15, 16, 32, 63, 64, 127, 128, 255, 512] {
+            let k = bits.div_ceil(2);
+            reduces(&e, bits, "x*x+y*y==2*x*y", &format!("trunc<{k}>(x^y)==0"))?;
+            reduces(&e, bits, "x*x-2*x*y+y*y!=0", &format!("trunc<{k}>(x^y)!=0"))?;
+            if bits >= 8 {
+                reduces(
+                    &e,
+                    bits,
+                    "6*x*x+6*y*y==12*x*y",
+                    &format!("trunc<{}>(x^y)==0", bits / 2),
+                )?;
+            }
+        }
+        reduces(&e, 64, "(x*x+y*y==2*x*y)==((x^y)&0xffffffff==0)", "1:1")?;
+        reduces(&e, 64, "x*x-6*x == -9", "trunc<32>(x)==3")?;
+        reduces(
+            &e,
+            64,
+            "trunc<15>(x*x+y*y)==trunc<15>(2*x*y)",
+            "trunc<8>(x^y)==0",
+        )?;
+        reduces(&e, 64, "(x*x-2*x*y+y*y)&32767==0", "trunc<8>(x^y)==0")?;
+        reduces(&e, 128, "(x*x-2*x*y+y*y)<<70==0", "trunc<29>(x^y)==0")?;
+    }
+    let e = compares();
+    let w = Width::W64;
+    let opts = ParseOptions::width(w);
+    for (src, expected) in [
+        (
+            "x*x+x*y+y*y-12*x-15*y+63==0",
+            "(trunc<32>(x)==3) & (trunc<32>(y)==6)",
+        ),
+        ("3*x*x+27*y*y==18*x*y", "trunc<32>(x)==3*trunc<32>(y)"),
+    ] {
+        let mut cx = Context::new();
+        let p = cx.parse(src, &opts)?;
+        let out = e.simplify(&mut cx, p)?.expr;
+        assert!(size(&mut cx, &[out]) < size(&mut cx, &[p]));
+        let target = cx.parse(expected, &opts)?;
+        let oracle = Canonical::new(&mut cx, &[p, out, target]);
+        for (x, y) in [
+            (0, 0),
+            (3, 1),
+            (3, 6),
+            (4, 6),
+            (3, 7),
+            (3 + (1 << 32), 6),
+            (3, 6 + (1 << 31)),
+        ] {
+            let env = [
+                (SymbolKey::from("x"), BitVec::from_u64(w, x)?),
+                (SymbolKey::from("y"), BitVec::from_u64(w, y)?),
+            ];
+            let v = oracle.eval(&env, &[]);
+            assert_eq!(v[0], v[1], "{src} at {env:?}");
+            assert_eq!(v[1], v[2], "{src} at {env:?}");
+        }
+    }
+    reduces(
+        &e,
+        64,
+        "6*x*x+24*y*y==24*x*y",
+        "trunc<32>(x) == 2*trunc<32>(y)",
+    )?;
+    reduces(
+        &e,
+        64,
+        "x*x+4*y*y==0",
+        "concat(trunc<32>(x),trunc<31>(y))==0",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn expanded_quadratic_near_misses_and_translations() -> Result<(), Error> {
+    let e = compares();
+    for bits in 3..=5 {
+        let w = Width::new(bits)?;
+        let mut cx = Context::new();
+        let opts = ParseOptions::width(w);
+        let mut roots = Vec::new();
+        for src in [
+            "x*x+y*y==2*x*y",
+            "x*x+y*y==2*x*y+1",
+            "x*x+4*y*y==4*x*y",
+            "x*x+4*y*y==2*x*y",
+            "x*x+2*x*y+4*y*y!=0",
+            "3*x*x+3*y*y==6*x*y",
+            "x*x+2*x+1==0",
+            "x*x+2*x+2==0",
+            "x*x+x*y+y*y-3*x-3*y+3==0",
+            "x*x+x*y+y*y-3*x-3*y+4==0",
+            "(x^1)*(x^1)+y*y==2*(x^1)*y",
+            "(x^1)*(x^1)+y*y==2*x*y",
+            "(x*x+y*y-2*x*y)&5==0",
+            "extract<1,2>(x*x+y*y-2*x*y)==0:2",
+            "x*x+3*y*y==0",
+            "x*x+7*y*y==0",
+            "x*x+y*y==x*y",
+        ] {
+            let p = cx.parse(src, &opts)?;
+            let out = e.simplify(&mut cx, p)?;
+            assert_eq!(out.end, End::Completed);
+            assert!(out.relies_on.is_none());
+            roots.extend([p, out.expr]);
+        }
+        let oracle = Canonical::new(&mut cx, &roots);
+        for x in 0..1 << bits {
+            for y in 0..1 << bits {
+                let env = [
+                    (SymbolKey::from("x"), BitVec::from_u64(w, x)?),
+                    (SymbolKey::from("y"), BitVec::from_u64(w, y)?),
+                ];
+                for pair in oracle.eval(&env, &[]).as_chunks::<2>().0 {
+                    assert_eq!(pair[0], pair[1], "width={bits} x={x} y={y}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn specialize_the_branch_before_narrowing_its_zero_test() -> Result<(), Error> {
     for e in [Engine::compile(), Engine::standard(), Engine::deobfuscate()] {
         reduces(
@@ -366,6 +491,89 @@ fn small_words_including_near_misses() -> Result<(), Error> {
 }
 
 #[test]
+fn remainder_identities() -> Result<(), Error> {
+    for engine in [
+        Engine::standard(),
+        Engine::compile(),
+        Engine::decompile(),
+        Engine::deobfuscate(),
+    ] {
+        for w in [8, 16, 32, 64, 127, 512] {
+            for (src, dst) in [
+                ("urem(x-urem(x,y),y)", "0"),
+                ("srem(x-srem(x,-y),y)", "0"),
+                ("udiv(urem(x,y|1),y|1)", "0"),
+                ("urem(x,y|8) <u (y|8)", "1:1"),
+                ("(y|8) <=u urem(x,y|8)", "0:1"),
+                ("sdiv(srem(x,-(y|8)),y|8)", "0"),
+                ("urem(urem(x,21),7)", "urem(x,7)"),
+                ("srem(srem(x,-21),7)", "srem(x,7)"),
+                ("srem(srem(x,21),-7)", "srem(x,-7)"),
+            ] {
+                reduces(&engine, w, src, dst)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn dividing_a_remainder_requires_a_nonzero_divisor() -> Result<(), Error> {
+    let e = Engine::standard();
+    let mut cx = Context::new();
+    let opts = ParseOptions::width(Width::W8);
+    let mut path = Assumptions::new();
+    let nonzero = cx.parse("y!=0", &opts)?;
+    let id = path.assume_true(&mut cx, nonzero)?;
+    let zero = cx.zero(Width::W8)?;
+    for src in ["udiv(urem(x,y),y)", "sdiv(srem(x,y),y)"] {
+        let p = cx.parse(src, &opts)?;
+        let guarded = e
+            .run(&mut cx, &[p], Run::default().with_assumptions(&path))?
+            .roots[0];
+        assert_eq!(guarded.expr, zero);
+        assert!(guarded.relies_on.may_use(id));
+        let out = e.simplify(&mut cx, p)?;
+        assert_ne!(out.expr, zero);
+        assert!(out.relies_on.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn remainder_near_misses_keep_their_counterexamples() -> Result<(), Error> {
+    let e = Engine::standard();
+    let w = Width::W8;
+    let mut cx = Context::new();
+    let opts = ParseOptions::width(w);
+    for (src, wrong, x, y) in [
+        ("urem(x-urem(x,y+1),y)", "0", 3, 2),
+        ("srem(x-srem(y,x),x)", "0", 3, 2),
+        ("udiv(urem(x,y),y)", "0", 1, 0),
+        ("urem(x,y) <u y", "1:1", 1, 0),
+        ("y <=u urem(x,y)", "0:1", 1, 0),
+        ("urem(x,y+1) <u (y|1)", "1:1", 7, 7),
+        ("sdiv(srem(x,y),y)", "0", 255, 0),
+        ("udiv(srem(x,y|1),y|1)", "0", 255, 7),
+        ("sdiv(urem(x,y|1),y|1)", "0", 1, 255),
+        ("urem(urem(x,22),7)", "urem(x,7)", 22, 0),
+        ("srem(srem(x,-22),7)", "srem(x,7)", 22, 0),
+    ] {
+        let p = cx.parse(src, &opts)?;
+        let q = cx.parse(wrong, &opts)?;
+        let out = e.simplify(&mut cx, p)?.expr;
+        let env = [
+            (SymbolKey::from("x"), BitVec::from_u64(w, x)?),
+            (SymbolKey::from("y"), BitVec::from_u64(w, y)?),
+        ];
+        let vals = Canonical::new(&mut cx, &[p, q, out]).eval(&env, &[]);
+        assert_ne!(vals[0], vals[1], "{src}");
+        assert_eq!(vals[0], vals[2], "{src}");
+    }
+    Ok(())
+}
+
+#[test]
 fn oddness_is_conditional_and_retries_recheck_it() -> Result<(), Error> {
     let e = compares();
     let mut cx = Context::new();
@@ -390,6 +598,9 @@ fn oddness_is_conditional_and_retries_recheck_it() -> Result<(), Error> {
 fn shared_outputs_and_memo_hits_preserve_the_cost_check() -> Result<(), Error> {
     for e in [compares(), Engine::standard()] {
         for (p, aux) in [
+            ("urem(x-urem(x,y),y)", vec!["x-urem(x,y)", "y"]),
+            ("udiv(urem(x,y|1),y|1)", vec!["urem(x,y|1)", "y|1"]),
+            ("srem(srem(x,-21),7)", vec!["srem(x,-21)", "7"]),
             ("x*(x+3)==y*(y+3)", vec!["x*(x+3)"]),
             ("x*(x+3)==y*(y+3)", vec!["x*(x+3)+z"]),
             ("z*x*x+(t|1)*x == y*(z*y+(t|1))", vec!["z*x*x+(t|1)*x"]),
@@ -408,6 +619,8 @@ fn shared_outputs_and_memo_hits_preserve_the_cost_check() -> Result<(), Error> {
                 vec!["popcnt(x^y)", "popcnt(x|y)"],
             ),
             ("x*x+y*y==0", vec!["x*x", "y*y"]),
+            ("x*x+y*y==2*x*y", vec!["x*x", "y*y", "2*x*y"]),
+            ("x*x+4*y*y==0", vec!["4", "0"]),
             ("x*x+y*y==0", vec!["x*x", "0"]),
             ("x*x+y*y==0", vec!["x*x", "z==0"]),
             ("x*x==3*y*y", vec!["x*x", "3"]),
@@ -700,6 +913,12 @@ mod proofs {
     #[test]
     fn word_proofs_and_certified_proofs_agree() -> Result<(), Error> {
         for (lhs, rhs) in [
+            ("urem(x-urem(x,y),y)", "0"),
+            ("srem(x-srem(x,-y),y)", "0"),
+            ("udiv(urem(x,y|1),y|1)", "0"),
+            ("sdiv(srem(x,y|1),y|1)", "0"),
+            ("urem(urem(x,15),5)", "urem(x,5)"),
+            ("srem(srem(x,-6),3)", "srem(x,3)"),
             ("(udiv(x,z)==udiv(y,z)) & (urem(x,z)==urem(y,z))", "x==y"),
             ("(sdiv(y,z)!=sdiv(x,z)) | (srem(y,z)!=srem(x,z))", "x!=y"),
             ("x*(x+(z|1))==y*(y+(z|1))", "(x==y)|((x+y)==-(z|1))"),
@@ -773,6 +992,47 @@ mod proofs {
                 Outcome::Refuted(_)
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn elimination_keeps_both_guards_and_their_original_indices() -> Result<(), Error> {
+        let mut cx = Context::new();
+        let opts = ParseOptions::width(Width::W64);
+        let a = cx.parse("a*x==y*y", &opts)?;
+        let b = cx.parse("c*x==z*z", &opts)?;
+        let t = cx.parse("a*z*z==c*y*y", &opts)?;
+        let other = cx.parse("unused==constant", &opts)?;
+        let bad = cx.not(t)?;
+        let mut scope = Assumptions::new();
+        scope.assume_true(&mut cx, a)?;
+        scope.assume_true(&mut cx, b)?;
+        assert!(matches!(
+            prove::valid_under(&mut cx, t, Some(&scope), &minimal())?,
+            Outcome::Proved(None)
+        ));
+        let cfg = solve::Config::default()
+            .with_prove(minimal())
+            .with_slice(false)
+            .with_minimize_cores(false)
+            .with_probes(0);
+        let mut solver = Solver::new(cfg);
+        assert_eq!(
+            solver.check_assuming(&mut cx, &[b, other, bad, a])?,
+            Status::Unsat
+        );
+        let mut core = solver.unsat_core(&mut cx)?.unwrap();
+        core.sort();
+        assert_eq!(core, [0, 2, 3].map(CoreItem::Assumption));
+        let mut weaker = Assumptions::new();
+        weaker.assume_true(&mut cx, a)?;
+        let Outcome::Refuted(model) =
+            prove::valid_under(&mut cx, t, Some(&weaker), &Config::default())?
+        else {
+            panic!("missing counterexample when a premise is removed")
+        };
+        let check = cx.eval(&[a, t], &model[..])?;
+        assert!(check[0].is_ones() && check[1].is_zero());
         Ok(())
     }
 

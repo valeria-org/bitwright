@@ -2507,7 +2507,7 @@ impl Question {
                 Some(units) => units,
                 None => extract_counterexample_conjuncts(cx, goal_node, 128)?,
             };
-            if crate::engine::pass::div_rem_conflict(
+            if word::conflict(
                 cx,
                 cx.meta[root as usize].ops | cx.meta[goal_node as usize].ops,
                 &initial_units,

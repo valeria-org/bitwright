@@ -71,6 +71,17 @@ pub(crate) fn constant(
     let n = cx.node(p);
     let worth_it = match n.op {
         Eq | Ne if cx.wid(n.a) == 1 => candidate(n.a, true) || candidate(n.b, true),
+        Eq | Ne if input.ops & bit(Ctz) != 0 => {
+            // A word-valued count compared with another count, a clipped
+            // sum, or a sum limited by its remaining headroom.
+            let observed = |i, other| {
+                let t = cx.node(i);
+                t.op == Ctz
+                    && matches!(cx.node(t.a).op, Neg | Mul | Shl | Sub | Xor | Or)
+                    && matches!(cx.node(other).op, Ctz | Select | Add)
+            };
+            observed(n.a, n.b) || observed(n.b, n.a)
+        }
         Ule | Ult | Slt | Sle => candidate(p, false),
         _ => false,
     };
@@ -102,6 +113,19 @@ pub(crate) fn constant(
     Ok(cx.as_const(out.expr)?.map(|v| !v.is_zero()))
 }
 
+/// Identify a contradictory subset of the original counterexample
+/// clauses. A failed trial leaves the unsimplified clauses available.
+pub(super) fn conflict(
+    cx: &Context,
+    ops: u128,
+    units: &[u32],
+    external: &[u32],
+    allowance: &mut crate::engine::Allowance,
+) -> Option<Vec<usize>> {
+    crate::engine::pass::div_rem_conflict(cx, ops, units, external, allowance)
+        .or_else(|| crate::engine::pass::polynomial_conflict(cx, units, external, allowance))
+}
+
 /// Original indices of contradictory assertions before incremental
 /// search. Larger slices get the prover's ordinary clause pass.
 pub(crate) fn early_core(
@@ -128,11 +152,5 @@ pub(crate) fn early_core(
         ids[i] = e.index();
         ops |= cx.meta[ids[i] as usize].ops;
     }
-    Ok(crate::engine::pass::div_rem_conflict(
-        cx,
-        ops,
-        &ids[..assertions.len()],
-        &[],
-        allowance,
-    ))
+    Ok(conflict(cx, ops, &ids[..assertions.len()], &[], allowance))
 }

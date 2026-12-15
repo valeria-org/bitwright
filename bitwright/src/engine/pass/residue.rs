@@ -14,14 +14,14 @@ use crate::expr::{Context, OpCode};
 const MAX_LEAVES: usize = 3;
 
 /// The most nodes the expression may have.
-const MAX_NODES: usize = 32;
+pub(super) const MAX_NODES: usize = 32;
 
 /// The most combinations of the leaves' residues evaluated.
 const MAX_COMBOS: u64 = 4096;
 
 /// One operation over residues.
 #[derive(Clone, Copy)]
-enum Op {
+pub(super) enum Op {
     Leaf(usize),
     Const(u64, u32),
     Add(usize, usize),
@@ -72,7 +72,7 @@ fn arithmetic(op: OpCode) -> bool {
 /// Compiles the expression at `x` (post-order), or `None` when it has other operations at the
 /// top, more leaves or nodes than the caps, or no product (products are what the other passes
 /// do not see through modulo a power of two).
-fn compile(
+pub(super) fn compile(
     cx: &Context,
     x: u32,
     xor: Option<u32>,
@@ -360,7 +360,7 @@ pub(super) fn zero_prefix(
 
 /// Stop at nonconstant products. Look one operation into each factor
 /// for reassociated c*t*t and factored t*(t+u), as well as plain t*t.
-fn square_atoms(cx: &Context, i: u32, left: &mut usize, atoms: &mut Vec<u32>) {
+pub(super) fn square_atoms(cx: &Context, i: u32, left: &mut usize, atoms: &mut Vec<u32>) {
     if *left == 0 || atoms.len() == MAX_LEAVES {
         return;
     }

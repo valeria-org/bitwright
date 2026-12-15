@@ -1446,6 +1446,7 @@ fn var_rotate(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Option
             return Ok(None);
         };
         let before = cx.len() as u32;
+        // A later batch can retain both shifts. Recheck the cost on reuse.
         let rot = r.build(cx, |cx| cx.c_bin(op, x, raw))?;
         let e = if ta {
             r.build(cx, |cx| cx.c_extract(rot, 0, w))?
@@ -1460,7 +1461,11 @@ fn var_rotate(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Option
             e,
             before,
             &[x, raw],
-            Fin::FINAL,
+            if super::alone(r) {
+                Fin::FINAL
+            } else {
+                Fin::PROVISIONAL
+            },
         )
         .map(Some);
     }
@@ -1610,6 +1615,7 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         && let Some((op, x, y, count)) = masked_rotation(cx, n)
     {
         let before = cx.len() as u32;
+        // A later batch can retain the original rotation and shift.
         let masked = r.build(cx, |cx| cx.c_bin(BinOp::And, x, y))?;
         let e = r.build(cx, |cx| cx.c_bin(op, masked, count))?;
         return super::finish(
@@ -1620,7 +1626,11 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             e,
             before,
             &[x, y, count],
-            Fin::FINAL,
+            if super::alone(r) {
+                Fin::FINAL
+            } else {
+                Fin::PROVISIONAL
+            },
         );
     }
     if node.op == OpCode::Popcnt {

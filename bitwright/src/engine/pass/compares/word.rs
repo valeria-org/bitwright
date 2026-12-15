@@ -5,6 +5,8 @@ use super::{
 };
 use crate::engine::dispatch::bit;
 
+mod quadratic;
+
 /// x * (a*x ± b), including distributed forms. An omitted coefficient
 /// is one. The two polynomial coefficients must match across both sides.
 struct Quadratic {
@@ -760,5 +762,11 @@ pub(super) fn reduce(
     {
         return Ok(Some(step));
     }
-    scaled(r, cx, id, cmp)
+    if let Some(step) = scaled(r, cx, id, cmp)? {
+        return Ok(Some(step));
+    }
+    if ops & (bit(OpCode::Add) | bit(OpCode::Sub)) != 0 {
+        return quadratic::reduce(r, cx, id, cmp);
+    }
+    Ok(None)
 }

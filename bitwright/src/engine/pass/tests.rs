@@ -3657,6 +3657,32 @@ fn shuffle_is_sound_and_idempotent() {
 }
 
 #[test]
+fn shared_shift_operands_recheck_a_warm_rotation_rewrite() {
+    let eng = engine(vec![Phase::Shuffle]);
+    let opts = ParseOptions::width(Width::new(24).unwrap());
+    for (op, a, b) in [
+        (BinOp::And, "rotr(x, a)", "y >>u a"),
+        (
+            BinOp::Or,
+            "trunc<8>(x << urem(a, 24))",
+            "trunc<8>(x >>u (24 - urem(a, 24)))",
+        ),
+    ] {
+        let mut cx = Context::new();
+        let a = cx.parse(a, &opts).unwrap();
+        let b = cx.parse(b, &opts).unwrap();
+        let root = cx.bin(op, a, b).unwrap();
+        assert_ne!(eng.simplify(&mut cx, root).unwrap().expr, root);
+        for roots in [[root, a, b], [a, b, root]] {
+            let out = eng.run(&mut cx, &roots, Run::default()).unwrap();
+            for (r, original) in out.roots.iter().zip(roots) {
+                assert_eq!(r.expr, original);
+            }
+        }
+    }
+}
+
+#[test]
 fn shuffle_fixtures() {
     let eng = engine(vec![Phase::Shuffle]);
     let same = |src: &str, want: &str, w: u16| {
