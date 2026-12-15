@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.37.2
+
+- Added shifted-basis rotation alignment (`base_shift` trial, split `rotl` handling, and masked `Shl(rotl(...))` slot matching) in `bitpos_mba` to collapse mixed-shift `rotl` linear MBAs.
+- Bounded `OpCode::Add` structural live bits by `u128` sum bounds, narrowed `OpCode::Or` and constant-arm `OpCode::Select` masks, extended `peel_masked_base_on` / `strip_low_cast_on` through `Zext`/`Extract`/`And` wrappers, added Subcase B chunk re-peeling and Subcase B2 high-noise prefix splitting, and clamped Subcase C extension to `root_valid_bits` in `bitpos_mba`.
+- Added 3-variable factored Boolean emission (`build_bool_wide`), `concat(extract(...), 0)` / shifted `zext(extract(...))` normalization, `bp_and_const` shifted-extract pushdown, modular `Add + And -> Xor` folding, `Select`-transparent alignment, truth-table `ka` refinement in `bp_add_table`, and 16-term 2x `bp_rebuild` acceptance in `bitpos_mba`.
+
 ## 0.37.1
 
 - Added post-Möbius carry-free affine-peer (`AddChunk`) elimination, full carry-suffix slot reservation, `Zext(Select)` base equivalence, and `normalize_linear_mod_id` fallback in `decide_linear_equal_id` in `bitpos_mba`, collapsing multi-peer SWAR-lane linear MBAs and proving their equivalences directly.

@@ -3164,7 +3164,25 @@ fn structural_live_bits(cx: &Context, id: u32, depth: u8) -> u64 {
                 (!low_u64(tz as u16)) & m
             }
         }
-        OpCode::Add | OpCode::Sub => {
+        OpCode::Add => {
+            let la = structural_live_bits(cx, n.a, depth - 1) & m;
+            let lb = structural_live_bits(cx, n.b, depth - 1) & m;
+            let tz = la.trailing_zeros().min(lb.trailing_zeros());
+            if tz >= u32::from(w) {
+                0
+            } else {
+                let max_sum = u128::from(la) + u128::from(lb);
+                let hi_live = if max_sum == 0 {
+                    0
+                } else if max_sum >= (1u128 << w) {
+                    m
+                } else {
+                    low_u64((128 - max_sum.leading_zeros()) as u16)
+                };
+                hi_live & (!low_u64(tz as u16)) & m
+            }
+        }
+        OpCode::Sub => {
             let tz = structural_live_bits(cx, n.a, depth - 1)
                 .trailing_zeros()
                 .min(structural_live_bits(cx, n.b, depth - 1).trailing_zeros());
@@ -3389,15 +3407,30 @@ fn peel_masked_base_on(cx: &Context, mut id: u32, chunk_m: u64) -> (u32, u64, u6
                     pre_xor ^= k & kept;
                     id = n.b;
                 } else {
-                    // Check `Xor(Select(c, k1, k2), x)` (including `Zext(Select(...))`) where
-                    // `k1` and `k2` agree on `kept`.
+                    // Check `Xor(Select(c, k1, k2), x)` (including `Zext`/`And(_, mask)` wrappers
+                    // that preserve `kept`) where `k1` and `k2` agree on `kept`.
                     let sel_const = [(n.a, n.b), (n.b, n.a)].into_iter().find_map(|(s, other)| {
-                        let sn_raw = cx.node(s);
-                        let sn = if sn_raw.op == OpCode::Zext && cx.wid(sn_raw.a) <= 64 {
-                            cx.node(sn_raw.a)
-                        } else {
-                            sn_raw
-                        };
+                        let mut cur = s;
+                        for _ in 0..4 {
+                            let cn = cx.node(cur);
+                            match cn.op {
+                                OpCode::Zext if cx.wid(cn.a) <= 64 => cur = cn.a,
+                                OpCode::And
+                                    if const_u64(cx, cn.b)
+                                        .is_some_and(|km| (km & kept) == kept) =>
+                                {
+                                    cur = cn.a;
+                                }
+                                OpCode::And
+                                    if const_u64(cx, cn.a)
+                                        .is_some_and(|km| (km & kept) == kept) =>
+                                {
+                                    cur = cn.b;
+                                }
+                                _ => break,
+                            }
+                        }
+                        let sn = cx.node(cur);
                         if sn.op == OpCode::Select
                             && let (Some(k1), Some(k2)) = (const_u64(cx, sn.b), const_u64(cx, sn.c))
                             && ((k1 ^ k2) & kept) == 0
@@ -3410,6 +3443,10 @@ fn peel_masked_base_on(cx: &Context, mut id: u32, chunk_m: u64) -> (u32, u64, u6
                     if let Some((other, kc)) = sel_const {
                         pre_xor ^= kc;
                         id = other;
+                    } else if (structural_live_bits(cx, n.b, 4) & kept) == 0 {
+                        id = n.a;
+                    } else if (structural_live_bits(cx, n.a, 4) & kept) == 0 {
+                        id = n.b;
                     } else {
                         break;
                     }
@@ -3441,17 +3478,20 @@ fn peel_masked_base_on(cx: &Context, mut id: u32, chunk_m: u64) -> (u32, u64, u6
     (id, kept, pre_xor)
 }
 
-/// Strips `Zext` and `Extract(_, 0)` wrappers that do not truncate any bit in `mask`.
+/// Strips `Zext`, `Extract(_, 0)`, and redundant `And(_, K)` wrappers that preserve every bit
+/// in `mask`.
 fn strip_low_cast_on(cx: &Context, mut id: u32, mask: u64) -> u32 {
     if mask == 0 {
         return id;
     }
     let hi_bit = (64 - mask.leading_zeros()) as u16;
-    for _ in 0..4 {
+    for _ in 0..6 {
         let n = cx.node(id);
         match n.op {
             OpCode::Zext if cx.wid(n.a) >= hi_bit => id = n.a,
             OpCode::Extract if n.b == 0 && n.width >= hi_bit && cx.wid(n.a) <= 64 => id = n.a,
+            OpCode::And if const_u64(cx, n.b).is_some_and(|km| (km & mask) == mask) => id = n.a,
+            OpCode::And if const_u64(cx, n.a).is_some_and(|km| (km & mask) == mask) => id = n.b,
             _ => break,
         }
     }
@@ -3959,6 +3999,8 @@ struct BpCtx<'a> {
     max_vars: usize,
     cap_slots: usize,
     root_w: u16,
+    root_valid_bits: u16,
+    base_shift: u16,
     vars: Vec<BpSlot>,
     memo: IdMap<(u32, u16, u16), BpTable>,
     add_chunks: Vec<AddChunk>,
@@ -4194,13 +4236,34 @@ impl BpCtx<'_> {
                 if km_v == 0 {
                     BpTable::zeros(self.cap_slots)
                 } else {
-                    let eff_bits = (64 - km_v.leading_zeros()) as u16;
+                    let Some(t) = self.bp_and_const(cx, other, km_v, out_shift)? else {
+                        return Ok(None);
+                    };
+                    t
+                }
+            }
+            OpCode::Or
+                if self.expand_add
+                    && (const_u64(cx, node.a).is_some() || const_u64(cx, node.b).is_some()) =>
+            {
+                let (other, km) = match (const_u64(cx, node.a), const_u64(cx, node.b)) {
+                    (None, Some(k)) => (node.a, k),
+                    (Some(k), None) => (node.b, k),
+                    _ => unreachable!(),
+                };
+                let low_v = low_u64(valid_bits);
+                let km_v = km & low_v;
+                let free_v = (!km_v) & low_v;
+                let km_s = km_v << out_shift;
+                if free_v == 0 {
+                    BpTable::splat(km_s, self.cap_slots)
+                } else {
+                    let eff_bits = (64 - free_v.leading_zeros()) as u16;
                     let Some(mut t) = self.bp_table(cx, other, eff_bits, out_shift)? else {
                         return Ok(None);
                     };
-                    let km_s = km_v << out_shift;
                     for slot in t.as_mut_slice() {
-                        *slot &= km_s;
+                        *slot = (*slot | km_s) & vm;
                     }
                     t
                 }
@@ -4235,26 +4298,45 @@ impl BpCtx<'_> {
             OpCode::Select if cx.wid(node.a) == 1 => {
                 self.has_special = true;
                 let (c, yes, no) = unwrap_not_cond(cx, node.a, node.b, node.c);
-                let Some(cm) = self.bp_var(cx, BpVar::Cond(c), vm) else {
-                    return Ok(None);
-                };
-                let Some(yt) = self.bp_table(cx, yes, valid_bits, out_shift)? else {
-                    return Ok(None);
-                };
-                let Some(nt) = self.bp_table(cx, no, valid_bits, out_shift)? else {
-                    return Ok(None);
-                };
-                let mut out = BpTable::zeros(self.cap_slots);
-                for (((o, &cv), &yv), &nv) in out
-                    .as_mut_slice()
-                    .iter_mut()
-                    .zip(cm.as_slice())
-                    .zip(yt.as_slice())
-                    .zip(nt.as_slice())
-                {
-                    *o = ((cv & yv) | (!cv & nv)) & vm;
+                if let (Some(yk), Some(nk)) = (const_u64(cx, yes), const_u64(cx, no)) {
+                    let low_v = low_u64(valid_bits);
+                    let yv = (yk & low_v) << out_shift;
+                    let nv = (nk & low_v) << out_shift;
+                    let diff = yv ^ nv;
+                    if diff == 0 {
+                        BpTable::splat(nv, self.cap_slots)
+                    } else {
+                        let Some(cm) = self.bp_var(cx, BpVar::Cond(c), diff) else {
+                            return Ok(None);
+                        };
+                        let mut out = BpTable::zeros(self.cap_slots);
+                        for (o, &cv) in out.as_mut_slice().iter_mut().zip(cm.as_slice()) {
+                            *o = ((cv & yv) | (!cv & nv)) & vm;
+                        }
+                        out
+                    }
+                } else {
+                    let Some(cm) = self.bp_var(cx, BpVar::Cond(c), vm) else {
+                        return Ok(None);
+                    };
+                    let Some(yt) = self.bp_table(cx, yes, valid_bits, out_shift)? else {
+                        return Ok(None);
+                    };
+                    let Some(nt) = self.bp_table(cx, no, valid_bits, out_shift)? else {
+                        return Ok(None);
+                    };
+                    let mut out = BpTable::zeros(self.cap_slots);
+                    for (((o, &cv), &yv), &nv) in out
+                        .as_mut_slice()
+                        .iter_mut()
+                        .zip(cm.as_slice())
+                        .zip(yt.as_slice())
+                        .zip(nt.as_slice())
+                    {
+                        *o = ((cv & yv) | (!cv & nv)) & vm;
+                    }
+                    out
                 }
-                out
             }
             OpCode::Zext => {
                 let aw = cx.wid(node.a);
@@ -4355,7 +4437,20 @@ impl BpCtx<'_> {
                                 let need2 = ew.saturating_sub(tz2 as u16);
                                 self.vars.iter().flat_map(|sl| sl.members.iter()).find_map(
                                     |&(v, _)| match v {
-                                        BpVar::Word(w_id) if w_id != e && cx.wid(w_id) >= ew => {
+                                        BpVar::Word(raw_w_id) => {
+                                            let raw_wn = cx.node(raw_w_id);
+                                            let w_id = if out_shift > 0
+                                                && raw_wn.op == OpCode::Shl
+                                                && const_u64(cx, raw_wn.b)
+                                                    == Some(u64::from(out_shift))
+                                            {
+                                                raw_wn.a
+                                            } else {
+                                                raw_w_id
+                                            };
+                                            if w_id == e || cx.wid(w_id) < ew {
+                                                return None;
+                                            }
                                             let ww = cx.wid(w_id);
                                             let wn = cx.node(w_id);
                                             if wn.op != OpCode::Mul {
@@ -4658,6 +4753,30 @@ impl BpCtx<'_> {
                     }
                     t
                 } else if ew == self.root_w
+                    && out_shift == 0
+                    && self.base_shift > 0
+                    && left_r == self.base_shift
+                {
+                    // Split `rotl(a, S)` into `(a << S)` on bits `S..W` and `(a >>u (W - S))` on
+                    // bits `0..S` so high bits align with `tz >= S` terms shifted by `base_shift`.
+                    let s = self.base_shift;
+                    let lo_bits = valid_bits.min(s);
+                    let Some(mut acc) =
+                        self.bp_lshr_table(cx, u32::MAX, node.a, ew, ew - s, lo_bits, 0)?
+                    else {
+                        return Ok(None);
+                    };
+                    if valid_bits > s {
+                        let Some(hi_t) = self.bp_table(cx, node.a, valid_bits - s, s)? else {
+                            return Ok(None);
+                        };
+                        for (dst, &src) in acc.as_mut_slice().iter_mut().zip(hi_t.as_slice()) {
+                            *dst = (*dst | src) & vm;
+                        }
+                    }
+                    self.has_special = true;
+                    acc
+                } else if ew == self.root_w
                     && let Some(t) =
                         self.try_match_rot_slot(cx, e, valid_bits, ew, out_shift)?
                 {
@@ -4762,7 +4881,19 @@ impl BpCtx<'_> {
                             .iter()
                             .flat_map(|sl| sl.members.iter())
                             .find_map(|&(v, _)| match v {
-                                BpVar::Word(w_id) if cx.wid(w_id) >= ew => {
+                                BpVar::Word(raw_w_id) => {
+                                    let raw_wn = cx.node(raw_w_id);
+                                    let w_id = if out_shift > 0
+                                        && raw_wn.op == OpCode::Shl
+                                        && const_u64(cx, raw_wn.b) == Some(u64::from(out_shift))
+                                    {
+                                        raw_wn.a
+                                    } else {
+                                        raw_w_id
+                                    };
+                                    if cx.wid(w_id) < ew {
+                                        return None;
+                                    }
                                     let ww = cx.wid(w_id);
                                     let wn = cx.node(w_id);
                                     if wn.op != OpCode::Mul {
@@ -4814,9 +4945,90 @@ impl BpCtx<'_> {
             }
             (base, inv_base, k)
         });
+        // Commute high-bit constant add through low-bit XOR mask:
+        // `((x + K_hi) ^ M_lo) + K == (x ^ M_lo) + (K + K_hi)` whenever `M_lo < 2^tz(K_hi)`
+        // (and `~((x + K_hi) ^ M_lo) + K == ~(x ^ M_lo) + (K - K_hi)`).
+        let const_case = match const_case {
+            Some((base, inv_base, k)) => {
+                let bn = cx.node(base);
+                let ew_m = low_u64(ew);
+                let commuted = if bn.op == OpCode::Xor {
+                    let (inner, m_lo) = match (const_u64(cx, bn.a), const_u64(cx, bn.b)) {
+                        (None, Some(mv)) => (Some(bn.a), mv & ew_m),
+                        (Some(mv), None) => (Some(bn.b), mv & ew_m),
+                        _ => (None, 0),
+                    };
+                    if let Some(inner) = inner {
+                        let inn = cx.node(inner);
+                        let add_hi = match inn.op {
+                            OpCode::Add => match (const_u64(cx, inn.a), const_u64(cx, inn.b)) {
+                                (None, Some(kh)) => Some((inn.a, kh & ew_m)),
+                                (Some(kh), None) => Some((inn.b, kh & ew_m)),
+                                _ => None,
+                            },
+                            OpCode::Sub => const_u64(cx, inn.b)
+                                .map(|kh| (inn.a, kh.wrapping_neg() & ew_m)),
+                            _ => None,
+                        };
+                        if let Some((x, k_hi)) = add_hi
+                            && k_hi != 0
+                            && (m_lo & !low_u64(k_hi.trailing_zeros() as u16)) == 0
+                        {
+                            let mc = cx.mk_const_u64(ew, m_lo)?;
+                            let new_base = cx.c_bin(BinOp::Xor, x, mc)?;
+                            let new_k = if inv_base {
+                                k.wrapping_sub(k_hi) & ew_m
+                            } else {
+                                k.wrapping_add(k_hi) & ew_m
+                            };
+                            Some((new_base, inv_base, new_k))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                Some(commuted.unwrap_or((base, inv_base, k)))
+            }
+            None => None,
+        };
+        // 0. Unify small narrow affine sums modulo `2^ew` with an already-registered strictly
+        //    wider `BpVar::Word` BEFORE decomposing into `add_const_bitwise` / carry-walls (so
+        //    even `valid_bits == 1` on `~trunc<32>(x52) + trunc<32>(x49) + 31` reuses `x49 - x52 + 30`
+        //    instead of allocating a separate `~trunc<32>(x52) + trunc<32>(x49)` slot).
+        if ew < self.root_w
+            && let Some(fp_e) = affine_mod_fingerprint(cx, e, ew)
+            && let Some(w_id) = self
+                .vars
+                .iter()
+                .flat_map(|sl| sl.members.iter())
+                .find_map(|&(bv, _)| match bv {
+                    BpVar::Word(w_id)
+                        if cx.wid(w_id) > ew
+                            && matches!(cx.node(w_id).op, OpCode::Add | OpCode::Sub) =>
+                    {
+                        (affine_mod_fingerprint(cx, w_id, ew) == Some(fp_e)).then_some(w_id)
+                    }
+                    _ => None,
+                })
+        {
+            self.has_special = true;
+            let avail = valid_bits.min(ew);
+            let Some(t) = self.bp_table(cx, w_id, avail, out_shift)? else {
+                return Ok(None);
+            };
+            return Ok(Some(Some(t)));
+        }
+        // Optionally refine `ka` for bitwise `base` via its exact truth table when structural
+        // known-bits miss cancellations (e.g. `(a + 0xee<<48) ^ (a & 0xff00ffffffffffff)` has
+        // all low 48 bits identically zero across every assignment).
+        let mut refined_const_ka: Option<Kb> = None;
         if let Some((base, inv_base, k)) = const_case {
             let raw_ka = structural_kb(cx, base, 6);
-            let ka = if inv_base {
+            let mut ka = if inv_base {
                 let ew_m = low_u64(ew);
                 Kb {
                     zero: raw_ka.one & ew_m,
@@ -4836,6 +5048,55 @@ impl BpCtx<'_> {
                     *slot = (((s & keep) ^ flip) | set) & vm;
                 }
                 return Ok(Some(Some(ta)));
+            }
+            if matches!(cx.node(base).op, OpCode::Xor | OpCode::And | OpCode::Or) {
+                let saved_vars = self.vars.clone();
+                let saved_memo = self.memo.clone();
+                let saved_chunks = self.add_chunks.clone();
+                let saved_special = self.has_special;
+                if let Some(mut ta) = self.bp_table(cx, base, valid_bits, out_shift)? {
+                    let slots = 1usize << self.vars.len();
+                    let sl = &ta.as_slice()[..slots];
+                    let mut or_all = 0u64;
+                    let mut and_all = vm;
+                    for &v in sl {
+                        or_all |= v;
+                        and_all &= v;
+                    }
+                    let tb_zero = ((!or_all) & vm) >> out_shift;
+                    let tb_one = (and_all & vm) >> out_shift;
+                    let (eff_z, eff_o) = if inv_base {
+                        (tb_one, tb_zero)
+                    } else {
+                        (tb_zero, tb_one)
+                    };
+                    let gained = (eff_z | eff_o) & !(ka.zero | ka.one) & low_m;
+                    if gained != 0 {
+                        ka.zero |= eff_z & low_m;
+                        ka.one |= eff_o & low_m;
+                        if let Some((keep, flip, set)) = add_const_bitwise(ka, k, valid_bits) {
+                            self.has_special = true;
+                            let (keep, flip, set) =
+                                (keep << out_shift, flip << out_shift, set << out_shift);
+                            for slot in ta.as_mut_slice() {
+                                let s = if inv_base { (!*slot) & vm } else { *slot };
+                                *slot = (((s & keep) ^ flip) | set) & vm;
+                            }
+                            return Ok(Some(Some(ta)));
+                        }
+                        refined_const_ka = Some(ka);
+                    } else {
+                        self.vars = saved_vars;
+                        self.memo = saved_memo;
+                        self.add_chunks = saved_chunks;
+                        self.has_special = saved_special;
+                    }
+                } else {
+                    self.vars = saved_vars;
+                    self.memo = saved_memo;
+                    self.add_chunks = saved_chunks;
+                    self.has_special = saved_special;
+                }
             }
         }
         // 2. `k - sum_i w_i == k & ~(or_i w_i)` when `w_i` are pairwise disjoint subsets of `k`.
@@ -5004,32 +5265,6 @@ impl BpCtx<'_> {
                 self.has_special = saved_special;
             }
         }
-        // 4b. Unify small narrow affine sums modulo `2^ew` with an already-registered strictly
-        //     wider `BpVar::Word` (e.g. `~trunc<32>(x52) + trunc<32>(x49) + 31` == `x49 - x52 + 30`
-        //     modulo `2^32`). Strictly wider `cx.wid(w_id) > ew` guarantees termination.
-        if ew < self.root_w
-            && let Some(fp_e) = affine_mod_fingerprint(cx, e, ew)
-            && let Some(w_id) = self
-                .vars
-                .iter()
-                .flat_map(|sl| sl.members.iter())
-                .find_map(|&(bv, _)| match bv {
-                    BpVar::Word(w_id)
-                        if cx.wid(w_id) > ew
-                            && matches!(cx.node(w_id).op, OpCode::Add | OpCode::Sub) =>
-                    {
-                        (affine_mod_fingerprint(cx, w_id, ew) == Some(fp_e)).then_some(w_id)
-                    }
-                    _ => None,
-                })
-        {
-            self.has_special = true;
-            let avail = valid_bits.min(ew);
-            let Some(t) = self.bp_table(cx, w_id, avail, out_shift)? else {
-                return Ok(None);
-            };
-            return Ok(Some(Some(t)));
-        }
         // 5. Carry-wall decomposition of `base + K` / `base - K` / `K - base`:
         //    every bit `i` with known carry-in `c_in[i]` is purely bitwise (`x[i] ^ k[i] ^ c_in[i]`
         //    or constant), even when it initiates a carry into `i + 1`; only bits `(lo+1)..hi`
@@ -5037,15 +5272,19 @@ impl BpCtx<'_> {
         if let Some((base, inv_base, k)) = const_case
             && (k & low_m) != 0
         {
-            let raw_ka = structural_kb(cx, base, 6);
-            let ka = if inv_base {
-                let ew_m = low_u64(ew);
-                Kb {
-                    zero: raw_ka.one & ew_m,
-                    one: raw_ka.zero & ew_m,
-                }
+            let ka = if let Some(rka) = refined_const_ka {
+                rka
             } else {
-                raw_ka
+                let raw_ka = structural_kb(cx, base, 6);
+                if inv_base {
+                    let ew_m = low_u64(ew);
+                    Kb {
+                        zero: raw_ka.one & ew_m,
+                        one: raw_ka.zero & ew_m,
+                    }
+                } else {
+                    raw_ka
+                }
             };
             let mut c_in = [0u8; 65];
             let mut const_mask = 0u64;
@@ -5222,43 +5461,56 @@ impl BpCtx<'_> {
                         k_chunk.wrapping_add(const_xor_bits).wrapping_add(cin_add) & chunk_m;
                     let below_top = low_u64(hi - 1) & !low_u64(lo);
                     let hit_opt = self.add_chunks.iter().find_map(|c| {
-                        if c.out_shift != out_shift
-                            || c.lo != lo
-                            || c.hi < hi
-                            || (c.base_mask & below_top) != (bm_chunk & below_top)
-                            || !bases_equiv_on_mask(cx, c.base, pbase, chunk_m)
+                        if c.out_shift != out_shift || c.lo != lo || c.hi < hi {
+                            return None;
+                        }
+                        // Re-peel `c.base` on the narrower `chunk_m` so a wider chunk whose
+                        // `select` arms agree on `chunk_m` matches a constant-XORed peer here.
+                        let (c_base, c_bm, c_px, c_k) = if c.hi == hi {
+                            (c.base, c.base_mask, c.pre_xor, c.k_eff)
+                        } else {
+                            let (cb, cbm, cpx_raw) =
+                                peel_masked_base_on(cx, c.base, chunk_m & c.base_mask);
+                            let eff = cpx_raw ^ (c.pre_xor & chunk_m);
+                            let cpx = eff & cbm;
+                            let cconst = eff & !cbm;
+                            let ck = (c.k_eff & chunk_m).wrapping_add(cconst) & chunk_m;
+                            (cb, cbm, cpx, ck)
+                        };
+                        if (c_bm & below_top) != (bm_chunk & below_top)
+                            || !bases_equiv_on_mask(cx, c_base, pbase, chunk_m)
                         {
                             return None;
                         }
                         // Direct match on `[lo..hi-1)`.
-                        if (c.pre_xor & below_top) == (px_var & below_top)
-                            && (c.k_eff & below_top) == (k_eff & below_top)
+                        if (c_px & below_top) == (px_var & below_top)
+                            && (c_k & below_top) == (k_eff & below_top)
                         {
-                            return Some((*c, false));
+                            return Some((c.slot, c_bm, c_px, c_k, false));
                         }
                         // Complement match on `[lo..hi-1)` when `bm_chunk` covers all of
                         // `below_top`: `(u + k1) + ((~u) + k2) == (1<<hi) - (1<<lo)` iff
                         // `px1 ^ px2 == below_top` and `(k1 + k2) & below_top == 0` with
                         // `(k1 & below_top) + (k2 & below_top) == 1 << (hi - 1)`.
                         if (bm_chunk & below_top) == below_top
-                            && ((c.pre_xor ^ px_var) & below_top) == below_top
+                            && ((c_px ^ px_var) & below_top) == below_top
                         {
-                            let ks = (c.k_eff & below_top).wrapping_add(k_eff & below_top);
+                            let ks = (c_k & below_top).wrapping_add(k_eff & below_top);
                             if ks == (1u64 << (hi - 1)) {
-                                return Some((*c, true));
+                                return Some((c.slot, c_bm, c_px, c_k, true));
                             }
                         }
                         None
                     });
-                    if let Some((hit, is_comp)) = hit_opt {
-                        let mut t = BpTable::var_table(hit.slot, out_vm, self.cap_slots);
+                    if let Some((hit_slot, hit_bm, hit_px, hit_k, is_comp)) = hit_opt {
+                        let mut t = BpTable::var_table(hit_slot, out_vm, self.cap_slots);
                         if is_comp {
                             for dst in t.as_mut_slice() {
                                 *dst = (!*dst) & out_vm;
                             }
                         }
                         let top_bit = 1u64 << (hi - 1);
-                        if ((hit.base_mask ^ bm_chunk) & top_bit) != 0 {
+                        if ((hit_bm ^ bm_chunk) & top_bit) != 0 {
                             let Some(tb) = self.bp_table(cx, pbase, hi, out_shift)? else {
                                 return Ok(None);
                             };
@@ -5270,7 +5522,7 @@ impl BpCtx<'_> {
                         // At `top_bit`, `is_comp`'s negation flips `carry_hit` -> `~carry_hit == carry_cur`
                         // without changing the XOR parity of `base_term ^ pre_xor ^ k_eff`, so only the
                         // parity delta between `hit` and `cur` remains.
-                        let flip_top = ((hit.pre_xor ^ hit.k_eff ^ px_var ^ k_eff) & top_bit) != 0;
+                        let flip_top = ((hit_px ^ hit_k ^ px_var ^ k_eff) & top_bit) != 0;
                         if flip_top {
                             let top_vm = top_bit << out_shift;
                             for dst in t.as_mut_slice() {
@@ -5283,15 +5535,120 @@ impl BpCtx<'_> {
                         self.has_special = true;
                         continue;
                     }
+                    // Subcase B2: prefix match when `base` has high-bit noise `Xor(a, high_noise)`
+                    // (e.g. `(%0 ^ (%0 << 62)) + 0x8027<<48` vs `(~%0) + 0x7fd9<<48` agreeing on
+                    // bits `48..61` while diverging only on `62..63`): reuse the existing chunk on
+                    // `(lo+1)..split` and only allocate `word_for_e` on `split..hi`.
+                    let mut prefix_split: Option<u16> = None;
+                    let bn_base = cx.node(pbase);
+                    if lo_cin == 0 && bn_base.op == OpCode::Xor {
+                        let cand_split = [bn_base.a, bn_base.b]
+                            .into_iter()
+                            .filter_map(|ch| {
+                                let tz = structural_live_bits(cx, ch, 4).trailing_zeros() as u16;
+                                (tz >= lo + 3 && tz < hi).then_some(tz)
+                            })
+                            .min();
+                        if let Some(split) = cand_split {
+                            let sub_m = low_u64(split) & !low_u64(lo);
+                            let sub_below = low_u64(split - 1) & !low_u64(lo);
+                            let (p2, bm2, px2_raw) = peel_masked_base_on(cx, base, sub_m);
+                            let px2_eff = if inv_base {
+                                (!px2_raw) & sub_m
+                            } else {
+                                px2_raw
+                            };
+                            let px2_var = px2_eff & bm2;
+                            let px2_const = px2_eff & !bm2;
+                            let k2_eff = (k & sub_m).wrapping_add(px2_const) & sub_m;
+                            let sub_hit = self.add_chunks.iter().find_map(|c| {
+                                if c.out_shift != out_shift || c.lo != lo || c.hi < split {
+                                    return None;
+                                }
+                                let (cb, cbm, cpx_raw) =
+                                    peel_masked_base_on(cx, c.base, sub_m & c.base_mask);
+                                let eff = cpx_raw ^ (c.pre_xor & sub_m);
+                                let cpx = eff & cbm;
+                                let cconst = eff & !cbm;
+                                let ck = (c.k_eff & sub_m).wrapping_add(cconst) & sub_m;
+                                if (cbm & sub_below) != (bm2 & sub_below)
+                                    || !bases_equiv_on_mask(cx, cb, p2, sub_m)
+                                {
+                                    return None;
+                                }
+                                if (cpx & sub_below) == (px2_var & sub_below)
+                                    && (ck & sub_below) == (k2_eff & sub_below)
+                                {
+                                    return Some((c.slot, cbm, cpx, ck, false));
+                                }
+                                if (bm2 & sub_below) == sub_below
+                                    && ((cpx ^ px2_var) & sub_below) == sub_below
+                                    && (ck & sub_below).wrapping_add(k2_eff & sub_below)
+                                        == (1u64 << (split - 1))
+                                {
+                                    return Some((c.slot, cbm, cpx, ck, true));
+                                }
+                                None
+                            });
+                            if let Some((hit_slot, hit_bm, hit_px, hit_k, is_comp)) = sub_hit {
+                                let sub_out_vm = (low_u64(split) & !low_u64(lo + 1)) << out_shift;
+                                let mut t =
+                                    BpTable::var_table(hit_slot, sub_out_vm, self.cap_slots);
+                                if is_comp {
+                                    for dst in t.as_mut_slice() {
+                                        *dst = (!*dst) & sub_out_vm;
+                                    }
+                                }
+                                let top_bit = 1u64 << (split - 1);
+                                if ((hit_bm ^ bm2) & top_bit) != 0 {
+                                    let Some(tb) = self.bp_table(cx, p2, split, out_shift)? else {
+                                        return Ok(None);
+                                    };
+                                    let top_vm = top_bit << out_shift;
+                                    for (dst, &src) in t.as_mut_slice().iter_mut().zip(tb.as_slice())
+                                    {
+                                        *dst ^= src & top_vm;
+                                    }
+                                }
+                                if ((hit_px ^ hit_k ^ px2_var ^ k2_eff) & top_bit) != 0 {
+                                    let top_vm = top_bit << out_shift;
+                                    for dst in t.as_mut_slice() {
+                                        *dst ^= top_vm;
+                                    }
+                                }
+                                for (dst, &src) in acc.as_mut_slice().iter_mut().zip(t.as_slice()) {
+                                    *dst |= src & sub_out_vm;
+                                }
+                                self.has_special = true;
+                                prefix_split = Some(split);
+                            }
+                        }
+                    }
+                    if let Some(split) = prefix_split {
+                        let tail_vm = (low_u64(hi) & !low_u64(split)) << out_shift;
+                        if tail_vm != 0 {
+                            let Some((t, _)) = self.bp_var_masked(
+                                cx,
+                                BpVar::Word(word_for_e),
+                                tail_vm,
+                                Some(tail_vm),
+                            ) else {
+                                return Ok(None);
+                            };
+                            for (dst, &src) in acc.as_mut_slice().iter_mut().zip(t.as_slice()) {
+                                *dst |= src & tail_vm;
+                            }
+                        }
+                        continue;
+                    }
                     // Subcase C: register bits `(lo+1)..hi` of `e` in a bit-masked `BpSlot`
                     // (matching equal/complement `sum_form` peers) and record an `AddChunk`.
                     // When `hi_cout == 2` (truncated only by `valid_bits`, not a carry wall),
-                    // extend the carry-wall scan to the full available width so `claim_vm` and the
-                    // recorded `AddChunk` cover the entire carry chain (allowing later full-width
-                    // direct/complement peers in Subcase B to match this slot directly).
+                    // extend the carry-wall scan to the full `root_valid_bits` width so `claim_vm`
+                    // and the recorded `AddChunk` cover the entire carry chain.
                     let (rec_hi, rec_hi_cout, rec_base, rec_bm, rec_px, rec_k, claim_vm) =
                         if hi_cout == 2 {
-                            let max_hi = ew.min(self.root_w.saturating_sub(out_shift));
+                            let max_hi = ew.min(self.root_valid_bits.saturating_sub(out_shift));
                             let mut ext_hi = hi;
                             let mut ext_cout = hi_cout;
                             while ext_hi < max_hi && ext_cout == 2 {
@@ -5354,7 +5711,129 @@ impl BpCtx<'_> {
     }
 
     /// Tries to align `e` (whose low `avail` bits are defined and upper bits are structurally zero)
-    /// with an existing full-width `RotL`/`RotR` (or base) word at rotation `(r_e + out_shift) % W`.
+    /// with an existing full-width `RotL`/`RotR` (or shifted `Shl(RotL, sh)`) word at rotation
+    /// `(r_e + out_shift) % W`.
+    /// Evaluates `other & km_v` at `out_shift` (`km_v != 0`), pushing high-mask `tz_k > 0`
+    /// through `And` chains so `(... & extract<off, w>(src)) & (hi_mask << tz_k)` shifts the
+    /// extract up to `off + tz_k` and unifies with `extract<off + tz_k, ..>(src) << tz_k`.
+    fn bp_and_const(
+        &mut self,
+        cx: &mut Context,
+        other: u32,
+        km_v: u64,
+        out_shift: u16,
+    ) -> Result<Option<BpTable>, Error> {
+        if km_v == 0 {
+            return Ok(Some(BpTable::zeros(self.cap_slots)));
+        }
+        let km_s = km_v << out_shift;
+        let eff_bits = (64 - km_v.leading_zeros()) as u16;
+        let tz_k = km_v.trailing_zeros() as u16;
+        if self.base_shift > 0
+            && (km_s & low_u64(self.base_shift)) == 0
+            && let Some(t) = self.try_match_rot_slot_masked(
+                cx,
+                other,
+                eff_bits,
+                cx.wid(other),
+                out_shift,
+                km_s,
+            )?
+        {
+            return Ok(Some(t));
+        }
+        if tz_k > 0 {
+            let on = cx.node(other);
+            if on.op == OpCode::And {
+                if let Some(ka) = const_u64(cx, on.a) {
+                    return self.bp_and_const(cx, on.b, km_v & ka, out_shift);
+                }
+                if let Some(kb) = const_u64(cx, on.b) {
+                    return self.bp_and_const(cx, on.a, km_v & kb, out_shift);
+                }
+                // Only distribute `km_v` into `And(a, b)` when an `Extract` sits inside the chain
+                // (avoids unnecessary traversal on normal masked `And` trees).
+                let has_ext = |id: u32| {
+                    (cx.meta[id as usize].ops & crate::engine::dispatch::bit(OpCode::Extract)) != 0
+                };
+                if has_ext(on.a) || has_ext(on.b) {
+                    let Some(mut ta) = self.bp_and_const(cx, on.a, km_v, out_shift)? else {
+                        return Ok(None);
+                    };
+                    let Some(tb) = self.bp_and_const(cx, on.b, km_v, out_shift)? else {
+                        return Ok(None);
+                    };
+                    for (a, &b) in ta.as_mut_slice().iter_mut().zip(tb.as_slice()) {
+                        *a = (*a & b) & km_s;
+                    }
+                    return Ok(Some(ta));
+                }
+            }
+            if on.op == OpCode::Extract
+                && let aw = cx.wid(on.a)
+                && aw > 0
+                && aw <= 64
+                && let Some(new_off) = (on.b as u16).checked_add(tz_k)
+                && new_off < aw
+            {
+                let new_out_shift = out_shift + tz_k;
+                let new_avail = (eff_bits - tz_k).min(aw - new_off);
+                let (base, total_off, avail) = unwrap_bit_slice(cx, on.a, new_off, aw - new_off);
+                let avail = avail.min(new_avail);
+                if avail == 0 {
+                    return Ok(Some(BpTable::zeros(self.cap_slots)));
+                }
+                if self.expand_add && new_off == new_out_shift {
+                    self.has_special = true;
+                    let Some(mut t) = self.bp_table(cx, on.a, new_off + avail, 0)? else {
+                        return Ok(None);
+                    };
+                    for slot in t.as_mut_slice() {
+                        *slot &= km_s;
+                    }
+                    return Ok(Some(t));
+                }
+                if let Some((shifted, sh_non_zero)) =
+                    sliced_at_width(cx, base, total_off, self.root_w)?
+                {
+                    // Only shift `extract<off, w>(src) & km_v` into `shifted << new_out_shift`
+                    // when that exact shifted word already exists in the arena (visit-order
+                    // independent, without inventing duplicate shifted slots for masks on
+                    // unshifted extracts).
+                    let has_peer = if new_out_shift == 0 {
+                        self.vars
+                            .iter()
+                            .flat_map(|sl| sl.members.iter())
+                            .any(|&(bv, _)| bv == BpVar::Word(shifted))
+                    } else {
+                        let sc = cx.mk_const_u64(self.root_w, u64::from(new_out_shift))?;
+                        cx.find(&Node::new(OpCode::Shl, self.root_w, shifted, sc, 0))
+                            .is_some()
+                    };
+                    if has_peer {
+                        self.has_special = true;
+                        let eff_avail = avail.min(sh_non_zero);
+                        let keep = (low_u64(eff_avail) << new_out_shift) & km_s;
+                        let Some(mut t) = self.bp_leaf(cx, shifted, new_out_shift, keep)? else {
+                            return Ok(None);
+                        };
+                        for slot in t.as_mut_slice() {
+                            *slot &= keep;
+                        }
+                        return Ok(Some(t));
+                    }
+                }
+            }
+        }
+        let Some(mut t) = self.bp_table(cx, other, eff_bits, out_shift)? else {
+            return Ok(None);
+        };
+        for slot in t.as_mut_slice() {
+            *slot &= km_s;
+        }
+        Ok(Some(t))
+    }
+
     fn try_match_rot_slot(
         &mut self,
         cx: &mut Context,
@@ -5367,28 +5846,59 @@ impl BpCtx<'_> {
         if eff == 0 {
             return Ok(Some(BpTable::zeros(self.cap_slots)));
         }
+        let eff_vm = low_u64(eff) << out_shift;
+        self.try_match_rot_slot_masked(cx, e, valid_bits, avail, out_shift, eff_vm)
+    }
+
+    fn try_match_rot_slot_masked(
+        &mut self,
+        cx: &mut Context,
+        e: u32,
+        valid_bits: u16,
+        avail: u16,
+        out_shift: u16,
+        eff_vm: u64,
+    ) -> Result<Option<BpTable>, Error> {
+        let eff = valid_bits.min(avail);
+        if eff == 0 || eff_vm == 0 {
+            return Ok(Some(BpTable::zeros(self.cap_slots)));
+        }
         let Some((v, r_e, k_e)) = rot_xor_mod_bits(cx, e, self.root_w, eff, 6) else {
             return Ok(None);
         };
         let want_r = (r_e + out_shift) % self.root_w;
-        // 1. Check already-registered full-width words in `self.vars`.
+        // 1. Check already-registered full-width words (including `Shl(rotl(v, r), sh)` when
+        //    all requested bits in `eff_vm` lie at `>= sh`).
         let mut peer: Option<(u32, u64)> = self
             .vars
             .iter()
             .flat_map(|sl| sl.members.iter())
             .find_map(|&(bv, _)| match bv {
                 BpVar::Word(w_id) if w_id != e && cx.wid(w_id) == self.root_w => {
+                    let wn = cx.node(w_id);
+                    if wn.op == OpCode::Shl
+                        && let Some(sh) = const_u64(cx, wn.b)
+                        && sh > 0
+                        && sh < u64::from(self.root_w)
+                        && (eff_vm & low_u64(sh as u16)) == 0
+                    {
+                        let sh = sh as u16;
+                        let (vw, rw, kw) =
+                            rot_xor_mod_bits(cx, wn.a, self.root_w, self.root_w, 4)?;
+                        return (vw == v && (rw + sh) % self.root_w == want_r)
+                            .then_some((w_id, kw << sh));
+                    }
                     let (vw, rw, kw) =
                         rot_xor_mod_bits(cx, w_id, self.root_w, self.root_w, 4)?;
                     (vw == v && rw == want_r).then_some((w_id, kw))
                 }
                 _ => None,
             });
-        // 2. If not registered yet and we are either non-Rot or shifted (`out_shift > 0`), check
-        //    whether the arena already contains `rotl(v, want_r)` / `rotr(v, W - want_r)` (or `v`
-        //    when `want_r == 0`).
+        // 2. If not registered yet and we are either non-Rot or shifted (`out_shift > 0`) at
+        //    `base_shift == 0`, check whether the arena already contains `rotl(v, want_r)` /
+        //    `rotr(v, W - want_r)` (or `v` when `want_r == 0`).
         let e_is_rot = matches!(cx.node(e).op, OpCode::RotL | OpCode::RotR);
-        if peer.is_none() && (!e_is_rot || out_shift > 0) {
+        if peer.is_none() && self.base_shift == 0 && (!e_is_rot || out_shift > 0) {
             if want_r == 0 && v != e && cx.wid(v) == self.root_w {
                 peer = Some((v, 0));
             } else if want_r > 0 {
@@ -5412,7 +5922,6 @@ impl BpCtx<'_> {
         let Some((w_id, k_w)) = peer else {
             return Ok(None);
         };
-        let eff_vm = low_u64(eff) << out_shift;
         // Allocate/reuse `w_id` directly as a word slot (non-recursive, so mutual rotation peers
         // can never ping-pong).
         let Some(mut tw) = self.bp_var(cx, BpVar::Word(w_id), eff_vm) else {
@@ -5816,6 +6325,73 @@ fn build_bool_wide(
         }
         return Ok(Some(out));
     }
+    // 3-variable factored Boolean form `lit(v_i) op fn2(v_j, v_k)` for `op ∈ {And, Or, Xor}`
+    // (covers e.g. `a | (b ^ c)`, `~a & (b ^ c)`, `a ^ (b & c)`).
+    if n == 3 {
+        let t8 = tt[0] as u8;
+        let eval3 = |x0: usize, x1: usize, x2: usize| ((t8 >> (x0 | (x1 << 1) | (x2 << 2))) & 1) != 0;
+        for pivot in 0..3 {
+            let others: [usize; 2] = match pivot {
+                0 => [1, 2],
+                1 => [0, 2],
+                _ => [0, 1],
+            };
+            let mut sub0 = 0u8;
+            let mut sub1 = 0u8;
+            for o in 0..4usize {
+                let mut a0 = 0usize;
+                let mut a1 = 1usize << pivot;
+                if (o & 1) != 0 {
+                    a0 |= 1 << others[0];
+                    a1 |= 1 << others[0];
+                }
+                if (o & 2) != 0 {
+                    a0 |= 1 << others[1];
+                    a1 |= 1 << others[1];
+                }
+                if eval3(a0 & 1, (a0 >> 1) & 1, (a0 >> 2) & 1) {
+                    sub0 |= 1 << o;
+                }
+                if eval3(a1 & 1, (a1 >> 1) & 1, (a1 >> 2) & 1) {
+                    sub1 |= 1 << o;
+                }
+            }
+            let pair = [vars[others[0]], vars[others[1]]];
+            let v = vars[pivot];
+            // `v | f(others)` -> `sub1 == 0xf`
+            if sub1 == 0b1111
+                && let Some(rhs) = build_bool_fn2(cx, w, &pair, sub0)?
+            {
+                return Ok(Some(cx.c_bin(BinOp::Or, v, rhs)?));
+            }
+            // `~v | f(others)` -> `sub0 == 0xf`
+            if sub0 == 0b1111
+                && let Some(rhs) = build_bool_fn2(cx, w, &pair, sub1)?
+            {
+                let nv = cx.c_un(UnOp::Not, v)?;
+                return Ok(Some(cx.c_bin(BinOp::Or, nv, rhs)?));
+            }
+            // `v & f(others)` -> `sub0 == 0`
+            if sub0 == 0
+                && let Some(rhs) = build_bool_fn2(cx, w, &pair, sub1)?
+            {
+                return Ok(Some(cx.c_bin(BinOp::And, v, rhs)?));
+            }
+            // `~v & f(others)` -> `sub1 == 0`
+            if sub1 == 0
+                && let Some(rhs) = build_bool_fn2(cx, w, &pair, sub0)?
+            {
+                let nv = cx.c_un(UnOp::Not, v)?;
+                return Ok(Some(cx.c_bin(BinOp::And, nv, rhs)?));
+            }
+            // `v ^ f(others)` -> `sub1 == (!sub0 & 0xf)`
+            if sub1 == ((!sub0) & 0b1111)
+                && let Some(rhs) = build_bool_fn2(cx, w, &pair, sub0)?
+            {
+                return Ok(Some(cx.c_bin(BinOp::Xor, v, rhs)?));
+            }
+        }
+    }
     Ok(None)
 }
 
@@ -6120,14 +6696,15 @@ fn bp_rebuild(
         };
         return Ok((dag_size_u32(cx, acc, old_size) < old_size).then_some(acc));
     }
+    let n_terms = terms.len();
     let strict_expand = expand_add
         && (vars.iter().any(|sl| sl.members.len() > 1)
-            || terms.len() > 2
+            || n_terms > 2
             || terms.iter().any(|&(_, g, _, _)| g != 1 && g != m));
-    if strict_expand && terms.len() > 8 {
+    if strict_expand && n_terms > 16 {
         return Ok(None);
     }
-    let mut addends: Vec<u32> = Vec::with_capacity(terms.len());
+    let mut addends: Vec<u32> = Vec::with_capacity(n_terms);
     for (conj, g, kept, flipped) in terms {
         let value = if flipped == 0 {
             conj
@@ -6180,7 +6757,9 @@ fn bp_rebuild(
         return Ok(None);
     }
     let new_sz = dag_size_u32(cx, acc, old_size);
-    let ok = if strict_expand {
+    let ok = if strict_expand && n_terms > 8 {
+        new_sz.saturating_mul(2) <= old_size
+    } else if strict_expand {
         new_sz + 2 < old_size
     } else {
         new_sz < old_size
@@ -6325,13 +6904,21 @@ fn find_frontier(
 
 /// Returns an exact shift `sh` (`0 < sh <= tz`) that aligns a right-shifted/rotated/extracted
 /// term `t` back to its underlying word when scaled by a multiplier with `tz` trailing zeros.
+fn is_const_or_const_select(cx: &Context, id: u32) -> bool {
+    if cx.is_const(id) {
+        return true;
+    }
+    let n = cx.node(id);
+    n.op == OpCode::Select && cx.wid(n.a) == 1 && cx.is_const(n.b) && cx.is_const(n.c)
+}
+
 fn term_align_shift(cx: &Context, id: u32, tz: u16, root_w: u16) -> Option<u16> {
     let n = cx.node(id);
     match n.op {
         OpCode::And | OpCode::Or | OpCode::Xor => {
-            if cx.is_const(n.b) {
+            if is_const_or_const_select(cx, n.b) {
                 term_align_shift(cx, n.a, tz, root_w)
-            } else if cx.is_const(n.a) {
+            } else if is_const_or_const_select(cx, n.a) {
                 term_align_shift(cx, n.b, tz, root_w)
             } else {
                 None
@@ -6372,8 +6959,27 @@ fn run_bit_parallel(
     cfg: &LinearConfig,
     work: &mut u64,
 ) -> Result<Option<u32>, Error> {
+    run_bit_parallel_shifted(
+        cx, root, sorted, k_in, valid_bits, max_vars, stop, expand_add, 0, cfg, work,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bit_parallel_shifted(
+    cx: &mut Context,
+    root: u32,
+    sorted: &[(u32, u64)],
+    k_in: u64,
+    valid_bits: u16,
+    max_vars: usize,
+    stop: Option<&IdSet<u32>>,
+    expand_add: bool,
+    base_shift: u16,
+    cfg: &LinearConfig,
+    work: &mut u64,
+) -> Result<Option<u32>, Error> {
     let root_w = cx.wid(root);
-    if valid_bits == 0 || valid_bits > root_w || root_w > 64 {
+    if valid_bits == 0 || valid_bits > root_w || root_w > 64 || base_shift >= valid_bits {
         return Ok(None);
     }
     let m = low_u64(valid_bits);
@@ -6382,31 +6988,143 @@ fn run_bit_parallel(
         max_vars,
         cap_slots,
         root_w,
+        root_valid_bits: valid_bits,
+        base_shift,
         vars: Vec::with_capacity(max_vars),
         memo: IdMap::default(),
         add_chunks: Vec::new(),
-        has_special: valid_bits < root_w,
+        has_special: valid_bits < root_w || base_shift > 0,
         stop,
         expand_add,
     };
+    // Normalize `concat(extract<off, k>(x), 0:lw)` (`lw >= off`) -> `(x & (low(k) << off)) * 2^(lw-off)`
+    // and `zext<W>(extract<off, k>(x)) * (c' << off)` -> `(x & (low(k) << off)) * c'` so both
+    // `expand_add = false` and `expand_add = true` share the underlying masked word directly.
+    let mut norm_terms: Vec<(u32, u64)> = Vec::with_capacity(sorted.len());
+    for &(t, c) in sorted {
+        let c_m = c & m;
+        if c_m == 0 {
+            continue;
+        }
+        let tn = cx.node(t);
+        if tn.op == OpCode::Concat
+            && const_u64(cx, tn.b) == Some(0)
+            && cx.wid(tn.b) < valid_bits
+        {
+            let lw = cx.wid(tn.b);
+            let an = cx.node(tn.a);
+            if an.op == OpCode::Extract
+                && cx.wid(an.a) == root_w
+                && let off = an.b as u16
+                && lw >= off
+                && off.saturating_add(an.width) <= root_w
+            {
+                let sh = lw - off;
+                let mask_val = low_u64(an.width) << off;
+                let mc = cx.mk_const_u64(root_w, mask_val)?;
+                let masked = cx.c_bin(BinOp::And, an.a, mc)?;
+                let new_c = (c_m << sh) & m;
+                if new_c != 0 {
+                    bctx.has_special = true;
+                    norm_terms.push((masked, new_c));
+                }
+                continue;
+            }
+        }
+        if !expand_add && c_m.trailing_zeros() > 0 {
+            let ext_id = if tn.op == OpCode::Zext { tn.a } else { t };
+            let en = cx.node(ext_id);
+            if en.op == OpCode::Extract
+                && cx.wid(en.a) == root_w
+                && let off = en.b as u16
+                && off > 0
+                && u32::from(off) <= c_m.trailing_zeros()
+                && off.saturating_add(en.width) <= root_w
+            {
+                let mask_val = low_u64(en.width) << off;
+                let mc = cx.mk_const_u64(root_w, mask_val)?;
+                let masked = cx.c_bin(BinOp::And, en.a, mc)?;
+                bctx.has_special = true;
+                norm_terms.push((masked, c_m >> off));
+                continue;
+            }
+        }
+        norm_terms.push((t, c_m));
+    }
+    // Fold `(Add(a, b), c) + (And(x, y), -2*c)` -> `(Xor(x, y), c)` modulo `2^valid_bits` whenever
+    // `{a, b}` equals `{x, y}` modulo `2^(valid_bits - tz(c))` (e.g. `rotl(v, 53) == v >>u 11`
+    // modulo `2^52` when `tz(c) >= 12`).
+    if expand_add {
+        let equiv_mod_low = |cx: &Context, p: u32, q: u32, need_bits: u16| -> bool {
+            if p == q {
+                return true;
+            }
+            if need_bits == 0 || need_bits > root_w {
+                return false;
+            }
+            let Some(rp) = rot_xor_mod_bits(cx, p, root_w, need_bits, 4) else {
+                return false;
+            };
+            rot_xor_mod_bits(cx, q, root_w, need_bits, 4) == Some(rp)
+        };
+        let mut i = 0usize;
+        while i < norm_terms.len() {
+            let (t1, c1) = norm_terms[i];
+            let n1 = cx.node(t1);
+            if c1 != 0
+                && n1.op == OpCode::Add
+                && !cx.is_const(n1.a)
+                && !cx.is_const(n1.b)
+            {
+                let tz1 = c1.trailing_zeros() as u16;
+                let need_bits = valid_bits.saturating_sub(tz1);
+                let want_c2 = c1.wrapping_shl(1).wrapping_neg() & m;
+                if let Some(j) = (0..norm_terms.len()).find(|&j| {
+                    if j == i {
+                        return false;
+                    }
+                    let (t2, c2) = norm_terms[j];
+                    if c2 != want_c2 {
+                        return false;
+                    }
+                    let n2 = cx.node(t2);
+                    n2.op == OpCode::And
+                        && ((equiv_mod_low(cx, n1.a, n2.a, need_bits)
+                            && equiv_mod_low(cx, n1.b, n2.b, need_bits))
+                            || (equiv_mod_low(cx, n1.a, n2.b, need_bits)
+                                && equiv_mod_low(cx, n1.b, n2.a, need_bits)))
+                }) {
+                    let n2 = cx.node(norm_terms[j].0);
+                    let xr = cx.c_bin(BinOp::Xor, n2.a, n2.b)?;
+                    bctx.has_special = true;
+                    norm_terms[i] = (xr, c1);
+                    norm_terms[j].1 = 0;
+                }
+            }
+            i += 1;
+        }
+        norm_terms.retain(|&(_, c)| c != 0);
+    }
+
     let mut extra_k = 0u64;
-    let mut collected: Vec<(BpTable, u64)> = Vec::with_capacity(sorted.len());
+    let mut collected: Vec<(BpTable, u64)> = Vec::with_capacity(norm_terms.len());
     if expand_add {
         use crate::engine::dispatch::bit;
         let add_sub_ops = bit(OpCode::Add) | bit(OpCode::Sub);
-        let mut ordered: Vec<(u8, u32, u32, u64)> = sorted
+        let mut ordered: Vec<(u8, u32, u32, u64)> = norm_terms
             .iter()
-            .filter_map(|&(t, c)| {
-                let c_m = c & m;
+            .filter_map(|&(t, c_m)| {
                 if c_m == 0 {
                     return None;
                 }
-                // Process compound terms containing Add/Sub first so carry-wall words (`t + K`)
-                // are registered in `bctx.vars` before bare `t` terms look for affine/mul peers,
-                // and process unshiftable compound anchors before shiftable single-var `RotL`/`LShr`
-                // terms so `rotl(v, r)` anchors register before `term_align_shift` unrotates them.
+                // Process Mul-only anchors first, then full-width Add/Sub before Zext-wrapped
+                // narrow Add/Sub (so 4b unifies narrow sums onto wider ones), then unshiftable
+                // compound anchors before shiftable single-var `RotL`/`LShr` terms.
                 let has_add = (cx.meta[t as usize].ops & add_sub_ops) != 0;
                 let has_mul = (cx.meta[t as usize].ops & bit(OpCode::Mul)) != 0;
+                let has_zext = (cx.meta[t as usize].ops
+                    & (bit(OpCode::Zext) | bit(OpCode::Concat) | bit(OpCode::Extract)))
+                    != 0;
                 let is_compound = matches!(
                     cx.node(t).op,
                     OpCode::And
@@ -6421,20 +7139,35 @@ fn run_bit_parallel(
                         | OpCode::Zext
                 );
                 let tz = c_m.trailing_zeros();
-                let shiftable = !has_add
+                let shiftable = base_shift == 0
+                    && !has_add
                     && tz > 0
                     && tz < u32::from(valid_bits)
                     && term_align_shift(cx, t, tz as u16, root_w).is_some();
-                let rank = if has_mul && !has_add && !shiftable {
+                let rank = if base_shift > 0 {
+                    if tz >= u32::from(base_shift) {
+                        if has_mul && !has_add {
+                            0u8
+                        } else if !has_add {
+                            1u8
+                        } else {
+                            2u8
+                        }
+                    } else {
+                        3u8
+                    }
+                } else if has_mul && !has_add && !shiftable {
                     0u8
+                } else if has_add && !has_zext {
+                    if is_compound { 1u8 } else { 2u8 }
+                } else if has_add {
+                    if is_compound { 3u8 } else { 4u8 }
                 } else {
-                    match (is_compound, has_add, shiftable) {
-                        (true, true, _) => 1u8,
-                        (false, true, _) => 2u8,
-                        (true, false, false) => 3u8,
-                        (false, false, false) => 4u8,
-                        (true, false, true) => 5u8,
-                        (false, false, true) => 6u8,
+                    match (is_compound, shiftable) {
+                        (true, false) => 5u8,
+                        (false, false) => 6u8,
+                        (true, true) => 7u8,
+                        (false, true) => 8u8,
                     }
                 };
                 Some((rank, tz, t, c_m))
@@ -6447,6 +7180,13 @@ fn run_bit_parallel(
                 .then_with(|| cx.order(t1, t2))
         });
         for (_, tz, t, c_m) in ordered {
+            if base_shift > 0 && tz >= u32::from(base_shift) {
+                let Some(tb) = bctx.bp_table(cx, t, valid_bits - base_shift, base_shift)? else {
+                    return Ok(None);
+                };
+                collected.push((tb, c_m >> base_shift));
+                continue;
+            }
             let matched_mul: Option<(u32, u64)> = bctx
                 .vars
                 .iter()
@@ -6743,8 +7483,7 @@ fn run_bit_parallel(
             collected.push((tb, eff_c));
         }
     } else {
-        for &(t, c) in sorted {
-            let c_m = c & m;
+        for &(t, c_m) in &norm_terms {
             if c_m == 0 {
                 continue;
             }
@@ -7407,6 +8146,68 @@ fn normalize_linear_mod_inner(
         }
         if best.is_some() {
             return Ok(best.map(|(_, r)| r));
+        }
+    }
+
+    // Shifted-basis fallback: when a full-width sum mixes a `tz == 0` term containing `RotL(a, S)`
+    // with `>= 2` terms having `tz >= S`, shift all `tz >= S` terms up by `out_shift = S` so they
+    // align directly with `rotl(a, S)`'s high bits `S..w`.
+    if valid_bits == w && cfg.expand_carry_free && *work < cfg.max_work {
+        let mut rot_shifts: Vec<u16> = Vec::new();
+        for &(t, c) in &sorted {
+            if c.trailing_zeros() != 0 {
+                continue;
+            }
+            let mut st = vec![(t, 0u8)];
+            while let Some((cur, d)) = st.pop() {
+                if d > 8 {
+                    continue;
+                }
+                let cn = cx.node(cur);
+                match cn.op {
+                    OpCode::RotL | OpCode::RotR if cn.width == w => {
+                        if let Some(rc) = const_u64(cx, cn.b) {
+                            let r = (rc % u64::from(w)) as u16;
+                            let s = if cn.op == OpCode::RotL {
+                                r
+                            } else {
+                                (w - r) % w
+                            };
+                            if s > 0 && s < w && !rot_shifts.contains(&s) {
+                                rot_shifts.push(s);
+                            }
+                        }
+                    }
+                    OpCode::And | OpCode::Or | OpCode::Xor | OpCode::Not => {
+                        for ch in cn.children() {
+                            if !cx.is_const(ch) {
+                                st.push((ch, d + 1));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for s in rot_shifts {
+            let high_count = sorted
+                .iter()
+                .filter(|&&(_, c)| (c & low_u64(w)).trailing_zeros() >= u32::from(s))
+                .count();
+            if high_count < 2 || *work >= cfg.max_work {
+                continue;
+            }
+            let cp = allow_rollback.then(|| cx.checkpoint());
+            if let Some(res) = run_bit_parallel_shifted(
+                cx, id, &sorted, k_in, valid_bits, max_vars, None, true, s, cfg, work,
+            )? && res != id
+            {
+                return Ok(Some(res));
+            }
+            if let Some(cp) = cp {
+                cx.rollback(cp)?;
+                ws.sync_context(cx);
+            }
         }
     }
 
@@ -8078,4 +8879,185 @@ mod tests {
             cx.display(out.expr)
         );
     }
+
+    #[test]
+    fn bitpos_collapses_shifted_basis_rotl_mix() {
+        // `rotl(a, 51)` mixed with `tz >= 51` terms over `a`, `a >>u 8`, and `(v & hi_mask) << 24`.
+        let mut cx = Context::new();
+        let o64 = ParseOptions::width(Width::W64);
+        let src = "let %0 = rotl(v, 37) ^ 0xbbcc501256c771ae; \
+            let %1 = (%0 >>u 8) * 0x9ab1b336d91c3d00; \
+            let %2 = zext<64>(extract<8, 32>(%0) * 0xd91c3d00); \
+            let %3 = (%0 >>u 8) * 0x654e4cc926e3c300 - 225; \
+            rotl(%1 ^ 0x123456789abcdef0, 51) + (%1 & 0x1fff) * 0x18000000000000 \
+            + (%2 & 0x1fff) * 0x28000000000000 + (~%3 & 0x1fff) * 0x40000000000000 \
+            + ((v & 0x8c00000000) << 24) * 0x3 - ((rotl(v, 37) << 51) & 0x8c00000000000000) * 0x3";
+        let orig = cx.parse(src, &o64).unwrap();
+        let cfg = LinearConfig::default();
+        let mut ws = LinearWorkspace::new();
+        let out = normalize_linear(&mut cx, orig, &cfg, &mut ws).unwrap();
+        let old_sz = dag_size_u32(&cx, orig.index(), 256);
+        let new_sz = dag_size_u32(&cx, out.expr.index(), 256);
+        assert!(
+            out.changed && new_sz < old_sz,
+            "expected shifted-basis rotl mix to shrink: changed={} {old_sz} -> {new_sz}, expr={}",
+            out.changed,
+            cx.display(out.expr)
+        );
+        for v in [0u64, 1, 0x123456789abcdef0, 0xdeadbeefcafebabe, u64::MAX] {
+            let env = crate::FnEnv(|k: &crate::SymbolKey, w| {
+                let _ = k;
+                Some(BitVec::wrapping_from_u64(w, v))
+            });
+            let vals = cx.eval(&[orig, out.expr], &env).unwrap();
+            assert_eq!(vals[0], vals[1], "mismatch at v={v:#x}");
+        }
+    }
+
+    #[test]
+    fn bitpos_collapses_or_narrowed_select_repeel_and_3var_bool() {
+        // `Or(_, 0xffff00ffffffffff)` narrows `valid_bits` to 48 so `(x ^ K1) + 0x66<<40`
+        // re-peels against `(x ^ select(c, K1, K2)) + 0x66<<40` where byte 5 agrees in both arms,
+        // and 3-variable factored `build_bool_wide` emits `a | (b ^ c)`.
+        let mut cx = Context::new();
+        let o64 = ParseOptions::width(Width::W64);
+        let src = "let %0 = extract<4, 1>(c); \
+            let %1 = select(%0, 0x73d7d33a14252123:64, 0x73c1d33a14258123) ^ x; \
+            let %2 = %1 + 0x660000000000; \
+            let %3 = (x ^ 0x73d7d33a14252123) + 0x660000000000 | 0xffff00ffffffffff; \
+            let %4 = (%2 & 0xff0000000000) | (x & 0xffff00ffffffffff); \
+            (%2 & 0xff0000000000) * 3 - (%3 & 0xff0000000000) * 2 \
+            + ((y | (x ^ %4)) & 0xff0000000000) + ((y & (x ^ %4)) & 0xff0000000000) \
+            - ((y & (x ^ %4)) & 0xff0000000000)";
+        let orig = cx.parse(src, &o64).unwrap();
+        let cfg = LinearConfig::default();
+        let mut ws = LinearWorkspace::new();
+        let out = normalize_linear(&mut cx, orig, &cfg, &mut ws).unwrap();
+        let old_sz = dag_size_u32(&cx, orig.index(), 256);
+        let new_sz = dag_size_u32(&cx, out.expr.index(), 256);
+        assert!(
+            out.changed && new_sz < old_sz,
+            "expected Or-narrowed Select re-peel + 3-var bool to shrink: {old_sz} -> {new_sz}, expr={}",
+            cx.display(out.expr)
+        );
+        for (xv, yv, cv) in [
+            (0u64, 0u64, 0u64),
+            (0x123456789abcdef0, 0x0fedcba987654321, 0),
+            (0x123456789abcdef0, 0x0fedcba987654321, 16),
+            (u64::MAX, 0x5555555555555555, 16),
+        ] {
+            let env = crate::FnEnv(|k: &crate::SymbolKey, w| {
+                let v = match k {
+                    crate::SymbolKey::Str(s) if s.as_ref() == "x" => xv,
+                    crate::SymbolKey::Str(s) if s.as_ref() == "y" => yv,
+                    _ => cv,
+                };
+                Some(BitVec::wrapping_from_u64(w, v))
+            });
+            let vals = cx.eval(&[orig, out.expr], &env).unwrap();
+            assert_eq!(vals[0], vals[1], "mismatch at ({xv:#x}, {yv:#x}, {cv:#x})");
+        }
+    }
+
+    #[test]
+    fn bitpos_collapses_add_and_xor_mod_low_and_select_shift() {
+        // `(rotl(v, 53) + sel) * C + ((v >>u 11) & sel) * (-2*C) == ((v >>u 11) ^ sel) * C`
+        // when `tz(C) >= 12` (so bits 53..63 of `rotl(v, 53)` are shifted out), and `Select`
+        // inside `Xor` aligns cleanly via `term_align_shift` onto `((v >>u 11) ^ sel) << 11`.
+        let mut cx = Context::new();
+        let o64 = ParseOptions::width(Width::W64);
+        let src = "let %0 = extract<4, 1>(c); \
+            let %1 = select(%0, 0xe7afa674284a4:64, 0xe783a674284b0); \
+            let %2 = (v >>u 11) ^ %1; \
+            let %3 = %2 << 11; \
+            (rotl(v, 53) + %1) * 0x452421f831d83000 + ((v >>u 11) & %1) * 0x75b7bc0f9c4fa000 \
+            + (%2 ^ 0x1fe000000000) * 0x4f64ec072a7f6800 \
+            - %3 * 0x8a4843f063b06 - (%3 ^ 0xff000000000000) * 0x9ec9d80e54fed";
+        let orig = cx.parse(src, &o64).unwrap();
+        let cfg = LinearConfig::default();
+        let mut ws = LinearWorkspace::new();
+        let out = normalize_linear(&mut cx, orig, &cfg, &mut ws).unwrap();
+        assert_eq!(
+            cx.as_const(out.expr).unwrap().and_then(|bv| bv.to_u64()),
+            Some(0),
+            "expected Add+And->Xor mod low + Select shift to cancel to 0, got {}",
+            cx.display(out.expr)
+        );
+    }
+
+    #[test]
+    fn bitpos_collapses_and_const_shifted_extract_and_subword_chunk() {
+        // 1. `((a & b) & extract<16, 32>(x)) & 0x58b70000` unifies with `extract<32, 32>(x) << 16`.
+        let mut cx = Context::new();
+        let o32 = ParseOptions::width(Width::W32);
+        let src = "let %0 = trunc<32>(x:64); \
+            let %1 = extract<32, 32>(x:64) << 16; \
+            let %2 = ~%0 & y & %1 & 0x58b70000; \
+            (%2) * 0x5a38e891 - (~%0 & y & extract<16, 32>(x:64) & 0x58b70000) * 0x5a38e891 + %0";
+        let orig = cx.parse(src, &o32).unwrap();
+        let cfg = LinearConfig::default();
+        let mut ws = LinearWorkspace::new();
+        let out = normalize_linear(&mut cx, orig, &cfg, &mut ws).unwrap();
+        assert!(
+            out.changed && dag_size_u32(&cx, out.expr.index(), 64) <= 4,
+            "expected shifted extract under And-const to cancel to trunc<32>(x), got {}",
+            cx.display(out.expr)
+        );
+        for (xv, yv) in [(0u64, 0u64), (0x123456789abcdef0, 0xdeadbeef), (u64::MAX, 0x55555555)] {
+            let env = crate::FnEnv(|k: &crate::SymbolKey, w| {
+                let v = match k {
+                    crate::SymbolKey::Str(s) if s.as_ref() == "x" => xv,
+                    _ => yv,
+                };
+                Some(BitVec::wrapping_from_u64(w, v))
+            });
+            let vals = cx.eval(&[orig, out.expr], &env).unwrap();
+            assert_eq!(vals[0], vals[1]);
+        }
+
+        // 2. Sub-word `valid_bits = 32` clamps Subcase C `AddChunk` hi to 32 so `eliminate_add_chunks`
+        //    collapses multi-peer 64-bit sums modulo `2^32`.
+        let mut cx2 = Context::new();
+        let o64 = ParseOptions::width(Width::W64);
+        let src2 = "let %0 = (v ^ 0x1424a123) + 38400; \
+            let %1 = (v ^ 0x1424a123) + 48; \
+            (v & 0x7fff0000) + %0 * 0x55555555 + %1 * 0xaaaaaab0 - (v ^ 0x1424a123) * 5";
+        let orig2 = cx2.parse(src2, &o64).unwrap();
+        let mut ws2 = LinearWorkspace::new();
+        let mut work = 0u64;
+        let out2 = normalize_linear_mod_id(&mut cx2, orig2.index(), 32, &cfg, &mut ws2, &mut work)
+            .unwrap()
+            .expect("expected 32-bit mod AddChunk collapse");
+        for v in [0u64, 1, 0x1424a123, 0xdeadbeefcafebabe, u64::MAX] {
+            let env = crate::FnEnv(|_: &crate::SymbolKey, w| Some(BitVec::wrapping_from_u64(w, v)));
+            let vals = cx2.eval(&[orig2, cx2.handle(out2)], &env).unwrap();
+            assert_eq!(
+                vals[0].to_u64().unwrap() & 0xffff_ffff,
+                vals[1].to_u64().unwrap() & 0xffff_ffff
+            );
+        }
+    }
+
+    #[test]
+    fn bitpos_commutes_high_add_through_low_xor_mask() {
+        // `((x + 0xc0<<56) ^ 0x3fffffffffffffff) + 0xbfd9<<48 == (x ^ 0x3fffffffffffffff) + 0x7fd9<<48`
+        // across all 64 bits.
+        let mut cx = Context::new();
+        let o64 = ParseOptions::width(Width::W64);
+        let src = "let %0 = x ^ 0x33d7d33a14252123; \
+            let %1 = ((%0 + 0xc000000000000000) ^ 0x3fffffffffffffff) + 0xbfd9000000000000; \
+            let %2 = (x ^ 0x0c282cc5ebdadedc) + 0x7fd9000000000000; \
+            (%1 & 0xffff000000000000) * 0x3dfc767deccdeb23 - (%2 & 0xffff000000000000) * 0x3dfc767deccdeb23";
+        let orig = cx.parse(src, &o64).unwrap();
+        let cfg = LinearConfig::default();
+        let mut ws = LinearWorkspace::new();
+        let out = normalize_linear(&mut cx, orig, &cfg, &mut ws).unwrap();
+        assert_eq!(
+            cx.as_const(out.expr).unwrap().and_then(|bv| bv.to_u64()),
+            Some(0),
+            "expected commuted high-add XOR peer to cancel to 0, got {}",
+            cx.display(out.expr)
+        );
+    }
+
 }
