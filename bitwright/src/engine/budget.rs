@@ -457,6 +457,20 @@ impl<'a> Meter<'a> {
         Ok(())
     }
 
+    /// Whether up to `n` pass-work charges can be combined without changing
+    /// a deadline's clock reads or the work spent before a budget stop.
+    pub(super) fn bulk_pass_work(&self, n: u64) -> bool {
+        self.deadline.is_none() && !self.expired && self.left_in(|b| b.pass_work) >= n
+    }
+
+    /// Keep a caller's explicit interruption schedule for optional
+    /// shortcuts in shared comparisons. Even a default run may be near
+    /// its limit after processing many roots.
+    pub(super) fn may_skip_constant_probes(&self) -> bool {
+        (self.limit == Budget::default() || self.limit == Budget::UNLIMITED)
+            && self.bulk_pass_work(16)
+    }
+
     /// Whether a deadline has already been seen to pass (latched; reads no
     /// clock, so it costs nothing to ask between roots).
     pub(crate) fn deadline_passed(&self) -> bool {

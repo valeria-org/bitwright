@@ -228,13 +228,32 @@ pub(super) fn prove_pair(
     }
 }
 
-/// Nodes reachable from live roots other than `r.active`, so multi-root runs prefer merging onto
-/// subterms already pinned by sibling roots.
-pub(super) fn other_roots_reach(r: &Runner<'_, '_>, cx: &Context) -> IdMap<u32, ()> {
-    let mut reach = IdMap::default();
-    if r.inner.strategy.sharing != Sharing::Roots || r.life.live_roots.len() <= 1 {
-        return reach;
+/// Existing view nomination is capped. When the complete sibling set is
+/// larger, preserve the original DFS prefix rather than changing tie breaks.
+const PIN_LIMIT: u32 = 4096;
+
+/// View candidates prefer terms kept by another output. The live use
+/// count already walks precisely these nodes, ignoring memo aliases.
+/// If it has not run, build its bounded fallback only on the first query.
+#[derive(Default)]
+pub(super) struct Pinned(Option<IdMap<u32, ()>>);
+
+impl Pinned {
+    pub(super) fn contains(&mut self, r: &Runner<'_, '_>, cx: &Context, id: u32) -> bool {
+        if r.inner.strategy.sharing != Sharing::Roots || r.life.live_roots.len() <= 1 {
+            return false;
+        }
+        if let Some(reach) = r.life.live.others.exact_reach(r.active, PIN_LIMIT) {
+            return reach.contains(id);
+        }
+        self.0
+            .get_or_insert_with(|| other_roots_reach(r, cx))
+            .contains_key(&id)
     }
+}
+
+fn other_roots_reach(r: &Runner<'_, '_>, cx: &Context) -> IdMap<u32, ()> {
+    let mut reach = IdMap::default();
     let mut stack: Vec<u32> = r
         .life
         .live_roots
@@ -243,7 +262,7 @@ pub(super) fn other_roots_reach(r: &Runner<'_, '_>, cx: &Context) -> IdMap<u32, 
         .filter_map(|(idx, &rt)| (idx != r.active).then_some(rt))
         .collect();
     while let Some(i) = stack.pop() {
-        if reach.len() >= 4096 || reach.insert(i, ()).is_some() {
+        if reach.len() >= PIN_LIMIT as usize || reach.insert(i, ()).is_some() {
             continue;
         }
         stack.extend(cx.node(i).children());
@@ -309,11 +328,11 @@ pub(super) fn merge(
     r.meter.charge(Counter::PassWork, u64::from(size) * 2)?;
     let order = cx.post_order_ids(&[root]);
     eval_sigs(r, cx, &order)?;
-    let pinned = other_roots_reach(r, cx);
+    let mut pinned = Pinned::default();
     let mut by_size = order.clone();
     by_size.sort_by(|&a, &b| {
-        let pa = !pinned.contains_key(&a);
-        let pb = !pinned.contains_key(&b);
+        let pa = !pinned.contains(r, cx, a);
+        let pb = !pinned.contains(r, cx, b);
         pa.cmp(&pb)
             .then_with(|| cx.meta[a as usize].tree.cmp(&cx.meta[b as usize].tree))
             .then_with(|| cx.order(a, b))

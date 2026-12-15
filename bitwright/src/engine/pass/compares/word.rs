@@ -114,11 +114,33 @@ fn low_word(cx: &Context, id: u32) -> u32 {
     }
 }
 
+/// A low view of one free symbol maps zero to zero and the word two
+/// to two modulo four. Only the two low bits of that second value matter.
+fn low_witness(r: &mut Runner<'_, '_>, cx: &Context, mut id: u32) -> Result<Option<u32>, Stop> {
+    for _ in 0..8 {
+        r.meter.charge(Counter::PassWork, 1)?;
+        let n = cx.node(id);
+        if n.width < 2 {
+            break;
+        }
+        id = match n.op {
+            OpCode::Sym => return Ok(Some(id)),
+            OpCode::Extract if n.b == 0 => n.a,
+            OpCode::Sext | OpCode::Zext => n.a,
+            OpCode::And if cx.const_val(n.b).and_then(|v| v.bit(1)) == Some(true) => n.a,
+            OpCode::And if cx.const_val(n.a).and_then(|v| v.bit(1)) == Some(true) => n.b,
+            _ => break,
+        };
+    }
+    Ok(None)
+}
+
 fn compare_quadratics(
     r: &mut Runner<'_, '_>,
     cx: &mut Context,
     id: u32,
     cmp: CmpOp,
+    varies: &mut bool,
 ) -> Result<Option<Step>, Stop> {
     let n = cx.node(id);
     let Some(Quadratic { x, a, b: c, minus }) = quadratic(cx, low_word(cx, n.a)) else {
@@ -128,6 +150,12 @@ fn compare_quadratics(
         return Ok(None);
     };
     if (a, c, minus) != (other.a, other.b, other.minus) {
+        return Ok(None);
+    }
+    // A literal even coefficient may expose an odd one at lower precision.
+    if c.and_then(|id| cx.const_val(id))
+        .is_some_and(|k| k.bit(0) == Some(false))
+    {
         return Ok(None);
     }
     let y = other.x;
@@ -233,7 +261,27 @@ fn compare_quadratics(
         atoms[len] = coefficient;
         len += 1;
     }
-    finish_word(r, cx, id, e, before, &atoms[..len], fin, true).map(Some)
+    let step = finish_word(r, cx, id, e, before, &atoms[..len], fin, true)?;
+    // A shared operand can make this rewrite unprofitable. At x=y=0
+    // both polynomials vanish. With x=2 mod 4 and y=0 the difference
+    // is 2 mod 4 for every leading coefficient, since c was proved odd.
+    // These are legal assignments only for independently settable inputs.
+    // Skip constant proofs but still consider cheaper rewrites.
+    if let Step::Normal(f) = &step
+        && !f.done
+        && f.why.is_none()
+        && fin.rel.is_none()
+        && r.life.live_roots.len() > 1
+        && r.hooks.is_none()
+        && r.assumptions.is_none()
+        && cx.declaration_revision == 0
+        && cx.registry().is_none()
+        && r.meter.may_skip_constant_probes()
+        && let (Some(a), Some(b)) = (low_witness(r, cx, x)?, low_witness(r, cx, y)?)
+    {
+        *varies = a != b;
+    }
+    Ok(Some(step))
 }
 
 // Keep the XOR walk local even on a multiply shared expression. Look for
@@ -697,6 +745,7 @@ pub(super) fn reduce(
     r: &mut Runner<'_, '_>,
     cx: &mut Context,
     id: u32,
+    varies: &mut bool,
 ) -> Result<Option<Step>, Stop> {
     let n = cx.node(id);
     let ops = cx.meta[id as usize].ops;
@@ -758,7 +807,7 @@ pub(super) fn reduce(
         return Ok(None);
     }
     if ops & (bit(OpCode::Add) | bit(OpCode::Sub)) != 0
-        && let Some(step) = compare_quadratics(r, cx, id, cmp)?
+        && let Some(step) = compare_quadratics(r, cx, id, cmp, varies)?
     {
         return Ok(Some(step));
     }

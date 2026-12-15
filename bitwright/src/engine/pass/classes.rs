@@ -345,13 +345,13 @@ fn merge_within(
     start: u64,
     allow: u64,
 ) -> Result<Option<(u32, Fin)>, Stop> {
-    let pinned = views::other_roots_reach(r, cx);
+    let mut pinned = views::Pinned::default();
     // Smallest first: a class's representative is the first member met, preferring a node
     // another root keeps alive.
     let mut by_size = order.to_vec();
     by_size.sort_by(|&a, &b| {
-        let pa = !pinned.contains_key(&a);
-        let pb = !pinned.contains_key(&b);
+        let pa = !pinned.contains(r, cx, a);
+        let pb = !pinned.contains(r, cx, b);
         pa.cmp(&pb)
             .then_with(|| cx.meta[a as usize].tree.cmp(&cx.meta[b as usize].tree))
             .then_with(|| cx.order(a, b))

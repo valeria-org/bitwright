@@ -14,6 +14,7 @@
 //! ```
 
 mod analysis;
+mod batch;
 pub(crate) mod budget;
 mod derive;
 mod dispatch;
@@ -218,8 +219,8 @@ impl Phase {
 pub enum Sharing {
     /// Against the DAG of every root of the call: a node another root still uses is not
     /// freed by rewriting its user. Results are the smallest, but a decision depends on which
-    /// roots a call has, so one that sharing made is decided again for every root, and not
-    /// memoized; a call over every value of a function costs time growing with its size.
+    /// roots a call has. A decision that sharing made never enters the per-node memo.
+    /// A completed batch can be reused as a whole on an identical consecutive request.
     #[default]
     Roots,
     /// As if the region below each node were used by that node alone: decisions depend on the
@@ -945,6 +946,21 @@ impl EngineBuilder {
         if strategy.context_push {
             id = combine(id, 0x6374_7870);
         }
+        // These policies affect the answer even with an identical phase
+        // list. In particular a Words result obtained without a proof must
+        // never satisfy a caller requiring independent verification.
+        if strategy.words_proved {
+            id = combine(id, 0x7072_6f76_6564);
+        }
+        if !strategy.whole_first {
+            id = combine(id, 0x0070_6172_7473);
+        }
+        if !strategy.basis_sums {
+            id = combine(id, 0x0062_6173_6973);
+        }
+        if strategy.kept_steps != KEPT_STEPS {
+            id = combine(combine(id, 0x6b65_7074), strategy.kept_steps);
+        }
         for phase in &strategy.phases {
             match phase {
                 Phase::Local { groups: names } => {
@@ -1245,6 +1261,8 @@ pub struct Outcome {
 /// between two engines, or between a path condition and none, loses nothing.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Memo {
+    /// A sharing-dependent result belongs to an entire ordered request.
+    batch: Option<batch::Batch>,
     epoch: u128,
     assumptions: Option<Assumptions>,
     phases: Vec<PhaseMemo>,
@@ -1331,6 +1349,7 @@ impl Memo {
         if same {
             return;
         }
+        self.batch = None;
         // The set in use steps aside (an empty one is not worth a place).
         let old = (
             core::mem::replace(&mut self.epoch, epoch),
@@ -1598,6 +1617,7 @@ impl<'r, 'a> Runner<'r, 'a> {
             words: Default::default(),
             #[cfg(feature = "mba")]
             mba: Default::default(),
+            learned_alias: false,
             active: 0,
             rewritten: core::mem::take(&mut scratch.rewritten),
             rewritten_next: core::mem::take(&mut scratch.rewritten_next),
@@ -1825,6 +1845,8 @@ struct Runner<'r, 'a> {
     mba: pass::mba::State,
     /// Which entry of `live_roots` is being processed.
     active: usize,
+    /// An alias learned from a sibling can change what an earlier root frees.
+    learned_alias: bool,
     /// The rewrites passes made in this call, from and to: in a pass's phase a node is not
     /// rebuilt, over its operands' results, into one a pass rewrote it from (see `local`).
     rewritten: IdMap<(u32, u32), ()>,
@@ -1976,6 +1998,18 @@ impl Runner<'_, '_> {
         // (In the late stage of the rounds nothing is kept beyond the call: a stage that is
         // given up leaves the memo as it found it.)
         if fin.done && !self.late {
+            // Final entries are written once. An identity leaves the sibling
+            // cost calculation unchanged, a replacement can add a new alias.
+            if n != r
+                && matches!(
+                    self.inner.phases[phase],
+                    PhaseImpl::Local(..)
+                        | PhaseImpl::Pass(pass::PassKind::Linear | pass::PassKind::Casts)
+                )
+            {
+                self.learned_alias = true;
+                self.life.live.memo_changed(n);
+            }
             cx.memo.phases[phase].insert(n, r, fin.rel);
         } else {
             self.partial[phase].insert(n, (r, fin));
@@ -3254,6 +3288,7 @@ impl Engine {
             }
         }
         let inner = &*self.inner;
+        let reuse_batch = batch::eligible(inner, cx, &ids, &run);
         let Run {
             allowance,
             per_call,
@@ -3281,6 +3316,17 @@ impl Engine {
         let epoch =
             inner.id ^ u128::from(hooks.map_or(0, |h| combine(0x686f_6f6b_7321, h.revision())));
         cx.memo.prepare(epoch, assumptions, inner.phases.len());
+        if reuse_batch
+            && let Some(previous) = &cx.memo.batch
+            && let Some(result) = previous.replay(cx, &ids)
+        {
+            ids.clear();
+            scratch.ids = ids;
+            return Ok(result);
+        }
+        // Any other call may change which equivalents are live. Never
+        // combine pieces of two batches or carry a refusal into a retry.
+        cx.memo.batch = None;
         let limit = match &allowance {
             Some(a) => per_call.min(&a.remaining()),
             None => per_call,
@@ -3465,6 +3511,7 @@ impl Engine {
             a.spend(&spent);
         }
         let mut stats = core::mem::take(&mut runner.stats);
+        let can_remember = reuse_batch && !runner.learned_alias && !provisional.is_empty();
         runner.reclaim_into(scratch);
         provisional.clear();
         scratch.provisional = provisional;
@@ -3484,7 +3531,7 @@ impl Engine {
         stats.pass_work = spent.pass_work;
         stats.mba.calls = spent.mba_calls;
         stats.mba.steps = spent.mba_steps;
-        let roots_out = ids
+        let roots_out: Vec<_> = ids
             .iter()
             .map(|&i| {
                 let (r, end, rel) = done[&i];
@@ -3496,6 +3543,9 @@ impl Engine {
                 }
             })
             .collect();
+        if can_remember {
+            cx.memo.batch = batch::Batch::completed(&ids, &roots_out, &stats);
+        }
         done.clear();
         ids.clear();
         scratch.done = done;

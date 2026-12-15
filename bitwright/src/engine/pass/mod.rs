@@ -15,6 +15,8 @@ pub(super) mod compares;
 #[cfg(feature = "prove")]
 pub(crate) use compares::div_rem::conflict as div_rem_conflict;
 #[cfg(feature = "prove")]
+pub(crate) use linear_mba::directed_zero_pair;
+#[cfg(feature = "prove")]
 pub(crate) use poly::eliminate::conflict as polynomial_conflict;
 mod conditions;
 pub(crate) mod context;
@@ -38,6 +40,7 @@ pub(crate) mod predicate;
 pub(super) mod relations;
 pub(super) mod residue;
 pub(crate) mod shuffle;
+mod siblings;
 #[cfg(feature = "prove")]
 pub(super) mod slices;
 #[cfg(test)]
@@ -1403,22 +1406,7 @@ fn refresh_opaque(r: &mut Runner<'_, '_>, cx: &Context) -> Result<(), Stop> {
     Ok(())
 }
 
-/// The uses the live roots other than the active one contribute, counted once per root.
-#[derive(Default)]
-pub(crate) struct Others {
-    /// The entry of `live_roots` they were counted for.
-    active: Option<usize>,
-    /// Outputs have no incoming edge of their own. Retain them even when
-    /// the region accounts for every parent edge.
-    roots: Marks,
-    /// Cached equivalents retained for word predicates only.
-    word_aliases: Marks,
-    /// The nodes the other roots reach, and how many.
-    reach: Marks,
-    nodes: u32,
-    /// The uses from those nodes.
-    uses: Counts,
-}
+use siblings::{Others, others_hold};
 
 /// The use counts and the set of nodes whose edges they count ("counted"), for the commit
 /// rule: when `base` is on, the other roots' part ([`Others`]) with this phase run's changes on
@@ -1450,6 +1438,11 @@ pub(crate) struct Live {
 }
 
 impl Live {
+    /// A later root must see aliases added by this phase.
+    pub(super) fn memo_changed(&mut self, n: u32) {
+        self.others.memo_changed(n);
+    }
+
     /// The longest chain of replacements followed.
     const MAX_HEIRS: usize = 16;
 
@@ -1464,15 +1457,7 @@ impl Live {
     /// `new` too, now and as they are counted or stop counting. Not when the chain of
     /// replacements from `new` is long or leads back to `old`.
     pub(crate) fn replace(&mut self, old: u32, new: u32) {
-        // An earlier phase can factor a node that is also in another
-        // output. Its replacement will still be needed by that output.
-        if self.others.active.is_some() && self.others.nodes != 0 {
-            if self.others.reach.contains(old) || self.others.roots.contains(old) {
-                self.others.roots.insert(new);
-            } else if self.others.word_aliases.contains(old) {
-                self.others.word_aliases.insert(new);
-            }
-        }
+        self.others.replace(old, new);
         self.arrived.push(new);
         let mut at = new;
         for _ in 0..Self::MAX_HEIRS {
@@ -1505,7 +1490,7 @@ impl Live {
 
     /// Drops the other roots' part (they changed: it is counted again when next needed).
     pub(crate) fn forget_others(&mut self) {
-        self.others.active = None;
+        self.others.forget();
         self.opaque_words = None;
     }
 
@@ -1592,109 +1577,6 @@ impl Live {
         }
         self.in_base(i) && self.uncounted.insert(i)
     }
-}
-
-/// Whether the other roots' part holds in this phase run, counting it first (a unit of pass
-/// work per node) if it is for another root: no node the other roots reach was retired in the
-/// run.
-fn others_hold(r: &mut Runner<'_, '_>, cx: &Context) -> Result<bool, Exhausted> {
-    let o = &mut r.life.live.others;
-    if o.active != Some(r.active) {
-        // (For no root until it is counted whole: a budget may stop the count.)
-        o.active = None;
-        // (Sized as they grow: often the other roots reach nothing.)
-        o.roots.clear();
-        o.word_aliases.clear();
-        o.reach.clear();
-        o.uses.begin(0);
-        o.nodes = 0;
-        let mut stack: Vec<u32> = r
-            .life
-            .live_roots
-            .iter()
-            .enumerate()
-            .filter(|&(k, _)| k != r.active)
-            .map(|(_, &i)| i)
-            .collect();
-        for &root in &stack {
-            o.roots.insert(root);
-        }
-        // A sibling may still spell a shared operand as it appeared before
-        // Local or Linear. Account for cached replacements when costing a
-        // word predicate, including a replacement computed during this walk.
-        // Other passes continue to use only the live spelling.
-        use super::dispatch::bit;
-        let compares_words = |&root: &u32| {
-            let ops = cx.meta[root as usize].ops;
-            // Opposite bounds can turn into an equality later in the round.
-            const WORDS: u128 = bit(OpCode::Mul)
-                | bit(OpCode::Popcnt)
-                | bit(OpCode::RotL)
-                | bit(OpCode::RotR)
-                | bit(OpCode::UDiv)
-                | bit(OpCode::SDiv);
-            ops & bit(OpCode::Ctz) != 0 || (ops & WORDS != 0 && ops & compares::PREDICATES != 0)
-        };
-        let mut local = None;
-        let mut linear = None;
-        let mut casts = None;
-        if !stack.is_empty() && r.life.live_roots.get(r.active).is_some_and(compares_words) {
-            for (phase, memo) in r.inner.phases.iter().zip(&cx.memo.phases) {
-                match phase {
-                    super::PhaseImpl::Local(..) if local.is_none() && linear.is_none() => {
-                        local = Some(&memo.result);
-                    }
-                    super::PhaseImpl::Pass(PassKind::Linear) if linear.is_none() => {
-                        linear = Some(&memo.result);
-                    }
-                    super::PhaseImpl::Pass(PassKind::Casts) if linear.is_some() => {
-                        casts = Some(&memo.result);
-                        break;
-                    }
-                    super::PhaseImpl::Pass(PassKind::Compares) if linear.is_some() => break,
-                    _ => {}
-                }
-            }
-        }
-        while let Some(i) = stack.pop() {
-            if !o.reach.insert(i) {
-                continue;
-            }
-            r.meter.charge(Counter::PassWork, 1)?;
-            o.nodes += 1;
-            if let Some(linear) = linear {
-                let mut at = i;
-                if let Some(v) = local.and_then(|table| table.get(at))
-                    && v != at
-                {
-                    o.word_aliases.insert(v);
-                    at = v;
-                }
-                if let Some(v) = linear.get(at)
-                    && v != at
-                {
-                    o.word_aliases.insert(v);
-                    at = v;
-                }
-                if let Some(casts) = casts
-                    && matches!(
-                        cx.node(at).op,
-                        OpCode::Extract | OpCode::Zext | OpCode::Sext | OpCode::Concat
-                    )
-                    && let Some(v) = casts.get(at)
-                    && v != at
-                {
-                    o.word_aliases.insert(v);
-                }
-            }
-            for c in cx.node(i).children() {
-                o.uses.add(c);
-                stack.push(c);
-            }
-        }
-        o.active = Some(r.active);
-    }
-    Ok(!r.life.dead_log.iter().any(|&d| o.reach.contains(d)))
 }
 
 /// The region of `n`: the nodes reachable from it without entering `atoms`, at most
@@ -1803,8 +1685,7 @@ fn dying_in(
             // Another root is a use even when it adds no parent edge.
             // None keeps this subgraph alive for the shared cost check.
             if live.others.nodes != 0
-                && (live.others.roots.contains(i)
-                    || sc.word_cost && live.others.word_aliases.contains(i))
+                && (live.others.roots.contains(i) || sc.word_cost && live.others.has_alias(i))
             {
                 return None;
             }
