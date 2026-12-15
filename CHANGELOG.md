@@ -5,6 +5,7 @@
 - Simplify [five families of word predicates](docs/design.md#82-word-level-predicates) involving quotient and remainder pairs, quadratic equalities, ordered population counts, XORs of rotations and homogeneous zero tests.
 - Try inexpensive word proofs before circuit search, retain the original assertion indices for contradictory division constraints and replay sparse counterexamples against the original query. Certificate requests keep their existing proof path. Packed-lane proofs respect deadlines and propagation limits.
 - Fix a double application of some product coefficients when an attempted MBA factorization failed. Account for sibling outputs and their cached factorizations when costing shared rewrites.
+- Propagate facts from an equality class to the operands of a newly equal expression even when the class already determines its value. This restores precision when replaying the constraints a result relies on.
 - Add a [replayable comparison](docs/word-predicates.md) with Z3 and Bitwuzla, including near misses and independent checks of the returned terms.
 
 ## 0.34.5

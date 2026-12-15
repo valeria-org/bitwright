@@ -138,6 +138,38 @@ fn constraint_predicates_preserve_original_seeds_and_handle_scope_checks() {
 }
 
 #[test]
+fn equality_propagates_through_either_member() -> Result<(), Error> {
+    for representative_first in [true, false] {
+        let mut cx = Context::new();
+        let w = Width::W8;
+        if representative_first {
+            cx.symbol("z", w)?;
+        }
+        let x = cx.symbol("x", w)?;
+        let y = cx.symbol("y", w)?;
+        let both = cx.bin(BinOp::And, x, y)?;
+        let z = cx.symbol("z", w)?;
+        let equal = cx.cmp(CmpOp::Eq, z, both)?;
+        let ones = Facts::constant(&BitVec::ones(w));
+        let fixed = (z, ones);
+        let same = (equal, Facts::constant(&BitVec::from_bool(true)));
+        for [a, b] in [[fixed, same], [same, fixed]] {
+            let mut scope = Assumptions::new();
+            let first = scope.assume(&mut cx, a.0, a.1)?;
+            let second = scope.assume(&mut cx, b.0, b.1)?;
+            for operand in [x, y] {
+                let (f, rel) = cx.facts_under(operand, &scope)?.unwrap();
+                assert_eq!(f, ones);
+                assert!(rel.may_use(first) && rel.may_use(second));
+                assert_eq!(cx.facts(operand)?, Facts::top(w));
+            }
+            assert!(!scope.is_truncated());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn declaration_changes_refresh_constraint_propagation_and_preserve_seed_ids() {
     let mut cx = Context::new();
     let x = cx.symbol("x", Width::W8).unwrap();

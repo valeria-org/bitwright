@@ -930,10 +930,26 @@ impl Propagation<'_> {
                 self.infeasible(rel | cur_rel);
                 return Ok(true);
             };
-            if new == cur {
-                continue;
-            }
-            let rel = rel | cur_rel;
+            let rel = if new == cur {
+                // A merge queues the representative's facts for its new
+                // member. The overlay already sees them through find(),
+                // even if the member has never propagated them to its own
+                // operands. Record each such refinement locally once.
+                let env = &self.store.env;
+                let Some(&(rep, _)) = env.root.get(&n) else {
+                    continue;
+                };
+                if cur_rel.is_none()
+                    || cx.node(n).op.arity() == 0
+                    || !env.assumed.contains_key(&rep)
+                    || env.assumed.get(&n).is_some_and(|(f, _)| *f == cur)
+                {
+                    continue;
+                }
+                cur_rel
+            } else {
+                rel | cur_rel
+            };
             self.record(cx, n, new, rel);
             changed = true;
             if !self.record_zone_unary(cx, n, new, rel) {
