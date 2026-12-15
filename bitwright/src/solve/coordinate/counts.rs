@@ -128,14 +128,14 @@ impl Repair {
         deadline: Option<Deadline<'_>>,
     ) -> Result<RepairResult, Error> {
         // Three samples, one inversion and at most two complete replays.
-        // Leave the original seven-step two-coordinate trial available.
+        // Keep enough steps for the two-coordinate trial on a miss.
         const STEPS: u32 = 6;
         let n = cx.node(failed.index());
         let Some(cut) = cut(cx, n.a, n.b).or_else(|| cut(cx, n.b, n.a)) else {
             return Ok(RepairResult::Miss);
         };
         let w = cx.width_of(cut.words[0]);
-        if self.steps < STEPS + 7 || !self.small_slice(cx, es, w) {
+        if self.steps < STEPS + self.coordinate_steps() || !self.small_slice(cx, es, w) {
             return Ok(RepairResult::Miss);
         }
         self.steps -= STEPS;

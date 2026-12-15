@@ -60,20 +60,70 @@ fn limited(work: u64) -> Config {
         .with_escalation(false)
 }
 
-#[test]
-fn a_separate_product_goal_restores_public_core_indices() -> Result<(), Error> {
+fn solver_config() -> solve::Config {
     let quick = solve::Config::quick_default()
         .with_max_nodes(1)
         .with_max_conflicts(1)
         .with_max_propagations(1);
-    let cfg = solve::Config::default()
+    solve::Config::default()
         .with_prove(limited(4096))
         .with_quick(Some(quick))
         .with_slice(false)
         .with_halves(false)
         .with_probes(0)
         .with_solve_equations(false)
-        .with_minimize_cores(false);
+        .with_minimize_cores(false)
+}
+
+#[test]
+fn product_shortcuts_respect_proof_options() -> Result<(), Error> {
+    let mut cx = Context::new();
+    let opts = ParseOptions::width(Width::W64);
+    let powered = vec![
+        cx.parse("2*x==2*p", &opts)?,
+        cx.parse("2*x==2*q", &opts)?,
+        cx.parse("p*p!=q*q", &opts)?,
+    ];
+    // Fill the sixteen premise slots, leaving the goal separate.
+    let mut full = chain(&mut cx, 15, 0)?;
+    full.insert(15, cx.parse("m*s==t*r", &opts)?);
+    for rows in [powered, full] {
+        let (&bad, premises) = rows.split_last().unwrap();
+        let mut scope = Assumptions::new();
+        for &e in premises {
+            scope.assume_true(&mut cx, e)?;
+        }
+        let goal = cx.not(bad)?;
+        let cfg = solver_config();
+        let mut solver = Solver::new(cfg.clone());
+        assert_eq!(solver.check_assuming(&mut cx, &rows)?, Status::Unsat);
+        assert_eq!(solver.tier(), Some(Tier::Simplifier));
+        let proof = limited(4096);
+        let mut q = Question::valid_under(&mut cx, goal, Some(&scope), &proof)?;
+        assert!(matches!(
+            q.solve(&mut cx, proof.limits())?,
+            Outcome::Proved(None)
+        ));
+        for mode in [proof.with_certificate(true), proof.with_simplify(false)] {
+            let mut q = Question::valid_under(&mut cx, goal, Some(&scope), &mode)?;
+            assert!(matches!(
+                q.solve(&mut cx, mode.limits())?,
+                Outcome::Unknown(_)
+            ));
+            assert_eq!(q.stats().simplification.spent, Budget::ZERO);
+            let mut solver = Solver::new(cfg.clone().with_prove(mode));
+            assert!(matches!(
+                solver.check_assuming(&mut cx, &rows)?,
+                Status::Unknown(_)
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_separate_product_goal_restores_public_core_indices() -> Result<(), Error> {
+    let cfg = solver_config();
     for links in [17, 16, 15] {
         let mut cx = Context::new();
         let opts = ParseOptions::width(Width::new(67)?);

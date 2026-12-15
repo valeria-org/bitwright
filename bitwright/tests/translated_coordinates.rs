@@ -169,3 +169,93 @@ fn observed_fields_allow_unit_carries_and_larger_steps() -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[test]
+fn a_linked_root_does_not_displace_a_valid_axis_point() -> Result<(), Error> {
+    for bits in [48, 67, 113] {
+        let w = Width::new(bits)?;
+        let mut cx = Context::new();
+        let o = ParseOptions::width(w);
+        for (goal, link, guard) in [
+            ("x*x+y*y==4", "y==x-2", "x+y==2"),
+            ("11*x*x+5*x*y+7*y*y==13", "x == -y", "(x&2)==0"),
+        ] {
+            let (goal, link, guard) = (
+                cx.parse(goal, &o)?,
+                cx.parse(link, &o)?,
+                cx.parse(guard, &o)?,
+            );
+            let mut s = solver();
+            s.assert(&cx, goal)?;
+            s.assert(&cx, link)?;
+            assert_eq!(s.check_assuming(&mut cx, &[guard])?, Status::Sat);
+            for term in [goal, link, guard] {
+                assert_eq!(s.value(&mut cx, term)?, Some(BitVec::from_bool(true)));
+            }
+        }
+        let x = cx.symbol("x", w)?;
+        cx.declare_known(
+            x,
+            bitwright::KnownBits::new(BitVec::wrapping_from_u64(w, 2), BitVec::zero(w)).unwrap(),
+        )?;
+        let mut s = solver();
+        for text in ["11*x*x+5*x*y+7*y*y==13", "x == -y"] {
+            let e = cx.parse(text, &o)?;
+            s.assert(&cx, e)?;
+        }
+        assert_eq!(s.check(&mut cx)?, Status::Sat);
+        assert_eq!(s.value(&mut cx, x)?, Some(BitVec::one(w)));
+    }
+    Ok(())
+}
+
+#[test]
+fn linked_axes_recover_the_full_width_partner() -> Result<(), Error> {
+    for (bits, form, unit, shift, link, neighbor) in [
+        // The link gives v=-u. Truncating the reconstructed y to the
+        // normalized 41 bits would discard the borrow in 4-x.
+        (
+            48,
+            "let u=x+11; let v=y-15; (7*u*u - 5*u*v + 9*v*v) << 7",
+            21,
+            43,
+            "y == 4-x",
+            "y == 5-x",
+        ),
+        // v=u introduces a factor 128² after the first normalization.
+        (
+            113,
+            "let u=x+10; let v=y-17; let z=u+127*v; (3*z*z) << 9",
+            3,
+            109,
+            "x+27 == y",
+            "x+91 == y",
+        ),
+    ] {
+        let w = Width::new(bits)?;
+        let mut cx = Context::new();
+        let o = ParseOptions::width(w);
+        let lhs = cx.parse(form, &o)?;
+        let target = shifted(&mut cx, w, unit, shift)?;
+        let goal = cx.eq(lhs, target)?;
+        let link = cx.parse(link, &o)?;
+        let neighbor = cx.parse(neighbor, &o)?;
+        for pair in [[goal, link], [link, goal]] {
+            let mut s = solver();
+            for e in pair {
+                s.assert(&cx, e)?;
+            }
+            assert_eq!(s.check(&mut cx)?, Status::Sat);
+            assert_eq!(s.decided_by(), Some(DecidedBy::Probe));
+            for e in pair {
+                assert_eq!(s.value(&mut cx, e)?, Some(BitVec::from_bool(true)));
+            }
+        }
+        let mut s = solver();
+        s.assert(&cx, goal)?;
+        assert_eq!(s.check_assuming(&mut cx, &[link])?, Status::Sat);
+        assert_ne!(s.check_assuming(&mut cx, &[neighbor])?, Status::Sat);
+        assert!(s.model().is_none());
+    }
+    Ok(())
+}

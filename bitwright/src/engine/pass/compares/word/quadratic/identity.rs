@@ -13,6 +13,8 @@ pub(crate) struct WordQuadratic {
     leaves: Vec<u32>,
 }
 
+type Point = Vec<(u32, BitVec)>;
+
 impl WordQuadratic {
     const READ: u64 = residue::MAX_NODES as u64 + 1;
     const PER_OP: u64 = 8;
@@ -60,14 +62,15 @@ impl WordQuadratic {
     /// Try the translated origin, or a single power-of-two step from it.
     /// Only actual symbols can be assigned. The caller must validate the
     /// entire model against the original assertions and declared bits.
-    pub(crate) fn axis_model(
+    pub(crate) fn axis_models(
         cx: &Context,
         word: u32,
         literal: u32,
+        scope: &[crate::Expr],
         meter: &mut Meter<'_>,
-    ) -> Option<Vec<(u32, BitVec)>> {
+    ) -> Option<[Option<Point>; 2]> {
         let width = cx.width_of(word);
-        let mut q = Self::read(cx, word, literal, meter)?;
+        let q = Self::read(cx, word, literal, meter)?;
         if q.leaves
             .iter()
             .any(|&id| cx.node(id).op != OpCode::Sym || cx.width_of(id) != width)
@@ -75,51 +78,137 @@ impl WordQuadratic {
             return None;
         }
         meter.charge(Counter::PassWork, Self::FACTOR).ok()?;
-        let [a, b, c, d, e, f] = q.form;
+        // A linked root can pick the wrong lift for a declaration or a
+        // third assertion. Preserve the ordinary point and its replay.
+        // A second point pays for the scan, substitution, normalization
+        // and pivot, all within the original model construction cap.
+        let extra = scope.len() as u64 + 16 + Self::NORMALIZE + Self::FACTOR;
+        let linked =
+            if scope.len() > 1 && q.leaves.len() == 2 && meter.left_in(|b| b.pass_work) >= extra {
+                meter.charge(Counter::PassWork, extra).ok()?;
+                q.linked(cx, scope)
+            } else {
+                None
+            };
+        Some([q.axis_point(width), linked])
+    }
+
+    fn axis_point(mut self, width: Width) -> Option<Point> {
+        let [a, b, c, d, e, f] = self.form;
         let (x, y) = if odd(b) {
             // The translated homogeneous form has no linear terms.
-            let (u, v, delta) = super::translate(&mut q.form, &mut q.leaves)?;
+            let (u, v, delta) = super::translate(&mut self.form, &mut self.leaves)?;
             let target = sub(BitVec::zero(a.width()), delta);
             let (dx, dy) = Self::step(target, a, |k| Some((bv_shl(&c, k), bv_shl(&b, k))))?;
             (sub(dx, u), sub(dy, v))
         } else {
-            // At x = -v, 2*a*v = d. Write r = d/2. Then a*v = r
-            // modulo 2^(W-1), so (a*v)² = r² and b*a*v = b*r in full.
-            // Test the equation scaled by a. Only a hit needs the inverse.
-            let pair = q.leaves.len() == 2;
-            let axis = |a, c, d, e| {
-                if !odd(a) || odd(d) {
-                    return None;
-                }
-                let r = super::bv_lshr(&d, 1);
-                let target = sub(mul(r, r), mul(a, f));
-                let (dx, dy) = Self::step(target, mul(a, a), |k| {
-                    if !pair {
-                        return None;
-                    }
-                    let linear = sub(mul(a, e), mul(b, r));
-                    let y = add(bv_shl(&mul(a, c), k), bv_shl(&linear, k / 2));
-                    Some((y, bv_shl(&mul(a, b), k)))
-                })?;
-                let (_, v) = super::square_shift(a, d)?;
-                Some((sub(dx, v), dy))
-            };
+            let pair = self.leaves.len() == 2;
             // Preserve the first successful pivot. The other translation
             // can expose a root even when the first one cannot.
-            axis(a, c, d, e)
+            Self::pivot(self.form, pair)
                 .or_else(|| {
                     if !pair || (odd(a) && d.is_zero() && e.is_zero()) {
                         return None;
                     }
-                    axis(c, a, e, d).map(|(y, x)| (x, y))
+                    Self::pivot([c, b, a, e, d, f], pair).map(|(y, x)| (x, y))
                 })
-                .or_else(|| Self::centered(q.form))?
+                .or_else(|| Self::centered(self.form))?
         };
-        q.leaves
+        self.leaves
             .into_iter()
             .zip([x, y])
             .map(|(id, value)| Some((id, value.zext(width).ok()?)))
             .collect()
+    }
+
+    /// At x = -v, 2*a*v = d. Write r = d/2. Then a*v = r
+    /// modulo 2^(W-1), so (a*v)² = r² and b*a*v = b*r in full.
+    /// Test the equation scaled by a. Only a hit needs the inverse.
+    fn pivot([a, b, c, d, e, f]: Form, pair: bool) -> Option<(BitVec, BitVec)> {
+        if !odd(a) || odd(d) {
+            return None;
+        }
+        let r = super::bv_lshr(&d, 1);
+        let target = sub(mul(r, r), mul(a, f));
+        let (dx, dy) = Self::step(target, mul(a, a), |k| {
+            if !pair {
+                return None;
+            }
+            let linear = sub(mul(a, e), mul(b, r));
+            let y = add(bv_shl(&mul(a, c), k), bv_shl(&linear, k / 2));
+            Some((y, bv_shl(&mul(a, b), k)))
+        })?;
+        let (_, v) = super::square_shift(a, d)?;
+        Some((sub(dx, v), dy))
+    }
+
+    /// The caller still has the original assertions before equation
+    /// elimination. Use one direct link y = ±x + t on these two symbols.
+    fn linked(&self, cx: &Context, scope: &[crate::Expr]) -> Option<Point> {
+        use OpCode::{Add, Eq, Neg, Sub};
+        let &[first, second] = self.leaves.as_slice() else {
+            return None;
+        };
+        let width = cx.width_of(first);
+        let zero = BitVec::zero(width);
+        let (x, y, negative, offset) = scope.iter().find_map(|root| {
+            let n = cx.node(root.index());
+            if n.op != Eq {
+                return None;
+            }
+            let (y, rhs) = if n.a == first || n.a == second {
+                (n.a, n.b)
+            } else {
+                (n.b, n.a)
+            };
+            let x = if y == first {
+                second
+            } else if y == second {
+                first
+            } else {
+                return None;
+            };
+            let r = cx.node(rhs);
+            let (negative, offset) = match r.op {
+                _ if rhs == x => (false, zero),
+                Neg if r.a == x => (true, zero),
+                Add if r.a == x => (false, cx.const_val(r.b)?),
+                Add if r.b == x => (false, cx.const_val(r.a)?),
+                Sub if r.a == x => (false, sub(zero, cx.const_val(r.b)?)),
+                Sub if r.b == x => (true, cx.const_val(r.a)?),
+                _ => return None,
+            };
+            Some((x, y, negative, offset))
+        })?;
+
+        let [mut a, b, mut c, mut d, mut e, f] = self.form;
+        if x != first {
+            std::mem::swap(&mut a, &mut c);
+            std::mem::swap(&mut d, &mut e);
+        }
+        let t = offset.trunc(a.width()).ok()?;
+        let z = BitVec::zero(a.width());
+        let signed = |v| if negative { sub(z, v) } else { v };
+        let ct = mul(c, t);
+        let square = add(add(a, c), signed(b));
+        let linear = add(add(d, mul(b, t)), signed(add(e, add(ct, ct))));
+        let constant = add(f, mul(t, add(e, ct)));
+        // Substitution can introduce a further common power of two.
+        let one = normalize([square, z, z, linear, z, constant])?;
+        let (v, _) = Self::pivot(one, false)?;
+        // The pivot requires an even linear coefficient. At precision
+        // m >= 2, toggling bit m-1 changes neither v² nor linear*v.
+        // Keep the low representative before lifting to the original
+        // width. The partner then uses the full offset and fixed bits.
+        let low = Width::new(v.width().bits() - 1).ok()?;
+        let v = v.trunc(low).ok()?.zext(width).ok()?;
+        let v = cx.declared_at(x).map_or(v, |known| known.fit(&v));
+        let partner = if negative {
+            sub(offset, v)
+        } else {
+            add(offset, v)
+        };
+        Some(vec![(x, v), (y, partner)])
     }
 
     /// Try h on either axis before the diagonals (±h,h). For h² = 2^k,

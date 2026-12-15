@@ -59,6 +59,11 @@ fn separating_root(f: &BitVec, a: &BitVec, g: &BitVec, b: &BitVec) -> Option<Bit
 }
 
 impl Repair {
+    /// One shared origin, then one sample, inversion and replay per input.
+    fn coordinate_steps(&self) -> u32 {
+        1 + 3 * self.model.len() as u32
+    }
+
     fn small_slice(&self, cx: &Context, es: &[Expr], width: crate::Width) -> bool {
         self.model.len() <= 4
             && self.model.iter().all(|(_, v)| v.width() == width)
@@ -111,33 +116,43 @@ impl Repair {
         }
         let budget = Budget::ZERO.with_pass_work(work.min(WordQuadratic::MAX_AXIS_WORK));
         let mut meter = Meter::new(budget, deadline);
-        let proposal = if let Some((source, mask, target)) = field {
-            WordQuadratic::field_model(cx, source, mask, target, &mut meter)
+        let proposals = if let Some((source, mask, target)) = field {
+            [
+                WordQuadratic::field_model(cx, source, mask, target, &mut meter),
+                None,
+            ]
         } else {
-            WordQuadratic::axis_model(cx, n.a, n.b, &mut meter)
+            // Only offer the linked trial when the capped construction
+            // allowance leaves a second full replay in the repair budget.
+            let scope =
+                if work.saturating_sub(u64::from(meta.height)) >= WordQuadratic::MAX_AXIS_WORK {
+                    es
+                } else {
+                    &[]
+                };
+            WordQuadratic::axis_models(cx, n.a, n.b, scope, &mut meter).unwrap_or_default()
         };
         if meter.deadline_now().is_err() {
             return Ok(RepairResult::Deadline);
         }
-        let Some(proposal) = proposal else {
-            return Ok(RepairResult::Miss);
-        };
-        for (id, value) in proposal {
-            let Some((_, slot)) = self.model.iter_mut().find(|(k, v)| {
-                v.width() == value.width() && cx.find_symbol(k).is_some_and(|s| s.index() == id)
-            }) else {
-                return Ok(RepairResult::Miss);
-            };
-            *slot = value;
+        for proposal in proposals.into_iter().flatten() {
+            for (id, value) in proposal {
+                let Some((_, slot)) = self.model.iter_mut().find(|(k, v)| {
+                    v.width() == value.width() && cx.find_symbol(k).is_some_and(|s| s.index() == id)
+                }) else {
+                    return Ok(RepairResult::Miss);
+                };
+                *slot = value;
+            }
+            let valid = self.fit_and_replay(cx, es)?;
+            if meter.deadline_now().is_err() {
+                return Ok(RepairResult::Deadline);
+            }
+            if valid {
+                return Ok(RepairResult::Solved(self.model));
+            }
         }
-        let valid = self.fit_and_replay(cx, es)?;
-        Ok(if meter.deadline_now().is_err() {
-            RepairResult::Deadline
-        } else if valid {
-            RepairResult::Solved(self.model)
-        } else {
-            RepairResult::Miss
-        })
+        Ok(RepairResult::Miss)
     }
 
     pub(super) fn by_coordinate(
@@ -186,7 +201,7 @@ impl Repair {
         // per coordinate from the unused repair steps. This is the last trial.
         let width = cx.width(cx.handle(l.a))?;
         let expired = || deadline.is_some_and(|d| d.clock.now_ticks() >= d.at);
-        if !self.small_slice(cx, es, width) || self.steps < 1 + 3 * self.model.len() as u32 {
+        if !self.small_slice(cx, es, width) || self.steps < self.coordinate_steps() {
             return Ok(RepairResult::Miss);
         }
         // Poll only for admitted trials. The final evaluation can cross the

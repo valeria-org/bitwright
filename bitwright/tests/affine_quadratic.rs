@@ -461,6 +461,28 @@ fn contradiction_respects_budget_and_fold_veto() -> Result<(), Error> {
     assert_eq!(out.roots[0].expr, cx.bool(false)?);
     assert_eq!(out.roots[1].expr, lhs);
     assert_eq!(engine.simplify(&mut cx, pred)?.expr, cx.bool(false)?);
+
+    // Bit 8 survives the low mask. The unshifted polynomial is always
+    // odd because x*x and x (likewise y*y and y) have the same parity.
+    struct Reject;
+    impl Hooks for Reject {
+        fn revision(&self) -> u64 {
+            1
+        }
+        fn admit(&self, _: &Context, _: Expr, _: Expr, _: bitwright::engine::By<'_>) -> bool {
+            false
+        }
+    }
+    let mut cx = Context::new();
+    let opts = ParseOptions::width(Width::new(129)?);
+    let odd = cx.parse("((3*x*x+6*x*y+7*y*y+5*x+9*y+1)<<8)&0x7ffffffff==0", &opts)?;
+    let expected = cx.bool(false)?;
+    assert_eq!(engine.simplify(&mut cx, odd)?.expr, expected);
+    for hooks in [&Veto as &dyn Hooks, &Reject] {
+        let out = engine.run(&mut cx, &[odd], Run::default().with_hooks(hooks))?;
+        assert_eq!(out.roots[0].expr, odd);
+        assert_eq!(engine.simplify(&mut cx, odd)?.expr, expected);
+    }
     Ok(())
 }
 
