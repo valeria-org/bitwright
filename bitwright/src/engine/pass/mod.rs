@@ -1320,7 +1320,7 @@ pub(crate) struct Others {
     /// Outputs have no incoming edge of their own. Retain them even when
     /// the region accounts for every parent edge.
     roots: Marks,
-    /// Cached Linear equivalents for word predicates only.
+    /// Cached equivalents retained for word predicates only.
     word_aliases: Marks,
     /// The nodes the other roots reach, and how many.
     reach: Marks,
@@ -1375,11 +1375,12 @@ impl Live {
     pub(crate) fn replace(&mut self, old: u32, new: u32) {
         // An earlier phase can factor a node that is also in another
         // output. Its replacement will still be needed by that output.
-        if self.others.active.is_some()
-            && self.others.nodes != 0
-            && (self.others.reach.contains(old) || self.others.roots.contains(old))
-        {
-            self.others.roots.insert(new);
+        if self.others.active.is_some() && self.others.nodes != 0 {
+            if self.others.reach.contains(old) || self.others.roots.contains(old) {
+                self.others.roots.insert(new);
+            } else if self.others.word_aliases.contains(old) {
+                self.others.word_aliases.insert(new);
+            }
         }
         self.arrived.push(new);
         let mut at = new;
@@ -1527,10 +1528,10 @@ fn others_hold(r: &mut Runner<'_, '_>, cx: &Context) -> Result<bool, Exhausted> 
         for &root in &stack {
             o.roots.insert(root);
         }
-        // A cached Linear result can introduce a factored product in a
-        // comparison without visiting the common operand. For a word
-        // candidate, retain the sibling's Linear result as well. Other
-        // passes still cost the live spelling alone.
+        // A sibling may still spell a shared operand as it appeared before
+        // Local or Linear. Account for cached replacements when costing a
+        // word predicate, including a replacement computed during this walk.
+        // Other passes continue to use only the live spelling.
         use super::dispatch::bit;
         let compares_words = |&root: &u32| {
             let ops = cx.meta[root as usize].ops;
@@ -1543,29 +1544,57 @@ fn others_hold(r: &mut Runner<'_, '_>, cx: &Context) -> Result<bool, Exhausted> 
                 | bit(OpCode::SDiv);
             ops & WORDS != 0 && ops & compares::PREDICATES != 0
         };
-        let linear =
-            if !stack.is_empty() && r.life.live_roots.get(r.active).is_some_and(compares_words) {
-                r.inner
-                    .phases
-                    .iter()
-                    .zip(&cx.memo.phases)
-                    .find_map(|(phase, memo)| {
-                        matches!(phase, super::PhaseImpl::Pass(PassKind::Linear))
-                            .then_some(&memo.result)
-                    })
-            } else {
-                None
-            };
+        let mut local = None;
+        let mut linear = None;
+        let mut casts = None;
+        if !stack.is_empty() && r.life.live_roots.get(r.active).is_some_and(compares_words) {
+            for (phase, memo) in r.inner.phases.iter().zip(&cx.memo.phases) {
+                match phase {
+                    super::PhaseImpl::Local(..) if local.is_none() && linear.is_none() => {
+                        local = Some(&memo.result);
+                    }
+                    super::PhaseImpl::Pass(PassKind::Linear) if linear.is_none() => {
+                        linear = Some(&memo.result);
+                    }
+                    super::PhaseImpl::Pass(PassKind::Casts) if linear.is_some() => {
+                        casts = Some(&memo.result);
+                        break;
+                    }
+                    super::PhaseImpl::Pass(PassKind::Compares) if linear.is_some() => break,
+                    _ => {}
+                }
+            }
+        }
         while let Some(i) = stack.pop() {
             if !o.reach.insert(i) {
                 continue;
             }
             r.meter.charge(Counter::PassWork, 1)?;
             o.nodes += 1;
-            if let Some(alias) = linear.and_then(|table| table.get(i))
-                && alias != i
-            {
-                o.word_aliases.insert(alias);
+            if let Some(linear) = linear {
+                let mut at = i;
+                if let Some(v) = local.and_then(|table| table.get(at))
+                    && v != at
+                {
+                    o.word_aliases.insert(v);
+                    at = v;
+                }
+                if let Some(v) = linear.get(at)
+                    && v != at
+                {
+                    o.word_aliases.insert(v);
+                    at = v;
+                }
+                if let Some(casts) = casts
+                    && matches!(
+                        cx.node(at).op,
+                        OpCode::Extract | OpCode::Zext | OpCode::Sext | OpCode::Concat
+                    )
+                    && let Some(v) = casts.get(at)
+                    && v != at
+                {
+                    o.word_aliases.insert(v);
+                }
             }
             for c in cx.node(i).children() {
                 o.uses.add(c);

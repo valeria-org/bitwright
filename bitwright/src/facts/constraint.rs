@@ -1887,17 +1887,31 @@ impl Propagation<'_> {
         let Some(&lo) = changed.iter().min() else {
             return Ok(false);
         };
+        // The overlay also reads facts from the representative of an equality class.
+        // Representatives have the lowest node id in their class, so the lower bound
+        // used by the forward walk remains valid.
+        let check_classes = !self.store.env.root.is_empty()
+            && changed.iter().any(|&i| {
+                self.store.env.has_equal_members(i) && self.store.env.assumed.contains_key(&i)
+            });
         let hit: IdMap<u32, ()> = changed.iter().map(|&c| (c, ())).collect();
         // Whether a node has a changed node at or below it (memoized; only nodes at or above
         // `lo` can).
         let mut reach: IdMap<u32, bool> = IdMap::default();
-        let mut reaches = |cx: &Context, n: u32| -> bool {
+        let mut reaches = |cx: &Context, env: &Env, n: u32| -> bool {
             let mut stack = vec![(n, false)];
             while let Some((i, expanded)) = stack.pop() {
                 if reach.contains_key(&i) {
                     continue;
                 }
-                if i < lo || hit.contains_key(&i) {
+                if i < lo
+                    || hit.contains_key(&i)
+                    || check_classes
+                        && env
+                            .root
+                            .get(&i)
+                            .is_some_and(|(rep, _)| hit.contains_key(rep))
+                {
                     reach.insert(i, i >= lo);
                     continue;
                 }
@@ -1923,7 +1937,12 @@ impl Propagation<'_> {
                 break;
             }
             let n = cx.id(e)?;
-            if n < lo || !cx.node(n).children().any(|c| reaches(cx, c)) {
+            if n < lo
+                || !cx
+                    .node(n)
+                    .children()
+                    .any(|c| reaches(cx, &self.store.env, c))
+            {
                 continue;
             }
             self.steps -= 1;

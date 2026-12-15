@@ -248,6 +248,39 @@ fn low_observations_and_failed_rotation_preconditions() -> Result<(), Error> {
 // Exhaustive over x,y,z, including division by zero, signed overflow, the
 // narrow count sign bit, and examples where the proposed identity is false.
 #[test]
+fn translating_an_order_requires_both_wrap_flags() -> Result<(), Error> {
+    let e = compares();
+    for w in [3, 8, 63, 64, 127, 512] {
+        for (src, dst) in [
+            (
+                "((x+z)<s(y+z)) ^ sadd_overflow(x,z) ^ sadd_overflow(y,z)",
+                "x<s y",
+            ),
+            (
+                "sadd_overflow(x,z) ^ (((z+x)<=s(y+z)) ^ sadd_overflow(z,y))",
+                "x<=s y",
+            ),
+            (
+                "((x-z)<s(y-z)) ^ ssub_overflow(x,z) ^ ssub_overflow(y,z)",
+                "x<s y",
+            ),
+            (
+                "((z-x)<=s(z-y)) ^ ssub_overflow(z,y) ^ ssub_overflow(z,x)",
+                "y<=s x",
+            ),
+            ("((x+z)<u(y+z)) ^ add_carry(z,x) ^ add_carry(y,z)", "x<u y"),
+            (
+                "((z-x)<=u(z-y)) ^ sub_borrow(z,y) ^ sub_borrow(z,x)",
+                "y<=u x",
+            ),
+        ] {
+            reduces(&e, w, src, dst)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn small_words_including_near_misses() -> Result<(), Error> {
     let e = compares();
     for bits in 1..=4 {
@@ -279,6 +312,13 @@ fn small_words_including_near_misses() -> Result<(), Error> {
             "trunc<1>(popcnt(x&y)) <=u trunc<1>(popcnt(x|y))",
             "popcnt((x^y)&z)!=popcnt((x|y)&z)",
             "popcnt(x)==popcnt(y)",
+            "((x+z)<s(y+z)) ^ sadd_overflow(x,z) ^ sadd_overflow(y,z)",
+            "((x+z)<s(y+z)) ^ sadd_overflow(x,z) ^ sadd_overflow(y,x)",
+            "((x+z)<u(y+z)) ^ sadd_overflow(x,z) ^ sadd_overflow(y,z)",
+            "((x+z)<u(y+z)) ^ add_carry(z,x) ^ add_carry(y,z)",
+            "((x-z)<s(y-z)) ^ ssub_overflow(x,z) ^ ssub_overflow(y,z)",
+            "((z-x)<=u(z-y)) ^ sub_borrow(z,y) ^ sub_borrow(z,x)",
+            "((z-x)<=s(z-y)) ^ ssub_overflow(z,y) ^ ssub_overflow(z,x)",
             "x^rotl(x,x)^rotr(x,y)==0",
             "x^rotl(x,z)==0",
             "(~x==y)==(x==y)",
@@ -398,6 +438,55 @@ fn shared_outputs_and_memo_hits_preserve_the_cost_check() -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn shared_values_rewritten_before_compares() -> Result<(), Error> {
+    let e = Engine::standard();
+    let opts = ParseOptions::width(Width::W64);
+    let check = |src: &[String]| -> Result<(), Error> {
+        for warm in [false, true] {
+            let mut cx = Context::new();
+            let roots = src
+                .iter()
+                .map(|s| cx.parse(s, &opts))
+                .collect::<Result<Vec<_>, _>>()?;
+            if warm {
+                e.simplify(&mut cx, roots[0])?;
+            }
+            let before = size(&mut cx, &roots);
+            for _ in 0..2 {
+                let out = e.run(&mut cx, &roots, Run::default())?;
+                assert!(out.roots.iter().all(|r| r.end == End::Completed));
+                let after = out.roots.iter().map(|r| r.expr).collect::<Vec<_>>();
+                assert!(size(&mut cx, &after) <= before, "{src:?}, warm={warm}");
+            }
+        }
+        Ok(())
+    };
+    for shape in [
+        "zext<64>(trunc<8>(X))",
+        "(~(-X))",
+        "((X<<8)>>u8)",
+        "rotl(rotl(X,1),2)",
+    ] {
+        let [a, b, c] = ["x", "y", "z"].map(|v| {
+            let x = shape.replace('X', v);
+            format!("({x}*{x}-{x})")
+        });
+        check(&[
+            format!("{a}!={b}"),
+            format!("{b}=={c}"),
+            format!("concat({a},{b})"),
+        ])?;
+    }
+    let a = "let s=sext<64>(trunc<8>(x)); trunc<63>(s*s-s)";
+    check(&[format!("{a} == trunc<63>(y*(y-1))"), a.into()])?;
+    let x = "zext<64>(trunc<8>(x))";
+    check(&[
+        format!("popcnt({x}^u) == popcnt({x}|u)"),
+        format!("concat(popcnt({x}^u),popcnt({x}|u))"),
+    ])
 }
 
 #[test]

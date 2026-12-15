@@ -717,18 +717,28 @@ pub(super) fn reduce(
         }
         return Ok(None);
     }
-    let sum = |i| {
-        let v = cx.node(i);
-        let v = if v.op == OpCode::Not { cx.node(v.a) } else { v };
-        v.op == OpCode::Xor
-            || matches!(v.op, OpCode::RotL | OpCode::RotR) && cx.node(v.a).op == OpCode::Xor
-    };
-    if ops & (bit(OpCode::RotL) | bit(OpCode::RotR)) != 0
-        && w.is_power_of_two()
-        && (sum(n.a) || sum(n.b))
-        && let Some(step) = rotations(r, cx, id, cmp)?
-    {
-        return Ok(Some(step));
+    if ops & (bit(OpCode::RotL) | bit(OpCode::RotR)) != 0 {
+        // Fix this assignment. Equal directions and the same count ID
+        // give a common permutation even when the count reads both inputs.
+        let a = cx.node(n.a);
+        let b = cx.node(n.b);
+        if matches!(a.op, OpCode::RotL | OpCode::RotR) && a.op == b.op && a.b == b.b {
+            let before = cx.len() as u32;
+            let e = r.build(cx, |cx| cx.c_cmp(cmp, a.a, b.a))?;
+            return finish_word(r, cx, id, e, before, &[a.a, b.a], Fin::FINAL, false).map(Some);
+        }
+        let sum = |i| {
+            let v = cx.node(i);
+            let v = if v.op == OpCode::Not { cx.node(v.a) } else { v };
+            v.op == OpCode::Xor
+                || matches!(v.op, OpCode::RotL | OpCode::RotR) && cx.node(v.a).op == OpCode::Xor
+        };
+        if w.is_power_of_two()
+            && (sum(n.a) || sum(n.b))
+            && let Some(step) = rotations(r, cx, id, cmp)?
+        {
+            return Ok(Some(step));
+        }
     }
     if ops & bit(OpCode::Mul) == 0
         || !matches!(

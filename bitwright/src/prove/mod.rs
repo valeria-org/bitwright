@@ -2387,7 +2387,11 @@ impl Question {
         if cfg.simplify && !cfg.certificate {
             let mut allowance = crate::engine::Allowance::new(cfg.simplify_budget);
             allowance.spend(&q.stats.simplification.spent);
-            if !env.escalated && assumptions.is_none() && pairs.is_empty() && !env.in_lane_proof {
+            if !env.escalated
+                && assumptions.is_none_or(Assumptions::is_empty)
+                && pairs.is_empty()
+                && !env.in_lane_proof
+            {
                 let folded = word::constant(cx, goal_node, cfg, &mut allowance, env.deadline)?;
                 q.stats.simplification.spent = allowance.spent();
                 if env.deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {

@@ -13,6 +13,7 @@
 use super::{Fin, PassKind, Runner, Step, Stop};
 use crate::BitVec;
 use crate::engine::budget::Counter;
+use crate::engine::dispatch::bit;
 use crate::expr::{Context, OpCode};
 use crate::ops::{BinOp, CmpOp, UnOp};
 
@@ -1321,6 +1322,7 @@ pub(super) fn peel_mod_pow2(cx: &Context, mut s: u32, logw: u16) -> u32 {
 }
 
 /// Recognize variable-count rotations:
+/// - complementary logical shifts by k = a % w and w - k at irregular widths;
 /// - `(x << s1) | (x >>u s2)` (or their shared low truncation) where `0 <= s1, s2 < w` and
 ///   `(s1 + s2) ≡ 0 (mod w)` at power-of-two width `w <= 64` -> `rotr(x, s2)` or `rotl(x, s1)`;
 /// - chained rotations `rot(rot(x, s1), s2)` at power-of-two width `w` -> `rot(x, s1 ± s2)`;
@@ -1413,7 +1415,54 @@ fn var_rotate(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Option
     }
     let wx = cx.wid(x);
     if !wx.is_power_of_two() || wx < 8 {
-        return Ok(None);
+        // With k = a % W the shifts k and W-k cover disjoint bits even
+        // at k = 0, where the second shift drops the entire word.
+        let count = |s, other| {
+            let rem = cx.node(s);
+            if rem.op != OpCode::URem || cx.const_val(rem.b)?.to_u64() != Some(u64::from(wx)) {
+                return None;
+            }
+            let mut q = cx.node(other);
+            // Reducing W-k again makes both counts zero at k = 0.
+            // Only OR still returns the input in that case.
+            if node.op == OpCode::Or && q.op == OpCode::URem && q.b == rem.b {
+                q = cx.node(q.a);
+            }
+            let exact = match q.op {
+                OpCode::Sub => q.a == rem.b && q.b == s,
+                // On a low mask W, W-k and W XOR k coincide for k < W.
+                OpCode::Xor if (wx + 1).is_power_of_two() => {
+                    (q.a == rem.b && q.b == s) || (q.b == rem.b && q.a == s)
+                }
+                _ => false,
+            };
+            exact.then_some(rem.a)
+        };
+        let (op, raw) = if let Some(a) = count(s1, s2) {
+            (BinOp::RotL, a)
+        } else if let Some(a) = count(s2, s1) {
+            (BinOp::RotR, a)
+        } else {
+            return Ok(None);
+        };
+        let before = cx.len() as u32;
+        let rot = r.build(cx, |cx| cx.c_bin(op, x, raw))?;
+        let e = if ta {
+            r.build(cx, |cx| cx.c_extract(rot, 0, w))?
+        } else {
+            rot
+        };
+        return super::finish(
+            r,
+            cx,
+            PassKind::Shuffle,
+            n,
+            e,
+            before,
+            &[x, raw],
+            Fin::FINAL,
+        )
+        .map(Some);
     }
     let logw = wx.trailing_zeros() as u16;
     let count_w = cx.width_of(s1);
@@ -1507,12 +1556,73 @@ fn var_rotate(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Option
     super::finish(r, cx, PassKind::Shuffle, n, e, before, &[x, chosen_s], fin).map(Some)
 }
 
+/// A logical shift zeros exactly the bits wrapping around in a rotation
+/// with the same count. AND removes those bits. At counts >= W the shift
+/// zeros the whole word, so the result must keep the original shift count.
+fn masked_rotation(cx: &Context, id: u32) -> Option<(BinOp, u32, u32, u32)> {
+    let n = cx.node(id);
+    let (a, b) = (cx.node(n.a), cx.node(n.b));
+    let (rot, shift) = match (a.op, b.op) {
+        (OpCode::RotL | OpCode::RotR, OpCode::Shl | OpCode::LShr) => (a, b),
+        (OpCode::Shl | OpCode::LShr, OpCode::RotL | OpCode::RotR) => (b, a),
+        _ => return None,
+    };
+    let w = u64::from(n.width);
+    let count = |id| {
+        let v = cx.node(id);
+        let divisor = match v.op {
+            OpCode::URem => w,
+            OpCode::And if w.is_power_of_two() => w - 1,
+            _ => return id,
+        };
+        if cx.const_val(v.b).and_then(|k| k.to_u64()) == Some(divisor) {
+            v.a
+        } else {
+            id
+        }
+    };
+    let op = match (rot.op, shift.op) {
+        (OpCode::RotL, OpCode::Shl) => BinOp::Shl,
+        (OpCode::RotR, OpCode::LShr) => BinOp::LShr,
+        // Construction stores constant right rotations as left rotations.
+        (OpCode::RotL, OpCode::LShr) => {
+            let k = cx.const_val(shift.b)?.to_u64()?;
+            if k >= w || cx.const_val(rot.b)?.to_u64()? != w - k {
+                return None;
+            }
+            return Some((BinOp::LShr, rot.a, shift.a, shift.b));
+        }
+        _ => return None,
+    };
+    // Only the rotation uses counts modulo W. Compare residues, then
+    // preserve shift.b even if one spelling has an explicit reduction.
+    (rot.b == shift.b || count(rot.b) == count(shift.b)).then_some((op, rot.a, shift.a, shift.b))
+}
+
 /// The shuffle pass at `n`.
 pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
     if let Some(step) = var_rotate(r, cx, n)? {
         return Ok(step);
     }
     let node = cx.node(n);
+    if node.op == OpCode::And
+        && cx.meta[n as usize].ops & (bit(OpCode::RotL) | bit(OpCode::RotR)) != 0
+        && let Some((op, x, y, count)) = masked_rotation(cx, n)
+    {
+        let before = cx.len() as u32;
+        let masked = r.build(cx, |cx| cx.c_bin(BinOp::And, x, y))?;
+        let e = r.build(cx, |cx| cx.c_bin(op, masked, count))?;
+        return super::finish(
+            r,
+            cx,
+            PassKind::Shuffle,
+            n,
+            e,
+            before,
+            &[x, y, count],
+            Fin::FINAL,
+        );
+    }
     if node.op == OpCode::Popcnt {
         let mut word = node.a;
         while matches!(

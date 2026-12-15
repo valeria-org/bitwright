@@ -137,6 +137,85 @@ fn implies(cx: &Context, guard: u32, a: u32, b: u32) -> bool {
     have >= need && ((x == p && y == q) || (x == q && y == p))
 }
 
+/// Adding the same word (or subtracting it) preserves order until one
+/// side crosses the end of the range. With a fixed offset both sides can
+/// wrap only in the same direction. Exactly one wrap reverses their order,
+/// including for signed words. A common minuend also reverses the order
+/// of the original operands before accounting for wrap.
+fn translated_order(cx: &Context, id: u32) -> Option<(CmpOp, u32, u32)> {
+    let n = cx.node(id);
+    let (a, b) = if cx.node(n.a).op == OpCode::Xor {
+        (cx.node(n.a), n.b)
+    } else if cx.node(n.b).op == OpCode::Xor {
+        (cx.node(n.b), n.a)
+    } else {
+        return None;
+    };
+    for (test, f, g) in [(b, a.a, a.b), (a.a, a.b, b), (a.b, b, a.a)] {
+        let cmp = cx.node(test);
+        let signed = match cmp.op {
+            OpCode::Slt | OpCode::Sle => true,
+            OpCode::Ult | OpCode::Ule => false,
+            _ => continue,
+        };
+        let (p, q) = (cx.node(cmp.a), cx.node(cmp.b));
+        if p.op != q.op || !matches!(p.op, OpCode::Add | OpCode::Sub) {
+            continue;
+        }
+        let (x, y) = if p.b == q.b {
+            (p.a, q.a)
+        } else if p.a == q.a {
+            if p.op == OpCode::Add {
+                (p.b, q.b)
+            } else {
+                (q.b, p.b)
+            }
+        } else if p.op == OpCode::Add && p.a == q.b {
+            (p.b, q.a)
+        } else if p.op == OpCode::Add && p.b == q.a {
+            (p.a, q.b)
+        } else {
+            continue;
+        };
+        if (wrap_flag(cx, f, cmp.a, signed) && wrap_flag(cx, g, cmp.b, signed))
+            || (wrap_flag(cx, g, cmp.a, signed) && wrap_flag(cx, f, cmp.b, signed))
+        {
+            return Some((cmp.op.as_cmp()?, x, y));
+        }
+    }
+    None
+}
+
+/// Check the actual operands of both overflow predicates. Carry out of
+/// a sum can be measured against either input. For subtraction use the
+/// borrow comparison on the original words.
+fn wrap_flag(cx: &Context, flag: u32, result: u32, signed: bool) -> bool {
+    let f = cx.node(flag);
+    let op = cx.node(result);
+    if !signed {
+        return f.op == OpCode::Ult
+            && if op.op == OpCode::Add {
+                f.a == result && (f.b == op.a || f.b == op.b)
+            } else {
+                f.a == op.a && f.b == op.b
+            };
+    }
+    if f.op != OpCode::Slt || !cx.const_val(f.b).is_some_and(|v| v.is_zero()) {
+        return false;
+    }
+    let mask = cx.node(f.a);
+    if mask.op != OpCode::And {
+        return false;
+    }
+    let xor = |i, a, b| {
+        let p = cx.node(i);
+        p.op == OpCode::Xor && ((p.a, p.b) == (a, b) || (p.a, p.b) == (b, a))
+    };
+    let other = if op.op == OpCode::Add { result } else { op.a };
+    let matches = |s, t| xor(s, result, op.a) && xor(t, other, op.b);
+    matches(mask.a, mask.b) || matches(mask.b, mask.a)
+}
+
 pub(super) fn reduce(
     r: &mut Runner<'_, '_>,
     cx: &mut Context,
@@ -144,6 +223,14 @@ pub(super) fn reduce(
 ) -> Result<Option<Step>, Stop> {
     let node = cx.node(n);
     let result = match node.op {
+        OpCode::Xor if node.width == 1 => {
+            let Some((op, x, y)) = translated_order(cx, n) else {
+                return Ok(None);
+            };
+            let before = cx.len() as u32;
+            let out = r.build(cx, |cx| cx.c_cmp(op, x, y))?;
+            return super::finish_word(r, cx, n, out, before, &[x, y], Fin::FINAL, false).map(Some);
+        }
         OpCode::Ult | OpCode::Ule => return wrap(r, cx, n),
         OpCode::Eq | OpCode::Ne => {
             let (a, b) = (cx.node(node.a), cx.node(node.b));
