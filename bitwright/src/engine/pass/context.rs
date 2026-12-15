@@ -25,7 +25,9 @@
 //! far down as the sides agree (see `Runner::strategy`).
 
 use crate::expr::{Context, Node, OpCode};
-use crate::facts::known::{bv_and, bv_lshr, bv_not, bv_or, bv_shl, bv_xor, count_ones, low_mask};
+use crate::facts::known::{
+    bv_and, bv_lshr, bv_not, bv_or, bv_shl, bv_xor, count_ones, high_mask, leading_zeros, low_mask,
+};
 use crate::hash::IdMap;
 use crate::ops::{BinOp, CmpOp, UnOp};
 use crate::{BitVec, Error, Width};
@@ -37,6 +39,30 @@ struct Fact {
     x: u32,
     mask: BitVec,
     value: BitVec,
+    /// Whether partial-mask facts (`!mask.is_ones()`) wrap `x` as `(x & ~mask) | value`.
+    /// Inequality bounds (`Ult`/`Ule`/`Slt`/`Sle`) use `false` so known bits propagate forward
+    /// through consumers without wrapping unmasked uses of `x`.
+    wrap: bool,
+}
+
+impl Fact {
+    fn bit(x: u32, want: bool) -> Self {
+        Fact {
+            x,
+            mask: BitVec::one(Width::W1),
+            value: BitVec::from_bool(want),
+            wrap: true,
+        }
+    }
+
+    fn exact(x: u32, mask: BitVec, value: BitVec) -> Self {
+        Fact {
+            x,
+            mask,
+            value,
+            wrap: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,18 +97,20 @@ enum RelFact {
 struct GuardFacts {
     bits: Vec<Fact>,
     rels: Vec<RelFact>,
+    nonzero: Vec<u32>,
     conflict: bool,
 }
 
 impl GuardFacts {
     fn is_empty(&self) -> bool {
-        !self.conflict && self.bits.is_empty() && self.rels.is_empty()
+        !self.conflict && self.bits.is_empty() && self.rels.is_empty() && self.nonzero.is_empty()
     }
 
     fn extend_from(&mut self, other: &GuardFacts) {
         self.conflict |= other.conflict;
         self.bits.extend_from_slice(&other.bits);
         self.rels.extend_from_slice(&other.rels);
+        self.nonzero.extend_from_slice(&other.nonzero);
     }
 }
 
@@ -522,11 +550,7 @@ fn fixes_at<E>(
             const MAX_SPINE_LEAVES: usize = 128;
             let mut stack = vec![n.b, n.a];
             let mut seen_leaves = 0usize;
-            out.bits.push(Fact {
-                x: c,
-                mask: BitVec::one(Width::W1),
-                value: BitVec::from_bool(true),
-            });
+            out.bits.push(Fact::bit(c, true));
             while let Some(cur) = stack.pop() {
                 let cn = cx.node(cur);
                 if cn.op == OpCode::And
@@ -536,11 +560,7 @@ fn fixes_at<E>(
                     if !visit(cur, true, depth)? {
                         continue;
                     }
-                    out.bits.push(Fact {
-                        x: cur,
-                        mask: BitVec::one(Width::W1),
-                        value: BitVec::from_bool(true),
-                    });
+                    out.bits.push(Fact::bit(cur, true));
                     stack.push(cn.b);
                     stack.push(cn.a);
                 } else {
@@ -553,11 +573,7 @@ fn fixes_at<E>(
             const MAX_SPINE_LEAVES: usize = 128;
             let mut stack = vec![n.b, n.a];
             let mut seen_leaves = 0usize;
-            out.bits.push(Fact {
-                x: c,
-                mask: BitVec::one(Width::W1),
-                value: BitVec::from_bool(false),
-            });
+            out.bits.push(Fact::bit(c, false));
             while let Some(cur) = stack.pop() {
                 let cn = cx.node(cur);
                 if cn.op == OpCode::Or
@@ -567,11 +583,7 @@ fn fixes_at<E>(
                     if !visit(cur, false, depth)? {
                         continue;
                     }
-                    out.bits.push(Fact {
-                        x: cur,
-                        mask: BitVec::one(Width::W1),
-                        value: BitVec::from_bool(false),
-                    });
+                    out.bits.push(Fact::bit(cur, false));
                     stack.push(cn.b);
                     stack.push(cn.a);
                 } else {
@@ -581,11 +593,7 @@ fn fixes_at<E>(
             }
         }
         OpCode::Select => {
-            out.bits.push(Fact {
-                x: c,
-                mask: BitVec::one(Width::W1),
-                value: BitVec::from_bool(want),
-            });
+            out.bits.push(Fact::bit(c, want));
             if cx
                 .const_val(n.c)
                 .is_some_and(|v| v.to_u64() == Some(u64::from(!want)))
@@ -601,11 +609,7 @@ fn fixes_at<E>(
             }
         }
         OpCode::Extract => {
-            out.bits.push(Fact {
-                x: c,
-                mask: BitVec::one(Width::W1),
-                value: BitVec::from_bool(want),
-            });
+            out.bits.push(Fact::bit(c, want));
             let src_w = cx.width_of(n.a);
             if n.b < u32::from(src_w.bits()) {
                 let m = bv_shl(&BitVec::one(src_w), n.b);
@@ -614,11 +618,7 @@ fn fixes_at<E>(
             }
         }
         OpCode::Eq | OpCode::Ne => {
-            out.bits.push(Fact {
-                x: c,
-                mask: BitVec::one(Width::W1),
-                value: BitVec::from_bool(want),
-            });
+            out.bits.push(Fact::bit(c, want));
             if (n.op == OpCode::Eq) != want {
                 return Ok(());
             }
@@ -661,40 +661,150 @@ fn fixes_at<E>(
             }
         }
         OpCode::Ult | OpCode::Ule => {
-            out.bits.push(Fact {
-                x: c,
-                mask: BitVec::one(Width::W1),
-                value: BitVec::from_bool(want),
-            });
-            let (x, y) = match (n.op, want) {
-                (OpCode::Ult, true) => (n.a, n.b),
-                (OpCode::Ule, false) => (n.b, n.a),
-                _ => return Ok(()),
-            };
-            // x <u y implies y != 0, quotient zero and remainder x. Probe the
-            // intern table so an unrelated guard does not trigger an arm walk.
-            let w = cx.width_of(x);
-            if let Some(q) = cx.find(&Node::new(OpCode::UDiv, w.bits(), x, y, 0)) {
-                out.bits.push(Fact {
-                    x: q,
-                    mask: BitVec::ones(w),
-                    value: BitVec::zero(w),
-                });
+            out.bits.push(Fact::bit(c, want));
+            if let (Some(ka), Some(kb)) = (cx.const_val(n.a), cx.const_val(n.b)) {
+                let cmp = if n.op == OpCode::Ult {
+                    CmpOp::Ult
+                } else {
+                    CmpOp::Ule
+                };
+                if BitVec::cmp_unchecked(cmp, &ka, &kb) != want {
+                    out.conflict = true;
+                }
+                return Ok(());
             }
-            if let Some(r) = cx.find(&Node::new(OpCode::URem, w.bits(), x, y, 0)) {
-                out.rels.push(RelFact::Full {
-                    hi: r,
-                    lo: x,
-                    op: RelOp::Equal,
-                });
+            let (strict, x, y) = match (n.op, want) {
+                (OpCode::Ult, true) => (true, n.a, n.b),
+                (OpCode::Ule, false) => (true, n.b, n.a),
+                (OpCode::Ule, true) => (false, n.a, n.b),
+                (OpCode::Ult, false) => (false, n.b, n.a),
+                _ => unreachable!(),
+            };
+            let w = cx.width_of(x);
+            if strict {
+                // x <u y implies y != 0, quotient zero and remainder x. Probe the
+                // intern table so an unrelated guard does not trigger an arm walk.
+                if let Some(q) = cx.find(&Node::new(OpCode::UDiv, w.bits(), x, y, 0)) {
+                    out.bits.push(Fact::exact(q, BitVec::ones(w), BitVec::zero(w)));
+                }
+                if let Some(r) = cx.find(&Node::new(OpCode::URem, w.bits(), x, y, 0)) {
+                    out.rels.push(RelFact::Full {
+                        hi: r,
+                        lo: x,
+                        op: RelOp::Equal,
+                    });
+                }
+                record_nonzero(cx, y, out);
+            }
+            // Upper bound on `x`: `x <u C` (`x <=u C - 1`) or `x <=u C` forces every bit
+            // strictly above the highest set bit of the inclusive upper bound to `0`.
+            if let Some(k) = cx.const_val(y) {
+                if strict && k.is_zero() {
+                    out.conflict = true;
+                    return Ok(());
+                }
+                let max_val = if strict {
+                    BitVec::bin_unchecked(BinOp::Sub, &k, &BitVec::one(w))
+                } else {
+                    k
+                };
+                let lz = leading_zeros(&max_val);
+                if lz > 0 {
+                    masked_soft(cx, x, high_mask(w, lz), BitVec::zero(w), out, depth + 1);
+                }
+            }
+            // Lower bound on `y`: `C <u y` (`C + 1 <=u y`) or `C <=u y` forces every leading
+            // `1` bit of the inclusive lower bound to `1`, and implies `y != 0` when > 0.
+            if let Some(k) = cx.const_val(x) {
+                if strict && k.is_ones() {
+                    out.conflict = true;
+                    return Ok(());
+                }
+                let min_val = if strict {
+                    BitVec::bin_unchecked(BinOp::Add, &k, &BitVec::one(w))
+                } else {
+                    k
+                };
+                let lo1 = leading_zeros(&bv_not(&min_val));
+                if lo1 > 0 {
+                    let m = high_mask(w, lo1);
+                    masked_soft(cx, y, m, m, out, depth + 1);
+                }
+                if !strict && !min_val.is_zero() {
+                    record_nonzero(cx, y, out);
+                }
+            }
+        }
+        OpCode::Slt | OpCode::Sle => {
+            out.bits.push(Fact::bit(c, want));
+            if let (Some(ka), Some(kb)) = (cx.const_val(n.a), cx.const_val(n.b)) {
+                let cmp = if n.op == OpCode::Slt {
+                    CmpOp::Slt
+                } else {
+                    CmpOp::Sle
+                };
+                if BitVec::cmp_unchecked(cmp, &ka, &kb) != want {
+                    out.conflict = true;
+                }
+                return Ok(());
+            }
+            let (strict, x, y) = match (n.op, want) {
+                (OpCode::Slt, true) => (true, n.a, n.b),
+                (OpCode::Sle, false) => (true, n.b, n.a),
+                (OpCode::Sle, true) => (false, n.a, n.b),
+                (OpCode::Slt, false) => (false, n.b, n.a),
+                _ => unreachable!(),
+            };
+            let w = cx.width_of(x);
+            let smin = BitVec::smin(w);
+            let smax = BitVec::smax(w);
+            let is_neg = |v: &BitVec| !bv_and(v, &smin).is_zero();
+            // Upper bound on `x`: `x <s C` or `x <=s C`.
+            if let Some(k) = cx.const_val(y) {
+                if strict && k == smin {
+                    out.conflict = true;
+                    return Ok(());
+                }
+                let hi_inc = if strict {
+                    BitVec::bin_unchecked(BinOp::Sub, &k, &BitVec::one(w))
+                } else {
+                    k
+                };
+                if is_neg(&hi_inc) {
+                    // `smin <=s x <=s hi_inc <=s -1`: sign bit is `1`, any leading zero bits
+                    // below the sign bit in `hi_inc` are `0`, and `x != 0`.
+                    let lz = leading_zeros(&bv_xor(&hi_inc, &smin));
+                    let m = high_mask(w, lz);
+                    masked_soft(cx, x, m, smin, out, depth + 1);
+                    record_nonzero(cx, x, out);
+                }
+            }
+            // Lower bound on `y`: `C <s y` or `C <=s y`.
+            if let Some(k) = cx.const_val(x) {
+                if strict && k == smax {
+                    out.conflict = true;
+                    return Ok(());
+                }
+                let lo_inc = if strict {
+                    BitVec::bin_unchecked(BinOp::Add, &k, &BitVec::one(w))
+                } else {
+                    k
+                };
+                if !is_neg(&lo_inc) {
+                    // `0 <=s lo_inc <=s y <=s smax`: sign bit is `0`, any leading one bits
+                    // below the sign bit in `lo_inc` are `1`, and `y != 0` when `lo_inc > 0`.
+                    let lz = leading_zeros(&bv_xor(&lo_inc, &smax));
+                    let m = high_mask(w, lz);
+                    let v = bv_and(&lo_inc, &m);
+                    masked_soft(cx, y, m, v, out, depth + 1);
+                    if !lo_inc.is_zero() {
+                        record_nonzero(cx, y, out);
+                    }
+                }
             }
         }
         OpCode::FEq if want => {
-            out.bits.push(Fact {
-                x: c,
-                mask: BitVec::one(Width::W1),
-                value: BitVec::from_bool(true),
-            });
+            out.bits.push(Fact::bit(c, true));
             if let Some(d) = cx.fp_desc(c) {
                 let f = d.format;
                 let pair = match (cx.const_val(n.a), cx.const_val(n.b)) {
@@ -716,11 +826,7 @@ fn fixes_at<E>(
                 }
             }
         }
-        _ => out.bits.push(Fact {
-            x: c,
-            mask: BitVec::one(Width::W1),
-            value: BitVec::from_bool(want),
-        }),
+        _ => out.bits.push(Fact::bit(c, want)),
     }
     Ok(())
 }
@@ -801,9 +907,56 @@ fn extract_relational_eq(cx: &Context, lhs: u32, rhs: u32, out: &mut GuardFacts)
     }
 }
 
-/// `x & mask == value`, read through shifts, extractions, extensions, complements, XORs, and
-/// full-width constant offsets across widths `1..=512`.
+/// Record `x != 0`, probing interned `Eq(x, 0)` / `Ne(x, 0)` comparisons without allocating.
+fn record_nonzero(cx: &Context, x: u32, out: &mut GuardFacts) {
+    if let Some(v) = cx.const_val(x) {
+        if v.is_zero() {
+            out.conflict = true;
+        }
+        return;
+    }
+    if !out.nonzero.contains(&x) {
+        out.nonzero.push(x);
+    }
+    let Some(z) = cx.find_const_u64(cx.wid(x), 0) else {
+        return;
+    };
+    for (a, b) in [(x, z), (z, x)] {
+        if let Some(eq_id) = cx.find(&Node::new(OpCode::Eq, 1, a, b, 0)) {
+            out.bits.push(Fact::bit(eq_id, false));
+        }
+        if let Some(ne_id) = cx.find(&Node::new(OpCode::Ne, 1, a, b, 0)) {
+            out.bits.push(Fact::bit(ne_id, true));
+        }
+    }
+}
+
+/// `x & mask == value`, read through shifts, rotations, extractions, extensions, complements,
+/// XORs, and full-width constant offsets across widths `1..=512`.
 fn masked(cx: &Context, x: u32, mask: BitVec, value: BitVec, out: &mut GuardFacts, depth: u32) {
+    masked_with(cx, x, mask, value, out, depth, true);
+}
+
+fn masked_soft(
+    cx: &Context,
+    x: u32,
+    mask: BitVec,
+    value: BitVec,
+    out: &mut GuardFacts,
+    depth: u32,
+) {
+    masked_with(cx, x, mask, value, out, depth, false);
+}
+
+fn masked_with(
+    cx: &Context,
+    x: u32,
+    mask: BitVec,
+    value: BitVec,
+    out: &mut GuardFacts,
+    depth: u32,
+    wrap: bool,
+) {
     if mask.is_zero() || cx.is_const(x) {
         if let Some(cv) = cx.const_val(x)
             && bv_and(&cv, &mask) != bv_and(&value, &mask)
@@ -834,7 +987,15 @@ fn masked(cx: &Context, x: u32, mask: BitVec, value: BitVec, out: &mut GuardFact
                         let v_wide = resize_bv(&value, src_w);
                         let m_up = bv_shl(&m_wide, by);
                         if resize_bv(&bv_lshr(&m_up, by), mask.width()) == mask {
-                            return masked(cx, n.a, m_up, bv_shl(&v_wide, by), out, depth + 1);
+                            return masked_with(
+                                cx,
+                                n.a,
+                                m_up,
+                                bv_shl(&v_wide, by),
+                                out,
+                                depth + 1,
+                                wrap,
+                            );
                         }
                     }
                 }
@@ -853,7 +1014,19 @@ fn masked(cx: &Context, x: u32, mask: BitVec, value: BitVec, out: &mut GuardFact
                     }
                     let m_down = bv_lshr(&mask, by);
                     let v_down = bv_lshr(&value, by);
-                    return masked(cx, n.a, m_down, v_down, out, depth + 1);
+                    return masked_with(cx, n.a, m_down, v_down, out, depth + 1, wrap);
+                }
+            }
+            OpCode::RotL | OpCode::RotR => {
+                if let Some(r_bv) = cx.const_val(n.b) {
+                    let inv = if n.op == OpCode::RotL {
+                        BinOp::RotR
+                    } else {
+                        BinOp::RotL
+                    };
+                    let rm = BitVec::bin_unchecked(inv, &mask, &r_bv);
+                    let rv = BitVec::bin_unchecked(inv, &value, &r_bv);
+                    return masked_with(cx, n.a, rm, rv, out, depth + 1, wrap);
                 }
             }
             OpCode::Zext => {
@@ -865,7 +1038,7 @@ fn masked(cx: &Context, x: u32, mask: BitVec, value: BitVec, out: &mut GuardFact
                 }
                 let m_in = resize_bv(&mask, iw);
                 let v_in = resize_bv(&value, iw);
-                return masked(cx, n.a, m_in, v_in, out, depth + 1);
+                return masked_with(cx, n.a, m_in, v_in, out, depth + 1, wrap);
             }
             OpCode::And => {
                 let pair = match (cx.const_val(n.a), cx.const_val(n.b)) {
@@ -878,7 +1051,15 @@ fn masked(cx: &Context, x: u32, mask: BitVec, value: BitVec, out: &mut GuardFact
                         out.conflict = true;
                         return;
                     }
-                    return masked(cx, y, bv_and(&mask, &k), bv_and(&value, &k), out, depth + 1);
+                    return masked_with(
+                        cx,
+                        y,
+                        bv_and(&mask, &k),
+                        bv_and(&value, &k),
+                        out,
+                        depth + 1,
+                        wrap,
+                    );
                 }
             }
             OpCode::Or => {
@@ -895,17 +1076,18 @@ fn masked(cx: &Context, x: u32, mask: BitVec, value: BitVec, out: &mut GuardFact
                         return;
                     }
                     let rem_m = bv_and(&mask, &bv_not(&k));
-                    return masked(cx, y, rem_m, bv_and(&value, &rem_m), out, depth + 1);
+                    return masked_with(cx, y, rem_m, bv_and(&value, &rem_m), out, depth + 1, wrap);
                 }
             }
             OpCode::Not => {
-                return masked(
+                return masked_with(
                     cx,
                     n.a,
                     mask,
                     bv_and(&bv_not(&value), &mask),
                     out,
                     depth + 1,
+                    wrap,
                 );
             }
             OpCode::Xor => {
@@ -915,35 +1097,38 @@ fn masked(cx: &Context, x: u32, mask: BitVec, value: BitVec, out: &mut GuardFact
                     _ => None,
                 };
                 if let Some((y, k)) = pair {
-                    return masked(
+                    return masked_with(
                         cx,
                         y,
                         mask,
                         bv_and(&bv_xor(&value, &k), &mask),
                         out,
                         depth + 1,
+                        wrap,
                     );
                 }
             }
             OpCode::Add if mask.is_ones() => match (cx.const_val(n.a), cx.const_val(n.b)) {
                 (None, Some(k)) => {
-                    return masked(
+                    return masked_with(
                         cx,
                         n.a,
                         mask,
                         BitVec::bin_unchecked(BinOp::Sub, &value, &k),
                         out,
                         depth + 1,
+                        wrap,
                     );
                 }
                 (Some(k), None) => {
-                    return masked(
+                    return masked_with(
                         cx,
                         n.b,
                         mask,
                         BitVec::bin_unchecked(BinOp::Sub, &value, &k),
                         out,
                         depth + 1,
+                        wrap,
                     );
                 }
                 (None, None) => {
@@ -957,23 +1142,25 @@ fn masked(cx: &Context, x: u32, mask: BitVec, value: BitVec, out: &mut GuardFact
             },
             OpCode::Sub if mask.is_ones() => match (cx.const_val(n.a), cx.const_val(n.b)) {
                 (None, Some(k)) => {
-                    return masked(
+                    return masked_with(
                         cx,
                         n.a,
                         mask,
                         BitVec::bin_unchecked(BinOp::Add, &value, &k),
                         out,
                         depth + 1,
+                        wrap,
                     );
                 }
                 (Some(k), None) => {
-                    return masked(
+                    return masked_with(
                         cx,
                         n.b,
                         mask,
                         BitVec::bin_unchecked(BinOp::Sub, &k, &value),
                         out,
                         depth + 1,
+                        wrap,
                     );
                 }
                 (None, None) if value.is_zero() => {
@@ -990,23 +1177,25 @@ fn masked(cx: &Context, x: u32, mask: BitVec, value: BitVec, out: &mut GuardFact
             },
             OpCode::Mul if mask.is_ones() => match (cx.const_val(n.a), cx.const_val(n.b)) {
                 (None, Some(k)) if k.bit(0) == Some(true) => {
-                    return masked(
+                    return masked_with(
                         cx,
                         n.a,
                         mask,
                         BitVec::bin_unchecked(BinOp::Mul, &value, &odd_inv(&k)),
                         out,
                         depth + 1,
+                        wrap,
                     );
                 }
                 (Some(k), None) if k.bit(0) == Some(true) => {
-                    return masked(
+                    return masked_with(
                         cx,
                         n.b,
                         mask,
                         BitVec::bin_unchecked(BinOp::Mul, &value, &odd_inv(&k)),
                         out,
                         depth + 1,
+                        wrap,
                     );
                 }
                 _ => {}
@@ -1019,7 +1208,7 @@ fn masked(cx: &Context, x: u32, mask: BitVec, value: BitVec, out: &mut GuardFact
                     }
                     let pm = BitVec::bin_unchecked(BinOp::Pext, &mask, &m);
                     let pv = BitVec::bin_unchecked(BinOp::Pext, &value, &m);
-                    return masked(cx, n.a, pm, pv, out, depth + 1);
+                    return masked_with(cx, n.a, pm, pv, out, depth + 1, wrap);
                 }
             }
             OpCode::Pext => {
@@ -1031,7 +1220,7 @@ fn masked(cx: &Context, x: u32, mask: BitVec, value: BitVec, out: &mut GuardFact
                     }
                     let pm = BitVec::bin_unchecked(BinOp::Pdep, &mask, &m);
                     let pv = BitVec::bin_unchecked(BinOp::Pdep, &value, &m);
-                    return masked(cx, n.a, pm, pv, out, depth + 1);
+                    return masked_with(cx, n.a, pm, pv, out, depth + 1, wrap);
                 }
             }
             _ => {}
@@ -1051,7 +1240,12 @@ fn masked(cx: &Context, x: u32, mask: BitVec, value: BitVec, out: &mut GuardFact
             }
         }
     }
-    out.bits.push(Fact { x, mask, value });
+    out.bits.push(Fact {
+        x,
+        mask,
+        value,
+        wrap,
+    });
 }
 
 fn resize_bv(v: &BitVec, w: Width) -> BitVec {
@@ -1289,6 +1483,7 @@ fn merge_bit_facts(facts: &[Fact]) -> Result<Vec<Fact>, ()> {
                 }
                 m.value = bv_or(&m.value, &f.value);
                 m.mask = bv_or(&m.mask, &f.mask);
+                m.wrap |= f.wrap;
             }
             None => {
                 if index_large {
@@ -1299,6 +1494,377 @@ fn merge_bit_facts(facts: &[Fact]) -> Result<Vec<Fact>, ()> {
         }
     }
     Ok(merged)
+}
+
+fn has_nonzero_conflict(merged: &[Fact], nonzero: &[u32]) -> bool {
+    !nonzero.is_empty()
+        && merged
+            .iter()
+            .any(|f| f.mask.is_ones() && f.value.is_zero() && nonzero.contains(&f.x))
+}
+
+fn merge_known(map: &mut IdMap<u32, (BitVec, BitVec)>, id: u32, mask: BitVec, value: BitVec) {
+    if mask.is_zero() {
+        return;
+    }
+    match map.entry(id) {
+        std::collections::hash_map::Entry::Occupied(mut e) => {
+            let (m, v) = e.get_mut();
+            let shared = bv_and(m, &mask);
+            if bv_and(&bv_xor(v, &value), &shared).is_zero() {
+                *v = bv_or(v, &value);
+                *m = bv_or(m, &mask);
+            }
+        }
+        std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert((mask, value));
+        }
+    }
+}
+
+/// Propagates forward known bit-facts (and `nonzero` witnesses) through `id`, returning
+/// `(Some(folded_id), None)` when `id` collapses directly to a constant or simpler operand,
+/// or `(None, Some((mask, value)))` when `id` carries derived known bits for its parents.
+fn fold_known_node(
+    cx: &mut Context,
+    id: u32,
+    known: &IdMap<u32, (BitVec, BitVec)>,
+    nonzero: &[u32],
+) -> Result<(Option<u32>, Option<(BitVec, BitVec)>), Error> {
+    if cx.is_const(id) {
+        return Ok((None, None));
+    }
+    let nd = cx.node(id);
+    let touches_known = nd.children().any(|c| known.contains_key(&c));
+    let touches_nz = matches!(nd.op, OpCode::Eq | OpCode::Ne)
+        && !nonzero.is_empty()
+        && (nonzero.contains(&nd.a) || nonzero.contains(&nd.b));
+    if !touches_known && !touches_nz {
+        return Ok((None, None));
+    }
+    let kb_of = |cx: &Context, x: u32| -> Option<(BitVec, BitVec)> {
+        if let Some(v) = cx.const_val(x) {
+            Some((BitVec::ones(v.width()), v))
+        } else {
+            known.get(&x).copied()
+        }
+    };
+    let w = cx.width_of(id);
+    match nd.op {
+        OpCode::Extract => {
+            if let Some((fm, fv)) = kb_of(cx, nd.a) {
+                let lo = nd.b as u16;
+                if let (Ok(em), Ok(ev)) = (fm.extract(lo, w), fv.extract(lo, w)) {
+                    if em.is_ones() {
+                        return Ok((Some(cx.mk_const(&ev)?), None));
+                    }
+                    if !em.is_zero() {
+                        return Ok((None, Some((em, ev))));
+                    }
+                }
+            }
+        }
+        OpCode::RotL | OpCode::RotR => {
+            if let Some(r_bv) = cx.const_val(nd.b)
+                && let Some((fm, fv)) = kb_of(cx, nd.a)
+            {
+                let bin = if nd.op == OpCode::RotL {
+                    BinOp::RotL
+                } else {
+                    BinOp::RotR
+                };
+                let rm = BitVec::bin_unchecked(bin, &fm, &r_bv);
+                let rv = BitVec::bin_unchecked(bin, &fv, &r_bv);
+                if rm.is_ones() {
+                    return Ok((Some(cx.mk_const(&rv)?), None));
+                }
+                if !rm.is_zero() {
+                    return Ok((None, Some((rm, rv))));
+                }
+            }
+        }
+        OpCode::LShr => {
+            if let Some(s) = cx.const_val(nd.b).and_then(|v| v.to_u64())
+                && s < u64::from(nd.width)
+                && let Some((fm, fv)) = kb_of(cx, nd.a)
+            {
+                let s32 = s as u32;
+                let sm = bv_or(&bv_lshr(&fm, s32), &high_mask(w, s32));
+                let sv = bv_lshr(&fv, s32);
+                if sm.is_ones() {
+                    return Ok((Some(cx.mk_const(&sv)?), None));
+                }
+                if !sm.is_zero() {
+                    return Ok((None, Some((sm, sv))));
+                }
+            }
+        }
+        OpCode::Shl => {
+            if let Some(s) = cx.const_val(nd.b).and_then(|v| v.to_u64())
+                && s < u64::from(nd.width)
+                && let Some((fm, fv)) = kb_of(cx, nd.a)
+            {
+                let s32 = s as u32;
+                let sm = bv_or(&bv_shl(&fm, s32), &low_mask(w, s32));
+                let sv = bv_shl(&fv, s32);
+                if sm.is_ones() {
+                    return Ok((Some(cx.mk_const(&sv)?), None));
+                }
+                if !sm.is_zero() {
+                    return Ok((None, Some((sm, sv))));
+                }
+            }
+        }
+        OpCode::AShr => {
+            if let Some(s_bv) = cx.const_val(nd.b)
+                && let Some((fm, fv)) = kb_of(cx, nd.a)
+            {
+                let max_s = u64::from(nd.width) - 1;
+                let s32 = s_bv.to_u64().map_or(max_s, |v| v.min(max_s)) as u32;
+                let sign_idx = nd.width - 1;
+                let sign_known = fm.bit(sign_idx) == Some(true);
+                let sign_one = fv.bit(sign_idx) == Some(true);
+                let hi = high_mask(w, s32);
+                let sm = if sign_known {
+                    bv_or(&bv_lshr(&fm, s32), &hi)
+                } else {
+                    bv_lshr(&fm, s32)
+                };
+                let sv = if sign_known && sign_one {
+                    bv_or(&bv_lshr(&fv, s32), &hi)
+                } else {
+                    bv_lshr(&fv, s32)
+                };
+                if sm.is_ones() {
+                    return Ok((Some(cx.mk_const(&sv)?), None));
+                }
+                if !sm.is_zero() {
+                    return Ok((None, Some((sm, sv))));
+                }
+            }
+        }
+        OpCode::Not => {
+            if let Some((fm, fv)) = kb_of(cx, nd.a) {
+                let ov = bv_and(&bv_not(&fv), &fm);
+                if fm.is_ones() {
+                    return Ok((Some(cx.mk_const(&ov)?), None));
+                }
+                return Ok((None, Some((fm, ov))));
+            }
+        }
+        OpCode::And => {
+            let const_pair = match (cx.const_val(nd.a), cx.const_val(nd.b)) {
+                (None, Some(m)) => Some((nd.a, m)),
+                (Some(m), None) => Some((nd.b, m)),
+                _ => None,
+            };
+            if let Some((x, m)) = const_pair {
+                if let Some((fm, fv)) = kb_of(cx, x) {
+                    let not_m = bv_not(&m);
+                    let om = bv_or(&fm, &not_m);
+                    let ov = bv_and(&fv, &m);
+                    if om.is_ones() {
+                        return Ok((Some(cx.mk_const(&ov)?), None));
+                    }
+                    let known_zero = bv_and(&fm, &bv_not(&fv));
+                    if bv_and(&known_zero, &not_m) == not_m {
+                        return Ok((Some(x), None));
+                    }
+                    return Ok((None, Some((om, ov))));
+                }
+            } else {
+                let zero = BitVec::zero(w);
+                let (ma, va) = kb_of(cx, nd.a).unwrap_or((zero, zero));
+                let (mb, vb) = kb_of(cx, nd.b).unwrap_or((zero, zero));
+                let z0 = bv_or(
+                    &bv_and(&ma, &bv_not(&va)),
+                    &bv_and(&mb, &bv_not(&vb)),
+                );
+                let o1 = bv_and(&va, &vb);
+                let om = bv_or(&z0, &o1);
+                if om.is_ones() {
+                    return Ok((Some(cx.mk_const(&o1)?), None));
+                }
+                if !om.is_zero() {
+                    return Ok((None, Some((om, o1))));
+                }
+            }
+        }
+        OpCode::Or => {
+            let const_pair = match (cx.const_val(nd.a), cx.const_val(nd.b)) {
+                (None, Some(m)) => Some((nd.a, m)),
+                (Some(m), None) => Some((nd.b, m)),
+                _ => None,
+            };
+            if let Some((x, m)) = const_pair {
+                if let Some((fm, fv)) = kb_of(cx, x) {
+                    let om = bv_or(&fm, &m);
+                    let ov = bv_or(&fv, &m);
+                    if om.is_ones() {
+                        return Ok((Some(cx.mk_const(&ov)?), None));
+                    }
+                    if bv_and(&fv, &m) == m {
+                        return Ok((Some(x), None));
+                    }
+                    return Ok((None, Some((om, ov))));
+                }
+            } else {
+                let zero = BitVec::zero(w);
+                let (ma, va) = kb_of(cx, nd.a).unwrap_or((zero, zero));
+                let (mb, vb) = kb_of(cx, nd.b).unwrap_or((zero, zero));
+                let o1 = bv_or(&va, &vb);
+                let z0 = bv_and(
+                    &bv_and(&ma, &bv_not(&va)),
+                    &bv_and(&mb, &bv_not(&vb)),
+                );
+                let om = bv_or(&z0, &o1);
+                if om.is_ones() {
+                    return Ok((Some(cx.mk_const(&o1)?), None));
+                }
+                if !om.is_zero() {
+                    return Ok((None, Some((om, o1))));
+                }
+            }
+        }
+        OpCode::Xor => {
+            if let (Some((ma, va)), Some((mb, vb))) = (kb_of(cx, nd.a), kb_of(cx, nd.b)) {
+                let om = bv_and(&ma, &mb);
+                let ov = bv_and(&bv_xor(&va, &vb), &om);
+                if om.is_ones() {
+                    return Ok((Some(cx.mk_const(&ov)?), None));
+                }
+                if !om.is_zero() {
+                    return Ok((None, Some((om, ov))));
+                }
+            }
+        }
+        OpCode::Zext => {
+            if let Some((fm, fv)) = kb_of(cx, nd.a) {
+                let hi = bv_not(&low_mask(w, u32::from(cx.wid(nd.a))));
+                let om = bv_or(&resize_bv(&fm, w), &hi);
+                let ov = resize_bv(&fv, w);
+                if om.is_ones() {
+                    return Ok((Some(cx.mk_const(&ov)?), None));
+                }
+                if !om.is_zero() {
+                    return Ok((None, Some((om, ov))));
+                }
+            }
+        }
+        OpCode::Sext => {
+            if let Some((fm, fv)) = kb_of(cx, nd.a) {
+                let iw = cx.wid(nd.a);
+                let sign_known = fm.bit(iw - 1) == Some(true);
+                let sign_one = fv.bit(iw - 1) == Some(true);
+                let hi = bv_not(&low_mask(w, u32::from(iw)));
+                let om = if sign_known {
+                    bv_or(&resize_bv(&fm, w), &hi)
+                } else {
+                    resize_bv(&fm, w)
+                };
+                let ov = if sign_known && sign_one {
+                    bv_or(&resize_bv(&fv, w), &hi)
+                } else {
+                    resize_bv(&fv, w)
+                };
+                if om.is_ones() {
+                    return Ok((Some(cx.mk_const(&ov)?), None));
+                }
+                if !om.is_zero() {
+                    return Ok((None, Some((om, ov))));
+                }
+            }
+        }
+        OpCode::Select => {
+            if let Some((mc, vc)) = kb_of(cx, nd.a)
+                && mc.is_ones()
+            {
+                return Ok((Some(if vc.is_zero() { nd.c } else { nd.b }), None));
+            }
+            if let (Some((mt, vt)), Some((mf, vf))) = (kb_of(cx, nd.b), kb_of(cx, nd.c)) {
+                let agree = bv_not(&bv_xor(&vt, &vf));
+                let om = bv_and(&bv_and(&mt, &mf), &agree);
+                let ov = bv_and(&vt, &om);
+                if om.is_ones() {
+                    return Ok((Some(cx.mk_const(&ov)?), None));
+                }
+                if !om.is_zero() {
+                    return Ok((None, Some((om, ov))));
+                }
+            }
+        }
+        OpCode::Eq | OpCode::Ne => {
+            let is_ne = nd.op == OpCode::Ne;
+            if (nonzero.contains(&nd.a) && cx.const_val(nd.b).is_some_and(|v| v.is_zero()))
+                || (nonzero.contains(&nd.b) && cx.const_val(nd.a).is_some_and(|v| v.is_zero()))
+            {
+                return Ok((Some(cx.mk_const_u64(1, u64::from(is_ne))?), None));
+            }
+            if let (Some((ma, va)), Some((mb, vb))) = (kb_of(cx, nd.a), kb_of(cx, nd.b)) {
+                let shared = bv_and(&ma, &mb);
+                if !bv_and(&bv_xor(&va, &vb), &shared).is_zero() {
+                    return Ok((Some(cx.mk_const_u64(1, u64::from(is_ne))?), None));
+                }
+            }
+        }
+        OpCode::Ult | OpCode::Ule => {
+            if let (Some((ma, va)), Some((mb, vb))) = (kb_of(cx, nd.a), kb_of(cx, nd.b)) {
+                let a_min = va;
+                let a_max = bv_or(&va, &bv_not(&ma));
+                let b_min = vb;
+                let b_max = bv_or(&vb, &bv_not(&mb));
+                let res = if nd.op == OpCode::Ult {
+                    if BitVec::cmp_unchecked(CmpOp::Ult, &a_max, &b_min) {
+                        Some(true)
+                    } else if BitVec::cmp_unchecked(CmpOp::Ule, &b_max, &a_min) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                } else if BitVec::cmp_unchecked(CmpOp::Ule, &a_max, &b_min) {
+                    Some(true)
+                } else if BitVec::cmp_unchecked(CmpOp::Ult, &b_max, &a_min) {
+                    Some(false)
+                } else {
+                    None
+                };
+                if let Some(b) = res {
+                    return Ok((Some(cx.mk_const_u64(1, u64::from(b))?), None));
+                }
+            }
+        }
+        OpCode::Slt | OpCode::Sle => {
+            if let (Some((ma, va)), Some((mb, vb))) = (kb_of(cx, nd.a), kb_of(cx, nd.b)) {
+                let ow = cx.width_of(nd.a);
+                let smin = BitVec::smin(ow);
+                let smax = BitVec::smax(ow);
+                let a_smin = bv_or(&va, &bv_and(&bv_not(&ma), &smin));
+                let a_smax = bv_or(&va, &bv_and(&bv_not(&ma), &smax));
+                let b_smin = bv_or(&vb, &bv_and(&bv_not(&mb), &smin));
+                let b_smax = bv_or(&vb, &bv_and(&bv_not(&mb), &smax));
+                let res = if nd.op == OpCode::Slt {
+                    if BitVec::cmp_unchecked(CmpOp::Slt, &a_smax, &b_smin) {
+                        Some(true)
+                    } else if BitVec::cmp_unchecked(CmpOp::Sle, &b_smax, &a_smin) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                } else if BitVec::cmp_unchecked(CmpOp::Sle, &a_smax, &b_smin) {
+                    Some(true)
+                } else if BitVec::cmp_unchecked(CmpOp::Slt, &b_smax, &a_smin) {
+                    Some(false)
+                } else {
+                    None
+                };
+                if let Some(b) = res {
+                    return Ok((Some(cx.mk_const_u64(1, u64::from(b))?), None));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok((None, None))
 }
 
 /// `e` with each node `gf` fixes bits or relations of specialized soundly.
@@ -1336,6 +1902,9 @@ fn put_in<E: From<Error>>(
         // Contradictory guard: unreachable branch, leave `e` unchanged.
         return Ok(e);
     };
+    if has_nonzero_conflict(&merged, &gf.nonzero) {
+        return Ok(e);
+    }
     let fact_ids: Option<crate::hash::IdSet<u32>> =
         (merged.len() > 8).then(|| merged.iter().map(|f| f.x).collect());
     let mut more = Vec::new();
@@ -1361,11 +1930,7 @@ fn put_in<E: From<Error>>(
                     && cx.wid(c) == 1
                     && !cx.is_const(c)
                 {
-                    more.push(Fact {
-                        x: c,
-                        mask: BitVec::one(Width::W1),
-                        value: BitVec::from_bool(f.value.is_zero()),
-                    });
+                    more.push(Fact::bit(c, f.value.is_zero()));
                 }
             }
         }
@@ -1384,6 +1949,7 @@ fn put_in<E: From<Error>>(
     };
     let relations = gf.rels.iter().chain(&implied);
     let may_apply = merged.iter().any(|f| f.x <= e)
+        || gf.nonzero.iter().any(|&x| x <= e)
         || relations.clone().any(|rel| match rel {
             RelFact::Disjoint { a, b } => has_mask_site && *a <= e && *b <= e,
             RelFact::Contained { subset, superset } => {
@@ -1409,20 +1975,25 @@ fn put_in<E: From<Error>>(
     let in_cone = &cone.members;
 
     let mut repl: IdMap<u32, u32> = IdMap::default();
+    let mut known: IdMap<u32, (BitVec, BitVec)> = IdMap::default();
     for f in merged {
         visit()?;
         if !in_cone.contains_key(&f.x) {
             continue;
         }
-        let v = cx.mk_const(&f.value)?;
-        let r = if f.mask.is_ones() {
-            v
-        } else {
+        if f.mask.is_ones() {
+            let v = cx.mk_const(&f.value)?;
+            repl.insert(f.x, v);
+        } else if f.wrap {
+            let v = cx.mk_const(&f.value)?;
             let keep = cx.mk_const(&bv_not(&f.mask))?;
             let rest = cx.c_bin(BinOp::And, f.x, keep)?;
-            cx.c_bin(BinOp::Or, rest, v)?
-        };
-        repl.insert(f.x, r);
+            let r = cx.c_bin(BinOp::Or, rest, v)?;
+            repl.insert(f.x, r);
+            merge_known(&mut known, r, f.mask, f.value);
+        } else {
+            merge_known(&mut known, f.x, f.mask, f.value);
+        }
     }
 
     let mut slice_rels: Vec<(u32, u32, BitVec, BitVec)> = Vec::new();
@@ -1514,6 +2085,11 @@ fn put_in<E: From<Error>>(
                         }
                     }
                 };
+                if let Some((km, kv)) = known.get(hi).copied()
+                    && !cx.is_const(r)
+                {
+                    merge_known(&mut known, r, km, kv);
+                }
                 repl.insert(*hi, r);
             }
             RelFact::Slice {
@@ -1529,14 +2105,24 @@ fn put_in<E: From<Error>>(
         }
     }
 
-    if repl.is_empty() && slice_rels.is_empty() {
+    let mut nonzero_set: Vec<u32> = Vec::new();
+    for &x in &gf.nonzero {
+        if in_cone.contains_key(&x) {
+            let target = repl.get(&x).copied().unwrap_or(x);
+            if !cx.is_const(target) && !nonzero_set.contains(&target) {
+                nonzero_set.push(target);
+            }
+        }
+    }
+
+    if repl.is_empty() && known.is_empty() && slice_rels.is_empty() && nonzero_set.is_empty() {
         return Ok(e);
     }
 
     // Bottom-up cone rebuild that applies full-node `repl`, local ring/xor simplification of
-    // substituted terms, AND site-scoped `slice_rels` (only rewriting `hi` inside consumers `u`
-    // whose demanded mask on `hi` lies inside `mask`, leaving any unmasked reads of `hi`
-    // completely untouched!).
+    // substituted terms, forward known-bit/nonzero folding, AND site-scoped `slice_rels` (only
+    // rewriting `hi` inside consumers `u` whose demanded mask on `hi` lies inside `mask`, leaving
+    // any unmasked reads of `hi` completely untouched!).
     let mut map: IdMap<u32, u32> = repl;
     for &u in &cone.order {
         visit()?;
@@ -1564,6 +2150,14 @@ fn put_in<E: From<Error>>(
             u
         };
         let mut final_u = u_rebuilt;
+        if !known.is_empty() || !nonzero_set.is_empty() {
+            let (folded, out_kb) = fold_known_node(cx, final_u, &known, &nonzero_set)?;
+            if let Some(f_id) = folded {
+                final_u = f_id;
+            } else if let Some((km, kv)) = out_kb {
+                merge_known(&mut known, final_u, km, kv);
+            }
+        }
         if !slice_rels.is_empty()
             && let Some((operand, dem_mask)) = super::demanded::observed(cx, u_rebuilt)
         {
@@ -1674,7 +2268,9 @@ pub(super) fn specialize_bool_bin(cx: &mut Context, n: u32) -> Result<Option<u32
     if all.is_empty() {
         return Ok(None);
     }
-    if merge_bit_facts(&all.bits).is_err() {
+    if merge_bit_facts(&all.bits)
+        .map_or(true, |m| has_nonzero_conflict(&m, &all.nonzero))
+    {
         return cx.mk_const_u64(1, u64::from(!want)).map(Some);
     }
     let op = if want { BinOp::And } else { BinOp::Or };
@@ -1743,18 +2339,16 @@ pub(crate) fn specialize_under_guards(
             let known = facts.known();
             let mask = bv_or(&known.known_zero(), &known.known_one());
             if !mask.is_zero() {
-                gf.bits.push(Fact {
-                    x: id,
-                    mask,
-                    value: known.known_one(),
-                });
+                gf.bits.push(Fact::exact(id, mask, known.known_one()));
             }
         }
     }
     if gf.is_empty() {
         return Ok(None);
     }
-    if merge_bit_facts(&gf.bits).is_err() {
+    if merge_bit_facts(&gf.bits)
+        .map_or(true, |m| has_nonzero_conflict(&m, &gf.nonzero))
+    {
         return cx.mk_const_u64(1, 0).map(Some);
     }
     enum SpecErr {
@@ -1907,10 +2501,14 @@ pub(super) fn push(
                         acc
                     } else {
                         let mut all_bits: Vec<Fact> = Vec::new();
+                        let mut all_nonzero: Vec<u32> = Vec::new();
                         for lf in &leaf_facts {
                             all_bits.extend_from_slice(&lf.bits);
+                            all_nonzero.extend_from_slice(&lf.nonzero);
                         }
-                        if merge_bit_facts(&all_bits).is_err() {
+                        if merge_bit_facts(&all_bits)
+                            .map_or(true, |m| has_nonzero_conflict(&m, &all_nonzero))
+                        {
                             cx.mk_const_u64(1, 0)?
                         } else {
                             let tier = |idx: usize| -> u8 {
@@ -2615,5 +3213,79 @@ mod budget_tests {
         assert_eq!(out.roots[0].end, End::Completed);
         assert_eq!(out.roots[0].expr, root);
         assert!(out.stats.pass_work > 3500);
+    }
+
+    #[test]
+    fn context_bound_facts_fold_extract_rotl_and_nonzero_select() {
+        use crate::ParseOptions;
+
+        let opt = ParseOptions::width(Width::W64);
+        let engine = Engine::builder()
+            .builtin()
+            .strategy(Strategy::deobfuscate())
+            .build()
+            .unwrap();
+
+        for (src, expected) in [
+            (
+                "select(x <u 0x100000000, extract<32, 1>(x), y:1)",
+                "select(x <u 0x100000000, 0, y)",
+            ),
+            (
+                "select(0 <=s x, ~(rotl(x, 51) & 0x4000000000000), 0)",
+                "sext<64>(0 <=s x)",
+            ),
+            (
+                "select(x <s 1, 0, select(x == 0, 1, x))",
+                "select(x <s 1, 0, x)",
+            ),
+            (
+                "select(x <=u 0xffffffff, extract<32, 8>(x), y:8)",
+                "select(0xffffffff <u x, y, 0)",
+            ),
+            (
+                "select(x <s 0, ~(rotl(x, 51) & 0x4000000000000), 0)",
+                "select(x <s 0, 0xfffbffffffffffff:64, 0)",
+            ),
+            (
+                "select(1 <=s x, select(x == 0, 1, x), 0)",
+                "select(1 <=s x, x, 0)",
+            ),
+        ] {
+            let mut cx = Context::new();
+            let e = cx.parse(src, &opt).unwrap();
+            let out = engine
+                .run(&mut cx, &[e], Run::default().with_per_call(Budget::fuel(1 << 14)))
+                .unwrap();
+            let got = cx.display(out.roots[0].expr).to_string();
+            assert_eq!(got, expected, "input: {src}");
+        }
+
+        // Direct `specialize_arm` check: `~(rotl(x, 51) & 0x4000000000000)` folds to `-1` under `0 <=s x`.
+        {
+            let mut cx = Context::new();
+            let sel = cx
+                .parse("select(0 <=s x, ~(rotl(x, 51) & 0x4000000000000), 0)", &opt)
+                .unwrap()
+                .index();
+            let sn = cx.node(sel);
+            let arm = specialize_arm(&mut cx, sn.b, sn.a, true).unwrap();
+            assert_eq!(cx.const_val(arm), Some(BitVec::ones(Width::W64)));
+        }
+
+        // Soundness check: `x <u 0x100000000` must NOT fold bit 31, and `x <s 1` (true arm)
+        // includes `x == 0`, so `select(x == 0, 1, x)` must NOT drop the `x == 0` guard there.
+        for (src, forbidden) in [
+            ("select(x <u 0x100000000, extract<31, 1>(x), y:1)", "select(x <u 0x100000000, 0, y)"),
+            ("select(x <s 1, select(x == 0, 1, x), 0)", "select(x <s 1, x, 0)"),
+        ] {
+            let mut cx = Context::new();
+            let e = cx.parse(src, &opt).unwrap();
+            let out = engine
+                .run(&mut cx, &[e], Run::default().with_per_call(Budget::fuel(1 << 14)))
+                .unwrap();
+            let got = cx.display(out.roots[0].expr).to_string();
+            assert_ne!(got, forbidden, "unsound fold on {src}: got {got}");
+        }
     }
 }

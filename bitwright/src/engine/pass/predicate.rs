@@ -47,6 +47,13 @@ use crate::value::narrow::{self, mask};
 /// The most operations (leaves and constants included) a predicate's cone may have.
 const MAX_OPS: usize = 48;
 
+/// The most operations a single-leaf low-bit Boolean predicate's cone may have.
+const MAX_BOOL_OPS: usize = 128;
+
+/// The fewest operations required before trying single-leaf low-bit Boolean recovery without a
+/// non-constant product (avoids churning trivial comparisons).
+const MIN_BOOL_OPS: usize = 8;
+
 /// The most leaves.
 const MAX_LEAVES: usize = 4;
 
@@ -88,6 +95,8 @@ enum Op {
 /// A predicate's cone as a program over its leaves (in post-order, the predicate last).
 struct Prog {
     ops: Vec<Op>,
+    /// The `Context` node id for each operation (`u32::MAX` for synthetic predicate ops).
+    node_ids: Vec<u32>,
     /// The width of each operation's result (at most 128).
     widths: Vec<u16>,
     /// The width of each leaf.
@@ -102,6 +111,11 @@ struct Prog {
     /// The fewest low bits of every leaf that fix each operation's value in full (at most the
     /// widest leaf's width: every value is fixed by every bit).
     fixed: Vec<u32>,
+    /// For every `m >= 1`, the low `m` bits of this operation depend only on the low
+    /// `shift[j] + m` bits of every leaf.
+    shift: Vec<u32>,
+    /// Every bit of this operation at index `>= nz_bits[j]` is statically known to be `0`.
+    nz_bits: Vec<u32>,
     /// Whether a product of two values that depend on one leaf is among the operations.
     square: bool,
 }
@@ -201,17 +215,66 @@ fn bit_len(c: u128) -> u32 {
     128 - c.leading_zeros()
 }
 
+/// Zero-allocation pre-check for single-leaf 1-bit Boolean predicates within [`MAX_BOOL_OPS`].
+fn single_leaf_bool_candidate(cx: &Context, root: u32) -> bool {
+    if cx.wid(root) != 1 || cx.const_val(root).is_some() || !interpreted(cx, root) {
+        return false;
+    }
+    let mut seen = [0u32; MAX_BOOL_OPS];
+    let mut stack = [0u32; MAX_BOOL_OPS];
+    seen[0] = root;
+    stack[0] = root;
+    let (mut n, mut top) = (1, 1);
+    let mut leaf: Option<u32> = None;
+    while top > 0 {
+        top -= 1;
+        let i = stack[top];
+        if cx.const_val(i).is_some() {
+            continue;
+        }
+        if !interpreted(cx, i) {
+            match leaf {
+                None => leaf = Some(i),
+                Some(prev) if prev == i => {}
+                Some(_) => return false,
+            }
+            continue;
+        }
+        for c in cx.node(i).children() {
+            if seen[..n].contains(&c) {
+                continue;
+            }
+            if n == MAX_BOOL_OPS {
+                return false;
+            }
+            (seen[n], stack[top]) = (c, c);
+            n += 1;
+            top += 1;
+        }
+    }
+    leaf.is_some() && n >= MIN_BOOL_OPS
+}
+
 /// Compiles the cones of the predicate's nodes and the predicate on them, or `None` past the
 /// caps.
 fn compile(cx: &Context, pred: Pred) -> Option<Prog> {
+    compile_bounded(cx, pred, MAX_OPS, MAX_LEAVES)
+}
+
+/// Compiles the cones of the predicate's nodes up to `max_ops` operations and `max_leaves`
+/// leaves, or `None` past the caps.
+fn compile_bounded(cx: &Context, pred: Pred, max_ops: usize, max_leaves: usize) -> Option<Prog> {
     let mut p = Prog {
         ops: Vec::new(),
+        node_ids: Vec::new(),
         widths: Vec::new(),
         leaves: Vec::new(),
         leaf_ids: Vec::new(),
         deps: Vec::new(),
         closed: Vec::new(),
         fixed: Vec::new(),
+        shift: Vec::new(),
+        nz_bits: Vec::new(),
         square: false,
     };
     let mut at: IdMap<u32, usize> = IdMap::default();
@@ -250,16 +313,16 @@ fn compile(cx: &Context, pred: Pred) -> Option<Prog> {
                 }
             }
         } else {
-            if p.leaves.len() >= MAX_LEAVES {
+            if p.leaves.len() >= max_leaves {
                 return None;
             }
             p.leaves.push(node.width);
             p.leaf_ids.push(i);
             Op::Leaf(p.leaves.len() - 1)
         };
-        p.push(op, node.width);
+        p.push(op, node.width, i);
         at.insert(i, p.ops.len() - 1);
-        if p.ops.len() > MAX_OPS {
+        if p.ops.len() > max_ops {
             return None;
         }
     }
@@ -269,31 +332,46 @@ fn compile(cx: &Context, pred: Pred) -> Option<Prog> {
                 return None;
             }
         }
-        Pred::Cmp(op, a, b) => p.push(Op::Cmp(op, at[&a], at[&b]), 1),
+        Pred::Cmp(op, a, b) => p.push(Op::Cmp(op, at[&a], at[&b]), 1, u32::MAX),
         Pred::NonZero(a) => {
-            p.push(Op::Const(0), cx.wid(a));
-            p.push(Op::Cmp(CmpOp::Ne, at[&a], p.ops.len() - 1), 1);
+            p.push(Op::Const(0), cx.wid(a), u32::MAX);
+            p.push(Op::Cmp(CmpOp::Ne, at[&a], p.ops.len() - 1), 1, u32::MAX);
         }
-        Pred::Bit(a, k) => p.push(Op::Extract(at[&a], k), 1),
+        Pred::Bit(a, k) => p.push(Op::Extract(at[&a], k), 1, u32::MAX),
     }
     Some(p)
 }
 
 impl Prog {
-    /// Appends `op` (of width `w`) with what is known of it statically.
-    fn push(&mut self, op: Op, w: u16) {
+    /// Appends `op` (of width `w`, from `node_id`) with what is known of it statically.
+    fn push(&mut self, op: Op, w: u16, node_id: u32) {
         let konst = |j: usize| match self.ops[j] {
             Op::Const(c) => Some(c),
             _ => None,
         };
-        let (deps, closed, fixed) = match op {
-            Op::Leaf(i) => (1u8 << i, true, u32::from(self.leaves[i])),
-            Op::Const(_) => (0, true, 0),
-            Op::Un(u, a) => (
-                self.deps[a],
-                matches!(u, UnOp::Not | UnOp::Neg) && self.closed[a],
-                self.fixed[a],
+        let (deps, closed, fixed, shift, nz_bits) = match op {
+            Op::Leaf(i) => (
+                1u8 << i,
+                true,
+                u32::from(self.leaves[i]),
+                0,
+                u32::from(w),
             ),
+            Op::Const(c) => (0, true, 0, 0, bit_len(c)),
+            Op::Un(u, a) => {
+                let low_ok = matches!(u, UnOp::Not | UnOp::Neg);
+                let fixed = self.fixed[a];
+                let shift = if low_ok {
+                    self.shift[a]
+                } else {
+                    fixed.saturating_sub(1)
+                };
+                let nz = match u {
+                    UnOp::Popcnt | UnOp::Clz | UnOp::Ctz => bit_len(u128::from(w)),
+                    _ => u32::from(w),
+                };
+                (self.deps[a], low_ok && self.closed[a], fixed, shift, nz)
+            }
             Op::Bin(b, x, y) => {
                 let (lx, ly) = (self.closed[x], self.closed[y]);
                 let both = self.fixed[x].max(self.fixed[y]);
@@ -305,57 +383,168 @@ impl Prog {
                     BinOp::URem => lx && konst(y).is_some_and(|d| d.is_power_of_two()),
                     _ => false,
                 };
-                // A mask, or a remainder by a power of two, of low bits keeps the value in them.
-                let fixed = match (b, konst(x), konst(y)) {
-                    (BinOp::And, _, Some(c)) if lx => both.min(bit_len(c)),
-                    (BinOp::And, Some(c), _) if ly => both.min(bit_len(c)),
-                    (BinOp::URem, _, Some(d)) if lx && d.is_power_of_two() => {
-                        both.min(d.trailing_zeros())
+                let nz = match b {
+                    BinOp::And => self.nz_bits[x].min(self.nz_bits[y]),
+                    BinOp::Or | BinOp::Xor => self.nz_bits[x].max(self.nz_bits[y]),
+                    BinOp::Add => self.nz_bits[x]
+                        .max(self.nz_bits[y])
+                        .saturating_add(1)
+                        .min(u32::from(w)),
+                    BinOp::Mul => self.nz_bits[x]
+                        .saturating_add(self.nz_bits[y])
+                        .min(u32::from(w)),
+                    BinOp::Shl => match konst(y) {
+                        Some(s) if s >= u128::from(w) => 0,
+                        Some(s) => self.nz_bits[x].saturating_add(s as u32).min(u32::from(w)),
+                        None => u32::from(w),
+                    },
+                    BinOp::LShr => match konst(y) {
+                        Some(s) if s >= u128::from(w) => 0,
+                        Some(s) => self.nz_bits[x].saturating_sub(s as u32),
+                        None => self.nz_bits[x],
+                    },
+                    BinOp::URem => match konst(y) {
+                        Some(d) if d.is_power_of_two() => self.nz_bits[x].min(d.trailing_zeros()),
+                        _ => u32::from(w),
+                    },
+                    _ => u32::from(w),
+                };
+                // A mask (constant or narrow zero-extended value), or a remainder by a power of
+                // two, only reads the low `nz` bits of the other operand.
+                let fixed = match b {
+                    BinOp::And => {
+                        let fx = if self.nz_bits[y] == 0 {
+                            0
+                        } else {
+                            self.fixed[x].min(self.shift[x].saturating_add(self.nz_bits[y]))
+                        };
+                        let fy = if self.nz_bits[x] == 0 {
+                            0
+                        } else {
+                            self.fixed[y].min(self.shift[y].saturating_add(self.nz_bits[x]))
+                        };
+                        fx.max(fy)
                     }
+                    BinOp::URem => match konst(y) {
+                        Some(d) if d.is_power_of_two() => {
+                            let tz = d.trailing_zeros();
+                            if tz == 0 {
+                                0
+                            } else {
+                                self.fixed[x].min(self.shift[x].saturating_add(tz))
+                            }
+                        }
+                        _ => both,
+                    },
+                    BinOp::Shl | BinOp::LShr => match konst(y) {
+                        Some(s) if s >= u128::from(w) => 0,
+                        _ => both,
+                    },
                     _ => both,
+                };
+                let shift = match b {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor => {
+                        self.shift[x].max(self.shift[y])
+                    }
+                    BinOp::Shl => match konst(y) {
+                        Some(s) if s >= u128::from(w) => 0,
+                        Some(_) => self.shift[x],
+                        None => fixed.saturating_sub(1),
+                    },
+                    BinOp::LShr => match konst(y) {
+                        Some(s) if s >= u128::from(w) => 0,
+                        Some(s) => self.shift[x].saturating_add(s as u32),
+                        None => fixed.saturating_sub(1),
+                    },
+                    BinOp::URem if konst(y).is_some_and(|d| d.is_power_of_two()) => self.shift[x],
+                    _ => fixed.saturating_sub(1),
                 };
                 if b == BinOp::Mul && self.deps[x] & self.deps[y] != 0 {
                     self.square = true;
                 }
-                (self.deps[x] | self.deps[y], closed, fixed)
+                (self.deps[x] | self.deps[y], closed, fixed, shift, nz)
             }
-            Op::Cmp(_, x, y) => (
-                self.deps[x] | self.deps[y],
-                false,
-                self.fixed[x].max(self.fixed[y]),
-            ),
-            Op::Zext(a) | Op::Sext(a) => (self.deps[a], self.closed[a], self.fixed[a]),
-            Op::Extract(a, lo) => (
+            Op::Cmp(_, x, y) => {
+                let fixed = self.fixed[x].max(self.fixed[y]);
+                (
+                    self.deps[x] | self.deps[y],
+                    false,
+                    fixed,
+                    fixed.saturating_sub(1),
+                    1,
+                )
+            }
+            Op::Zext(a) => (
                 self.deps[a],
-                self.closed[a] && lo == 0,
-                if self.closed[a] {
-                    self.fixed[a].min(u32::from(lo) + u32::from(w))
+                self.closed[a],
+                self.fixed[a],
+                self.shift[a],
+                self.nz_bits[a],
+            ),
+            Op::Sext(a) => (
+                self.deps[a],
+                self.closed[a],
+                self.fixed[a],
+                self.shift[a],
+                u32::from(w),
+            ),
+            Op::Extract(a, lo) => {
+                let shift = self.shift[a].saturating_add(u32::from(lo));
+                let fixed = self.fixed[a].min(shift.saturating_add(u32::from(w)));
+                let nz = self.nz_bits[a]
+                    .saturating_sub(u32::from(lo))
+                    .min(u32::from(w));
+                (self.deps[a], self.closed[a] && lo == 0, fixed, shift, nz)
+            }
+            Op::Concat(h, l) => {
+                let wl = u32::from(self.widths[l]);
+                let nz = if self.nz_bits[h] == 0 {
+                    self.nz_bits[l]
                 } else {
-                    self.fixed[a]
-                },
-            ),
-            Op::Concat(h, l) => (
-                self.deps[h] | self.deps[l],
-                self.closed[h] && self.closed[l],
-                self.fixed[h].max(self.fixed[l]),
-            ),
-            Op::Select(c, a, b) => (
-                self.deps[c] | self.deps[a] | self.deps[b],
-                false,
-                self.fixed[c].max(self.fixed[a]).max(self.fixed[b]),
-            ),
+                    wl.saturating_add(self.nz_bits[h]).min(u32::from(w))
+                };
+                (
+                    self.deps[h] | self.deps[l],
+                    self.closed[h] && self.closed[l],
+                    self.fixed[h].max(self.fixed[l]),
+                    self.shift[h].max(self.shift[l]),
+                    nz,
+                )
+            }
+            Op::Select(c, a, b) => {
+                let fixed = self.fixed[c].max(self.fixed[a]).max(self.fixed[b]);
+                let shift = self.fixed[c]
+                    .saturating_sub(1)
+                    .max(self.shift[a])
+                    .max(self.shift[b]);
+                (
+                    self.deps[c] | self.deps[a] | self.deps[b],
+                    false,
+                    fixed,
+                    shift,
+                    self.nz_bits[a].max(self.nz_bits[b]),
+                )
+            }
         };
-        // A value of `w` bits whose low bits the leaves' low bits fix is fixed by `w` of them.
-        let fixed = if closed {
-            fixed.min(u32::from(w))
+        // A value of `w` bits is fixed by `shift + w` low bits of every leaf.
+        let fixed = if deps == 0 {
+            0
         } else {
-            fixed
+            fixed.min(shift.saturating_add(u32::from(w)))
+        };
+        let shift = if deps == 0 {
+            0
+        } else {
+            shift.min(fixed.saturating_sub(1))
         };
         self.ops.push(op);
+        self.node_ids.push(node_id);
         self.widths.push(w);
         self.deps.push(deps);
         self.closed.push(closed || deps == 0);
-        self.fixed.push(if deps == 0 { 0 } else { fixed });
+        self.fixed.push(fixed);
+        self.shift.push(shift);
+        self.nz_bits.push(nz_bits);
     }
 
     /// Whether the search over the low bits can conclude (with a product of a value with
@@ -1175,23 +1364,44 @@ pub(crate) fn constant(cx: &Context, pred: Pred) -> (Option<bool>, u64) {
     (out, work * len)
 }
 
-/// A predicate over one value that only its low bits decide, as a test of the fewest of them:
-/// `(x, j, t)` when it holds exactly where `t[trunc<j>(x)]`, and the work it took. So
-/// `(x·x & 7) == 1` is `x` odd, `(x·x & 15) == 0` is `trunc<2>(x) == 0`, and `x·(x + 1) & 3`
-/// is 2 where `x` is 1 or 2 modulo 4: the disguise of a parity or alignment test comes off.
-pub(crate) fn residue_test(cx: &Context, n: u32) -> (Option<(u32, u16, Vec<bool>)>, u64) {
-    if !has_product(cx, &[n]) {
+/// Result of recovering a single-leaf 1-bit predicate decided by at most [`RECOVER_BITS`] low bits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum LowBitRecovery {
+    /// Identically `true` or `false` on all inputs.
+    Const(bool),
+    /// Depends only on `extract<lo, width>(leaf)` with truth table `truth` of length `1 << width`.
+    Window {
+        leaf: u32,
+        lo: u16,
+        width: u16,
+        truth: Vec<bool>,
+    },
+}
+
+/// A predicate over one value that only its low bits decide, recovered either as a constant
+/// truth value or as a test of the minimal contiguous bit window `extract<lo, width>(x)`.
+/// Handles both product-based residue disguises (e.g. `(x·x & 7) == 1` -> `trunc<1>(x)`) and
+/// larger single-leaf low-bit Boolean MBA predicates up to [`MAX_BOOL_OPS`] operations.
+pub(super) fn low_bit_recover(cx: &Context, n: u32) -> (Option<LowBitRecovery>, u64) {
+    let has_prod = has_product(cx, &[n]);
+    let single_bool = !has_prod && single_leaf_bool_candidate(cx, n);
+    if !has_prod && !single_bool {
         return (None, MAX_OPS as u64);
     }
-    let Some(p) = compile(cx, Pred::Node(n)) else {
-        return (None, 2 * MAX_OPS as u64);
+    let max_ops = if single_bool { MAX_BOOL_OPS } else { MAX_OPS };
+    let Some(p) = compile_bounded(cx, Pred::Node(n), max_ops, 1) else {
+        return (None, 2 * max_ops as u64);
     };
-    let k = p.fixed[p.ops.len() - 1];
     let len = p.ops.len() as u64;
-    if p.leaves.len() != 1 || k == 0 || k > RECOVER_BITS || k >= u32::from(p.leaves[0]) {
+    if p.leaves.len() != 1 {
         return (None, 3 * len);
     }
-    // The truth table over the value's low `k` bits.
+    let leaf_w = u32::from(p.leaves[0]);
+    let k = p.fixed[p.ops.len() - 1].min(leaf_w);
+    if k > RECOVER_BITS || (!single_bool && p.ops.len() < MIN_BOOL_OPS && (k == 0 || k >= leaf_w)) {
+        return (None, 3 * len);
+    }
+    // Evaluate the truth table over the leaf's low `k` bits.
     let size = 1usize << k;
     let mut vals = vec![V::Unknown; p.ops.len()];
     let mut table = vec![false; size];
@@ -1202,15 +1412,120 @@ pub(crate) fn residue_test(cx: &Context, n: u32) -> (Option<(u32, u16, Vec<bool>
         }
     }
     let work = (size as u64 + 3) * len;
-    // The fewest low bits it depends on.
-    let j = (1..=k)
-        .find(|&j| (0..size).all(|r| table[r] == table[r & ((1 << j) - 1)]))
-        .unwrap_or(k);
-    table.truncate(1 << j);
-    if table.iter().all(|&t| t) || !table.iter().any(|&t| t) {
-        return (None, work);
+    if table.iter().all(|&t| t) {
+        return (Some(LowBitRecovery::Const(true)), work);
     }
-    (Some((p.leaf_ids[0], j as u16, table)), work)
+    if !table.iter().any(|&t| t) {
+        return (Some(LowBitRecovery::Const(false)), work);
+    }
+    // Helper: minimal contiguous bit window `(lo, width, reduced)` covering all influential bits.
+    let min_window = |tbl: &[bool]| -> (u16, u16, Vec<bool>) {
+        let mut lo = k;
+        let mut hi = 0u32;
+        for b in 0..k {
+            let bit = 1usize << b;
+            if (0..size).any(|r| (r & bit) == 0 && tbl[r] != tbl[r | bit]) {
+                lo = lo.min(b);
+                hi = hi.max(b);
+            }
+        }
+        let width = hi - lo + 1;
+        let reduced: Vec<bool> = (0..(1usize << width))
+            .map(|idx| tbl[idx << lo])
+            .collect();
+        (lo as u16, width as u16, reduced)
+    };
+    let is_single_cmp = |w: u16, tbl: &[bool]| -> bool {
+        if w == 1 {
+            return true;
+        }
+        let n = tbl.len();
+        let transitions = (0..n).filter(|&i| tbl[i] != tbl[(i + 1) % n]).count();
+        transitions <= 2
+    };
+
+    let (mut best_leaf, mut best_lo, mut best_w, mut best_truth) = {
+        let (lo, w, red) = min_window(&table);
+        (p.leaf_ids[0], lo, w, red)
+    };
+    // If the leaf's truth table is scattered (e.g. predicate is a simple bit-window test on an
+    // affine transform `u = a * leaf + b` with odd `a`), check low-bit-closed sub-nodes `u`
+    // whose low `k` bits biject with `leaf`'s low `k` bits.
+    if !is_single_cmp(best_w, &best_truth) && k > 0 {
+        let mask_k = (size - 1) as u128;
+        let candidates: Vec<usize> = p
+            .ops
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, op)| {
+                (p.closed[idx]
+                    && p.deps[idx] != 0
+                    && u32::from(p.widths[idx]) >= k
+                    && p.node_ids[idx] != u32::MAX
+                    && p.node_ids[idx] != p.leaf_ids[0]
+                    && matches!(
+                        op,
+                        Op::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Xor, _, _)
+                    ))
+                .then_some(idx)
+            })
+            .collect();
+        if !candidates.is_empty() {
+            let mut u_vals: Vec<Vec<usize>> = vec![vec![0; size]; candidates.len()];
+            let mut ok = vec![true; candidates.len()];
+            for r in 0..size {
+                let _ = eval_low(&p, k, &[r as u128], &mut vals);
+                for (ci, &u_idx) in candidates.iter().enumerate() {
+                    if !ok[ci] {
+                        continue;
+                    }
+                    match bits(vals[u_idx]) {
+                        Some((uv, kb)) if kb >= k => u_vals[ci][r] = (uv & mask_k) as usize,
+                        _ => ok[ci] = false,
+                    }
+                }
+            }
+            let mut seen = vec![false; size];
+            let mut u_table = vec![false; size];
+            for (ci, &u_idx) in candidates.iter().enumerate() {
+                if !ok[ci] {
+                    continue;
+                }
+                seen.fill(false);
+                let mut bijective = true;
+                for r in 0..size {
+                    let ur = u_vals[ci][r];
+                    if seen[ur] {
+                        bijective = false;
+                        break;
+                    }
+                    seen[ur] = true;
+                    u_table[ur] = table[r];
+                }
+                if !bijective {
+                    continue;
+                }
+                let (lo, w, red) = min_window(&u_table);
+                if is_single_cmp(w, &red)
+                    && (!is_single_cmp(best_w, &best_truth) || w < best_w)
+                {
+                    best_leaf = p.node_ids[u_idx];
+                    best_lo = lo;
+                    best_w = w;
+                    best_truth = red;
+                }
+            }
+        }
+    }
+    (
+        Some(LowBitRecovery::Window {
+            leaf: best_leaf,
+            lo: best_lo,
+            width: best_w,
+            truth: best_truth,
+        }),
+        work,
+    )
 }
 
 /// Whether `root`'s low-bit-closed or interpreted cone (within [`MAX_OPS`] nodes) has a
@@ -1275,12 +1590,15 @@ fn has_product_value(cx: &Context, root: u32) -> bool {
 fn compile_value(cx: &Context, root: u32) -> Option<Prog> {
     let mut p = Prog {
         ops: Vec::new(),
+        node_ids: Vec::new(),
         widths: Vec::new(),
         leaves: Vec::new(),
         leaf_ids: Vec::new(),
         deps: Vec::new(),
         closed: Vec::new(),
         fixed: Vec::new(),
+        shift: Vec::new(),
+        nz_bits: Vec::new(),
         square: false,
     };
     let wide = cx.wid(root) > 128;
@@ -1354,7 +1672,7 @@ fn compile_value(cx: &Context, root: u32) -> Option<Prog> {
                     } else {
                         u128::from(sv.limbs()[0])
                     };
-                    p.push(Op::Const(sh), 128);
+                    p.push(Op::Const(sh), 128, u32::MAX);
                     let sh_idx = p.ops.len() - 1;
                     Op::Bin(BinOp::Shl, a, sh_idx)
                 }
@@ -1376,7 +1694,7 @@ fn compile_value(cx: &Context, root: u32) -> Option<Prog> {
             p.leaf_ids.push(i);
             Op::Leaf(p.leaves.len() - 1)
         };
-        p.push(op, eff_w);
+        p.push(op, eff_w, i);
         at.insert(i, p.ops.len() - 1);
         if p.ops.len() > MAX_OPS {
             return None;
@@ -1495,16 +1813,168 @@ pub(super) fn decide(r: &mut Runner<'_, '_>, cx: &Context, n: u32) -> Result<Opt
     Ok(out)
 }
 
-/// [`residue_test`] for the compares pass, charged to the call's pass work.
+/// [`low_bit_recover`] for the compares pass, charged to the call's pass work.
 pub(super) fn recover(
     r: &mut Runner<'_, '_>,
     cx: &Context,
     n: u32,
-) -> Result<Option<(u32, u16, Vec<bool>)>, Stop> {
+) -> Result<Option<LowBitRecovery>, Stop> {
     if cx.wid(n) != 1 || cx.const_val(n).is_some() {
         return Ok(None);
     }
-    let (out, work) = residue_test(cx, n);
+    let (out, work) = low_bit_recover(cx, n);
     r.meter.charge(Counter::PassWork, work / 64 + 1)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ParseOptions, Width};
+
+    #[test]
+    fn low_bit_recover_handles_single_leaf_bool_mba_patterns() {
+        let mut cx = Context::new();
+        let o64 = ParseOptions::width(Width::W64);
+
+        // 1a. Constant-folding single-leaf low-7-bit Boolean MBA: identically `true` on all 128/128 residues.
+        let p_319b_const = cx
+            .parse(
+                "let %0 = v75:64 * 0xb48be4cf42b4eced; \
+                 let %1 = %0 + 0xe51a5e7d40f5d90c; \
+                 let %2 = extract<4, 1>(%1); \
+                 let %3 = ~%2; \
+                 let %4 = extract<5, 1>(%1); \
+                 let %5 = extract<6, 8>(%1); \
+                 let %6 = extract<4, 8>(%1); \
+                 let %7 = %6 & 1; \
+                 let %8 = extract<3, 8>(%1); \
+                 let %9 = %5 & 1 & %8; \
+                 let %10 = extract<5, 8>(%1); \
+                 let %11 = extract<6, 1>(%1); \
+                 let %12 = extract<3, 1>(%1); \
+                 ((%3 != (%1 & 72 == 72)) \
+                  | (%4 == (~((~%5 & %7) + %9 - (%9 & %10) - 2 \
+                    ^ (~((%10 & %8) + (%6 & %10) + (%7 & %8) - (%10 & %5 & %6 & %8) \
+                      ^ (zext<8>(~%11 | %12) & %10 ^ zext<8>(%3))) & 1 \
+                      ^ (trunc<8>(%1) >>u 4 & 1 ^ zext<8>(87 <u %0 + 76 & 127) ^ 1))) \
+                    == zext<8>((~%12 | %4) & %11 & %2))))",
+                &o64,
+            )
+            .unwrap();
+        assert_eq!(
+            low_bit_recover(&cx, p_319b_const.index()).0,
+            Some(LowBitRecovery::Const(true))
+        );
+
+        // 1b. Exact `319b0646` `## root 0` inner subexpression (Rust precedence `(A | %4) == B`):
+        // bijective sub-node basis recovers `extract<3, 4>(%1) != 5`.
+        let p_319b_exact = cx
+            .parse(
+                "let %0 = v75:64 * 0xb48be4cf42b4eced; \
+                 let %1 = %0 + 0xe51a5e7d40f5d90c; \
+                 let %2 = extract<4, 1>(%1); \
+                 let %3 = ~%2; \
+                 let %4 = extract<5, 1>(%1); \
+                 let %5 = extract<6, 8>(%1); \
+                 let %6 = extract<4, 8>(%1); \
+                 let %7 = %6 & 1; \
+                 let %8 = extract<3, 8>(%1); \
+                 let %9 = %5 & 1 & %8; \
+                 let %10 = extract<5, 8>(%1); \
+                 let %11 = extract<6, 1>(%1); \
+                 let %12 = extract<3, 1>(%1); \
+                 ((%3 != (%1 & 72 == 72)) \
+                  | %4 == (~((~%5 & %7) + %9 - (%9 & %10) - 2 \
+                    ^ (~((%10 & %8) + (%6 & %10) + (%7 & %8) - (%10 & %5 & %6 & %8) \
+                      ^ (zext<8>(~%11 | %12) & %10 ^ zext<8>(%3))) & 1 \
+                      ^ (trunc<8>(%1) >>u 4 & 1 ^ zext<8>(87 <u %0 + 76 & 127) ^ 1))) \
+                    == zext<8>((~%12 | %4) & %11 & %2)))",
+                &o64,
+            )
+            .unwrap();
+        match low_bit_recover(&cx, p_319b_exact.index()).0.unwrap() {
+            LowBitRecovery::Window {
+                lo, width, truth, ..
+            } => {
+                assert_eq!((lo, width), (3, 4));
+                assert_eq!(truth.len(), 16);
+                for (r, &t) in truth.iter().enumerate() {
+                    assert_eq!(t, r != 5, "319b exact mismatch at r={r}");
+                }
+            }
+            other => panic!("expected Window(3, 4), got {other:?}"),
+        }
+
+        // 2. c63141a7 inner 1-bit Boolean formula: true iff `trunc<7>(v75) == 5`.
+        let p_c631 = cx
+            .parse(
+                "let %0 = v75:64 * 0xb48be4cf42b4eced + 0xe51a5e7d40f5d90c; \
+                 let %1 = extract<4, 1>(%0); \
+                 let %2 = ~%1; \
+                 let %3 = trunc<3>(v75); \
+                 let %4 = %3 == -3; \
+                 let %5 = extract<3, 1>(%0); \
+                 let %6 = %4 & %5; \
+                 let %7 = extract<6, 1>(%0); \
+                 let %8 = extract<5, 1>(%0); \
+                 let %9 = %0 & 88; \
+                 let %10 = %6 & %1; \
+                 let %11 = %4 & %8; \
+                 let %12 = ~%7; \
+                 let %13 = %0 & 120; \
+                 let %14 = %13 == 40; \
+                 let %15 = %3 != -3; \
+                 (%2 ^ %6 & %7 | %8) & (%4 ^ (%9 == 8) ^ (%10 & %7 ^ (%11 & %1 & %7 ^ (%11 & %5 & %1 ^ (%10 ^ (%6 ^ ((%12 | %1) & %8 ^ %14 ^ (%0 & 40 == 40)) ^ (%0 & 24 == 24) ^ (%0 & 56 == 56))))) ^ (%13 == 120)) \
+                 ^ ((((~(%8 | %7) | %1) & %5 == (%1 | %7) & %8) & (%13 != 40) & %15 | (%14 | %4) & ((%4 & (%9 == 64) ^ (%6 ^ %1 | %7)) & %8 ^ (~(%4 | %8 | %7) | %1) & %5)) ^ (%2 ^ (%12 | %15 ^ %5) & %8)))",
+                &o64,
+            )
+            .unwrap();
+        let rec_c631 = low_bit_recover(&cx, p_c631.index()).0.unwrap();
+        match rec_c631 {
+            LowBitRecovery::Window {
+                lo, width, truth, ..
+            } => {
+                assert_eq!((lo, width), (0, 7));
+                assert_eq!(truth.len(), 128);
+                for (r, &t) in truth.iter().enumerate() {
+                    assert_eq!(t, r == 5, "c631 mismatch at r={r}");
+                }
+            }
+            other => panic!("expected Window(0, 7), got {other:?}"),
+        }
+
+        // 3. b8f5daac inner 1-bit Boolean formula (with `extract<k, 8>(...) & zext<8>(bit1)`):
+        // depends only on bits 3..7 of v75 and is false iff `extract<3, 4>(v75) == 0`.
+        let p_b8f5 = cx
+            .parse(
+                "let %0 = extract<3, 1>(v75:64); \
+                 let %1 = ~%0; \
+                 let %2 = (v75 & -8) * 0xb48be4cf42b4eced; \
+                 let %3 = %2 + 0x6bd5d6898e7e79ad; \
+                 let %4 = extract<6, 1>(%3); \
+                 let %5 = extract<5, 1>(%3); \
+                 let %6 = extract<5, 8>(%3); \
+                 let %7 = extract<4, 1>(%3); \
+                 let %8 = %5 | %0; \
+                 let %9 = %3 & 80 == 80; \
+                 (((%1 & %4 != extract<4, 1>(%2 + 0x6bd5d6898e7e79bd)) \
+                   | %5 == (zext<8>(~(%4 & %0)) & %6 ^ ((~extract<4, 8>(%3) & zext<8>(%4)) + zext<8>(%7) - zext<8>(%8 & %4) - 2 ^ zext<8>(%9 | (%0 == %7)) & %6 ^ zext<8>(%1 & %7)) ^ zext<8>(trunc<7>(%2) + 21 <=u 39) ^ -2 == zext<8>(%8 & %9))))",
+                &o64,
+            )
+            .unwrap();
+        let rec_b8f5 = low_bit_recover(&cx, p_b8f5.index()).0.unwrap();
+        match rec_b8f5 {
+            LowBitRecovery::Window {
+                lo, width, truth, ..
+            } => {
+                assert_eq!((lo, width), (3, 4));
+                assert_eq!(truth.len(), 16);
+                for (r, &t) in truth.iter().enumerate() {
+                    assert_eq!(t, r != 0, "b8f5 mismatch at r={r}");
+                }
+            }
+            other => panic!("expected Window(3, 4), got {other:?}"),
+        }
+    }
 }

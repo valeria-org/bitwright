@@ -2239,6 +2239,22 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             Some((t, fn_.c))
         } else if fn_.op == OpCode::Select && complementary_conds(cx, a, fn_.a) {
             Some((t, fn_.b))
+        } else if an.op == OpCode::Or && fn_.op == OpCode::Select {
+            if fn_.a == an.a || fn_.a == an.b {
+                Some((t, fn_.c))
+            } else if complementary_conds(cx, fn_.a, an.a) || complementary_conds(cx, fn_.a, an.b) {
+                Some((t, fn_.b))
+            } else {
+                None
+            }
+        } else if an.op == OpCode::And && tn.op == OpCode::Select {
+            if tn.a == an.a || tn.a == an.b {
+                Some((tn.b, f))
+            } else if complementary_conds(cx, tn.a, an.a) || complementary_conds(cx, tn.a, an.b) {
+                Some((tn.c, f))
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -2247,6 +2263,70 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             let e = r.build(cx, |cx| cx.c_select(a, nt, nf))?;
             let mut stops = Vec::with_capacity(3);
             for id in [a, nt, nf] {
+                if id < before && !cx.is_const(id) && !stops.contains(&id) {
+                    stops.push(id);
+                }
+            }
+            match super::finish_with(
+                r,
+                cx,
+                PassKind::Bitwise,
+                n,
+                e,
+                before,
+                &stops,
+                Fin::FINAL,
+                true,
+            )? {
+                Step::Normal(_) => {}
+                done => return Ok(done),
+            }
+        }
+        // Reassociate nested `Select` with compound `Or`/`And` guard to eliminate the boolean op:
+        // - `select(x | y, select(y, A, B), C) -> select(y, A, select(x, B, C))`
+        // - `select(x & y, A, select(y, B, C)) -> select(y, select(x, A, B), C)`
+        // (and symmetric / complementary-condition variants). Strictly shrinks the tree by 1.
+        let reassoc = if an.op == OpCode::Or && tn.op == OpCode::Select {
+            let (x, y, d, a_arm, b_arm, c_arm) = (an.a, an.b, tn.a, tn.b, tn.c, f);
+            if d == y {
+                Some((true, y, a_arm, x, b_arm, c_arm))
+            } else if d == x {
+                Some((true, x, a_arm, y, b_arm, c_arm))
+            } else if complementary_conds(cx, d, y) {
+                Some((true, y, b_arm, x, a_arm, c_arm))
+            } else if complementary_conds(cx, d, x) {
+                Some((true, x, b_arm, y, a_arm, c_arm))
+            } else {
+                None
+            }
+        } else if an.op == OpCode::And && fn_.op == OpCode::Select {
+            let (x, y, a_arm, d, b_arm, c_arm) = (an.a, an.b, t, fn_.a, fn_.b, fn_.c);
+            if d == y {
+                Some((false, y, c_arm, x, a_arm, b_arm))
+            } else if d == x {
+                Some((false, x, c_arm, y, a_arm, b_arm))
+            } else if complementary_conds(cx, d, y) {
+                Some((false, y, b_arm, x, a_arm, c_arm))
+            } else if complementary_conds(cx, d, x) {
+                Some((false, x, b_arm, y, a_arm, c_arm))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((inner_on_false, outer_c, outer_leaf, inner_c, inner_t, inner_f)) = reassoc {
+            let before = cx.len() as u32;
+            let e = r.build(cx, |cx| {
+                let inner = cx.c_select(inner_c, inner_t, inner_f)?;
+                if inner_on_false {
+                    cx.c_select(outer_c, outer_leaf, inner)
+                } else {
+                    cx.c_select(outer_c, inner, outer_leaf)
+                }
+            })?;
+            let mut stops = Vec::with_capacity(5);
+            for id in [outer_c, outer_leaf, inner_c, inner_t, inner_f] {
                 if id < before && !cx.is_const(id) && !stops.contains(&id) {
                     stops.push(id);
                 }
@@ -7596,6 +7676,54 @@ mod tests {
             // Second pass must be idempotent.
             let out2 = engine.simplify(&mut cx, out.expr).unwrap();
             assert_eq!(out2.expr, out.expr);
+        }
+    }
+
+    #[test]
+    fn nested_select_or_and_reassociates_without_churn() {
+        use crate::engine::{Engine, Strategy};
+        use crate::{Context, ParseOptions, Width};
+
+        let engine = Engine::builder()
+            .builtin()
+            .strategy(Strategy::deobfuscate())
+            .build()
+            .unwrap();
+        let opt = ParseOptions::width(Width::W64);
+
+        for (src, expected) in [
+            (
+                "select(a:1 | b:1, select(b, x, y), z)",
+                "select(b, x, select(a, y, z))",
+            ),
+            (
+                "select(a:1 | b:1, select(a, x, y), z)",
+                "select(a, x, select(b, y, z))",
+            ),
+            (
+                "select(a:1 & b:1, x, select(b, y, z))",
+                "select(b, select(a, x, y), z)",
+            ),
+            (
+                "select(a:1 & b:1, x, select(a, y, z))",
+                "select(a, select(b, x, y), z)",
+            ),
+            (
+                "select(a:1 & (1 <=s v), x, select(v <s 1, y, z))",
+                "select(1 <=s v, select(a, x, z), y)",
+            ),
+            (
+                "select(a:1 | b:1, select(~b, x, y), z)",
+                "select(b, y, select(a, x, z))",
+            ),
+        ] {
+            let mut cx = Context::new();
+            let e = cx.parse(src, &opt).unwrap();
+            let out = engine.simplify(&mut cx, e).unwrap();
+            let got = cx.display(out.expr).to_string();
+            assert_eq!(got, expected, "input: {src}");
+            let out2 = engine.simplify(&mut cx, out.expr).unwrap();
+            assert_eq!(out2.expr, out.expr, "not idempotent on {src}");
         }
     }
 }

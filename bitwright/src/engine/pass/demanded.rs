@@ -314,10 +314,12 @@ fn reads(cx: &Context, x: u32, m: &BitVec, out: &mut Vec<(u32, BitVec)>) {
         OpCode::Not => out.push((node.a, *m)),
         OpCode::Add | OpCode::Sub => {
             let p = low_prefix(m);
-            if let Some(k) = konst(node.b) {
-                out.push((node.a, offset_input(&k, m, &p)));
-            } else {
-                out.extend([(node.a, p), (node.b, p)]);
+            let (pa, pb) = add_sub_masks(cx, node.op, node.a, node.b, m, &p);
+            if konst(node.a).is_none() {
+                out.push((node.a, pa));
+            }
+            if konst(node.b).is_none() {
+                out.push((node.b, pb));
             }
         }
         OpCode::Mul => {
@@ -464,14 +466,205 @@ fn low_prefix(m: &BitVec) -> BitVec {
     low_mask(w, u32::from(w.bits()) - clz)
 }
 
-/// Below the first one of an offset, adding or subtracting it copies the
-/// input. There is no carry or borrow from that region into higher bits.
-fn offset_input(k: &BitVec, m: &BitVec, p: &BitVec) -> BitVec {
-    if p == m || k.bit(0) == Some(true) {
+/// Structural lower bound on the number of trailing zero bits of `id`: for every input
+/// assignment, bits `0..tz` of `id` are guaranteed zero.
+fn tz_zero(cx: &Context, id: u32) -> u32 {
+    let mut budget = 64u32;
+    tz_zero_in(cx, id, 12, &mut budget)
+}
+
+fn tz_zero_in(cx: &Context, id: u32, depth: u8, budget: &mut u32) -> u32 {
+    if let Some(k) = cx.const_val(id) {
+        return crate::facts::known::trailing_zeros(&k);
+    }
+    if depth == 0 || *budget == 0 {
+        return 0;
+    }
+    *budget -= 1;
+    let d = depth - 1;
+    let node = cx.node(id);
+    let w = u32::from(cx.width_of(id).bits());
+    match node.op {
+        OpCode::Shl => {
+            if let Some(k) = cx.const_val(node.b) {
+                let sh = k.to_u64().map_or(w, |s| s.min(u64::from(w)) as u32);
+                if sh >= w {
+                    w
+                } else {
+                    tz_zero_in(cx, node.a, d, budget).saturating_add(sh).min(w)
+                }
+            } else {
+                tz_zero_in(cx, node.a, d, budget)
+            }
+        }
+        OpCode::LShr => {
+            if let Some(k) = cx.const_val(node.b) {
+                let sh = k.to_u64().map_or(w, |s| s.min(u64::from(w)) as u32);
+                if sh >= w {
+                    w
+                } else {
+                    let ta = tz_zero_in(cx, node.a, d, budget);
+                    if ta >= w { w } else { ta.saturating_sub(sh) }
+                }
+            } else {
+                0
+            }
+        }
+        OpCode::Mul => match (cx.const_val(node.a), cx.const_val(node.b)) {
+            (Some(k), _) => {
+                let ta = crate::facts::known::trailing_zeros(&k);
+                if ta >= w {
+                    w
+                } else {
+                    ta.saturating_add(tz_zero_in(cx, node.b, d, budget)).min(w)
+                }
+            }
+            (_, Some(k)) => {
+                let tb = crate::facts::known::trailing_zeros(&k);
+                if tb >= w {
+                    w
+                } else {
+                    tb.saturating_add(tz_zero_in(cx, node.a, d, budget)).min(w)
+                }
+            }
+            (None, None) => {
+                let ta = tz_zero_in(cx, node.a, d, budget);
+                if ta >= w {
+                    w
+                } else {
+                    ta.saturating_add(tz_zero_in(cx, node.b, d, budget)).min(w)
+                }
+            }
+        },
+        OpCode::And => match (cx.const_val(node.a), cx.const_val(node.b)) {
+            (Some(k), _) => {
+                let ta = crate::facts::known::trailing_zeros(&k);
+                if ta >= w {
+                    w
+                } else {
+                    ta.max(tz_zero_in(cx, node.b, d, budget))
+                }
+            }
+            (_, Some(k)) => {
+                let tb = crate::facts::known::trailing_zeros(&k);
+                if tb >= w {
+                    w
+                } else {
+                    tb.max(tz_zero_in(cx, node.a, d, budget))
+                }
+            }
+            (None, None) => {
+                let ta = tz_zero_in(cx, node.a, d, budget);
+                if ta >= w {
+                    w
+                } else {
+                    ta.max(tz_zero_in(cx, node.b, d, budget))
+                }
+            }
+        },
+        OpCode::Or | OpCode::Xor | OpCode::Add | OpCode::Sub => {
+            let (first, second) = if cx.const_val(node.b).is_some() {
+                (node.b, node.a)
+            } else {
+                (node.a, node.b)
+            };
+            let t1 = tz_zero_in(cx, first, d, budget);
+            if t1 == 0 {
+                0
+            } else {
+                t1.min(tz_zero_in(cx, second, d, budget))
+            }
+        }
+        OpCode::Neg => tz_zero_in(cx, node.a, d, budget),
+        OpCode::Zext | OpCode::Sext => {
+            let ta = tz_zero_in(cx, node.a, d, budget);
+            if ta >= u32::from(cx.width_of(node.a).bits()) {
+                w
+            } else {
+                ta
+            }
+        }
+        OpCode::Extract => tz_zero_in(cx, node.a, d, budget)
+            .saturating_sub(node.b)
+            .min(w),
+        OpCode::Concat => {
+            let wl = u32::from(cx.width_of(node.b).bits());
+            let tl = tz_zero_in(cx, node.b, d, budget);
+            if tl >= wl {
+                wl.saturating_add(tz_zero_in(cx, node.a, d, budget)).min(w)
+            } else {
+                tl
+            }
+        }
+        OpCode::Select => {
+            let tb = tz_zero_in(cx, node.b, d, budget);
+            if tb == 0 {
+                0
+            } else {
+                tb.min(tz_zero_in(cx, node.c, d, budget))
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Below `tz` trailing zero bits of an addend or subtrahend, adding or subtracting
+/// it copies the other operand with no carry or borrow into higher bits.
+fn offset_mask(m: &BitVec, p: &BitVec, tz: u32) -> BitVec {
+    if p == m || tz == 0 {
         return *p;
     }
-    let unchanged = low_mask(k.width(), crate::facts::known::trailing_zeros(k));
+    let unchanged = low_mask(m.width(), tz);
     bv_or(m, &bv_and(p, &bv_not(&unchanged)))
+}
+
+/// Demanded masks `(pa, pb)` for the operands of `Add(a, b)` or `Sub(a, b)` under mask `m`
+/// with low prefix `p = low_prefix(m)`.
+///
+/// Soundness invariant: if one operand's structural trailing zeros `tz` are used to relax
+/// the other operand's mask below bit `tz`, the operand supplying `tz` MUST keep the full
+/// prefix `p` so its simplification preserves those trailing zeros. Never relax both sides
+/// simultaneously.
+fn add_sub_masks(
+    cx: &Context,
+    op: OpCode,
+    a: u32,
+    b: u32,
+    m: &BitVec,
+    p: &BitVec,
+) -> (BitVec, BitVec) {
+    if p == m {
+        return (*p, *p);
+    }
+    if op == OpCode::Sub {
+        // Only `b`'s trailing zeros prevent borrows from bits `0..tz_b` into higher bits
+        // (`a`'s trailing zeros do not prevent `b` from borrowing, e.g. `0x100 - 1 = 0x0ff`).
+        let tz_b = tz_zero(cx, b);
+        return (offset_mask(m, p, tz_b), *p);
+    }
+    // `OpCode::Add`: commutative; relax at most ONE side using the other's trailing zeros.
+    // If one side is a constant, keep the constant at `p` and relax the non-constant side.
+    match (cx.const_val(a), cx.const_val(b)) {
+        (None, Some(k)) => (
+            offset_mask(m, p, crate::facts::known::trailing_zeros(&k)),
+            *p,
+        ),
+        (Some(k), None) => (
+            *p,
+            offset_mask(m, p, crate::facts::known::trailing_zeros(&k)),
+        ),
+        _ => {
+            let tz_a = tz_zero(cx, a);
+            let tz_b = tz_zero(cx, b);
+            if tz_b >= tz_a && tz_b > 0 {
+                (offset_mask(m, p, tz_b), *p)
+            } else if tz_a > 0 {
+                (*p, offset_mask(m, p, tz_a))
+            } else {
+                (*p, *p)
+            }
+        }
+    }
 }
 
 /// If just one shifted copy reaches the observed prefix, map its bits
@@ -1070,10 +1263,8 @@ fn simplify_in(
                             (None, Some(k)) if !k.is_zero() => (scale_input(k, m, &p), p),
                             _ => (p, p),
                         }
-                    } else if let Some(k) = &kb {
-                        (offset_input(k, m, &p), p)
                     } else {
-                        (p, p)
+                        add_sub_masks(cx, node.op, node.a, node.b, m, &p)
                     };
                     (
                         simplify_in(r, cx, st, node.a, &pa, child_in_add)?,
@@ -1966,7 +2157,13 @@ fn unions(
                 give(&mut read, node.b, m);
             }
             OpCode::Not => give(&mut read, node.a, m),
-            OpCode::Add | OpCode::Sub | OpCode::Mul => {
+            OpCode::Add | OpCode::Sub => {
+                let p = low_prefix(&m);
+                let (pa, pb) = add_sub_masks(cx, node.op, node.a, node.b, &m, &p);
+                give(&mut read, node.a, pa);
+                give(&mut read, node.b, pb);
+            }
+            OpCode::Mul => {
                 let p = low_prefix(&m);
                 give(&mut read, node.a, p);
                 give(&mut read, node.b, p);
@@ -4008,4 +4205,173 @@ pub(crate) struct State {
     pub(crate) dedup_runs: u8,
     /// Last root on which `dedup_root` found nothing to merge.
     pub(crate) dedup_tried: Option<u32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::engine::{Engine, Phase, Strategy};
+    use crate::{BitVec, Context, FnEnv, ParseOptions, SymbolKey, Width};
+
+    fn simplify_demanded(src: &str, width: Width) -> (Context, crate::Expr, crate::Expr) {
+        let engine = Engine::builder()
+            .builtin()
+            .strategy(Strategy::new("demanded", vec![Phase::Demanded]))
+            .build()
+            .unwrap();
+        let mut cx = Context::new();
+        let e = cx.parse(src, &ParseOptions::width(width)).unwrap();
+        let out = engine.simplify(&mut cx, e).unwrap();
+        (cx, e, out.expr)
+    }
+
+    #[test]
+    fn sub_nonconst_trailing_zeros_drops_dead_low_bits() {
+        let src = "extract<39, 24>(((a & 0xffffffff80000000) | (b >>u 33)) - (c * 0x80000000))";
+        let (mut cx, orig, simp) = simplify_demanded(src, Width::W64);
+        let text = cx.display(simp).to_string();
+        assert!(
+            !text.contains('b'),
+            "expected dead low operand `b` to be dropped, got: {text}"
+        );
+        for &(av, bv, cv) in &[
+            (0u64, 0u64, 0u64),
+            (u64::MAX, u64::MAX, u64::MAX),
+            (0x1234_5678_8000_0000, 0xffff_ffff_ffff_ffff, 0xdead_beef_cafe_babe),
+            (0x8000_0000_0000_0000, 0x7fff_ffff_ffff_ffff, 1),
+        ] {
+            let env = FnEnv(|k: &SymbolKey, w: Width| {
+                let v = match k.to_string().as_str() {
+                    "a" => av,
+                    "b" => bv,
+                    "c" => cv,
+                    _ => return None,
+                };
+                Some(BitVec::wrapping_from_u64(w, v))
+            });
+            assert_eq!(
+                cx.eval(&[orig], &env).unwrap(),
+                cx.eval(&[simp], &env).unwrap(),
+                "mismatch at a={av:#x} b={bv:#x} c={cv:#x} for {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn add_nonconst_trailing_zeros_drops_dead_low_bits() {
+        let src = "extract<32, 32>(((a & 0xffffffff00000000) | (b >>u 32)) + (c << 32))";
+        let (mut cx, orig, simp) = simplify_demanded(src, Width::W64);
+        let text = cx.display(simp).to_string();
+        assert!(
+            !text.contains('b'),
+            "expected dead low operand `b` to be dropped, got: {text}"
+        );
+        for &(av, bv, cv) in &[
+            (0u64, 0u64, 0u64),
+            (u64::MAX, u64::MAX, u64::MAX),
+            (0x1234_5678_0000_0000, 0xffff_ffff_ffff_ffff, 0xdead_beef),
+            (0x8000_0000_0000_0000, 0x7fff_ffff_ffff_ffff, 1),
+        ] {
+            let env = FnEnv(|k: &SymbolKey, w: Width| {
+                let v = match k.to_string().as_str() {
+                    "a" => av,
+                    "b" => bv,
+                    "c" => cv,
+                    _ => return None,
+                };
+                Some(BitVec::wrapping_from_u64(w, v))
+            });
+            assert_eq!(
+                cx.eval(&[orig], &env).unwrap(),
+                cx.eval(&[simp], &env).unwrap(),
+                "mismatch at a={av:#x} b={bv:#x} c={cv:#x} for {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn add_both_trailing_zeros_preserves_carry_soundness() {
+        let src = "((x & 0xffffffffffffff00) + (y & 0xffffffffffffff00)) >>u 8";
+        let (mut cx, orig, simp) = simplify_demanded(src, Width::W64);
+        let text = cx.display(simp).to_string();
+        for &(xv, yv) in &[
+            (0xffu64, 0xffu64),
+            (0x1ff, 0x1ff),
+            (0x80, 0x80),
+            (0, 0),
+            (u64::MAX, u64::MAX),
+            (0x1234_5678_9abc_deff, 0xfedc_ba98_7654_32ff),
+        ] {
+            let env = FnEnv(|k: &SymbolKey, w: Width| {
+                let v = match k.to_string().as_str() {
+                    "x" => xv,
+                    "y" => yv,
+                    _ => return None,
+                };
+                Some(BitVec::wrapping_from_u64(w, v))
+            });
+            assert_eq!(
+                cx.eval(&[orig], &env).unwrap(),
+                cx.eval(&[simp], &env).unwrap(),
+                "unsound carry at x={xv:#x} y={yv:#x} for {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn add_sub_chain_with_mul_trailing_zeros_drops_dead_shifted_sum() {
+        // Mirrors the c639545c84443532.txt pattern: a chain of `Add`/`Sub` terms whose
+        // non-dead terms all have >= 31 trailing zero bits, plus a dead `b >>u 33` term.
+        let src = "extract<39, 24>((a * 0x68d9190400000000 + d * 0x3ebd210a80000000 + (dead_lo >>u 33)) - c * 0x245ba52780000000)";
+        let (mut cx, orig, simp) = simplify_demanded(src, Width::W64);
+        let text = cx.display(simp).to_string();
+        assert!(
+            !text.contains("dead_lo"),
+            "expected dead `dead_lo >>u 33` term to be dropped, got: {text}"
+        );
+        for &(av, bv, cv, dv) in &[
+            (0u64, 0u64, 0u64, 0u64),
+            (u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+            (0x1234, 0xffff_ffff_ffff_ffff, 0x5678, 0x9abc),
+            (1, 0x8000_0000_0000_0000, 3, 7),
+        ] {
+            let env = FnEnv(|k: &SymbolKey, w: Width| {
+                let v = match k.to_string().as_str() {
+                    "a" => av,
+                    "dead_lo" => bv,
+                    "c" => cv,
+                    "d" => dv,
+                    _ => return None,
+                };
+                Some(BitVec::wrapping_from_u64(w, v))
+            });
+            assert_eq!(
+                cx.eval(&[orig], &env).unwrap(),
+                cx.eval(&[simp], &env).unwrap(),
+                "mismatch at a={av:#x} b={bv:#x} c={cv:#x} d={dv:#x} for {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn sub_lhs_trailing_zeros_does_not_relax_subtrahend() {
+        // `a`'s trailing zeros do NOT prevent `b` from borrowing into higher bits.
+        let src = "((a << 8) - (b | 0x100)) >>u 8";
+        let (mut cx, orig, simp) = simplify_demanded(src, Width::W64);
+        let text = cx.display(simp).to_string();
+        for &(av, bv) in &[(1u64, 0u64), (1, 1), (0, 1), (0x1234, 0xff), (u64::MAX, 0xff)] {
+            let env = FnEnv(|k: &SymbolKey, w: Width| {
+                let v = match k.to_string().as_str() {
+                    "a" => av,
+                    "b" => bv,
+                    _ => return None,
+                };
+                Some(BitVec::wrapping_from_u64(w, v))
+            });
+            assert_eq!(
+                cx.eval(&[orig], &env).unwrap(),
+                cx.eval(&[simp], &env).unwrap(),
+                "unsound borrow at a={av:#x} b={bv:#x} for {text}"
+            );
+        }
+    }
 }

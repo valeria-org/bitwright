@@ -1924,7 +1924,7 @@ mod tests {
             ("umulhi(x, 0x92492493) >>u 2", ""),
             (
                 "umulhi(zext<32>(y:8), 0xcccccccd) >>u 3",
-                "udiv(zext<32>(y:8), 10)",
+                "zext<32>(udiv(y:8, 10))",
             ),
         ] {
             let mut cx = Context::new();

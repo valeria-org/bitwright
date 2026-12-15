@@ -3834,14 +3834,305 @@ fn unwrap_not_cond(cx: &Context, cond: u32, yes: u32, no: u32) -> (u32, u32, u32
     }
 }
 
+/// Computes `(t, k_lo)` (`0 <= t <= w`, `k_lo == k_lo & low_u64(t)`) such that for all inputs
+/// `(id & low_u64(t)) == k_lo`, using only pure structural facts (no external `Assumptions`).
+fn const_low_prefix(cx: &Context, id: u32, w: u16, depth: u8) -> (u16, u64) {
+    if w == 0 || w > 64 {
+        return (0, 0);
+    }
+    let full = low_u64(w);
+    if let Some(v) = const_u64(cx, id) {
+        return (w, v & full);
+    }
+    if depth == 0 {
+        return (0, 0);
+    }
+    let n = cx.node(id);
+    if n.width != w {
+        return (0, 0);
+    }
+    match n.op {
+        OpCode::Not => {
+            let (ta, ka) = const_low_prefix(cx, n.a, w, depth - 1);
+            (ta, (!ka) & low_u64(ta))
+        }
+        OpCode::Neg => {
+            let (ta, ka) = const_low_prefix(cx, n.a, w, depth - 1);
+            (ta, ka.wrapping_neg() & low_u64(ta))
+        }
+        OpCode::Add => {
+            let (ta, ka) = const_low_prefix(cx, n.a, w, depth - 1);
+            let (tb, kb) = const_low_prefix(cx, n.b, w, depth - 1);
+            let t = ta.min(tb);
+            (t, ka.wrapping_add(kb) & low_u64(t))
+        }
+        OpCode::Sub => {
+            let (ta, ka) = const_low_prefix(cx, n.a, w, depth - 1);
+            let (tb, kb) = const_low_prefix(cx, n.b, w, depth - 1);
+            let t = ta.min(tb);
+            (t, ka.wrapping_sub(kb) & low_u64(t))
+        }
+        OpCode::Xor => {
+            let (ta, ka) = const_low_prefix(cx, n.a, w, depth - 1);
+            let (tb, kb) = const_low_prefix(cx, n.b, w, depth - 1);
+            let t = ta.min(tb);
+            (t, (ka ^ kb) & low_u64(t))
+        }
+        OpCode::Shl => {
+            let Some(sh) = const_u64(cx, n.b) else {
+                return (0, 0);
+            };
+            if sh >= u64::from(w) {
+                return (w, 0);
+            }
+            let s = sh as u16;
+            let (ta, ka) = const_low_prefix(cx, n.a, w, depth - 1);
+            let t = ta.saturating_add(s).min(w);
+            (t, (ka << s) & low_u64(t))
+        }
+        OpCode::Mul => {
+            let (ta, ka) = const_low_prefix(cx, n.a, w, depth - 1);
+            let (tb, kb) = const_low_prefix(cx, n.b, w, depth - 1);
+            let t = if ta == w {
+                if ka == 0 {
+                    w
+                } else {
+                    tb.saturating_add(ka.trailing_zeros() as u16).min(w)
+                }
+            } else if tb == w {
+                if kb == 0 {
+                    w
+                } else {
+                    ta.saturating_add(kb.trailing_zeros() as u16).min(w)
+                }
+            } else {
+                let t1 = ta.saturating_add(tb).min(w);
+                let t2 = if kb == 0 {
+                    w
+                } else {
+                    ta.saturating_add(kb.trailing_zeros() as u16).min(w)
+                };
+                let t3 = if ka == 0 {
+                    w
+                } else {
+                    tb.saturating_add(ka.trailing_zeros() as u16).min(w)
+                };
+                t1.min(t2).min(t3)
+            };
+            (t, ka.wrapping_mul(kb) & low_u64(t))
+        }
+        OpCode::And => {
+            let (ta, ka) = const_low_prefix(cx, n.a, w, depth - 1);
+            let (tb, kb) = const_low_prefix(cx, n.b, w, depth - 1);
+            let ma = low_u64(ta);
+            let mb = low_u64(tb);
+            let az = (!ka) & ma;
+            let ao = ka & ma;
+            let bz = (!kb) & mb;
+            let bo = kb & mb;
+            let rz = az | bz;
+            let ro = ao & bo;
+            let rk = rz | ro;
+            let t = ((!rk) & full).trailing_zeros().min(u32::from(w)) as u16;
+            (t, ro & low_u64(t))
+        }
+        OpCode::Or => {
+            let (ta, ka) = const_low_prefix(cx, n.a, w, depth - 1);
+            let (tb, kb) = const_low_prefix(cx, n.b, w, depth - 1);
+            let ma = low_u64(ta);
+            let mb = low_u64(tb);
+            let az = (!ka) & ma;
+            let ao = ka & ma;
+            let bz = (!kb) & mb;
+            let bo = kb & mb;
+            let ro = ao | bo;
+            let rz = az & bz;
+            let rk = rz | ro;
+            let t = ((!rk) & full).trailing_zeros().min(u32::from(w)) as u16;
+            (t, ro & low_u64(t))
+        }
+        OpCode::Zext => {
+            let aw = cx.wid(n.a);
+            if aw == 0 || aw > 64 {
+                return (0, 0);
+            }
+            let (ta, ka) = const_low_prefix(cx, n.a, aw, depth - 1);
+            if ta == aw { (w, ka) } else { (ta, ka) }
+        }
+        OpCode::Select => {
+            let (ta, ka) = const_low_prefix(cx, n.b, w, depth - 1);
+            let (tb, kb) = const_low_prefix(cx, n.c, w, depth - 1);
+            let common = ta.min(tb);
+            let diff = (ka ^ kb) & low_u64(common);
+            let t = if diff == 0 {
+                common
+            } else {
+                diff.trailing_zeros() as u16
+            };
+            (t, ka & low_u64(t))
+        }
+        _ => (0, 0),
+    }
+}
+
+/// If `id` only depends on at most 4 bits of a single `w`-bit node `var` (each reached through
+/// `var & const_mask` or `var` under a bitwise constant mask), returns `Some((var, bit_mask))`.
+fn single_var_bit_support(
+    cx: &Context,
+    id: u32,
+    w: u16,
+    depth: u8,
+) -> Option<(Option<u32>, u64)> {
+    let full = low_u64(w);
+    if const_u64(cx, id).is_some() {
+        return Some((None, 0));
+    }
+    if depth == 0 || cx.wid(id) != w {
+        return None;
+    }
+    let n = cx.node(id);
+    let merge = |a: (Option<u32>, u64), b: (Option<u32>, u64)| -> Option<(Option<u32>, u64)> {
+        let var = match (a.0, b.0) {
+            (Some(x), Some(y)) if x != y => return None,
+            (Some(x), _) | (_, Some(x)) => Some(x),
+            (None, None) => None,
+        };
+        let mask = (a.1 | b.1) & full;
+        (mask.count_ones() <= 4).then_some((var, mask))
+    };
+    match n.op {
+        OpCode::And => {
+            if let Some((other, km)) = match (const_u64(cx, n.a), const_u64(cx, n.b)) {
+                (None, Some(k)) => Some((n.a, k & full)),
+                (Some(k), None) => Some((n.b, k & full)),
+                _ => None,
+            } {
+                if km == 0 {
+                    return Some((None, 0));
+                }
+                if km.count_ones() <= 4 {
+                    // Check if `other` is a pure bitwise leaf (`var`, `~var`, `var ^ K`, `var | K`).
+                    let mut cur = other;
+                    let mut pure = true;
+                    for _ in 0..4 {
+                        let cn = cx.node(cur);
+                        match cn.op {
+                            OpCode::Not => cur = cn.a,
+                            OpCode::Xor | OpCode::Or => {
+                                if const_u64(cx, cn.b).is_some() {
+                                    cur = cn.a;
+                                } else if const_u64(cx, cn.a).is_some() {
+                                    cur = cn.b;
+                                } else {
+                                    pure = false;
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    if pure && cx.wid(cur) == w && const_u64(cx, cur).is_none() {
+                        return Some((Some(cur), km));
+                    }
+                }
+            }
+            let a = single_var_bit_support(cx, n.a, w, depth - 1)?;
+            let b = single_var_bit_support(cx, n.b, w, depth - 1)?;
+            merge(a, b)
+        }
+        OpCode::Not | OpCode::Neg => single_var_bit_support(cx, n.a, w, depth - 1),
+        OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Or | OpCode::Xor => {
+            let a = single_var_bit_support(cx, n.a, w, depth - 1)?;
+            let b = single_var_bit_support(cx, n.b, w, depth - 1)?;
+            merge(a, b)
+        }
+        OpCode::Shl | OpCode::LShr if const_u64(cx, n.b).is_some() => {
+            single_var_bit_support(cx, n.a, w, depth - 1)
+        }
+        _ => None,
+    }
+}
+
+/// Evaluates `id` at width `w` when the sole variable node `var` takes value `var_val`.
+fn eval_single_var_u64(cx: &Context, id: u32, var: u32, var_val: u64, w: u16, depth: u8) -> Option<u64> {
+    let full = low_u64(w);
+    if id == var {
+        return Some(var_val & full);
+    }
+    if let Some(v) = const_u64(cx, id) {
+        return Some(v & full);
+    }
+    if depth == 0 || cx.wid(id) != w {
+        return None;
+    }
+    let n = cx.node(id);
+    match n.op {
+        OpCode::Not => Some((!eval_single_var_u64(cx, n.a, var, var_val, w, depth - 1)?) & full),
+        OpCode::Neg => Some(
+            eval_single_var_u64(cx, n.a, var, var_val, w, depth - 1)?
+                .wrapping_neg()
+                & full,
+        ),
+        OpCode::Add => {
+            let a = eval_single_var_u64(cx, n.a, var, var_val, w, depth - 1)?;
+            let b = eval_single_var_u64(cx, n.b, var, var_val, w, depth - 1)?;
+            Some(a.wrapping_add(b) & full)
+        }
+        OpCode::Sub => {
+            let a = eval_single_var_u64(cx, n.a, var, var_val, w, depth - 1)?;
+            let b = eval_single_var_u64(cx, n.b, var, var_val, w, depth - 1)?;
+            Some(a.wrapping_sub(b) & full)
+        }
+        OpCode::Mul => {
+            let a = eval_single_var_u64(cx, n.a, var, var_val, w, depth - 1)?;
+            let b = eval_single_var_u64(cx, n.b, var, var_val, w, depth - 1)?;
+            Some(a.wrapping_mul(b) & full)
+        }
+        OpCode::And => {
+            let a = eval_single_var_u64(cx, n.a, var, var_val, w, depth - 1)?;
+            let b = eval_single_var_u64(cx, n.b, var, var_val, w, depth - 1)?;
+            Some((a & b) & full)
+        }
+        OpCode::Or => {
+            let a = eval_single_var_u64(cx, n.a, var, var_val, w, depth - 1)?;
+            let b = eval_single_var_u64(cx, n.b, var, var_val, w, depth - 1)?;
+            Some((a | b) & full)
+        }
+        OpCode::Xor => {
+            let a = eval_single_var_u64(cx, n.a, var, var_val, w, depth - 1)?;
+            let b = eval_single_var_u64(cx, n.b, var, var_val, w, depth - 1)?;
+            Some((a ^ b) & full)
+        }
+        OpCode::Shl => {
+            let a = eval_single_var_u64(cx, n.a, var, var_val, w, depth - 1)?;
+            let s = const_u64(cx, n.b)?;
+            Some(if s >= u64::from(w) { 0 } else { (a << s) & full })
+        }
+        OpCode::LShr => {
+            let a = eval_single_var_u64(cx, n.a, var, var_val, w, depth - 1)?;
+            let s = const_u64(cx, n.b)?;
+            Some(if s >= u64::from(w) { 0 } else { (a >> s) & full })
+        }
+        _ => None,
+    }
+}
+
 /// Flattens an `Add`/`Sub`/`Neg`/`Mul(const, _)` sum at width `w` into `(terms, konst)`.
+/// Also linearizes high-only products `a * b == a * k_b + b * k_a - k_a * k_b` when `a` and `b`
+/// have constant low prefixes `t_a + t_b >= w` (`(a - k_a) * (b - k_b) == 0 mod 2^w`).
 fn collect_linear_terms(
     cx: &Context,
     root: u32,
     w: u16,
     max_terms: usize,
 ) -> Option<(Vec<(u32, u64)>, u64)> {
+    use crate::engine::dispatch::bit;
     let m = low_u64(w);
+    let arith_ops = bit(OpCode::Mul)
+        | bit(OpCode::Add)
+        | bit(OpCode::Sub)
+        | bit(OpCode::Neg)
+        | bit(OpCode::Shl);
     let mut map: IdMap<u32, u64> = IdMap::default();
     let mut k = 0u64;
     let mut stack: Vec<(u32, u64)> = vec![(root, 1)];
@@ -3878,8 +4169,16 @@ fn collect_linear_terms(
                 } else if let Some(kv) = const_u64(cx, n.b) {
                     stack.push((n.a, c.wrapping_mul(kv) & m));
                 } else {
-                    *map.entry(id).or_default() =
-                        map.get(&id).copied().unwrap_or(0).wrapping_add(c) & m;
+                    let (ta, ka) = const_low_prefix(cx, n.a, w, 10);
+                    let (tb, kb) = const_low_prefix(cx, n.b, w, 10);
+                    if ta > 0 && tb > 0 && ta.saturating_add(tb) >= w {
+                        stack.push((n.b, c.wrapping_mul(ka) & m));
+                        stack.push((n.a, c.wrapping_mul(kb) & m));
+                        k = k.wrapping_sub(c.wrapping_mul(ka.wrapping_mul(kb))) & m;
+                    } else {
+                        *map.entry(id).or_default() =
+                            map.get(&id).copied().unwrap_or(0).wrapping_add(c) & m;
+                    }
                 }
             }
             OpCode::Shl if const_u64(cx, n.b).is_some_and(|s| s < u64::from(w)) => {
@@ -3889,14 +4188,25 @@ fn collect_linear_terms(
             OpCode::Or | OpCode::Xor
                 if (matches!(
                     cx.node(n.a).op,
-                    OpCode::Mul | OpCode::Add | OpCode::Sub | OpCode::Neg | OpCode::Shl
+                    OpCode::Mul
+                        | OpCode::Add
+                        | OpCode::Sub
+                        | OpCode::Neg
+                        | OpCode::Shl
+                        | OpCode::Or
                 ) || matches!(
                     cx.node(n.b).op,
-                    OpCode::Mul | OpCode::Add | OpCode::Sub | OpCode::Neg | OpCode::Shl
-                )) && (structural_live_bits(cx, n.a, 6)
-                    & structural_live_bits(cx, n.b, 6)
-                    & m)
-                    == 0 =>
+                    OpCode::Mul
+                        | OpCode::Add
+                        | OpCode::Sub
+                        | OpCode::Neg
+                        | OpCode::Shl
+                        | OpCode::Or
+                )) && (cx.meta[id as usize].ops & arith_ops) != 0
+                    && (structural_live_bits(cx, n.a, 6)
+                        & structural_live_bits(cx, n.b, 6)
+                        & m)
+                        == 0 =>
             {
                 stack.push((n.b, c));
                 stack.push((n.a, c));
@@ -6997,9 +7307,12 @@ fn run_bit_parallel_shifted(
         stop,
         expand_add,
     };
-    // Normalize `concat(extract<off, k>(x), 0:lw)` (`lw >= off`) -> `(x & (low(k) << off)) * 2^(lw-off)`
-    // and `zext<W>(extract<off, k>(x)) * (c' << off)` -> `(x & (low(k) << off)) * c'` so both
-    // `expand_add = false` and `expand_add = true` share the underlying masked word directly.
+    let mut extra_k = 0u64;
+    // Normalize `concat(extract<off, k>(x), 0:lw)` (`lw >= off`) -> `(x & (low(k) << off)) * 2^(lw-off)`,
+    // `zext<W>(extract<off, k>(x)) * (c' << off)` -> `(x & (low(k) << off)) * c'`,
+    // `(((x >>u s) + k) & mask) * (c' << s)` -> `((x + (k << s)) & (mask << s)) * c'`,
+    // and small-bit-support (`<= 4` bits of one variable) compound terms verified affine over all `2^k`
+    // bit assignments.
     let mut norm_terms: Vec<(u32, u64)> = Vec::with_capacity(sorted.len());
     for &(t, c) in sorted {
         let c_m = c & m;
@@ -7031,6 +7344,51 @@ fn run_bit_parallel_shifted(
                 continue;
             }
         }
+        // `(((x >>u s) ± k) & mask) * (c' << s) == ((x ± (k << s)) & (mask << s)) * c'`
+        // exact mod `2^root_w` (and `2^valid_bits`) whenever `0 < s <= tz(c_m)`.
+        if c_m.trailing_zeros() > 0 {
+            let (inner_add, opt_mask) = if tn.op == OpCode::And {
+                match (const_u64(cx, tn.a), const_u64(cx, tn.b)) {
+                    (None, Some(km)) => (tn.a, Some(km)),
+                    (Some(km), None) => (tn.b, Some(km)),
+                    _ => (t, None),
+                }
+            } else {
+                (t, None)
+            };
+            let an = cx.node(inner_add);
+            let shifted_add = match an.op {
+                OpCode::Add => match (const_u64(cx, an.a), const_u64(cx, an.b)) {
+                    (None, Some(kv)) => Some((an.a, kv)),
+                    (Some(kv), None) => Some((an.b, kv)),
+                    _ => None,
+                },
+                OpCode::Sub => const_u64(cx, an.b).map(|kv| (an.a, kv.wrapping_neg())),
+                _ => None,
+            };
+            if let Some((lhs, kv)) = shifted_add {
+                let ln = cx.node(lhs);
+                if ln.op == OpCode::LShr
+                    && let Some(sh) = const_u64(cx, ln.b)
+                    && sh > 0
+                    && sh < u64::from(root_w)
+                    && sh <= u64::from(c_m.trailing_zeros())
+                {
+                    let s = sh as u16;
+                    let full_w = low_u64(root_w);
+                    let shifted_k = (kv << s) & full_w;
+                    let mask_val = opt_mask.unwrap_or(full_w);
+                    let shifted_mask = (mask_val << s) & full_w;
+                    let kc = cx.mk_const_u64(root_w, shifted_k)?;
+                    let new_add = cx.c_bin(BinOp::Add, ln.a, kc)?;
+                    let mc = cx.mk_const_u64(root_w, shifted_mask)?;
+                    let masked = cx.c_bin(BinOp::And, new_add, mc)?;
+                    bctx.has_special = true;
+                    norm_terms.push((masked, c_m >> s));
+                    continue;
+                }
+            }
+        }
         if !expand_add && c_m.trailing_zeros() > 0 {
             let ext_id = if tn.op == OpCode::Zext { tn.a } else { t };
             let en = cx.node(ext_id);
@@ -7047,6 +7405,81 @@ fn run_bit_parallel_shifted(
                 bctx.has_special = true;
                 norm_terms.push((masked, c_m >> off));
                 continue;
+            }
+        }
+        // Exhaustive affine expansion for compound terms whose support is `<= 4` bits of a single
+        // variable (e.g. `(((v & 0x21<<56) - (v & 0x10<<56)) * 30 ^ 0xae<<56)`).
+        {
+            use crate::engine::dispatch::bit;
+            let ops_t = cx.meta[t as usize].ops;
+            let has_arith_and_bw = (ops_t & (bit(OpCode::Mul) | bit(OpCode::Add) | bit(OpCode::Sub)))
+                != 0
+                && (ops_t & (bit(OpCode::Xor) | bit(OpCode::Or) | bit(OpCode::And))) != 0;
+            if has_arith_and_bw
+                && let Some((Some(var), supp)) = single_var_bit_support(cx, t, root_w, 8)
+                && supp != 0
+            {
+                let mut bits = [0u16; 4];
+                let mut k_bits = 0usize;
+                let mut tmp = supp;
+                while tmp != 0 {
+                    bits[k_bits] = tmp.trailing_zeros() as u16;
+                    k_bits += 1;
+                    tmp &= tmp - 1;
+                }
+                let nsub = 1usize << k_bits;
+                let mut vals = [0u64; 16];
+                let mut eval_ok = true;
+                for (sub, slot) in vals.iter_mut().enumerate().take(nsub) {
+                    let mut vv = 0u64;
+                    for (bi, &bpos) in bits[..k_bits].iter().enumerate() {
+                        if (sub >> bi) & 1 != 0 {
+                            vv |= 1u64 << bpos;
+                        }
+                    }
+                    if let Some(ev) = eval_single_var_u64(cx, t, var, vv, root_w, 8) {
+                        *slot = c_m.wrapping_mul(ev) & m;
+                    } else {
+                        eval_ok = false;
+                        break;
+                    }
+                }
+                if eval_ok {
+                    let f0 = vals[0];
+                    let mut ws = [0u64; 4];
+                    let mut aligned_ok = true;
+                    for i in 0..k_bits {
+                        let wi = vals[1 << i].wrapping_sub(f0) & m;
+                        if (wi & low_u64(bits[i])) != 0 {
+                            aligned_ok = false;
+                            break;
+                        }
+                        ws[i] = wi;
+                    }
+                    if aligned_ok
+                        && (0..nsub).all(|sub| {
+                            let mut acc = f0;
+                            for (i, &wi) in ws[..k_bits].iter().enumerate() {
+                                if (sub >> i) & 1 != 0 {
+                                    acc = acc.wrapping_add(wi) & m;
+                                }
+                            }
+                            acc == vals[sub]
+                        })
+                    {
+                        extra_k = extra_k.wrapping_add(f0) & m;
+                        bctx.has_special = true;
+                        for i in 0..k_bits {
+                            let coeff_i = ws[i] >> bits[i];
+                            if coeff_i != 0 {
+                                let mc = cx.mk_const_u64(root_w, 1u64 << bits[i])?;
+                                let masked = cx.c_bin(BinOp::And, var, mc)?;
+                                norm_terms.push((masked, coeff_i));
+                            }
+                        }
+                        continue;
+                    }
+                }
             }
         }
         norm_terms.push((t, c_m));
@@ -7106,7 +7539,6 @@ fn run_bit_parallel_shifted(
         norm_terms.retain(|&(_, c)| c != 0);
     }
 
-    let mut extra_k = 0u64;
     let mut collected: Vec<(BpTable, u64)> = Vec::with_capacity(norm_terms.len());
     if expand_add {
         use crate::engine::dispatch::bit;
@@ -7832,11 +8264,11 @@ fn eliminate_add_chunks(
         (non_unit, nonzero)
     };
 
-    let pick_coeff = |grid: &[u64], chunk: &AddChunk, only_non_unit: bool| -> Option<u64> {
+    let pick_coeffs = |grid: &[u64], chunk: &AddChunk, only_non_unit: bool| -> Vec<u64> {
         let t = chunk.lo.saturating_add(chunk.out_shift);
         let hi = chunk.hi.saturating_add(chunk.out_shift);
         if t + 1 >= hi || hi > valid_bits || chunk.slot >= nvars {
-            return None;
+            return Vec::new();
         }
         let s_c = 1usize << chunk.slot;
         let mut classes: Vec<(u64, u16, u16)> = Vec::new(); // (g_rep, count, max_at)
@@ -7856,17 +8288,12 @@ fn eliminate_add_chunks(
                 classes.push((raw & m, 1, at));
             }
         }
-        // Soundness: if `hi < valid_bits` and carry-out at `hi` is unknown (`hi_cout >= 2`),
-        // `g * hi_cout * 2^hi` vanishes mod `2^valid_bits` iff `(g << hi) & m == 0`.
-        if hi < valid_bits && chunk.hi_cout >= 2 {
-            classes.retain(|&(g, _, _)| ((g << hi) & m) == 0);
-        }
-        if only_non_unit {
-            classes.retain(|&(g, _, _)| g != 1 && g != m);
-        }
-        if classes.is_empty() {
-            return None;
-        }
+        let sound_g = |g: u64| -> bool {
+            let gm = g & m;
+            gm != 0
+                && !(hi < valid_bits && chunk.hi_cout >= 2 && ((gm << hi) & m) != 0)
+                && (!only_non_unit || (gm != 1 && gm != m))
+        };
         classes.sort_by(|a, b| {
             let a_nu = a.0 != 1 && a.0 != m;
             let b_nu = b.0 != 1 && b.0 != m;
@@ -7874,7 +8301,23 @@ fn eliminate_add_chunks(
                 .then_with(|| b.1.cmp(&a.1))
                 .then_with(|| b.2.cmp(&a.2))
         });
-        (classes[0].0 != 0).then_some(classes[0].0)
+        let mut cands: Vec<u64> = Vec::with_capacity(6);
+        let mut push_cand = |g: u64| {
+            let gm = g & m;
+            if sound_g(gm) && !cands.contains(&gm) {
+                cands.push(gm);
+            }
+        };
+        for &(g, _, _) in classes.iter().take(2) {
+            push_cand(g);
+            if !only_non_unit {
+                // Also try `g ± 1` so `k * (x + K) - (k - 1) * x` across byte lanes reduces both
+                // lanes simultaneously to unit `+1` / `-1` coefficients (`9388 - 1 = 9387 ≡ -85 mod 256`).
+                push_cand(g.wrapping_sub(1));
+                push_cand(g.wrapping_add(1));
+            }
+        }
+        cands
     };
 
     let apply_one = |grid: &mut [u64],
@@ -7997,7 +8440,7 @@ fn eliminate_add_chunks(
             if chunk.base != base {
                 continue;
             }
-            if let Some(g_c) = pick_coeff(&trial_grid, chunk, true) {
+            if let Some(g_c) = pick_coeffs(&trial_grid, chunk, true).first().copied() {
                 apply_one(
                     &mut trial_grid,
                     &mut trial_k,
@@ -8015,25 +8458,38 @@ fn eliminate_add_chunks(
         }
     }
 
-    // Pass 2: Individual chunk elimination (for single peers and remaining unit/non-unit folds).
+    // Pass 2: Individual chunk elimination (trying `g` and `g ± 1` for single peers and unit folds).
+    let mut best_grid = vec![0u64; poly_grid.len()];
     for (chunk, tb) in &prepared {
-        let Some(g_c) = pick_coeff(poly_grid, chunk, false) else {
+        let cands = pick_coeffs(poly_grid, chunk, false);
+        if cands.is_empty() {
             continue;
-        };
-        let old_score = score_grid(poly_grid);
-        trial_grid.copy_from_slice(poly_grid);
-        let mut trial_k = *k;
-        apply_one(
-            &mut trial_grid,
-            &mut trial_k,
-            chunk,
-            tb.as_slice(),
-            g_c,
-            &mut delta,
-        );
-        if score_grid(&trial_grid) < old_score {
-            poly_grid.copy_from_slice(&trial_grid);
-            *k = trial_k;
+        }
+        let mut best_score = score_grid(poly_grid);
+        let mut best_k = *k;
+        let mut improved = false;
+        for g_c in cands {
+            trial_grid.copy_from_slice(poly_grid);
+            let mut trial_k = *k;
+            apply_one(
+                &mut trial_grid,
+                &mut trial_k,
+                chunk,
+                tb.as_slice(),
+                g_c,
+                &mut delta,
+            );
+            let sc = score_grid(&trial_grid);
+            if sc < best_score {
+                best_score = sc;
+                best_k = trial_k;
+                best_grid.copy_from_slice(&trial_grid);
+                improved = true;
+            }
+        }
+        if improved {
+            poly_grid.copy_from_slice(&best_grid);
+            *k = best_k;
         }
     }
     Ok(())
@@ -8146,6 +8602,91 @@ fn normalize_linear_mod_inner(
         }
         if best.is_some() {
             return Ok(best.map(|(_, r)| r));
+        }
+    }
+
+    // Disjoint low-lane isolation fallback: when a sum combines pairwise-disjoint unit-coeff low
+    // terms (`0..cut`, e.g. clean SWAR low bytes) with `>= 2` high terms + `k_in` strictly at
+    // `>= cut`, solve the high sub-sum alone without shattering the clean low terms.
+    if cfg.expand_carry_free && sorted.len() >= 3 && *work < cfg.max_work {
+        let m = low_u64(valid_bits);
+        let term_live = |t: u32, c: u64| -> u64 {
+            let cm = c & m;
+            let sl = structural_live_bits(cx, t, 6) & m;
+            if cm == 1 {
+                sl
+            } else {
+                let tz = cm.trailing_zeros().saturating_add(sl.trailing_zeros());
+                if tz >= u32::from(valid_bits) {
+                    0
+                } else {
+                    (!low_u64(tz as u16)) & m
+                }
+            }
+        };
+        let mut hi_min = u32::from(valid_bits);
+        if (k_in & m) != 0 {
+            hi_min = hi_min.min((k_in & m).trailing_zeros());
+        }
+        let mut any_non_unit = false;
+        for &(t, c) in &sorted {
+            if (c & m) != 1 {
+                any_non_unit = true;
+                let lv = term_live(t, c);
+                if lv != 0 {
+                    hi_min = hi_min.min(lv.trailing_zeros());
+                }
+            }
+        }
+        if any_non_unit && hi_min > 0 && hi_min < u32::from(valid_bits) {
+            let lo_mask = low_u64(hi_min as u16);
+            let mut lo_terms: Vec<u32> = Vec::new();
+            let mut hi_terms: Vec<(u32, u64)> = Vec::new();
+            let mut acc_lo = 0u64;
+            let mut lo_disjoint = true;
+            let mut hi_clean = true;
+            for &(t, c) in &sorted {
+                let lv = term_live(t, c);
+                if (c & m) == 1 && (lv & !lo_mask) == 0 {
+                    if (acc_lo & lv) != 0 {
+                        lo_disjoint = false;
+                        break;
+                    }
+                    acc_lo |= lv;
+                    lo_terms.push(t);
+                } else {
+                    if (lv & lo_mask) != 0 {
+                        hi_clean = false;
+                        break;
+                    }
+                    hi_terms.push((t, c));
+                }
+            }
+            if lo_disjoint && hi_clean && !lo_terms.is_empty() && hi_terms.len() >= 2 {
+                let old_root_sz = dag_size_u32(cx, id, max_nodes);
+                let cp = allow_rollback.then(|| cx.checkpoint());
+                let mv = *var_tiers.last().unwrap_or(&STACK_VARS);
+                if let Some(hi_res) = run_bit_parallel(
+                    cx, id, &hi_terms, k_in, valid_bits, mv, None, true, cfg, work,
+                )? {
+                    let mut lo_acc = lo_terms[0];
+                    for &lt in &lo_terms[1..] {
+                        lo_acc = cx.c_bin(BinOp::Or, lo_acc, lt)?;
+                    }
+                    let combined = if (structural_live_bits(cx, hi_res, 6) & acc_lo) == 0 {
+                        cx.c_bin(BinOp::Or, lo_acc, hi_res)?
+                    } else {
+                        cx.c_bin(BinOp::Add, lo_acc, hi_res)?
+                    };
+                    if combined != id && dag_size_u32(cx, combined, old_root_sz) < old_root_sz {
+                        return Ok(Some(combined));
+                    }
+                }
+                if let Some(cp) = cp {
+                    cx.rollback(cp)?;
+                    ws.sync_context(cx);
+                }
+            }
         }
     }
 
@@ -9058,6 +9599,129 @@ mod tests {
             "expected commuted high-add XOR peer to cancel to 0, got {}",
             cx.display(out.expr)
         );
+    }
+
+    #[test]
+    fn bitpos_eliminates_byte_lane_carry_with_g_minus_one() {
+        // `c1e1aa4ee8` inner sum: `9388*(%0&b6) + 9387*(~%0&b6) + 86*(%0&0x7f<<56) - 85*(%0&b7) + K`
+        // collapses via `g_c = 9387 (≡ -85 mod 256)` to pure unit coefficients across bytes 6..7.
+        let mut cx = Context::new();
+        let o64 = ParseOptions::width(Width::W64);
+        let src = "let %0 = (v29 ^ 0x73ded33a1425e123) + 0x7c000000000000; \
+            (%0 & 0xff000000000000) * 9388 + (v29 & 0xff000000000000 ^ 0x21000000000000) * 9387 \
+            + (v29 & 0x7f00000000000000 ^ 0x7300000000000000) * 86 - (%0 & 0xff00000000000000) * 85 \
+            + 0xb6d7000000000000";
+        let orig = cx.parse(src, &o64).unwrap();
+        let cfg = LinearConfig::default();
+        let mut ws = LinearWorkspace::new();
+        let out = normalize_linear(&mut cx, orig, &cfg, &mut ws).unwrap();
+        assert!(out.changed, "expected c1e1aa4ee8 inner sum to collapse");
+        assert!(
+            (cx.meta[out.expr.index() as usize].ops & (1u128 << (OpCode::Mul as u8))) == 0,
+            "expected zero Mul ops after g-1 elimination, got {}",
+            cx.display(out.expr)
+        );
+        for v in [0u64, 0x123456789abcdef0, 0x8080000000000000, u64::MAX] {
+            let env = crate::FnEnv(|k: &crate::SymbolKey, w| {
+                if matches!(k, crate::SymbolKey::Str(s) if s.as_ref() == "v29") {
+                    Some(BitVec::wrapping_from_u64(w, v))
+                } else {
+                    None
+                }
+            });
+            let vals = cx.eval(&[orig, out.expr], &env).unwrap();
+            assert_eq!(vals[0], vals[1], "mismatch at v29={v:#x}");
+        }
+    }
+
+    #[test]
+    fn bitpos_collapses_shifted_add_and_nested_disjoint_or() {
+        // `d501af59` core sum: `((%0 >>u 48) + 124 & 255) * 0x435d<<48` unified with
+        // `%0 + 0x7c<<48` through nested disjoint `Or` and `g_c = 17244`.
+        let mut cx = Context::new();
+        let o64 = ParseOptions::width(Width::W64);
+        let src = "let %0 = select(extract<4, 1>(v5), 0x73ded33a1425e123:64, 0x73acd33a1424a123) ^ v516; \
+            ((((%0 >>u 48) + 124 & 255) * 0x435d000000000000 \
+              + (%0 + 0x660000000000 & 0xff0000000000 \
+                 | ((%0 + 0x7c000000000000 & 0xff00000000000000) * 17244 \
+                    | %0 + 0x8f00000000 & 0xff00000000)) \
+              | (%0 & 0x7f7f7f7f) + 0x59371608 ^ v516 & 0x80808080) \
+             - (%0 & 0xff000000000000) * 17244 \
+             - (v516 & 0xff00000000000000 ^ 0x7300000000000000) * 91 \
+             + 0x9070000000000000)";
+        let orig = cx.parse(src, &o64).unwrap();
+        let cfg = LinearConfig::default();
+        let mut ws = LinearWorkspace::new();
+        let out = normalize_linear(&mut cx, orig, &cfg, &mut ws).unwrap();
+        assert!(out.changed, "expected d501af59 core sum to collapse");
+        assert!(
+            (cx.meta[out.expr.index() as usize].ops & (1u128 << (OpCode::Mul as u8))) == 0,
+            "expected zero Mul ops after collapse, got {}",
+            cx.display(out.expr)
+        );
+        for (v5, v516) in [
+            (0u64, 0u64),
+            (0, 0x123456789abcdef0),
+            (16, 0x123456789abcdef0),
+            (16, 0xdeadbeefcafebabe),
+        ] {
+            let env = crate::FnEnv(|k: &crate::SymbolKey, w| {
+                let v = if matches!(k, crate::SymbolKey::Str(s) if s.as_ref() == "v5") {
+                    v5
+                } else {
+                    v516
+                };
+                Some(BitVec::wrapping_from_u64(w, v))
+            });
+            let vals = cx.eval(&[orig, out.expr], &env).unwrap();
+            assert_eq!(vals[0], vals[1], "mismatch at v5={v5} v516={v516:#x}");
+        }
+    }
+
+    #[test]
+    fn bitpos_linearizes_high_only_product_and_small_bit_xor() {
+        // `83e6219f` middle sum: high-only product (`48 + 48 >= 64`) + 3-bit affine XOR-of-mul.
+        let mut cx = Context::new();
+        let o64 = ParseOptions::width(Width::W64);
+        let src = "let %0 = extract<4, 1>(v32); \
+            let %1 = select(%0, 0x73d7d33a14252123:64, 0x73c1d33a14258123) ^ v46; \
+            let %2 = %1 + 0x27000000000000; \
+            let %3 = (%2 & (select(%0, 0xc4000000000000:64, 0xd2000000000000) ^ v46) & 0xff000000000000) * 9362; \
+            (v46 & 0x4200000000000000) * 37 + %3 + (v46 & 0xc00000000000000) * 27 \
+            + (v46 & 0xb000000000000000) * 3 \
+            + ~((%1 & 0x7f7f000000000000) + 0x3127000000000000 ^ %1 & 0x8080000000000000) \
+              * (%3 - (((v46 & 0x2100000000000000) - (v46 & 0x1000000000000000)) * 30 ^ 0x2e00000000000000) * 0x4924924924924925 \
+                 - (v46 & 0x3100000000000000 ^ 0x1000000000000000) * 36 + 0xadb6db6db6db6dc) \
+            - (%2 & 0xff000000000000) * 0x4924924924924925 \
+            - (v46 & 0x100000000000000) * 73 + 0x70db6db6db6db6db";
+        let orig = cx.parse(src, &o64).unwrap();
+        let cfg = LinearConfig::default();
+        let mut ws = LinearWorkspace::new();
+        let out = normalize_linear(&mut cx, orig, &cfg, &mut ws).unwrap();
+        assert!(out.changed, "expected 83e6219f sum to collapse");
+        assert!(
+            (cx.meta[out.expr.index() as usize].ops & (1u128 << (OpCode::Mul as u8))) == 0,
+            "expected zero Mul ops after high-only product + 3-bit affine collapse, got {}",
+            cx.display(out.expr)
+        );
+        for (v32, v46) in [
+            (0u64, 0u64),
+            (0, 0x123456789abcdef0),
+            (16, 0x123456789abcdef0),
+            (16, 0xdeadbeefcafebabe),
+            (16, u64::MAX),
+        ] {
+            let env = crate::FnEnv(|k: &crate::SymbolKey, w| {
+                let v = if matches!(k, crate::SymbolKey::Str(s) if s.as_ref() == "v32") {
+                    v32
+                } else {
+                    v46
+                };
+                Some(BitVec::wrapping_from_u64(w, v))
+            });
+            let vals = cx.eval(&[orig, out.expr], &env).unwrap();
+            assert_eq!(vals[0], vals[1], "mismatch at v32={v32} v46={v46:#x}");
+        }
     }
 
 }

@@ -3040,6 +3040,138 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                     step => return Ok(step),
                 }
             }
+        } else if !form.konst.is_zero() && coeff == BitVec::one(form.konst.width()) {
+            // Nested `Select` constant absorption: when every leaf of a `Select` tree (depth <= 3)
+            // is a constant or `x ± c`, push `+ form.konst` into all leaves if the DAG strictly
+            // shrinks (e.g. `select(c1, select(c2, K, x + K), y + K) - K -> select(c1, select(c2, 0, x), y)`).
+            enum SelectAddPlan {
+                Const(BitVec),
+                Add(u32, BitVec),
+                SubFrom(BitVec, u32),
+                Select {
+                    cond: u32,
+                    t: Box<SelectAddPlan>,
+                    f: Box<SelectAddPlan>,
+                },
+            }
+            struct PlanStats {
+                any_arith: bool,
+                any_zero_or_ones: bool,
+            }
+            fn plan_select_add(
+                cx: &Context,
+                id: u32,
+                k: &BitVec,
+                depth: u8,
+                stats: &mut PlanStats,
+            ) -> Option<SelectAddPlan> {
+                if let Some(c) = cx.const_val(id) {
+                    let v = BitVec::bin_unchecked(BinOp::Add, &c, k);
+                    stats.any_zero_or_ones |= v.is_zero() || v.is_ones();
+                    return Some(SelectAddPlan::Const(v));
+                }
+                let nd = cx.node(id);
+                match nd.op {
+                    OpCode::Select if depth > 0 => {
+                        let t = plan_select_add(cx, nd.b, k, depth - 1, stats)?;
+                        let f = plan_select_add(cx, nd.c, k, depth - 1, stats)?;
+                        Some(SelectAddPlan::Select {
+                            cond: nd.a,
+                            t: Box::new(t),
+                            f: Box::new(f),
+                        })
+                    }
+                    OpCode::Add => {
+                        let (x, c) = match (cx.const_val(nd.a), cx.const_val(nd.b)) {
+                            (None, Some(c)) => (nd.a, c),
+                            (Some(c), None) => (nd.b, c),
+                            _ => return None,
+                        };
+                        stats.any_arith = true;
+                        Some(SelectAddPlan::Add(
+                            x,
+                            BitVec::bin_unchecked(BinOp::Add, &c, k),
+                        ))
+                    }
+                    OpCode::Sub => match (cx.const_val(nd.a), cx.const_val(nd.b)) {
+                        (None, Some(c)) => {
+                            stats.any_arith = true;
+                            Some(SelectAddPlan::Add(
+                                nd.a,
+                                BitVec::bin_unchecked(BinOp::Sub, k, &c),
+                            ))
+                        }
+                        (Some(c), None) => {
+                            stats.any_arith = true;
+                            Some(SelectAddPlan::SubFrom(
+                                BitVec::bin_unchecked(BinOp::Add, &c, k),
+                                nd.b,
+                            ))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            fn build_select_add(
+                r: &mut Runner<'_, '_>,
+                cx: &mut Context,
+                plan: &SelectAddPlan,
+                before: u32,
+                stops: &mut Vec<u32>,
+            ) -> Result<u32, Stop> {
+                let mut push_stop = |id: u32| {
+                    if id < before && !cx.is_const(id) && !stops.contains(&id) {
+                        stops.push(id);
+                    }
+                };
+                match plan {
+                    SelectAddPlan::Const(v) => r.build(cx, |cx| cx.mk_const(v)),
+                    SelectAddPlan::Add(x, off) => {
+                        push_stop(*x);
+                        if off.is_zero() {
+                            Ok(*x)
+                        } else {
+                            r.build(cx, |cx| {
+                                let c = cx.mk_const(off)?;
+                                cx.c_bin(BinOp::Add, *x, c)
+                            })
+                        }
+                    }
+                    SelectAddPlan::SubFrom(c, x) => {
+                        push_stop(*x);
+                        if c.is_zero() {
+                            r.build(cx, |cx| cx.c_un(UnOp::Neg, *x))
+                        } else {
+                            r.build(cx, |cx| {
+                                let k = cx.mk_const(c)?;
+                                cx.c_bin(BinOp::Sub, k, *x)
+                            })
+                        }
+                    }
+                    SelectAddPlan::Select { cond, t, f } => {
+                        push_stop(*cond);
+                        let tv = build_select_add(r, cx, t, before, stops)?;
+                        let fv = build_select_add(r, cx, f, before, stops)?;
+                        r.build(cx, |cx| cx.c_select(*cond, tv, fv))
+                    }
+                }
+            }
+            let mut stats = PlanStats {
+                any_arith: false,
+                any_zero_or_ones: false,
+            };
+            if let Some(plan) = plan_select_add(cx, sel_id, &form.konst, 3, &mut stats)
+                && (stats.any_arith || stats.any_zero_or_ones)
+            {
+                let before = cx.len() as u32;
+                let mut stops = Vec::with_capacity(8);
+                let e = build_select_add(r, cx, &plan, before, &mut stops)?;
+                match finish(r, cx, PassKind::Linear, n, e, before, &stops, form.fin)? {
+                    Step::Normal(f) => declined = declined.and(f),
+                    step => return Ok(step),
+                }
+            }
         }
     }
     if matches!(op, OpCode::Add | OpCode::Sub)
@@ -6396,6 +6528,43 @@ mod extra_tests {
                 after_nodes * 2 < before_nodes + 30,
                 "[{label}] expected dramatic shrink, got {before_nodes} -> {after_nodes}"
             );
+        }
+    }
+
+    #[test]
+    fn linear_cancels_constant_across_nested_select() {
+        use crate::engine::{Budget, Engine, Run, Strategy};
+
+        let engine = Engine::builder()
+            .builtin()
+            .strategy(Strategy::deobfuscate())
+            .build()
+            .unwrap();
+        let cfg = crate::prove::Config::default().with_simplify_fuel(1 << 14);
+        let o64 = ParseOptions::width(Width::W64);
+
+        for (src, expected) in [
+            (
+                "select(c1:1, select(c2:1, 0x100:64, x + 0x100), y + 0x100) - 0x100",
+                "select(c1, select(c2, 0, x), y)",
+            ),
+            (
+                "select(c1:1, select(c2:1, 0xcd7bd77855029425:64, x + 0xcd7bd77855029425), y + 0xcd7bd77855029425) + 0x32842887aafd6bdb",
+                "select(c1, select(c2, 0, x), y)",
+            ),
+            (
+                "select(c1:1, x - 0x42, select(c2:1, 0x42 - y, -0x42)) + 0x42",
+                "select(c1, x, select(c2, 132 - y, 0))",
+            ),
+        ] {
+            let mut cx = Context::new();
+            let e = cx.parse(src, &o64).unwrap();
+            let (out, deriv) = engine
+                .derive(&mut cx, e, Run::default().with_per_call(Budget::fuel(1 << 14)))
+                .unwrap();
+            assert_eq!(cx.display(out.expr).to_string(), expected, "input: {src}");
+            let rep = deriv.check(&cfg).unwrap();
+            assert!(rep.certified() && rep.unproved.is_empty(), "{src}: {rep:?}");
         }
     }
 }

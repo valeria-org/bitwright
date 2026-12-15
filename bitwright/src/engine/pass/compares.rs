@@ -3303,6 +3303,95 @@ fn extended_comparison(
     .map(Some)
 }
 
+/// Simplifies signed widening `sdiv` overflow checks in both pre- and post-narrowing forms:
+/// 1. `q != sext<W_wide>(trunc<W>(q))` where `q = sdiv(sext<W_wide>(a:W_a), rhs)` (`2 <= W < W_wide`)
+/// 2. `sdiv(sext<W_wide>(a:W), sext<W_wide>(b:W)) != sext<W_wide>(sdiv(a:W, b:W))` (`2 <= W < W_wide`)
+///
+/// - If `W_a < W`: `==` is always `true` (`!=` is `false`).
+/// - If `W_a == W`: `!=` iff `(a == INT_MIN_W) & (b == -1)` (and `==` iff `(a != INT_MIN_W) | (b != -1)`),
+///   where `b` strips `sext` from `rhs` if present.
+///
+/// Soundness at `b == 0`: in SMT-LIB / Bitwright, `sdiv(x, 0) = select(x <s 0, 1, -1)`, and both
+/// `1` and `-1` fit in `W >= 2` signed bits (at `W == 1`, `+1` overflows signed 1-bit, so `W >= 2`
+/// is required).
+fn sdiv_sext_overflow(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+    is_eq: bool,
+) -> Result<Option<Step>, Stop> {
+    let node = cx.node(n);
+    // Returns `(a, b, w, wa)` for either operand order.
+    let match_pair = |q_id: u32, ext_id: u32| -> Option<(u32, u32, u16, u16)> {
+        let q = cx.node(q_id);
+        let ext = cx.node(ext_id);
+        if q.op != OpCode::SDiv || ext.op != OpCode::Sext {
+            return None;
+        }
+        let inner = cx.node(ext.a);
+        let w = inner.width;
+        if w < 2 || q.width <= w {
+            return None;
+        }
+        let lhs = cx.node(q.a);
+        if lhs.op != OpCode::Sext {
+            return None;
+        }
+        let a = lhs.a;
+        let wa = cx.wid(a);
+        if wa > w {
+            return None;
+        }
+        let rhs_node = cx.node(q.b);
+        let b = if rhs_node.op == OpCode::Sext {
+            rhs_node.a
+        } else {
+            q.b
+        };
+        // Form 1: `sext<W_wide>(trunc<W>(q))`
+        if inner.op == OpCode::Extract && inner.b == 0 && inner.a == q_id {
+            return Some((a, b, w, wa));
+        }
+        // Form 2: `sext<W_wide>(sdiv(a:W, b:W))` where `q = sdiv(sext<W_wide>(a), sext<W_wide>(b))`
+        if inner.op == OpCode::SDiv
+            && wa == w
+            && rhs_node.op == OpCode::Sext
+            && inner.a == a
+            && inner.b == b
+        {
+            return Some((a, b, w, wa));
+        }
+        None
+    };
+    let Some((a, b, w, wa)) =
+        match_pair(node.a, node.b).or_else(|| match_pair(node.b, node.a))
+    else {
+        return Ok(None);
+    };
+    let before = cx.len() as u32;
+    if wa < w {
+        let c = bool_const(r, cx, is_eq)?;
+        return finish(r, cx, PassKind::Compares, n, c, before, &[], Fin::FINAL).map(Some);
+    }
+    let e = r.build(cx, |cx| {
+        let smin = cx.mk_const(&BitVec::smin(cx.width_of(a)))?;
+        let neg1 = cx.mk_const(&BitVec::ones(cx.width_of(b)))?;
+        if is_eq {
+            let ca = cx.c_cmp(CmpOp::Ne, a, smin)?;
+            let cb = cx.c_cmp(CmpOp::Ne, b, neg1)?;
+            cx.c_bin(BinOp::Or, ca, cb)
+        } else {
+            let ca = cx.c_cmp(CmpOp::Eq, a, smin)?;
+            let cb = cx.c_cmp(CmpOp::Eq, b, neg1)?;
+            cx.c_bin(BinOp::And, ca, cb)
+        }
+    })?;
+    let mut stops = vec![a, b];
+    stops.retain(|&id| id < before && !cx.is_const(id));
+    stops.sort_unstable();
+    stops.dedup();
+    finish(r, cx, PassKind::Compares, n, e, before, &stops, Fin::FINAL).map(Some)
+}
 /// The compares pass at `n`.
 pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
     let node = cx.node(n);
@@ -3412,6 +3501,14 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
     }
     if let Some(cmp) = node.op.as_cmp()
         && let Some(step) = extended_comparison(r, cx, n, cmp)?
+    {
+        match step {
+            Step::Normal(fin) => cut_fin = cut_fin.and(fin),
+            done => return Ok(done),
+        }
+    }
+    if matches!(node.op, OpCode::Eq | OpCode::Ne)
+        && let Some(step) = sdiv_sext_overflow(r, cx, n, node.op == OpCode::Eq)?
     {
         match step {
             Step::Normal(fin) => cut_fin = cut_fin.and(fin),
@@ -4546,23 +4643,46 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                 let c = bool_const(r, cx, b)?;
                 return finish(r, cx, PassKind::Compares, n, c, before, &[], Fin::FINAL);
             }
-            if let Some((x, j, truth)) = super::predicate::recover(r, cx, n)? {
-                let before = cx.len() as u32;
-                let t = r.build(cx, |cx| cx.c_extract(x, 0, j))?;
-                let e = if j == 1 {
-                    // One residue of two is true (the other, or it would be constant, is not).
-                    Some(if truth[1] {
-                        t
-                    } else {
-                        r.build(cx, |cx| cx.c_un(UnOp::Not, t))?
-                    })
-                } else {
-                    emit_values(r, cx, t, &residue_set(&truth, cx.width_of(t)), None)?
-                };
-                if let Some(e) = e {
-                    return finish(r, cx, PassKind::Compares, n, e, before, &[x], spec_fin);
+            if let Some(rec) = super::predicate::recover(r, cx, n)? {
+                match rec {
+                    super::predicate::LowBitRecovery::Const(b) => {
+                        let before = cx.len() as u32;
+                        let c = bool_const(r, cx, b)?;
+                        return finish(r, cx, PassKind::Compares, n, c, before, &[], Fin::FINAL);
+                    }
+                    super::predicate::LowBitRecovery::Window {
+                        leaf,
+                        lo,
+                        width,
+                        truth,
+                    } => {
+                        let before = cx.len() as u32;
+                        let t = r.build(cx, |cx| cx.c_extract(leaf, lo, width))?;
+                        let e = if width == 1 {
+                            // One residue of two is true (the other, or it would be constant, is not).
+                            Some(if truth[1] {
+                                t
+                            } else {
+                                r.build(cx, |cx| cx.c_un(UnOp::Not, t))?
+                            })
+                        } else {
+                            emit_values(r, cx, t, &residue_set(&truth, cx.width_of(t)), None)?
+                        };
+                        if let Some(e) = e {
+                            return finish(
+                                r,
+                                cx,
+                                PassKind::Compares,
+                                n,
+                                e,
+                                before,
+                                &[leaf],
+                                spec_fin,
+                            );
+                        }
+                        super::discard(r, cx, before);
+                    }
                 }
-                super::discard(r, cx, before);
             }
             match narrow_masked_compare(r, cx, n)? {
                 Step::Normal(f) => spec_fin = spec_fin.and(f),
@@ -7546,6 +7666,384 @@ mod extra_tests {
                 cx.dag_size(&[got], 32).unwrap(),
                 crate::expr::Bounded::Exact(n) if n <= 7
             ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod low_bit_and_sdiv_tests {
+    use crate::ops::BinOp;
+    use crate::{BitVec, Context, FnEnv, ParseOptions, SymbolKey, Width};
+
+    #[test]
+    fn single_leaf_low_bit_bool_mba_recovery_and_constant_folding() {
+        let engine = crate::engine::Engine::standard();
+        let o64 = ParseOptions::width(Width::W64);
+        let mut cx = Context::new();
+        let hi_patterns: [u64; 4] = [0, 1u64 << 7, 0xdead_beef_cafe_ba80, u64::MAX << 7];
+
+        // 1a. Constant-folding single-leaf low-7-bit Boolean MBA: inner disjunct is identically `1:1`;
+        // whole expression collapses to `trunc<3>(v75) == -3`.
+        let p_319b_const = cx
+            .parse(
+                "let %0 = v75:64 * 0xb48be4cf42b4eced; \
+                 let %1 = %0 + 0xe51a5e7d40f5d90c; \
+                 let %2 = extract<4, 1>(%1); \
+                 let %3 = ~%2; \
+                 let %4 = extract<5, 1>(%1); \
+                 let %5 = extract<6, 8>(%1); \
+                 let %6 = extract<4, 8>(%1); \
+                 let %7 = %6 & 1; \
+                 let %8 = extract<3, 8>(%1); \
+                 let %9 = %5 & 1 & %8; \
+                 let %10 = extract<5, 8>(%1); \
+                 let %11 = extract<6, 1>(%1); \
+                 let %12 = extract<3, 1>(%1); \
+                 (~((concat(extract<53, 1>(%1), extract<56, 2>(%1)) == 0) \
+                    & (%1 & 0x4dfffffffffff80 == 0x4d9169ab712bf80) \
+                    & (0xf7ffffffffffffff <u %0 + 0x351a5e7d40f5d90c)) \
+                  | ((%3 != (%1 & 72 == 72)) \
+                     | (%4 == (~((~%5 & %7) + %9 - (%9 & %10) - 2 \
+                       ^ (~((%10 & %8) + (%6 & %10) + (%7 & %8) - (%10 & %5 & %6 & %8) \
+                         ^ (zext<8>(~%11 | %12) & %10 ^ zext<8>(%3))) & 1 \
+                         ^ (trunc<8>(%1) >>u 4 & 1 ^ zext<8>(87 <u %0 + 76 & 127) ^ 1))) \
+                       == zext<8>((~%12 | %4) & %11 & %2))))) & (trunc<3>(v75) == -3)",
+                &o64,
+            )
+            .unwrap();
+        let s_319b_const = engine.simplify(&mut cx, p_319b_const).unwrap().expr;
+        let w_319b = cx.parse("trunc<3>(v75:64) == -3:3", &o64).unwrap();
+        assert!(
+            matches!(
+                cx.dag_size(&[s_319b_const], 16).unwrap(),
+                crate::expr::Bounded::Exact(n) if n <= 4
+            ),
+            "expected constant-folding 319b0646 variant to collapse to trunc<3>(v75) == -3, got `{}`",
+            cx.display(s_319b_const)
+        );
+        for hi in hi_patterns {
+            for lo in 0u64..128 {
+                let v = hi | lo;
+                let env = FnEnv(|_: &SymbolKey, w| Some(BitVec::wrapping_from_u64(w, v)));
+                let got = cx.eval(&[p_319b_const, s_319b_const, w_319b], &env).unwrap();
+                assert_eq!(got[0], got[1], "319b_const orig vs simp mismatch at v={v:#x}");
+                assert_eq!(got[1], got[2], "319b_const simp vs want mismatch at v={v:#x}");
+            }
+        }
+
+        // 1b. Exact `319b0646` `## root 0`: inner 55-op MBA is `extract<3, 4>(%1) != 5` (false at
+        // `v75 = 0x5b8dc00226829e05` where `trunc<3>(v75) == -3` is true, so it must NOT fold to
+        // `trunc<3>(v75) == -3`), and collapses cleanly via bijective sub-node basis recovery.
+        let p_319b_exact = cx
+            .parse(
+                "let %0 = v75:64 * 0xb48be4cf42b4eced; \
+                 let %1 = %0 + 0xe51a5e7d40f5d90c; \
+                 let %2 = extract<4, 1>(%1); \
+                 let %3 = ~%2; \
+                 let %4 = extract<5, 1>(%1); \
+                 let %5 = extract<6, 8>(%1); \
+                 let %6 = extract<4, 8>(%1); \
+                 let %7 = %6 & 1; \
+                 let %8 = extract<3, 8>(%1); \
+                 let %9 = %5 & 1 & %8; \
+                 let %10 = extract<5, 8>(%1); \
+                 let %11 = extract<6, 1>(%1); \
+                 let %12 = extract<3, 1>(%1); \
+                 (~((concat(extract<53, 1>(%1), extract<56, 2>(%1)) == 0) \
+                    & (%1 & 0x4dfffffffffff80 == 0x4d9169ab712bf80) \
+                    & (0xf7ffffffffffffff <u %0 + 0x351a5e7d40f5d90c)) \
+                  | ((%3 != (%1 & 72 == 72)) \
+                     | %4 == (~((~%5 & %7) + %9 - (%9 & %10) - 2 \
+                       ^ (~((%10 & %8) + (%6 & %10) + (%7 & %8) - (%10 & %5 & %6 & %8) \
+                         ^ (zext<8>(~%11 | %12) & %10 ^ zext<8>(%3))) & 1 \
+                         ^ (trunc<8>(%1) >>u 4 & 1 ^ zext<8>(87 <u %0 + 76 & 127) ^ 1))) \
+                       == zext<8>((~%12 | %4) & %11 & %2)))) & (trunc<3>(v75) == -3)",
+                &o64,
+            )
+            .unwrap();
+        let s_319b_exact = engine.simplify(&mut cx, p_319b_exact).unwrap().expr;
+        assert!(
+            matches!(
+                cx.dag_size(&[s_319b_exact], 40).unwrap(),
+                crate::expr::Bounded::Exact(n) if n <= 35
+            ),
+            "expected exact 319b0646 to collapse inner 55-op MBA, got `{}`",
+            cx.display(s_319b_exact)
+        );
+        for v in [0x5b8dc00226829e05u64, 5, 0, 12, 32, 0xdead_beef_cafe_ba85] {
+            let env = FnEnv(|_: &SymbolKey, w| Some(BitVec::wrapping_from_u64(w, v)));
+            let got = cx.eval(&[p_319b_exact, s_319b_exact], &env).unwrap();
+            assert_eq!(got[0], got[1], "319b_exact mismatch at v={v:#x}");
+        }
+        let ce_env = FnEnv(|_: &SymbolKey, w| Some(BitVec::wrapping_from_u64(w, 0x5b8dc00226829e05)));
+        let ce = cx.eval(&[p_319b_exact, s_319b_exact], &ce_env).unwrap();
+        assert_eq!(ce[0], BitVec::zero(Width::W1));
+        assert_eq!(ce[1], BitVec::zero(Width::W1));
+
+        // 2. c63141a7: inner low-7-bit Boolean formula collapses to `trunc<7>(v75) == 5`.
+        let p_c631 = cx
+            .parse(
+                "let %0 = v75:64 * 0xb48be4cf42b4eced + 0xe51a5e7d40f5d90c; \
+                 let %1 = extract<4, 1>(%0); \
+                 let %2 = ~%1; \
+                 let %3 = trunc<3>(v75); \
+                 let %4 = %3 == -3; \
+                 let %5 = extract<3, 1>(%0); \
+                 let %6 = %4 & %5; \
+                 let %7 = extract<6, 1>(%0); \
+                 let %8 = extract<5, 1>(%0); \
+                 let %9 = %0 & 88; \
+                 let %10 = %6 & %1; \
+                 let %11 = %4 & %8; \
+                 let %12 = ~%7; \
+                 let %13 = %0 & 120; \
+                 let %14 = %13 == 40; \
+                 let %15 = %3 != -3; \
+                 (%2 ^ %6 & %7 | %8) & (%4 ^ (%9 == 8) ^ (%10 & %7 ^ (%11 & %1 & %7 ^ (%11 & %5 & %1 ^ (%10 ^ (%6 ^ ((%12 | %1) & %8 ^ %14 ^ (%0 & 40 == 40)) ^ (%0 & 24 == 24) ^ (%0 & 56 == 56))))) ^ (%13 == 120)) \
+                 ^ ((((~(%8 | %7) | %1) & %5 == (%1 | %7) & %8) & (%13 != 40) & %15 | (%14 | %4) & ((%4 & (%9 == 64) ^ (%6 ^ %1 | %7)) & %8 ^ (~(%4 | %8 | %7) | %1) & %5)) ^ (%2 ^ (%12 | %15 ^ %5) & %8)))",
+                &o64,
+            )
+            .unwrap();
+        let s_c631 = engine.simplify(&mut cx, p_c631).unwrap().expr;
+        let w_c631 = cx.parse("trunc<7>(v75:64) == 5:7", &o64).unwrap();
+        assert!(
+            matches!(
+                cx.dag_size(&[s_c631], 16).unwrap(),
+                crate::expr::Bounded::Exact(n) if n <= 4
+            ),
+            "expected c63141a7 inner formula to collapse to trunc<7>(v75) == 5, got `{}`",
+            cx.display(s_c631)
+        );
+        for hi in hi_patterns {
+            for lo in 0u64..128 {
+                let v = hi | lo;
+                let env = FnEnv(|_: &SymbolKey, w| Some(BitVec::wrapping_from_u64(w, v)));
+                let got = cx.eval(&[p_c631, s_c631, w_c631], &env).unwrap();
+                assert_eq!(got[0], got[1], "c631 orig vs simp mismatch at v={v:#x}");
+                assert_eq!(got[1], got[2], "c631 simp vs want mismatch at v={v:#x}");
+            }
+        }
+
+        // 3. b8f5daac: inner low-7-bit Boolean formula (with `extract<k, 8>(...) & zext<8>(bit1)`)
+        // collapses to `extract<3, 4>(v75) != 0`.
+        let p_b8f5 = cx
+            .parse(
+                "let %0 = extract<3, 1>(v75:64); \
+                 let %1 = ~%0; \
+                 let %2 = (v75 & -8) * 0xb48be4cf42b4eced; \
+                 let %3 = %2 + 0x6bd5d6898e7e79ad; \
+                 let %4 = extract<6, 1>(%3); \
+                 let %5 = extract<5, 1>(%3); \
+                 let %6 = extract<5, 8>(%3); \
+                 let %7 = extract<4, 1>(%3); \
+                 let %8 = %5 | %0; \
+                 let %9 = %3 & 80 == 80; \
+                 (((%1 & %4 != extract<4, 1>(%2 + 0x6bd5d6898e7e79bd)) \
+                   | %5 == (zext<8>(~(%4 & %0)) & %6 ^ ((~extract<4, 8>(%3) & zext<8>(%4)) + zext<8>(%7) - zext<8>(%8 & %4) - 2 ^ zext<8>(%9 | (%0 == %7)) & %6 ^ zext<8>(%1 & %7)) ^ zext<8>(trunc<7>(%2) + 21 <=u 39) ^ -2 == zext<8>(%8 & %9))))",
+                &o64,
+            )
+            .unwrap();
+        let s_b8f5 = engine.simplify(&mut cx, p_b8f5).unwrap().expr;
+        let w_b8f5 = cx.parse("extract<3, 4>(v75:64) != 0:4", &o64).unwrap();
+        assert!(
+            matches!(
+                cx.dag_size(&[s_b8f5], 16).unwrap(),
+                crate::expr::Bounded::Exact(n) if n <= 4
+            ),
+            "expected b8f5daac inner formula to collapse to extract<3, 4>(v75) != 0, got `{}`",
+            cx.display(s_b8f5)
+        );
+        for hi in hi_patterns {
+            for lo in 0u64..128 {
+                let v = hi | lo;
+                let env = FnEnv(|_: &SymbolKey, w| Some(BitVec::wrapping_from_u64(w, v)));
+                let got = cx.eval(&[p_b8f5, s_b8f5, w_b8f5], &env).unwrap();
+                assert_eq!(got[0], got[1], "b8f5 orig vs simp mismatch at v={v:#x}");
+                assert_eq!(got[1], got[2], "b8f5 simp vs want mismatch at v={v:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn signed_widening_sdiv_overflow_check_exhaustive_and_edge_cases() {
+        // Confirm Bitwright's SMT-LIB `sdiv(x, 0) = select(x <s 0, 1, -1)` semantics.
+        for w in [Width::W1, Width::new(2).unwrap(), Width::W8, Width::W16] {
+            let zero = BitVec::zero(w);
+            let one = BitVec::wrapping_from_u64(w, 1);
+            let neg1 = BitVec::ones(w);
+            let smin = BitVec::smin(w);
+            assert_eq!(BitVec::bin_unchecked(BinOp::SDiv, &zero, &zero), neg1);
+            assert_eq!(BitVec::bin_unchecked(BinOp::SDiv, &smin, &zero), one);
+            if w.bits() >= 2 {
+                assert_eq!(BitVec::bin_unchecked(BinOp::SDiv, &one, &zero), neg1);
+            }
+        }
+
+        let engine = crate::engine::Engine::standard();
+        let o64 = ParseOptions::width(Width::W64);
+        let mut cx = Context::new();
+
+        // 1. Exhaustive 8->16 bit verification across all 256 x 256 pairs (both `!=` and `==`, both operand orders).
+        for (src, is_eq) in [
+            (
+                "let q = sdiv(sext<16>(a:8), sext<16>(b:8)); q != sext<16>(trunc<8>(q))",
+                false,
+            ),
+            (
+                "let q = sdiv(sext<16>(a:8), sext<16>(b:8)); sext<16>(trunc<8>(q)) != q",
+                false,
+            ),
+            (
+                "let q = sdiv(sext<16>(a:8), sext<16>(b:8)); q == sext<16>(trunc<8>(q))",
+                true,
+            ),
+            (
+                "let q = sdiv(sext<16>(a:8), sext<16>(b:8)); sext<16>(trunc<8>(q)) == q",
+                true,
+            ),
+        ] {
+            let orig = cx.parse(src, &o64).unwrap();
+            let simp = engine.simplify(&mut cx, orig).unwrap().expr;
+            let disp = cx.display(simp).to_string();
+            assert!(
+                !disp.contains("sdiv"),
+                "expected sdiv to be eliminated for `{src}`, got `{disp}`"
+            );
+            for av in 0u64..256 {
+                for bv in 0u64..256 {
+                    let env = FnEnv(|k: &SymbolKey, w| {
+                        let v = if matches!(k, SymbolKey::Str(s) if s.as_ref() == "a") {
+                            av
+                        } else {
+                            bv
+                        };
+                        Some(BitVec::wrapping_from_u64(w, v))
+                    });
+                    let got = cx.eval(&[orig, simp], &env).unwrap();
+                    let overflow = av == 0x80 && bv == 0xff;
+                    let expect = BitVec::wrapping_from_u64(
+                        Width::W1,
+                        u64::from(if is_eq { !overflow } else { overflow }),
+                    );
+                    assert_eq!(got[0], expect, "orig mismatch at a={av}, b={bv} for `{src}`");
+                    assert_eq!(got[1], expect, "simp mismatch at a={av}, b={bv} for `{src}`");
+                }
+            }
+        }
+
+        // 2. W = 2 -> W_wide = 3 boundary case (minimal valid signed width W = 2, W_wide = W + 1).
+        for (src, is_eq) in [
+            (
+                "let q = sdiv(sext<3>(a2:2), sext<3>(b2:2)); q != sext<3>(trunc<2>(q))",
+                false,
+            ),
+            (
+                "let q = sdiv(sext<3>(a2:2), sext<3>(b2:2)); q == sext<3>(trunc<2>(q))",
+                true,
+            ),
+        ] {
+            let orig = cx.parse(src, &o64).unwrap();
+            let simp = engine.simplify(&mut cx, orig).unwrap().expr;
+            assert!(
+                !cx.display(simp).to_string().contains("sdiv"),
+                "expected W=2 sdiv overflow rewrite for `{src}`, got `{}`",
+                cx.display(simp)
+            );
+            for av in 0u64..4 {
+                for bv in 0u64..4 {
+                    let env = FnEnv(|k: &SymbolKey, w| {
+                        let v = if matches!(k, SymbolKey::Str(s) if s.as_ref() == "a2") {
+                            av
+                        } else {
+                            bv
+                        };
+                        Some(BitVec::wrapping_from_u64(w, v))
+                    });
+                    let got = cx.eval(&[orig, simp], &env).unwrap();
+                    let overflow = av == 2 && bv == 3;
+                    let expect = BitVec::wrapping_from_u64(
+                        Width::W1,
+                        u64::from(if is_eq { !overflow } else { overflow }),
+                    );
+                    assert_eq!(got[0], expect, "W=2 orig mismatch at a={av}, b={bv}");
+                    assert_eq!(got[1], expect, "W=2 simp mismatch at a={av}, b={bv}");
+                }
+            }
+        }
+
+        // 3. W = 1 -> W_wide = 2 edge case: MUST NOT unsoundly rewrite to `(a == -1) & (b == -1)`
+        // because at `a = 1:1 (-1), b = 0:1`, `sdiv(-1:2, 0:2) = +1:2`, which overflows signed 1-bit!
+        for src in [
+            "let q = sdiv(sext<2>(a1:1), sext<2>(b1:1)); q != sext<2>(trunc<1>(q))",
+            "let q = sdiv(sext<2>(a1:1), sext<2>(b1:1)); q == sext<2>(trunc<1>(q))",
+        ] {
+            let orig = cx.parse(src, &o64).unwrap();
+            let simp = engine.simplify(&mut cx, orig).unwrap().expr;
+            for av in 0u64..2 {
+                for bv in 0u64..2 {
+                    let env = FnEnv(|k: &SymbolKey, w| {
+                        let v = if matches!(k, SymbolKey::Str(s) if s.as_ref() == "a1") {
+                            av
+                        } else {
+                            bv
+                        };
+                        Some(BitVec::wrapping_from_u64(w, v))
+                    });
+                    let got = cx.eval(&[orig, simp], &env).unwrap();
+                    assert_eq!(
+                        got[0], got[1],
+                        "W=1 soundness violation at a={av}, b={bv} for `{src}` -> `{}`",
+                        cx.display(simp)
+                    );
+                }
+            }
+        }
+
+        // 4. 64->128-bit widening sdiv overflow check (as in 376fda413b13eb19).
+        for (src, is_eq) in [
+            (
+                "let q = sdiv(sext<128>(a64:64), sext<128>(b64:64)); q != sext<128>(trunc<64>(q))",
+                false,
+            ),
+            (
+                "let q = sdiv(sext<128>(a64:64), sext<128>(b64:64)); q == sext<128>(trunc<64>(q))",
+                true,
+            ),
+        ] {
+            let orig = cx.parse(src, &o64).unwrap();
+            let simp = engine.simplify(&mut cx, orig).unwrap().expr;
+            assert!(
+                !cx.display(simp).to_string().contains("sdiv"),
+                "expected 64->128 sdiv overflow rewrite for `{src}`, got `{}`",
+                cx.display(simp)
+            );
+            for (av, bv) in [
+                (i64::MIN as u64, u64::MAX),
+                (i64::MIN as u64, 0),
+                (i64::MIN as u64, 1),
+                (0, 0),
+                (1, 0),
+                (u64::MAX, 0),
+                (i64::MAX as u64, u64::MAX),
+                (42, 7),
+            ] {
+                let env = FnEnv(|k: &SymbolKey, w| {
+                    let v = if matches!(k, SymbolKey::Str(s) if s.as_ref() == "a64") {
+                        av
+                    } else {
+                        bv
+                    };
+                    Some(BitVec::wrapping_from_u64(w, v))
+                });
+                let got = cx.eval(&[orig, simp], &env).unwrap();
+                let overflow = av == (i64::MIN as u64) && bv == u64::MAX;
+                let expect = BitVec::wrapping_from_u64(
+                    Width::W1,
+                    u64::from(if is_eq { !overflow } else { overflow }),
+                );
+                assert_eq!(got[0], expect, "64->128 orig mismatch at a={av:#x}, b={bv:#x}");
+                assert_eq!(got[1], expect, "64->128 simp mismatch at a={av:#x}, b={bv:#x}");
+            }
         }
     }
 }

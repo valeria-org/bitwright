@@ -2673,51 +2673,279 @@ fn zext_to_live_wide(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result
     Ok(Step::Normal(fin))
 }
 
+#[derive(Clone, Copy)]
+enum ExtLeaf {
+    Node(u32),
+    Const(BitVec),
+}
+
+#[derive(Clone, Copy)]
+enum ExtOperand {
+    Direct(u32),
+    Const(BitVec),
+    Select {
+        cond: u32,
+        t: ExtLeaf,
+        f: ExtLeaf,
+    },
+}
+
+fn fit_ext_const(v: &BitVec, kind: OpCode, nw: crate::Width) -> Option<BitVec> {
+    let lo = v.trunc(nw).ok()?;
+    let reext = if kind == OpCode::Sext {
+        lo.sext(v.width()).ok()?
+    } else {
+        lo.zext(v.width()).ok()?
+    };
+    (reext == *v).then_some(lo)
+}
+
+fn ext_hint(cx: &Context, id: u32) -> Option<(OpCode, u16)> {
+    let n = cx.node(id);
+    match n.op {
+        OpCode::Sext | OpCode::Zext => Some((n.op, cx.wid(n.a))),
+        OpCode::Select => {
+            let (tn, fn_) = (cx.node(n.b), cx.node(n.c));
+            if matches!(tn.op, OpCode::Sext | OpCode::Zext) {
+                Some((tn.op, cx.wid(tn.a)))
+            } else if matches!(fn_.op, OpCode::Sext | OpCode::Zext) {
+                Some((fn_.op, cx.wid(fn_.a)))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn match_ext_operand(cx: &Context, id: u32, kind: OpCode, nw: crate::Width) -> Option<ExtOperand> {
+    if let Some(k) = cx.const_val(id) {
+        return fit_ext_const(&k, kind, nw).map(ExtOperand::Const);
+    }
+    let n = cx.node(id);
+    if n.op == kind && cx.wid(n.a) == nw.bits() {
+        return Some(ExtOperand::Direct(n.a));
+    }
+    if n.op == OpCode::Select {
+        let leaf = |arm: u32| -> Option<ExtLeaf> {
+            if let Some(k) = cx.const_val(arm) {
+                return fit_ext_const(&k, kind, nw).map(ExtLeaf::Const);
+            }
+            let an = cx.node(arm);
+            if an.op == kind && cx.wid(an.a) == nw.bits() {
+                Some(ExtLeaf::Node(an.a))
+            } else {
+                None
+            }
+        };
+        return Some(ExtOperand::Select {
+            cond: n.a,
+            t: leaf(n.b)?,
+            f: leaf(n.c)?,
+        });
+    }
+    None
+}
+
+fn build_ext_operand(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    op: ExtOperand,
+    before: u32,
+    stops: &mut Vec<u32>,
+) -> Result<u32, Stop> {
+    fn push_stop(cx: &Context, stops: &mut Vec<u32>, before: u32, id: u32) {
+        if id < before && !cx.is_const(id) && !stops.contains(&id) {
+            stops.push(id);
+        }
+    }
+    match op {
+        ExtOperand::Direct(x) => {
+            push_stop(cx, stops, before, x);
+            Ok(x)
+        }
+        ExtOperand::Const(k) => r.build(cx, |cx| cx.mk_const(&k)),
+        ExtOperand::Select { cond, t, f } => {
+            push_stop(cx, stops, before, cond);
+            let tid = match t {
+                ExtLeaf::Node(x) => {
+                    push_stop(cx, stops, before, x);
+                    x
+                }
+                ExtLeaf::Const(k) => r.build(cx, |cx| cx.mk_const(&k))?,
+            };
+            let fid = match f {
+                ExtLeaf::Node(x) => {
+                    push_stop(cx, stops, before, x);
+                    x
+                }
+                ExtLeaf::Const(k) => r.build(cx, |cx| cx.mk_const(&k))?,
+            };
+            r.build(cx, |cx| cx.c_select(cond, tid, fid))
+        }
+    }
+}
+
+/// Whether a narrow `Select` syntactically excludes constant `bad` (e.g. `select(x == 0, 1, x)`
+/// never evaluates to `0`).
+fn select_excludes_const(cx: &Context, cond: u32, t: ExtLeaf, f: ExtLeaf, bad: &BitVec) -> bool {
+    let cn = cx.node(cond);
+    let matches_bad = |x: u32| {
+        (cn.a == x && cx.const_val(cn.b).is_some_and(|k| k == *bad))
+            || (cn.b == x && cx.const_val(cn.a).is_some_and(|k| k == *bad))
+    };
+    match (cn.op, t, f) {
+        (OpCode::Eq, ExtLeaf::Const(kt), ExtLeaf::Node(x)) => kt != *bad && matches_bad(x),
+        (OpCode::Ne, ExtLeaf::Node(x), ExtLeaf::Const(kf)) => kf != *bad && matches_bad(x),
+        _ => false,
+    }
+}
+
 /// Narrow a binary operation when its result is itself an extension of a narrow
-/// result. The quotient cases require an explicit proof at the source width.
+/// result. Supports direct `Sext`/`Zext`, extension-compatible `Select` arms (e.g.
+/// `select(b == 0, 1:128, sext<128>(b))`), and fitting constants. The quotient cases
+/// require an explicit proof at the source width.
 fn narrow_extended_pair(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
     use OpCode::{AShr, LShr, SDiv, SRem, Sext, UDiv, URem, Zext};
     let node = cx.node(n);
-    let (a, b) = (cx.node(node.a), cx.node(node.b));
     let skip = Step::Normal(Fin::FINAL);
-    if !matches!(a.op, Sext | Zext) || !matches!(b.op, Sext | Zext) || cx.wid(a.a) != cx.wid(b.a) {
+    let Some((hint_kind, nw_bits)) = ext_hint(cx, node.a).or_else(|| ext_hint(cx, node.b)) else {
+        return Ok(skip);
+    };
+    let Ok(w) = crate::Width::new(nw_bits) else {
+        return Ok(skip);
+    };
+    if nw_bits >= node.width {
         return Ok(skip);
     }
-    let w = cx.width_of(a.a);
-    let (op, exclude) = match (node.op, a.op, b.op) {
-        // A negative shift count already saturates the narrow shift. Extending
-        // the count either way leaves it at least as large as the narrow width.
-        (LShr | AShr, Zext, _) => (BinOp::LShr, None),
-        (AShr, Sext, _) => (BinOp::AShr, None),
-        // Both remainders return the dividend at zero. MIN % -1 is zero too.
-        (URem | SRem, Zext, Zext) => (BinOp::URem, None),
-        (SRem, Sext, Sext) => (BinOp::SRem, None),
-        // The all-ones quotient at zero depends on the division width.
-        (UDiv | SDiv, Zext, Zext) => (BinOp::UDiv, Some(BitVec::zero(w))),
-        // MIN / -1 overflows only at the narrow width. At one bit even the +1
-        // result for a negative dividend divided by zero cannot be sign extended.
-        (SDiv, Sext, Sext) if w.bits() > 1 => (BinOp::SDiv, Some(BitVec::ones(w))),
+
+    let mut need_b_nonneg = false;
+    let (a_kind, a_op, b_op, op, exclude) = match node.op {
+        LShr => {
+            let Some(a_op) = match_ext_operand(cx, node.a, Zext, w) else {
+                return Ok(skip);
+            };
+            let Some(b_op) = match_ext_operand(cx, node.b, Zext, w)
+                .or_else(|| match_ext_operand(cx, node.b, Sext, w))
+            else {
+                return Ok(skip);
+            };
+            (Zext, a_op, b_op, BinOp::LShr, None)
+        }
+        AShr => {
+            let Some(a_op) = match_ext_operand(cx, node.a, hint_kind, w) else {
+                return Ok(skip);
+            };
+            let Some(b_op) = match_ext_operand(cx, node.b, Zext, w)
+                .or_else(|| match_ext_operand(cx, node.b, Sext, w))
+            else {
+                return Ok(skip);
+            };
+            let bin = if hint_kind == Zext {
+                BinOp::LShr
+            } else {
+                BinOp::AShr
+            };
+            (hint_kind, a_op, b_op, bin, None)
+        }
+        URem | UDiv => {
+            let Some(a_op) = match_ext_operand(cx, node.a, Zext, w) else {
+                return Ok(skip);
+            };
+            let Some(b_op) = match_ext_operand(cx, node.b, Zext, w) else {
+                return Ok(skip);
+            };
+            let bin = if node.op == URem {
+                BinOp::URem
+            } else {
+                BinOp::UDiv
+            };
+            let excl = (node.op == UDiv).then(|| BitVec::zero(w));
+            (Zext, a_op, b_op, bin, excl)
+        }
+        SRem | SDiv => {
+            if let (Some(a_op), Some(b_op)) = (
+                match_ext_operand(cx, node.a, Zext, w),
+                match_ext_operand(cx, node.b, Zext, w),
+            ) {
+                let bin = if node.op == SRem {
+                    BinOp::URem
+                } else {
+                    BinOp::UDiv
+                };
+                let excl = (node.op == SDiv).then(|| BitVec::zero(w));
+                (Zext, a_op, b_op, bin, excl)
+            } else if let Some(a_op) = match_ext_operand(cx, node.a, Sext, w) {
+                if node.op == SDiv && w.bits() <= 1 {
+                    return Ok(skip);
+                }
+                let bin = if node.op == SRem {
+                    BinOp::SRem
+                } else {
+                    BinOp::SDiv
+                };
+                if let Some(b_op) = match_ext_operand(cx, node.b, Sext, w) {
+                    let excl = (node.op == SDiv).then(|| BitVec::ones(w));
+                    (Sext, a_op, b_op, bin, excl)
+                } else if let Some(b_op) = match_ext_operand(cx, node.b, Zext, w) {
+                    // `zext(b) == sext(b)` (and `b != -1`) whenever `msb(b) == 0`.
+                    need_b_nonneg = true;
+                    (Sext, a_op, b_op, bin, None)
+                } else {
+                    return Ok(skip);
+                }
+            } else {
+                return Ok(skip);
+            }
+        }
         _ => return Ok(skip),
     };
-    let proof = if let Some(bad) = exclude {
-        let (facts, fin) = super::facts(r, cx, b.a)?;
-        if facts.is_none_or(|f| f.contains(&bad)) {
+
+    let before = cx.len() as u32;
+    let mut stops = Vec::with_capacity(4);
+    let a_low = build_ext_operand(r, cx, a_op, before, &mut stops)?;
+    let b_low = build_ext_operand(r, cx, b_op, before, &mut stops)?;
+    let proof = if need_b_nonneg {
+        let (facts, fin) = super::facts(r, cx, b_low)?;
+        if facts.is_none_or(|f| f.known().msb() != Some(false)) {
+            super::discard(r, cx, before);
             return Ok(Step::Normal(fin.unchanged()));
         }
         fin
+    } else if let Some(bad) = exclude {
+        match b_op {
+            ExtOperand::Const(k) => {
+                if k == bad {
+                    super::discard(r, cx, before);
+                    return Ok(skip);
+                }
+                Fin::FINAL
+            }
+            ExtOperand::Select { cond, t, f } if select_excludes_const(cx, cond, t, f, &bad) => {
+                Fin::FINAL
+            }
+            _ => {
+                let (facts, fin) = super::facts(r, cx, b_low)?;
+                if facts.is_none_or(|f| f.contains(&bad)) {
+                    super::discard(r, cx, before);
+                    return Ok(Step::Normal(fin.unchanged()));
+                }
+                fin
+            }
+        }
     } else {
         Fin::FINAL
     };
-    let before = cx.len() as u32;
     let e = r.build(cx, |cx| {
-        let low = cx.c_bin(op, a.a, b.a)?;
-        if a.op == Sext {
+        let low = cx.c_bin(op, a_low, b_low)?;
+        if a_kind == Sext {
             cx.c_sext(low, node.width)
         } else {
             cx.c_zext(low, node.width)
         }
     })?;
-    finish(r, cx, PassKind::Casts, n, e, before, &[a.a, b.a], proof)
+    let tie = matches!(a_op, ExtOperand::Const(_)) || matches!(b_op, ExtOperand::Const(_));
+    super::finish_with(r, cx, PassKind::Casts, n, e, before, &stops, proof, tie)
 }
 
 pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
@@ -3623,6 +3851,78 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
     if node.op != OpCode::Extract {
         return Ok(Step::Normal(declined));
     }
+    // Truncation of a widened division/remainder over extended (or select-of-extended) operands:
+    // `trunc<k>(sdiv_W(sext<W>(a:nw), sext<W>(b:nw))) == trunc<k>(sdiv_nw(a, b))` unconditionally
+    // for all `1 <= k <= nw < W` (even at `b == 0` and `(INT_MIN, -1)`!), and likewise for
+    // `srem`, `udiv`, `urem`, and `sdiv`/`srem` on `zext<W>` operands.
+    if node.b == 0 {
+        let an = cx.node(node.a);
+        if matches!(
+            an.op,
+            OpCode::SDiv | OpCode::SRem | OpCode::UDiv | OpCode::URem
+        ) && let Some((_, nw_bits)) = ext_hint(cx, an.a).or_else(|| ext_hint(cx, an.b))
+            && node.width <= nw_bits
+            && nw_bits < an.width
+            && let Ok(w) = crate::Width::new(nw_bits)
+        {
+            let matched = match an.op {
+                OpCode::UDiv | OpCode::URem => {
+                    let bin = if an.op == OpCode::UDiv {
+                        BinOp::UDiv
+                    } else {
+                        BinOp::URem
+                    };
+                    match_ext_operand(cx, an.a, OpCode::Zext, w)
+                        .zip(match_ext_operand(cx, an.b, OpCode::Zext, w))
+                        .map(|(a_op, b_op)| (a_op, b_op, bin))
+                }
+                OpCode::SDiv | OpCode::SRem => {
+                    let (sbin, ubin) = if an.op == OpCode::SDiv {
+                        (BinOp::SDiv, BinOp::UDiv)
+                    } else {
+                        (BinOp::SRem, BinOp::URem)
+                    };
+                    match_ext_operand(cx, an.a, OpCode::Sext, w)
+                        .zip(match_ext_operand(cx, an.b, OpCode::Sext, w))
+                        .map(|(a_op, b_op)| (a_op, b_op, sbin))
+                        .or_else(|| {
+                            match_ext_operand(cx, an.a, OpCode::Zext, w)
+                                .zip(match_ext_operand(cx, an.b, OpCode::Zext, w))
+                                .map(|(a_op, b_op)| (a_op, b_op, ubin))
+                        })
+                }
+                _ => None,
+            };
+            if let Some((a_op, b_op, bin)) = matched {
+                let before = cx.len() as u32;
+                let mut stops = Vec::with_capacity(4);
+                let a_low = build_ext_operand(r, cx, a_op, before, &mut stops)?;
+                let b_low = build_ext_operand(r, cx, b_op, before, &mut stops)?;
+                let e = r.build(cx, |cx| {
+                    let low = cx.c_bin(bin, a_low, b_low)?;
+                    if node.width == nw_bits {
+                        Ok(low)
+                    } else {
+                        cx.c_extract(low, 0, node.width)
+                    }
+                })?;
+                match super::finish_with(
+                    r,
+                    cx,
+                    PassKind::Casts,
+                    n,
+                    e,
+                    before,
+                    &stops,
+                    Fin::FINAL,
+                    true,
+                )? {
+                    Step::Normal(f) => declined = declined.and(f),
+                    done => return Ok(done),
+                }
+            }
+        }
+    }
     // Carry-out bit of zero-extended addition (`extract<W, 1>(zext<W2>(x:W) + K)` -> comparison on `x`).
     if node.width == 1 && node.b > 0 {
         let an = cx.node(node.a);
@@ -3804,6 +4104,10 @@ fn bit_fill_of(cx: &Context, id: u32, depth: u8) -> Option<(u32, u16, bool, Opti
     }
     let n = cx.node(id);
     match n.op {
+        OpCode::Not => {
+            let (src, bit, inv, sel) = bit_fill_of(cx, n.a, depth - 1)?;
+            Some((src, bit, !inv, sel))
+        }
         OpCode::Extract => bit_fill_of(cx, n.a, depth - 1),
         OpCode::Sext => {
             if cx.wid(n.a) == 1 {
@@ -3836,6 +4140,151 @@ fn bit_fill_of(cx: &Context, id: u32, depth: u8) -> Option<(u32, u16, bool, Opti
     }
 }
 
+/// Returns `Some(b)` if the MSB (sign bit) of `id` is statically constant `b` for all inputs.
+fn known_msb(cx: &Context, id: u32, depth: u8) -> Option<bool> {
+    let w = cx.wid(id);
+    if w == 0 {
+        return None;
+    }
+    let msb_idx = w - 1;
+    if let Some(k) = cx.const_val(id) {
+        return k.bit(msb_idx);
+    }
+    if depth == 0 {
+        return None;
+    }
+    let n = cx.node(id);
+    match n.op {
+        OpCode::Not => known_msb(cx, n.a, depth - 1).map(|b| !b),
+        OpCode::And => {
+            if let Some(k) = cx.const_val(n.a).or_else(|| cx.const_val(n.b))
+                && k.bit(msb_idx) == Some(false)
+            {
+                return Some(false);
+            }
+            match (known_msb(cx, n.a, depth - 1), known_msb(cx, n.b, depth - 1)) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            }
+        }
+        OpCode::Or => {
+            if let Some(k) = cx.const_val(n.a).or_else(|| cx.const_val(n.b))
+                && k.bit(msb_idx) == Some(true)
+            {
+                return Some(true);
+            }
+            match (known_msb(cx, n.a, depth - 1), known_msb(cx, n.b, depth - 1)) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            }
+        }
+        OpCode::Xor => Some(known_msb(cx, n.a, depth - 1)? ^ known_msb(cx, n.b, depth - 1)?),
+        OpCode::Zext if w > cx.wid(n.a) => Some(false),
+        OpCode::Sext | OpCode::AShr | OpCode::Concat => known_msb(cx, n.a, depth - 1),
+        OpCode::LShr => cx
+            .const_val(n.b)
+            .and_then(|s| (!s.is_zero()).then_some(false)),
+        OpCode::Select => {
+            let a = known_msb(cx, n.b, depth - 1)?;
+            let b = known_msb(cx, n.c, depth - 1)?;
+            (a == b).then_some(a)
+        }
+        _ => None,
+    }
+}
+
+/// Returns `Some(true)` if `msb(y) == msb(x)` for all inputs, `Some(false)` if
+/// `msb(y) == !msb(x)` for all inputs, or `None` if no structural relation is known.
+fn sign_rel(cx: &Context, y: u32, x: u32, depth: u8) -> Option<bool> {
+    if cx.wid(y) == 0 || cx.wid(x) == 0 {
+        return None;
+    }
+    let peel = |mut id: u32| -> (u32, bool) {
+        let mut flip = false;
+        let msb_idx = cx.wid(id) - 1;
+        for _ in 0..8 {
+            let n = cx.node(id);
+            match n.op {
+                OpCode::Not => {
+                    flip = !flip;
+                    id = n.a;
+                }
+                OpCode::Xor => match (cx.const_val(n.a), cx.const_val(n.b)) {
+                    (None, Some(k)) => {
+                        if k.bit(msb_idx) == Some(true) {
+                            flip = !flip;
+                        }
+                        id = n.a;
+                    }
+                    (Some(k), None) => {
+                        if k.bit(msb_idx) == Some(true) {
+                            flip = !flip;
+                        }
+                        id = n.b;
+                    }
+                    _ => break,
+                },
+                OpCode::And => match (cx.const_val(n.a), cx.const_val(n.b)) {
+                    (None, Some(k)) if k.bit(msb_idx) == Some(true) => id = n.a,
+                    (Some(k), None) if k.bit(msb_idx) == Some(true) => id = n.b,
+                    _ => break,
+                },
+                OpCode::Or => match (cx.const_val(n.a), cx.const_val(n.b)) {
+                    (None, Some(k)) if k.bit(msb_idx) == Some(false) => id = n.a,
+                    (Some(k), None) if k.bit(msb_idx) == Some(false) => id = n.b,
+                    _ => break,
+                },
+                _ => break,
+            }
+        }
+        (id, flip)
+    };
+    let (y, fy) = peel(y);
+    let (x, fx) = peel(x);
+    let flip = fy ^ fx;
+    if y == x {
+        return Some(!flip);
+    }
+    if let (Some(my), Some(mx)) = (known_msb(cx, y, depth), known_msb(cx, x, depth)) {
+        return Some((my == mx) ^ flip);
+    }
+    if depth == 0 {
+        return None;
+    }
+    let (ny, nx) = (cx.node(y), cx.node(x));
+    if ny.op == OpCode::Select && nx.op == OpCode::Select {
+        let arms = if ny.a == nx.a {
+            Some(((ny.b, nx.b), (ny.c, nx.c)))
+        } else if super::bitwise::complementary_conds(cx, ny.a, nx.a) {
+            Some(((ny.b, nx.c), (ny.c, nx.b)))
+        } else {
+            None
+        };
+        if let Some(((yt, xt), (yf, xf))) = arms {
+            let rt = sign_rel(cx, yt, xt, depth - 1)?;
+            let rf = sign_rel(cx, yf, xf, depth - 1)?;
+            if rt == rf {
+                return Some(rt ^ flip);
+            }
+        }
+    }
+    if ny.op == OpCode::Select
+        && let Some(rt) = sign_rel(cx, ny.b, x, depth - 1)
+        && sign_rel(cx, ny.c, x, depth - 1) == Some(rt)
+    {
+        return Some(rt ^ flip);
+    }
+    if nx.op == OpCode::Select
+        && let Some(rt) = sign_rel(cx, y, nx.b, depth - 1)
+        && sign_rel(cx, y, nx.c, depth - 1) == Some(rt)
+    {
+        return Some(rt ^ flip);
+    }
+    None
+}
+
 /// Whether bit `bit` of `src` is identical to the sign bit (MSB) of `target`.
 fn sign_bit_matches(cx: &Context, src: u32, bit: u16, target: u32) -> bool {
     let wt = cx.wid(target);
@@ -3850,6 +4299,14 @@ fn sign_bit_matches(cx: &Context, src: u32, bit: u16, target: u32) -> bool {
     sn.op == OpCode::Extract && sn.a == target && sn.b + u32::from(bit) + 1 == u32::from(wt)
 }
 
+/// Whether `bit_j(src) ^ inv == msb(target)` for all inputs.
+fn sign_bit_matches_inv(cx: &Context, src: u32, bit: u16, inv: bool, target: u32) -> bool {
+    if !inv && sign_bit_matches(cx, src, bit, target) {
+        return true;
+    }
+    bit + 1 == cx.wid(src) && sign_rel(cx, src, target, 4) == Some(!inv)
+}
+
 /// Rewrites `concat(sign_fill(x), x)` to `sext(x)`, `concat(sign_fill(x), concat(x, 0:s))` to
 /// `sext(x) << s`, and `concat(sign_fill(x), concat(x, tail))` to `concat(sext(x), tail)` when
 /// strictly smaller, eliminating select/comparison-encoded sign extensions.
@@ -3860,107 +4317,110 @@ fn concat_sign_extend(
 ) -> Result<Option<Step>, Stop> {
     let node = cx.node(n);
     let w = node.width;
-    let Some((src, bit, false, sel)) = bit_fill_of(cx, node.a, 8) else {
-        // Offset-shifted select-encoded sign extension:
-        // `concat(select(sign(lo), K_neg, K_pos), lo)` (also through `extract`):
-        // - `K_neg == ~K_pos` -> `sext<W>(lo) ^ (zext<W>(K_pos) << |lo|)`
-        // - `K_neg == K_pos - 1` -> `sext<W>(lo) + (zext<W>(K_pos) << |lo|)`
-        if let Some((cond, kt, kf)) = const_select_arms(cx, node.a, 2) {
-            let (word, bit, negative) = crate::expr::field::bit_literal(cx, cond);
-            let lo = node.b;
-            if sign_bit_matches(cx, word, bit, lo) {
-                let (k_neg, k_pos) = if negative { (kt, kf) } else { (kf, kt) };
-                let hi_w = k_pos.width();
-                let is_xor = k_neg == crate::facts::known::bv_not(&k_pos);
-                let is_add = !is_xor
-                    && BitVec::bin_unchecked(BinOp::Sub, &k_pos, &BitVec::one(hi_w)) == k_neg;
-                if is_xor || is_add {
-                    let w_ty = cx.width_of(n);
-                    let k_bits = cx.wid(lo);
-                    if let Ok(hi_ext) = k_pos.zext(w_ty) {
-                        let shifted = crate::facts::known::bv_shl(&hi_ext, u32::from(k_bits));
-                        let before = cx.len() as u32;
-                        let e = r.build(cx, |cx| {
-                            let s = cx.c_sext(lo, w)?;
-                            if shifted.is_zero() {
-                                Ok(s)
-                            } else {
-                                let c = cx.mk_const(&shifted)?;
-                                cx.c_bin(if is_xor { BinOp::Xor } else { BinOp::Add }, s, c)
-                            }
-                        })?;
-                        return match super::finish_with(
-                            r,
-                            cx,
-                            PassKind::Casts,
-                            n,
-                            e,
-                            before,
-                            &[lo],
-                            Fin::FINAL,
-                            true,
-                        )? {
-                            Step::Normal(_) => Ok(None),
-                            done => Ok(Some(done)),
-                        };
-                    }
+    let lo = node.b;
+    if let Some((src, bit, inv, sel)) = bit_fill_of(cx, node.a, 8) {
+        let direct = sign_bit_matches_inv(cx, src, bit, inv, lo);
+        let ln = cx.node(lo);
+        let split = !direct && ln.op == OpCode::Concat && sign_bit_matches_inv(cx, src, bit, inv, ln.a);
+        if direct || split {
+            // If the fill comes from a `Select` that is shared with other consumers, rewriting this
+            // `concat` cannot eliminate the select and may break downstream sharing.
+            let shared_sel = if let Some(sel_id) = sel {
+                super::refresh_uses(r, cx)?;
+                r.life.live.uses(sel_id).is_some_and(|u| u > 1)
+            } else {
+                false
+            };
+            if !shared_sel {
+                if direct {
+                    let before = cx.len() as u32;
+                    let e = r.build(cx, |cx| cx.c_sext(lo, w))?;
+                    return match finish(r, cx, PassKind::Casts, n, e, before, &[lo], Fin::FINAL)? {
+                        Step::Normal(_) => Ok(None),
+                        done => Ok(Some(done)),
+                    };
                 }
+                let mid = ln.a;
+                let tail = ln.b;
+                let s = cx.wid(tail);
+                let before = cx.len() as u32;
+                if cx.const_val(tail).is_some_and(|v| v.is_zero()) {
+                    let e = r.build(cx, |cx| {
+                        let ext = cx.c_sext(mid, w)?;
+                        let sh = cx.mk_const_u64(w, u64::from(s))?;
+                        cx.c_bin(BinOp::Shl, ext, sh)
+                    })?;
+                    return match finish(r, cx, PassKind::Casts, n, e, before, &[mid], Fin::FINAL)? {
+                        Step::Normal(_) => Ok(None),
+                        done => Ok(Some(done)),
+                    };
+                }
+                let ext_w = w - s;
+                let e = r.build(cx, |cx| {
+                    let ext = cx.c_sext(mid, ext_w)?;
+                    cx.c_concat(ext, tail)
+                })?;
+                return match finish(
+                    r,
+                    cx,
+                    PassKind::Casts,
+                    n,
+                    e,
+                    before,
+                    &[mid, tail],
+                    Fin::FINAL,
+                )? {
+                    Step::Normal(_) => Ok(None),
+                    done => Ok(Some(done)),
+                };
             }
-        }
-        return Ok(None);
-    };
-    // If the fill comes from a `Select` that is shared with other consumers, rewriting this
-    // `concat` cannot eliminate the select and may break downstream sharing.
-    if let Some(sel_id) = sel {
-        super::refresh_uses(r, cx)?;
-        if r.life.live.uses(sel_id).is_some_and(|u| u > 1) {
             return Ok(None);
         }
     }
-    let lo = node.b;
-    if sign_bit_matches(cx, src, bit, lo) {
-        let before = cx.len() as u32;
-        let e = r.build(cx, |cx| cx.c_sext(lo, w))?;
-        return match finish(r, cx, PassKind::Casts, n, e, before, &[lo], Fin::FINAL)? {
-            Step::Normal(_) => Ok(None),
-            done => Ok(Some(done)),
-        };
-    }
-    let ln = cx.node(lo);
-    if ln.op == OpCode::Concat && sign_bit_matches(cx, src, bit, ln.a) {
-        let mid = ln.a;
-        let tail = ln.b;
-        let s = cx.wid(tail);
-        let before = cx.len() as u32;
-        if cx.const_val(tail).is_some_and(|v| v.is_zero()) {
-            let e = r.build(cx, |cx| {
-                let ext = cx.c_sext(mid, w)?;
-                let sh = cx.mk_const_u64(w, u64::from(s))?;
-                cx.c_bin(BinOp::Shl, ext, sh)
-            })?;
-            return match finish(r, cx, PassKind::Casts, n, e, before, &[mid], Fin::FINAL)? {
-                Step::Normal(_) => Ok(None),
-                done => Ok(Some(done)),
-            };
+    // Offset-shifted select-encoded sign extension:
+    // `concat(select(sign(lo), K_neg, K_pos), lo)` (also through `extract`):
+    // - `K_neg == ~K_pos` -> `sext<W>(lo) ^ (zext<W>(K_pos) << |lo|)`
+    // - `K_neg == K_pos - 1` -> `sext<W>(lo) + (zext<W>(K_pos) << |lo|)`
+    if let Some((cond, kt, kf)) = const_select_arms(cx, node.a, 2) {
+        let (word, bit, negative) = crate::expr::field::bit_literal(cx, cond);
+        if sign_bit_matches(cx, word, bit, lo) {
+            let (k_neg, k_pos) = if negative { (kt, kf) } else { (kf, kt) };
+            let hi_w = k_pos.width();
+            let is_xor = k_neg == crate::facts::known::bv_not(&k_pos);
+            let is_add =
+                !is_xor && BitVec::bin_unchecked(BinOp::Sub, &k_pos, &BitVec::one(hi_w)) == k_neg;
+            if is_xor || is_add {
+                let w_ty = cx.width_of(n);
+                let k_bits = cx.wid(lo);
+                if let Ok(hi_ext) = k_pos.zext(w_ty) {
+                    let shifted = crate::facts::known::bv_shl(&hi_ext, u32::from(k_bits));
+                    let before = cx.len() as u32;
+                    let e = r.build(cx, |cx| {
+                        let s = cx.c_sext(lo, w)?;
+                        if shifted.is_zero() {
+                            Ok(s)
+                        } else {
+                            let c = cx.mk_const(&shifted)?;
+                            cx.c_bin(if is_xor { BinOp::Xor } else { BinOp::Add }, s, c)
+                        }
+                    })?;
+                    return match super::finish_with(
+                        r,
+                        cx,
+                        PassKind::Casts,
+                        n,
+                        e,
+                        before,
+                        &[lo],
+                        Fin::FINAL,
+                        true,
+                    )? {
+                        Step::Normal(_) => Ok(None),
+                        done => Ok(Some(done)),
+                    };
+                }
+            }
         }
-        let ext_w = w - s;
-        let e = r.build(cx, |cx| {
-            let ext = cx.c_sext(mid, ext_w)?;
-            cx.c_concat(ext, tail)
-        })?;
-        return match finish(
-            r,
-            cx,
-            PassKind::Casts,
-            n,
-            e,
-            before,
-            &[mid, tail],
-            Fin::FINAL,
-        )? {
-            Step::Normal(_) => Ok(None),
-            done => Ok(Some(done)),
-        };
     }
     Ok(None)
 }
@@ -4261,6 +4721,178 @@ mod extra_tests {
                 matches!(out, crate::prove::Outcome::Refuted(_)),
                 "expected Refuted for {bad}, got {out:?}"
             );
+        }
+    }
+
+    #[test]
+    fn casts_obfuscated_concat_sext_and_narrow_select_div_rem() {
+        use crate::engine::{Budget, Engine, Run, Strategy};
+
+        let engine = Engine::builder()
+            .builtin()
+            .strategy(Strategy::deobfuscate())
+            .build()
+            .unwrap();
+        let prover = crate::prove::Simplifiers::new();
+        let cfg = crate::prove::Config::default().with_simplify_fuel(1 << 14);
+        let o64 = ParseOptions::width(Width::W64);
+
+        // 1. Direct XOR-obfuscated sign fill collapses to `sext<128>(x)`.
+        let mut cx = Context::new();
+        let e1 = cx
+            .parse(
+                "concat(select(0 <=s (x ^ 0xc6da4efd7b3baf58), -1, 0), x)",
+                &o64,
+            )
+            .unwrap();
+        let out1 = engine
+            .run(&mut cx, &[e1], Run::default().with_per_call(Budget::fuel(1 << 14)))
+            .unwrap()
+            .roots[0]
+            .expr;
+        assert_eq!(cx.display(out1).to_string(), "sext<128>(x)");
+        let eq1 = cx.eq(e1, out1).unwrap();
+        assert!(matches!(
+            crate::prove::valid_under_with(&mut cx, eq1, None, &cfg, &prover).unwrap(),
+            crate::prove::Outcome::Proved(_)
+        ));
+
+        // 2. Two-arm Select-paired sign fill from 376fda41 collapses to `sext<128>(lo)`.
+        let mut cx = Context::new();
+        let e2 = cx
+            .parse(
+                "let %3 = v128:64 & 0x4b06e00085f14030; \
+                 let %4 = x ^ 0xc6da4efd7b3baf58; \
+                 let %5 = select(c:1, %3, %4); \
+                 let %6 = select(c, %3 ^ 0x8fd2780b52b80c8, %4) ^ 0xc6da4efd7b3baf58; \
+                 concat(select(0 <=s %5, -1, 0), %6)",
+                &o64,
+            )
+            .unwrap();
+        let out2 = engine
+            .run(&mut cx, &[e2], Run::default().with_per_call(Budget::fuel(1 << 14)))
+            .unwrap()
+            .roots[0]
+            .expr;
+        let rendered2 = cx.display(out2).to_string();
+        assert!(
+            rendered2.starts_with("sext<128>(") && !rendered2.contains("concat"),
+            "expected sext<128>(...), got: {rendered2}"
+        );
+        let eq2 = cx.eq(e2, out2).unwrap();
+        assert!(matches!(
+            crate::prove::valid_under_with(&mut cx, eq2, None, &cfg, &prover).unwrap(),
+            crate::prove::Outcome::Proved(_)
+        ));
+
+        // 3. `trunc<64>(srem(sext<128>(a), select(b == 0, 1:128, sext<128>(b))))` narrows to 64-bit.
+        let mut cx = Context::new();
+        let e3 = cx
+            .parse(
+                "trunc<64>(srem(sext<128>(a), select(b == 0, 1:128, sext<128>(b))))",
+                &o64,
+            )
+            .unwrap();
+        let out3 = engine
+            .run(&mut cx, &[e3], Run::default().with_per_call(Budget::fuel(1 << 14)))
+            .unwrap()
+            .roots[0]
+            .expr;
+        assert_eq!(
+            cx.display(out3).to_string(),
+            "srem(a, select(b == 0, 1, b))"
+        );
+        let eq3 = cx.eq(e3, out3).unwrap();
+        assert!(matches!(
+            crate::prove::valid_under_with(&mut cx, eq3, None, &cfg, &prover).unwrap(),
+            crate::prove::Outcome::Proved(_)
+        ));
+
+        // 4. `trunc<64>(sdiv(sext<128>(a), select(b == 0, 1:128, sext<128>(b))))` narrows
+        // unconditionally (even for `a = INT64_MIN, b = -1`), whereas un-truncated `sdiv` stays
+        // sound when `b` may be `-1`.
+        let mut cx = Context::new();
+        let e4 = cx
+            .parse(
+                "trunc<64>(sdiv(sext<128>(a), select(b == 0, 1:128, sext<128>(b))))",
+                &o64,
+            )
+            .unwrap();
+        let out4 = engine
+            .run(&mut cx, &[e4], Run::default().with_per_call(Budget::fuel(1 << 14)))
+            .unwrap()
+            .roots[0]
+            .expr;
+        assert_eq!(
+            cx.display(out4).to_string(),
+            "sdiv(a, select(b == 0, 1, b))"
+        );
+        let eq4 = cx.eq(e4, out4).unwrap();
+        assert!(matches!(
+            crate::prove::valid_under_with(&mut cx, eq4, None, &cfg, &prover).unwrap(),
+            crate::prove::Outcome::Proved(_)
+        ));
+
+        // 5. Soundness guard: wrong MSB polarity (`0x46da...` has MSB 0) must NOT collapse to sext.
+        let mut cx = Context::new();
+        let bad = cx
+            .parse(
+                "concat(select(0 <=s (x ^ 0x46da4efd7b3baf58), -1, 0), x) == sext<128>(x)",
+                &o64,
+            )
+            .unwrap();
+        assert!(matches!(
+            crate::prove::valid_under_with(&mut cx, bad, None, &cfg, &prover).unwrap(),
+            crate::prove::Outcome::Refuted(_)
+        ));
+
+        // 6. End-to-end 0x180079500 expressions (`fc7840000a`, `88273c56b6`, `374f711797`):
+        // all obfuscated `rotl`, 128-bit `concat`/`sext`, and upper-half `extract<32..39>` vanish.
+        for (label, input, forbidden) in [
+            (
+                "fc7840000a",
+                "let %0 = v719:64 * 1000;\n\
+                 let %1 = 0x100000000 <=u %0 | v142:64;\n\
+                 let %2 = v142 <s 1;\n\
+                 let %3 = v128:64 & 0x4b06e00085f14030;\n\
+                 let %4 = select(%1, %0 ^ 0xc6da4efd7b3baf58, %3);\n\
+                 select(%1 | %2, select(%2, 0xcd7bd77855029425, trunc<64>(sdiv(concat(select(0 <=s %4, ~(rotl(%4, 51) & 0x4000000000000), 0), select(%1, %0, %3 ^ 0xce27697dce102f90)), select(v142 == 0, 1, sext<128>(v142)))) + 0xcd7bd77855029425), udiv(%0 & 0xffffffff, v142 & 0xffffffff) + 0xcd7bd77855029425) + 0x32842887aafd6bdb",
+                &["rotl", "concat", "sext<128>", "v128", "0xcd7bd77855029425"][..],
+            ),
+            (
+                "88273c56b6",
+                "let %0 = v719:64 * 1000 | v142:64;\n\
+                 let %1 = %0 <u 0x100000000;\n\
+                 let %2 = extract<32, 8>(%0);\n\
+                 select(%1, (zext<64>(~(%2 >>u 7 ^ extract<37, 8>(%0) ^ extract<33, 8>(%0) ^ extract<34, 8>(%0) ^ extract<35, 8>(%0) ^ %2 ^ extract<36, 8>(%0) ^ %2 >>u 6)) << 2 & 4 | (v19:64 & 0x3c7300 | %0 >>u 31 & 1 | zext<64>(%1) << 6)) + 0xcd700ca610029ae1, (v381:64 + 0x3100000000000000 ^ 0x4b9482f583ad92d8 | 0xa28012000624c604) & 0xf7ef9ece6f3ff79e) + 0x328ff359effd6521",
+                &["extract<32", "extract<33", "extract<34", "extract<35", "extract<36", "extract<37"][..],
+            ),
+            (
+                "374f711797",
+                "let %0 = v719:64 * 1000;\n\
+                 let %1 = %0 | v142:64;\n\
+                 let %2 = trunc<32>(v142);\n\
+                 let %3 = 0x100000000 <=u %1;\n\
+                 let %4 = %0 ^ 0xc6da4efd7b3baf58;\n\
+                 let %5 = select(%3, %4, v128:64 & 0x4b06e00085f14030);\n\
+                 select((%1 <u 0x100000000) & (1 <=s v142), zext<64>(urem(trunc<32>(v719) * 1000, select(%2 == 0, 1, %2))) ^ 0xc1619664b12b713, select(v142 <s 1, 0xc1619664b12b713, select(v142 == -1, 0, trunc<64>(srem(zext<128>(select(0 <=s %5, ~(rotl(%5, 51) & 0x4000000000000), 0)) << 64 | zext<128>(select(%3, %4, ~((v128 ^ 0x4733cbd938dce934) & 0xff06e8668ff57035) & 0x4bffe780b5fbc0f8) ^ 0xc6da4efd7b3baf58), select(v142 == 0, 1, sext<128>(v142))))) ^ 0xc1619664b12b713))",
+                &["rotl", "concat", "sext<128>", "v128"][..],
+            ),
+        ] {
+            let mut cx = Context::new();
+            let e = cx.parse(input, &o64).unwrap();
+            let out = engine
+                .run(&mut cx, &[e], Run::default().with_per_call(Budget::fuel(1 << 16)))
+                .unwrap()
+                .roots[0]
+                .expr;
+            let rendered = cx.display(out).to_string();
+            for bad in forbidden {
+                assert!(
+                    !rendered.contains(bad),
+                    "[{label}] unexpected `{bad}` left in output:\n{rendered}"
+                );
+            }
         }
     }
 }

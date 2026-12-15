@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.37.3
+
+- Relaxed demanded bits through carry-free non-constant `Add`/`Sub` using structural trailing-zero facts in `demanded`, dropping dead high-only terms under narrow extracts.
+- Linearized high-only products, expanded small-bit-support single-variable terms into exact aligned masks, normalized shifted `Add` lanes, tried `g ± 1` byte-lane carry cancellation, and isolated disjoint low lanes from high-only sums in `bitpos_mba`.
+- Recovered single-leaf low-bit Boolean MBAs (minimal bit windows, constant tables, bijective sub-nodes) in `predicate`, and rewrote widening `sdiv` overflow checks to `(a == INT_MIN) & (b == -1)` in `compares`.
+- Propagated `Ult`/`Ule`/`Slt`/`Sle` guard bounds in `context`, reassociated nested `Select` guards in `bitwise`, recovered inverted `concat(select(...), x)` sign extensions and narrowed `sdiv`/`srem`/`udiv`/`urem` over extended operands in `casts`, and absorbed constants through nested `Select` trees in `linear`.
+
 ## 0.37.2
 
 - Added shifted-basis rotation alignment (`base_shift` trial, split `rotl` handling, and masked `Shl(rotl(...))` slot matching) in `bitpos_mba` to collapse mixed-shift `rotl` linear MBAs.
