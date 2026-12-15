@@ -34,6 +34,19 @@ The [input table](../bitwright-bench/src/word_extensions.tsv) adds a separate wo
 
 The candidate retained all 242 prior majority decisions. Of the 288 that met the threshold, 285 were answered in all three trials. The 57 below the threshold include 33 quadratic identities, two modular systems and 22 zero-set rows. The systems include 30 valid 64-bit implications and ten invalid 8-bit ones. The zero-set panel includes 128 directed implications, 88 equivalences and eight complement checks. Reverse directions and different spellings count as separate questions. Some have the same mathematical counterexamples. These counts measure coverage of this test matrix. They give no estimate of frequency in applications.
 
+Of the 46 fresh-process additions over 0.35.0, 41 were unique to the candidate among all four solvers. Z3 answered six questions that the candidate missed. All six were zero-set comparisons at 96 or 127 bits. No tool reached a fresh-process majority on the other 51 cases.
+
+The [persistent results](word-extensions-persistent.tsv) use four independent sets of sessions over disjoint subsets of the same queries. Each process receives a sequence of scoped questions until a timeout, restart or the end of the repetition.
+
+| Solver | Quadratics / 81 | Modular systems / 40 | Zero sets / 224 | Decided / 345 | Capped seconds |
+|---|---:|---:|---:|---:|---:|
+| Bitwright 0.35.0 | 30 | 21 | 194 | 245 | 106.035 |
+| Candidate | 48 | 38 | 202 | **288** | **59.763** |
+| Z3 5.1.0 | 28 | 10 | 191 | 229 | 128.280 |
+| Bitwuzla 0.9.1 | 28 | 12 | 182 | 222 | 134.116 |
+
+The candidate decided the same 288 questions in both modes. Within persistent sessions it gained 45 and lost two relative to 0.35.0. On `inclusion-dense3-64-sat` the candidate answered zero of three in time. On `inclusion-prefix-127-unsat` it answered one of three. The previous version answered two of three on each. A tool that times out can have a different process history on later questions.
+
 **Bundled obfuscated expressions**
 
 | Solver | Fresh decisions | Capped seconds | Persistent decisions | Capped seconds |
@@ -99,6 +112,12 @@ Bare terms omit the guards and the target. Each tool parses and simplifies the s
 
 Certificate requests keep the original circuit path. A separate check replayed 106 scoped four-bit quotient and remainder proofs through DRUP and LRAT on that path. The algebraic shortcuts themselves do not provide independent proof traces. On actual simplifier outputs, at least one external solver proved 150 of 220 original rewrites and 5 of 21 bundled rewrites within one second. Both tools timed out on the others. Neither found a counterexample. All 1,192 original and bundled exports matched the earlier release byte for byte. The previous [additional validation](word-predicates.md#validation-boundaries) therefore applies to the same expressions.
 
+Separate algebraic and finite-state checkers verified the exported equivalence on those 70 original rewrite rows (67 byte-distinct files). They depend on restricted parsers and mathematical identities for those forms. For the other 16 bundled rewrites, 161,792 evaluations satisfying the input guards showed no difference. Finite sampling cannot establish general equivalence.
+
+In separate model requests, Bitwright supplied complete assignments for all 327 SAT questions it decided by majority in fresh processes. These include 188 original, 134 additional and five bundled questions. We requested the original 188 models again in the other CLI mode. Both external solvers accepted all 515 assignments after substituting them into the original assertions. These checks used a separate five-second limit per call and do not affect the timed scores.
+
+The 154 UNSAT decisions on the additional panel also passed independent algebraic checks on the exported formulas. The checks used coefficient and valuation identities on 48 quadratics, polynomial combinations of premises on 28 modular systems, and scalar congruences or complementary one-bit tests on 78 zero-set claims. These checks validate specific inputs and rely on the arithmetic of the checkers.
+
 ## Follow-up candidates
 
 - **Wider zero sets.** Eighteen of the 22 remaining zero-set cases are valid claims at 96 or 127 bits. A wider corner-table implementation would need explicit work charges and validation at the precision boundary. Four false claims need concrete models. A one-coordinate modular root gives a candidate witness to verify against the complete inputs.
@@ -131,6 +150,22 @@ cargo run --locked --release --target-dir "$PWD/target" -p bitwright-bench --exa
 python3 compare/word_predicates.py "$out/extra/inputs" "$out/extra/manifest.tsv" \
     "${args[@]}" --jobs 4 >"$out/extra/cli.tsv"
 python3 compare/word_extensions_report.py "$out/extra" --tsv "$out/extra/results.tsv"
+~~~
+
+The additional persistent run split the same manifest into four disjoint sets with 87, 86, 86 and 86 questions. Each set has independent solver processes and session histories. The driver shuffles once using seed `0xB17` before assigning every fourth question to a set. It then uses the original three-repeat protocol within each set. The following commands reproduce that split.
+
+~~~bash
+pids=()
+for i in {0..3}; do
+  taskset -c "$((8+i))" python3 compare/word_predicates_persistent.py \
+      "$out/extra/inputs" "$out/extra/manifest.tsv" "${args[@]}" \
+      --shard "$i" 4 >"$out/extra/log-$i.tsv" &
+  pids+=("$!")
+done
+for pid in "${pids[@]}"; do wait "$pid"; done
+awk 'NR == 1 || FNR > 1' "$out/extra"/log-{0..3}.tsv >"$out/extra/persistent.tsv"
+python3 compare/word_extensions_report.py "$out/extra" --persistent \
+    --tsv "$out/extra/persistent-results.tsv"
 ~~~
 
 The [supplemental exporter](../bitwright-bench/examples/word_extensions.rs) compares each quadratic source and proposed target, asserts the negation of each Boolean claim, and exports each modular premise and its contradictory goal as separate assertions. The labels come from the fixtures. They are never appended to the queries. The [report reader](../compare/word_extensions_report.py) checks for missing or duplicate trials, wrong verdicts, malformed rows and inconsistent time charges.

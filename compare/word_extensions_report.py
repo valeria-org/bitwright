@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify and summarize a fresh-process comparison on the extra word predicates."""
+"""Verify and summarize one solver comparison on the extra word predicates."""
 import argparse
 import csv
 from collections import Counter
@@ -8,14 +8,15 @@ from pathlib import Path
 from word_predicates_report import TOOLS, exchange, read
 
 
-def report(directory, runs, timeout_ms, output):
+def report(directory, runs, timeout_ms, output, *, persistent=False):
     manifest = read(directory / "manifest.tsv", "case")
     counts = Counter((r["group"], r["expected"]) for r in manifest.values())
     if counts != {("inclusion", "sat"): 128, ("inclusion", "unsat"): 96,
                   ("elimination", "sat"): 10, ("elimination", "unsat"): 30,
                   ("quadratic", "unsat"): 81}:
         raise ValueError(f"unexpected question inventory {counts}")
-    scores = exchange(directory / "cli.tsv", manifest, runs, timeout_ms * 1_000_000)
+    trials = "persistent.tsv" if persistent else "cli.tsv"
+    scores = exchange(directory / trials, manifest, runs, timeout_ms * 1_000_000)
     if output:
         with output.open("w", newline="") as stream:
             writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
@@ -35,11 +36,12 @@ def report(directory, runs, timeout_ms, output):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path, help="directory with manifest.tsv and cli.tsv")
+    parser.add_argument("directory", type=Path, help="directory with manifest.tsv and the trial log")
+    parser.add_argument("--persistent", action="store_true", help="read persistent.tsv instead of cli.tsv")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--timeout-ms", type=int, default=1000)
     parser.add_argument("--tsv", type=Path, help="write the per-question table")
     args = parser.parse_args()
     if args.runs < 1 or args.timeout_ms < 1:
         parser.error("positive repeat count and timeout required")
-    report(args.directory, args.runs, args.timeout_ms, args.tsv)
+    report(args.directory, args.runs, args.timeout_ms, args.tsv, persistent=args.persistent)
