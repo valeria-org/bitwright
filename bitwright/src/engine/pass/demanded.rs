@@ -3054,7 +3054,9 @@ pub(crate) fn dedup_root(
         let nd = cx.node(u);
         let w = nd.width;
         if w == 0 || w > 64 {
-            let base = (u64::from(u) << 8) ^ 0x517c_c1b7_2722_0a95;
+            // Signatures choose which pairs get a proof attempt. An arena
+            // index changes when the caller builds unrelated words first.
+            let base = cx.meta[u as usize].shash ^ 0x517c_c1b7_2722_0a95;
             let mut arr = [0u64; LANES];
             for (k, slot) in arr.iter_mut().enumerate() {
                 *slot = splitmix(base.wrapping_add(k as u64));
@@ -3218,7 +3220,7 @@ pub(crate) fn dedup_root(
             }
         }
         if opaque {
-            let base = (u64::from(u) << 8) ^ 0x9e37_79b9_7f4a_7c15;
+            let base = cx.meta[u as usize].shash ^ 0x9e37_79b9_7f4a_7c15;
             let (kz, ko) = if nd.op == OpCode::Sym {
                 super::known_words(r, cx, u)?
                     .0
