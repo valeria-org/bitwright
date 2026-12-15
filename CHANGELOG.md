@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Recover leading and trailing zero counts from SMT-LIB selector trees before circuit search. Preserve the widths of sums, clipping and the zero case.
+- Prove directed implications between linear mixed Boolean-arithmetic zero sets, simplify affine modular quadratics and combine up to eight polynomial equality premises with the original assumption indices.
+- Reuse sibling reachability and completed multi-output requests when shared costs remain valid. Keep partial signature probes retryable and separate memo entries across proof and reading policies.
+- Add [solver and shared-DAG comparisons](docs/word-extensions.md), including 345 additional questions.
+
 ## 0.35.0
 
 ### Behavior changes

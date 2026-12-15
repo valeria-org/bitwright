@@ -827,11 +827,12 @@ final.
 The memo lives in the `Context`: per phase, a map from node to its completed result. Its key (the
 epoch) is the engine's configuration hash (linked rule ids and proof status, strategy, verification
 settings) combined with the presence of hooks and their revision, plus an exact copy of the run's
-assumptions; any change
-drops it. **Only final results are stored**: nothing cut by a budget, a deadline or a capped fact
-query. Each stored result keeps the constraints its rewrites relied on, so a memo hit reports the
-same `RootOutcome::relies_on` as the run that filled it. A repeated run over an already-simplified
-DAG costs one lookup per root.
+assumptions. Up to three inactive sets of phase results can be retained across epoch changes.
+Only final results enter the per-node memo. A budget stop, deadline, capped fact query or
+provisional word rewrite can require fresh work. Each stored result keeps the constraints its
+rewrites relied on, so a memo hit reports the same `RootOutcome::relies_on` as the run that
+filled it. The [whole-batch entry](#8-normal-form-passes) has a separate lifetime and is
+discarded when the epoch changes.
 
 ### 6.7 Telemetry and hooks
 
@@ -1139,6 +1140,27 @@ omits the set of sibling roots. Word rewrites whose cost depends on sharing ther
 recheck the current roots. A rewrite useful alone can cost more alongside a sibling.
 A refusal caused by sharing may cease to apply once the sibling disappears. The
 [batch benchmark](word-predicates.md#shared-outputs-and-cache-reuse) measures the extra work.
+
+For four or more distinct roots, the engine can maintain the sibling graph between
+active roots in a call. A reachable parent contributes its outgoing edges once.
+Removing the last reference to a non-root removes those edges recursively. The
+count of each alias is separate from reachability by actual edges. A newly learned
+alias invalidates the sibling summary when it can affect the next root. Updating
+the summary charges the same number of nodes as a new traversal. Tight budgets
+and deadlines retain the ordinary walk. Candidate selection in the view, class and
+demanded-bits passes can consult this exact reachability when it fits the existing
+4,096-node limit. Larger sets retain the original traversal order and prefix.
+
+The context can also keep one completed, sharing-dependent batch of 2–512 slots.
+The key includes the whole ordered sequence of input IDs, duplicates included.
+The result is eligible only with default budgets and admission, no observers,
+deadlines, hooks, assumptions, host rewrites, declared facts, extension registry
+or MBA service. A call that learned a new Local, Linear or Casts alias must
+reconsider earlier prices on its next run. Interrupted calls, quarantines,
+unsettled rounds and incomplete retries cannot populate this entry. A different
+request or memo epoch discards it. A hit returns one result per input slot and
+counts completed roots and memo hits per distinct input. A provisional word
+rewrite or refusal stays out of the per-node memo.
 
 Some directed rewrites allow equal cost, including `Division` replacing a bare
 `umulhi(x, M)` by the `udiv` it equals and `Compares` reducing the width of

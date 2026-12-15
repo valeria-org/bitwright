@@ -142,9 +142,9 @@ productive work. `Stats::rounds_capped` counts the runs that ended at `Strategy:
 with the last round still changing the root: such a result is correct, and simplifying it
 again may go further.
 
-Results are memoized in the context: simplifying the same node again (or a larger expression
-containing it) is answered from the memo, as long as the engine, the host hooks and the
-assumptions are the same.
+The context can reuse final phase results on the same node or a larger expression that
+contains it. The engine, host hooks and assumptions must agree. Decisions that depend on
+which other outputs share an operand can require fresh work.
 
 ### Comparing extended words
 
@@ -227,6 +227,13 @@ results, but some decisions must then be made again for every root, so a call ov
 of a function costs time growing with its size. `Strategy::compile()` can leave a result
 larger where values share subterms: a rewrite may keep alive a subterm another value still
 uses. The compiler keeps its own use counts and decides what to replace.
+
+With `Sharing::Roots`, an exact repeat of the last request with 2–512 input slots
+can reuse a completed result with default options. Keep the same order and duplicates.
+Changing even one sibling requires a new cost decision. In particular, simplifying a
+predicate alone after a batch may reveal a smaller answer because an intermediate
+value is no longer needed. Calls with hooks, observers, assumptions, explicit
+allowances or deadlines bypass whole-batch reuse.
 
 Build values through the builder, not text, with the compiler's value numbers as symbol keys,
 and reuse one context per function (`Context::clear` keeps its allocations, and

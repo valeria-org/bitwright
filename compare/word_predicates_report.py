@@ -19,8 +19,16 @@ FIELDS = ("simp_ins", "proof_ins", "simp_cpu_ns", "proof_cpu_ns")
 def read(path, *keys):
     with path.open() as stream:
         result = {}
-        for row in csv.DictReader(stream, delimiter="\t"):
+        reader = csv.DictReader(stream, delimiter="\t")
+        columns = reader.fieldnames or []
+        if not columns or len(set(columns)) != len(columns) or not all(columns):
+            raise ValueError(f"{path}: missing or duplicate column name")
+        for row in reader:
+            if None in row or None in row.values():
+                raise ValueError(f"{path}:{reader.line_num}: malformed row")
             key = tuple(row[k] for k in keys)
+            if not all(key):
+                raise ValueError(f"{path}:{reader.line_num}: empty identifier")
             if key in result:
                 raise ValueError(f"{path}: duplicate {key}")
             result[key] = row
@@ -67,6 +75,10 @@ def checked_cost(row, expected, group, limit):
         raise ValueError(f"wrong answer by {row['tool']} on {row['case']}")
     elapsed = int(row["wall_ns"])
     cost = int(row["capped_ns"])
+    if "cpu_ns" in row and int(row["cpu_ns"]) < 0:
+        raise ValueError(f"invalid CPU time on {row['case']}")
+    if row["answer"] == "timeout" and elapsed < limit:
+        raise ValueError(f"early timeout on {row['case']}")
     if elapsed <= 0 or cost != (elapsed if row["answer"] == expected else limit) or not 0 < cost <= limit:
         raise ValueError(f"invalid timing on {row['case']}")
     return cost
