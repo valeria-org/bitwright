@@ -231,10 +231,11 @@ fn even_valuation(
     (trailing_zeros(&sub(bv_lshr(&target, k), a)) < precision.min(3)).then_some(Factor::Empty)
 }
 
-/// None declines. The empty set proves the equality impossible.
-fn factor(mut p: Form, leaves: &mut [u32]) -> Option<Factor> {
+/// Choose an odd leading coefficient, permuting leaves and coefficients
+/// together. Return the two shifts and the residual constant. For odd b
+/// the translated variables are (x+u, y+v), otherwise (x+u*y+v, y).
+fn translate(p: &mut Form, leaves: &mut [u32]) -> Option<(BitVec, BitVec, BitVec)> {
     let w = p[0].width();
-    let bits = w.bits();
     if p[0].bit(0) != Some(true) {
         if p[2].bit(0) != Some(true) || leaves.len() != 2 {
             return None;
@@ -243,11 +244,7 @@ fn factor(mut p: Form, leaves: &mut [u32]) -> Option<Factor> {
         p.swap(3, 4);
         leaves.swap(0, 1);
     }
-    let [a, b, c, d, e, f] = p;
-    let s = bits.div_ceil(2);
-    let prefix = Width::new(s).ok()?;
-    let low = |v: BitVec| BitVec::wrapping_from_limbs(prefix, v.limbs());
-    let zero = BitVec::zero(w);
+    let [a, b, c, d, e, f] = *p;
     if b.bit(0) == Some(true) {
         // With all three quadratic coefficients odd, Q is odd on every
         // primitive pair. Translate by solving Hh=(d,e), det H = 4ac-b²
@@ -261,11 +258,7 @@ fn factor(mut p: Form, leaves: &mut [u32]) -> Option<Factor> {
         let u = mul(inv, sub(mul(cc, d), mul(b, e)));
         let v = mul(inv, sub(mul(aa, e), mul(b, d)));
         let q = add(mul(u, add(mul(a, u), mul(b, v))), mul(c, mul(v, v)));
-        return even_valuation(sub(f, q), None, || Test {
-            scale: low(zero),
-            offset: low(sub(zero, u)),
-            target: Some(low(sub(zero, v))),
-        });
+        return Some((u, v, sub(f, q)));
     }
     if d.bit(0) != Some(false) {
         return None;
@@ -279,9 +272,28 @@ fn factor(mut p: Form, leaves: &mut [u32]) -> Option<Factor> {
     };
     let u = bv_lshr(&mul(inv, b), 1);
     let v = bv_lshr(&mul(inv, d), 1);
+    Some((u, v, sub(f, mul(a, mul(v, v)))))
+}
+
+/// None declines. The empty set proves the equality impossible.
+fn factor(mut p: Form, leaves: &mut [u32]) -> Option<Factor> {
+    let (u, v, f) = translate(&mut p, leaves)?;
+    let [a, b, c, _, e, _] = p;
+    let w = a.width();
+    let bits = w.bits();
+    let s = bits.div_ceil(2);
+    let prefix = Width::new(s).ok()?;
+    let low = |v: BitVec| BitVec::wrapping_from_limbs(prefix, v.limbs());
+    let zero = BitVec::zero(w);
+    if odd(b) {
+        return even_valuation(f, None, || Test {
+            scale: low(zero),
+            offset: low(sub(zero, u)),
+            target: Some(low(sub(zero, v))),
+        });
+    }
     let c = sub(c, mul(a, mul(u, u)));
     let e = sub(e, mul(b, v));
-    let f = sub(f, mul(a, mul(v, v)));
     // c*y² + e*y vanishes identically iff c+e = 2*c = 0, since
     // y*(y-1) is even. This includes a cancelling pair of top bits.
     if add(c, e).is_zero() && add(c, c).is_zero() {

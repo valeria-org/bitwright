@@ -22,6 +22,8 @@ impl WordQuadratic {
     /// the literal peer and the virtual comparison at the end of the walk.
     pub(crate) const MIN_EMPTY_WORK: u64 =
         Self::READ + 4 * Self::PER_OP + Self::NORMALIZE + Self::FACTOR;
+    pub(crate) const MAX_AXIS_WORK: u64 =
+        Self::READ + residue::MAX_NODES as u64 * Self::PER_OP + Self::NORMALIZE + Self::FACTOR;
 
     /// Limit speculative factoring to small arithmetic expressions
     /// opposite a literal. The reader still checks the degree and widths.
@@ -50,6 +52,55 @@ impl WordQuadratic {
             super::Factor::Empty
         )
         .then_some(())
+    }
+
+    /// Try the translated origin, or a single power-of-two step from it.
+    /// Only actual symbols can be assigned. The caller must validate the
+    /// entire model against the original assertions and declared bits.
+    pub(crate) fn axis_model(
+        cx: &Context,
+        word: u32,
+        literal: u32,
+        meter: &mut Meter<'_>,
+    ) -> Option<Vec<(u32, BitVec)>> {
+        let width = cx.width_of(word);
+        let mut q = Self::read(cx, word, literal, meter)?;
+        if q.leaves
+            .iter()
+            .any(|&id| cx.node(id).op != OpCode::Sym || cx.width_of(id) != width)
+        {
+            return None;
+        }
+        meter.charge(Counter::PassWork, Self::FACTOR).ok()?;
+        let (u, v, delta) = super::translate(&mut q.form, &mut q.leaves)?;
+        let [a, b, c, _, e, _] = q.form;
+        let zero = BitVec::zero(a.width());
+        let (mut x, mut y, linear_y) = if odd(b) {
+            (sub(zero, u), sub(zero, v), zero)
+        } else {
+            // At x = -v, moving y by h adds c*h² + (e-b*v)*h.
+            (sub(zero, v), zero, sub(e, mul(b, v)))
+        };
+        if !delta.is_zero() {
+            let k = trailing_zeros(&delta);
+            if !k.is_multiple_of(2) {
+                return None;
+            }
+            let target = sub(zero, delta);
+            let h = bv_shl(&BitVec::one(a.width()), k / 2);
+            if bv_shl(&a, k) == target {
+                x = add(x, h);
+            } else if q.leaves.len() == 2 && add(bv_shl(&c, k), mul(linear_y, h)) == target {
+                y = add(y, h);
+            } else {
+                return None;
+            }
+        }
+        q.leaves
+            .into_iter()
+            .zip([x, y])
+            .map(|(id, value)| Some((id, value.zext(width).ok()?)))
+            .collect()
     }
 
     /// Compile the two sides over at most two common atoms. The final

@@ -1,10 +1,11 @@
-//! Try to separate two word equalities by changing one input at a time.
-//! Samples suggest a model. Only evaluation of the original slice can accept it.
+//! Try a translated quadratic axis or separate two equalities on one input.
+//! Only evaluation of the original slice can accept a proposed model.
 
 use super::{
     BinOp, BitVec, Context, Deadline, Error, Expr, Model, Repair, RepairResult, UnOp, ctz_bv,
     odd_inverse, satisfies_declared,
 };
+use crate::engine::{Budget, budget::Meter, pass::WordQuadratic};
 use crate::expr::OpCode;
 use crate::facts::known::{bv_add, bv_and, bv_lshr, bv_shl, bv_xor, low_mask};
 
@@ -56,6 +57,77 @@ fn separating_root(f: &BitVec, a: &BitVec, g: &BitVec, b: &BitVec) -> Option<Bit
 }
 
 impl Repair {
+    fn small_slice(&self, cx: &Context, es: &[Expr], width: crate::Width) -> bool {
+        self.model.len() <= 4
+            && self.model.iter().all(|(_, v)| v.width() == width)
+            && es.len() <= super::REPAIRS
+            // Extension calls, floats and arrays follow the core operations.
+            && es.iter().all(|e| cx.meta[e.index() as usize].ops < 1u128 << OpCode::Ext1o0 as u8)
+    }
+
+    /// Check every declaration and assertion. Repair supplies a complete
+    /// model for this slice, even in a large persistent context.
+    fn verifies(&self, cx: &mut Context, es: &[Expr]) -> Result<bool, Error> {
+        Ok(self.model.iter().all(|(k, v)| satisfies_declared(cx, k, v))
+            && cx
+                .eval(es, self.model.as_slice())?
+                .iter()
+                .all(|v| !v.is_zero()))
+    }
+
+    fn translated_axis(
+        mut self,
+        cx: &mut Context,
+        es: &[Expr],
+        failed: Expr,
+        deadline: Option<Deadline<'_>>,
+    ) -> Result<RepairResult, Error> {
+        let meta = cx.meta[failed.index() as usize];
+        if meta.ops & (1u128 << OpCode::Mul as u8) == 0 {
+            return Ok(RepairResult::Miss);
+        }
+        let mut n = cx.node(failed.index());
+        if cx.is_const(n.a) {
+            std::mem::swap(&mut n.a, &mut n.b);
+        }
+        // This terminal trial reserves one step for replay. A repair step
+        // allows a whole DAG evaluation. Its height bounds the node count
+        // from below, so even this smaller allowance fits the remaining work.
+        let work = u64::from(self.steps.saturating_sub(1)) * u64::from(meta.height);
+        if work < WordQuadratic::MIN_EMPTY_WORK
+            || !cx.is_const(n.b)
+            || !WordQuadratic::standalone(cx, n.a)
+            || !self.small_slice(cx, es, cx.width_of(n.a))
+        {
+            return Ok(RepairResult::Miss);
+        }
+        let budget = Budget::ZERO.with_pass_work(work.min(WordQuadratic::MAX_AXIS_WORK));
+        let mut meter = Meter::new(budget, deadline);
+        let proposal = WordQuadratic::axis_model(cx, n.a, n.b, &mut meter);
+        if meter.deadline_now().is_err() {
+            return Ok(RepairResult::Deadline);
+        }
+        let Some(proposal) = proposal else {
+            return Ok(RepairResult::Miss);
+        };
+        for (id, value) in proposal {
+            let Some((_, slot)) = self.model.iter_mut().find(|(k, v)| {
+                v.width() == value.width() && cx.find_symbol(k).is_some_and(|s| s.index() == id)
+            }) else {
+                return Ok(RepairResult::Miss);
+            };
+            *slot = value;
+        }
+        let valid = self.verifies(cx, es)?;
+        Ok(if meter.deadline_now().is_err() {
+            RepairResult::Deadline
+        } else if valid {
+            RepairResult::Solved(self.model)
+        } else {
+            RepairResult::Miss
+        })
+    }
+
     pub(super) fn by_coordinate(
         mut self,
         cx: &mut Context,
@@ -65,8 +137,15 @@ impl Repair {
     ) -> Result<RepairResult, Error> {
         use OpCode::{Eq, Ne, Xor};
         let root = cx.node(failed.index());
-        if !matches!(root.op, Eq | Ne | Xor) || cx.wid(root.a) != 1 {
+        if !matches!(root.op, Eq | Ne | Xor) {
             return Ok(RepairResult::Miss);
+        }
+        if cx.wid(root.a) != 1 {
+            return if root.op == Eq {
+                self.translated_axis(cx, es, failed, deadline)
+            } else {
+                Ok(RepairResult::Miss)
+            };
         }
         let (l, r) = (cx.node(root.a), cx.node(root.b));
         if !matches!(l.op, Eq | Ne)
@@ -83,13 +162,7 @@ impl Repair {
         // per coordinate from the unused repair steps. This is the last trial.
         let width = cx.width(cx.handle(l.a))?;
         let expired = || deadline.is_some_and(|d| d.clock.now_ticks() >= d.at);
-        if self.model.len() > 4
-            || self.steps < 1 + 3 * self.model.len() as u32
-            || self.model.iter().any(|(_, v)| v.width() != width)
-            || es.len() > super::REPAIRS
-            // Extension calls, floats and arrays follow the core operations.
-            || es.iter().any(|e| cx.meta[e.index() as usize].ops >= 1u128 << OpCode::Ext1o0 as u8)
-        {
+        if !self.small_slice(cx, es, width) || self.steps < 1 + 3 * self.model.len() as u32 {
             return Ok(RepairResult::Miss);
         }
         // Poll only for admitted trials. The final evaluation can cross the
@@ -142,15 +215,7 @@ impl Repair {
             if expired() {
                 return Ok(RepairResult::Deadline);
             }
-            // Validate every declaration and assertion. This complete model
-            // lets us check only the symbols of this slice, even in a large
-            // persistent context.
-            if self.model.iter().all(|(k, v)| satisfies_declared(cx, k, v))
-                && cx
-                    .eval(es, self.model.as_slice())?
-                    .iter()
-                    .all(|v| !v.is_zero())
-            {
+            if self.verifies(cx, es)? {
                 return Ok(finish(RepairResult::Solved(self.model)));
             }
             self.model[i].1 = zero;
@@ -183,6 +248,46 @@ mod tests {
             RepairResult::Deadline if stop.is_some() => None,
             RepairResult::Deadline => panic!("no deadline was configured"),
         }
+    }
+
+    #[test]
+    fn translated_axes_obey_the_repair_budget_and_original_scope() {
+        let mut cx = Context::new();
+        let width = Width::new(37).unwrap();
+        let o = ParseOptions::width(width);
+        let x = cx.symbol("x", width).unwrap();
+        // 32*(7*X² - 3*X*Y + 13*Y²), X=x-17, Y=y+21. The target
+        // requires both X and Y divisible by 2^13. Neither original
+        // axis through zero contains a model.
+        let lhs = "224*x*x - 96*x*y + 416*y*y - 9632*x + 19104*y + 282464";
+        let e = cx.parse(&format!("27917287424 == {lhs}"), &o).unwrap();
+        let impossible = cx.parse(&format!("{lhs} == 4294967296"), &o).unwrap();
+        let blocked = cx.parse("x == 0", &o).unwrap();
+        assert!(attempt(&mut cx, &[e], 1, None).is_none());
+        assert!(attempt(&mut cx, &[impossible], 100, None).is_none());
+        let model = attempt(&mut cx, &[e], 100, None).unwrap();
+        assert!(crate::solve::holds(&mut cx, &[e], &model).unwrap());
+        assert!(attempt(&mut cx, &[e, blocked], 100, None).is_none());
+        cx.declare_known(x, KnownBits::constant(&BitVec::zero(width)))
+            .unwrap();
+        assert!(attempt(&mut cx, &[e], 100, None).is_none());
+    }
+
+    #[test]
+    fn translated_square_observes_only_the_remaining_unit_bits() {
+        let mut cx = Context::new();
+        let o = ParseOptions::width(Width::new(97).unwrap());
+        // After removing the common 2^7, only two unit bits survive.
+        let lhs = "1152 * (x + 11*y - 9) * (x + 11*y - 9)";
+        let e = cx
+            .parse(&format!("{lhs} == 39614081257132168796771975168"), &o)
+            .unwrap();
+        let bad = cx
+            .parse(&format!("{lhs} == 118842243771396506390315925504"), &o)
+            .unwrap();
+        let model = attempt(&mut cx, &[e], 100, None).unwrap();
+        assert!(crate::solve::holds(&mut cx, &[e], &model).unwrap());
+        assert!(attempt(&mut cx, &[bad], 100, None).is_none());
     }
 
     #[test]
@@ -308,7 +413,20 @@ mod tests {
         assert_eq!(clock.0.get(), 0);
 
         let cfg = Config::default().with_quick(None).with_probes(1);
+        // Include expiry just after the translated model's final evaluation.
+        let axis = cx.parse("5*(x+7)*(x+7) == 5120", &o).unwrap();
+        let mut trial = Solver::new(cfg.clone());
+        trial.assert(&cx, axis).unwrap();
+        let stop = Deadline::new(&clock, u64::MAX);
+        assert_eq!(
+            trial.check_within(&mut cx, &[], Some(stop)).unwrap(),
+            Status::Sat
+        );
+        assert_eq!(trial.decided_by(), Some(DecidedBy::Probe));
+        let last = clock.0.get();
+        assert!(last >= 3);
         for (e, limit) in [
+            (axis, last),
             (fallback, 2),
             (fallback, 4),
             (fallback, 5),
