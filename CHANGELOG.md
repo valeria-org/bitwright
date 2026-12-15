@@ -1,11 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.36.0
+
+### Behavior changes
+
+Simplification can now return different equivalent forms for modular quadratics and directed zero-set implications. Recheck snapshots and work limits when upgrading from 0.35.0. All original 376 native questions and 23 bundled expressions retained their simplified forms in the release comparison.
 
 - Recover leading and trailing zero counts from SMT-LIB selector trees before circuit search. Preserve the widths of sums, clipping and the zero case.
 - Prove directed implications between linear mixed Boolean-arithmetic zero sets, simplify affine modular quadratics and combine up to eight polynomial equality premises with the original assumption indices.
 - Reuse sibling reachability and completed multi-output requests when shared costs remain valid. Keep partial signature probes retryable and separate memo entries across proof and reading policies.
-- Add [solver and shared-DAG comparisons](docs/word-extensions.md), including 345 additional questions.
+
+### Measurements
+
+- On the [solver comparison](docs/word-extensions.md), the CLI decided all 376 original questions and 288 of 345 additional questions in both fresh processes and persistent sessions. Each decision required two timely correct replies out of three at one second per question. Persistent sessions gained 45 additional decisions and lost two relative to 0.35.0.
+- Retaining intermediate outputs took 58.50% fewer instructions in Standard and 74.34% fewer in Linear + Compares. Single-output calls in the same benchmark cost 0.55% and 1.74% more respectively. The 1,280 near misses retained their outputs and stopping conditions.
 
 ## 0.35.0
 
