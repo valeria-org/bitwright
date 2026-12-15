@@ -195,6 +195,23 @@ python3 compare/word_extensions_report.py "$out/extra" --persistent \
   --tsv "$out/extra/persistent-results.tsv"
 ```
 
+**Paired word cases.** The [generator](word_variants.py) exports the original
+40 variants by default. Use `--bridges` for the separate 32 questions on
+translated diagonals, linked variables, even powers and high-bit perturbations.
+Each family has one SAT and one UNSAT question at each of four widths.
+
+```bash
+out=target/words
+python3 compare/word_variants.py --bridges "$out/bridges"
+python3 compare/word_variants.py --bridges --check "$out/bridges"
+```
+
+The check compares each file and the manifest against the frozen digest
+without writing. Run the same drivers as above using that directory, then
+pass `--bridges` to [the reporter](word_extensions_report.py) for either mode.
+Use `--variants` on the reporter for the original 40 cases. Without either
+flag the reporter expects the 345-question inventory.
+
 For several independent sessions in parallel, use `--shard INDEX COUNT`.
 Each zero-based index selects a disjoint slice of the same seeded shuffle.
 Combine the logs with one header before scoring. Each shard starts new
