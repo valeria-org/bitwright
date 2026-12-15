@@ -2,6 +2,9 @@
 //! canceling one shared monomial from two equations. Longer proofs reduce
 //! the tested difference by exact multiples of the equations, preserving
 //! its zero set in Z/(2^W) at every step.
+mod power;
+mod product;
+
 use super::{
     BitVec, Context, LeafKey, LeafTables, MAX_LEAVES, Mono, OpCode, Poly, add, leaf_poly, mul,
 };
@@ -40,6 +43,8 @@ struct Trial {
     exhausted: bool,
     // Strict comparisons still eligible for either search, by original index.
     goals: u16,
+    // Attempt a powered pair only for a binomial read by a failed chain.
+    can_power: bool,
 }
 
 impl Trial {
@@ -346,9 +351,15 @@ impl Trial {
             if let Some(diff) = self.row(cx, goal)
                 && !self.constant_obstruction(cx, ids, width, &diff)?
                 && let Some(penalty) = self.isolated_rows(cx, ids, width)
-                && let Some(mask) = self.walk(cx, ids, width, &diff, 1 << i, penalty)
             {
-                return Some((0..ids.len()).filter(|k| mask & (1 << k) != 0).collect());
+                if let Some(mask) = self.walk(cx, ids, width, &diff, 1 << i, penalty) {
+                    return Some((0..ids.len()).filter(|k| mask & (1 << k) != 0).collect());
+                }
+                // Renumbering leaves cannot turn a first power into a higher one.
+                if self.goals.is_power_of_two() && !self.exhausted {
+                    self.can_power = matches!(diff.as_slice(), [(m, _), (n, _)]
+                        if !m.contains(&1) && !n.contains(&1));
+                }
             }
         }
         None
@@ -516,7 +527,7 @@ pub(crate) fn conflict(
     let mut ids = [0; CLAUSES];
     let mut equations = 0;
     let mut goals = 0u16;
-    let mut product = false;
+    let mut ops = 0;
     for (i, &id) in units.iter().chain(external).enumerate() {
         ids[i] = id;
         let n = cx.node(id);
@@ -524,9 +535,9 @@ pub(crate) fn conflict(
         if matches!(n.op, OpCode::Ne | OpCode::Ult | OpCode::Slt) {
             goals |= 1 << i;
         }
-        product |= cx.meta[id as usize].ops & bit(OpCode::Mul) != 0;
+        ops |= cx.meta[id as usize].ops;
     }
-    if equations < 2 || goals == 0 || !product {
+    if equations < 2 || goals == 0 || ops & bit(OpCode::Mul) == 0 {
         return None;
     }
     let limit = (allowance.remaining().pass_work / 8).min(MAX_WORK);
@@ -535,8 +546,12 @@ pub(crate) fn conflict(
         left: limit,
         exhausted: false,
         goals,
+        can_power: false,
     };
-    let result = trial.search(cx, &ids[..count]);
+    let ids = &ids[..count];
+    let result = trial
+        .search_with_products(cx, ids, ops)
+        .or_else(|| trial.powered_pair(cx, ids));
     allowance.spend(&Budget::ZERO.with_pass_work(limit - trial.left));
     result
 }
@@ -670,6 +685,63 @@ mod tests {
             ids.push(ids[0]);
             assert!(conflict(&cx, &ids, &[], &mut allowance).is_none());
             assert_eq!(allowance.spent(), spent);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn signed_pairs_and_competing_links_keep_the_polynomial_budget() -> Result<(), Error> {
+        fn check(rows: &[String], units: u64, first: usize) -> Result<(), Error> {
+            let mut cx = Context::new();
+            let opts = ParseOptions::width(Width::W64);
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(cx.parse(row, &opts)?.index());
+            }
+            let mut allowance = Allowance::new(Budget::ZERO.with_pass_work(units * 8));
+            assert_eq!(
+                conflict(&cx, &ids[..1], &ids[1..], &mut allowance),
+                Some((first..ids.len()).collect()),
+                "{rows:?}"
+            );
+            Ok(())
+        }
+
+        // These are the previous pair and chain search costs. Trying
+        // substitutions first would spend the budget on the wrong square.
+        check(
+            &[
+                "(-a)*x==y*y".into(),
+                "b*x==z*z".into(),
+                "(-a)*z*z!=y*y*b".into(),
+            ],
+            56,
+            0,
+        )?;
+        check(
+            &[
+                "(-c)*v==y*y".into(),
+                "a*x==y*y".into(),
+                "(-b)*x==z*z".into(),
+                "a*z*z!=y*y*(-b)".into(),
+            ],
+            67,
+            1,
+        )?;
+        for (links, units) in [(5, 227), (6, 274), (7, 322), (8, 374)] {
+            let mut rows = vec!["(-decoy)*g==y*y".into(), "a*x==y*y".into()];
+            let mut prev = "x".to_string();
+            let mut left = "a".to_string();
+            let mut right = "y*y".to_string();
+            for i in 2..links {
+                rows.push(format!("b{i}*{prev}==c{i}*u{i}"));
+                prev = format!("u{i}");
+                left.push_str(&format!("*c{i}"));
+                right.push_str(&format!("*b{i}"));
+            }
+            rows.push(format!("b{links}*{prev}==z*z"));
+            rows.push(format!("{left}*z*z!={right}*b{links}"));
+            check(&rows, units, 1)?;
         }
         Ok(())
     }

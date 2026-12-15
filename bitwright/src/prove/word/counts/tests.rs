@@ -310,3 +310,49 @@ fn nested_selectors_below_native_counts_do_not_spend_trial_work() {
         assert!(!candidate(&cx, cx.node(id), cx.meta[id as usize].tree));
     }
 }
+
+#[test]
+fn product_counts_require_whole_words_and_an_exact_sum() {
+    let mut cx = Context::new();
+    let x = cx.symbol("x", Width::W8).unwrap().index();
+    let y = cx.symbol("y", Width::W8).unwrap().index();
+    let wide = cx.symbol("wide", Width::new(9).unwrap()).unwrap().index();
+    let order: Vec<_> = (0..8).collect();
+    let a = chain(&mut cx, x, &order, 8, 8);
+    let b = chain(&mut cx, y, &order, 8, 8);
+    let native = cx.c_un(UnOp::Ctz, x).unwrap();
+    for left in [native, a] {
+        let sum = cx.c_bin(BinOp::Add, left, b).unwrap();
+        assert!(trailing_sum(&cx, sum));
+        let mut meter = Meter::new(Budget::fuel(2048), None);
+        let pair = trailing_pair(&cx, sum, &mut meter).unwrap();
+        assert!(pair == (x, y) || pair == (y, x));
+        let work = meter.spent.pass_work;
+        assert_eq!(meter.spent, Budget::ZERO.with_pass_work(work));
+        let mut short = Meter::new(Budget::ZERO.with_pass_work(work - 1), None);
+        assert!(trailing_pair(&cx, sum, &mut short).is_none());
+    }
+    // A clipped zero sentinel or a truncated source can be valid in a
+    // word comparison but cannot justify using the unmodified factor.
+    for bad in [
+        chain(&mut cx, x, &order, 8, 7),
+        chain(&mut cx, x, &order, 8, 9),
+        chain(&mut cx, wide, &order, 8, 8),
+        chain(&mut cx, wide, &(1..=8).collect::<Vec<_>>(), 8, 8),
+        chain(&mut cx, x, &(0..8).rev().collect::<Vec<_>>(), 8, 8),
+    ] {
+        let sum = cx.c_bin(BinOp::Add, bad, b).unwrap();
+        assert!(trailing_sum(&cx, sum));
+        let mut meter = Meter::new(Budget::UNLIMITED, None);
+        assert!(trailing_pair(&cx, sum, &mut meter).is_none());
+    }
+    let narrow = Width::new(2).unwrap();
+    let x = cx.symbol("u", narrow).unwrap().index();
+    let y = cx.symbol("v", narrow).unwrap().index();
+    let a = cx.c_un(UnOp::Ctz, x).unwrap();
+    let b = cx.c_un(UnOp::Ctz, y).unwrap();
+    let sum = cx.c_bin(BinOp::Add, a, b).unwrap();
+    assert!(!trailing_sum(&cx, sum));
+    let mut meter = Meter::new(Budget::UNLIMITED, None);
+    assert!(trailing_pair(&cx, sum, &mut meter).is_none());
+}

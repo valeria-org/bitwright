@@ -12,6 +12,8 @@ use std::cell::Cell;
 
 const CHAIN: [&str; 4] = ["a*x==y*y", "b*x==c*u", "d*u==z*z", "a*c*z*z!=y*y*b*d"];
 
+const SIGNED_CHAIN: [&str; 4] = ["0-a*x==y*y", "b*x==c*u", "d*u==z*z", "a*c*z*z!=0-y*y*b*d"];
+
 // Give the polynomial trial its ordinary allowance, with neither a circuit
 // nor an enumeration big enough to decide these examples on a miss.
 fn limited() -> Config {
@@ -53,9 +55,14 @@ fn clauses(cx: &mut Context, width: Width, inputs: &[&str]) -> Result<Vec<Expr>,
 
 #[test]
 fn three_equations_are_necessary_and_sufficient() -> Result<(), Error> {
+    check_three_equations(&CHAIN)?;
+    check_three_equations(&SIGNED_CHAIN)
+}
+
+fn check_three_equations(inputs: &[&str; 4]) -> Result<(), Error> {
     let mut cx = Context::new();
     let w = Width::new(2)?;
-    let es = clauses(&mut cx, w, &CHAIN)?;
+    let es = clauses(&mut cx, w, inputs)?;
     let oracle = Canonical::new(&mut cx, &es);
     let mut env =
         ["x", "y", "z", "a", "b", "c", "d", "u"].map(|s| (SymbolKey::from(s), BitVec::zero(w)));
@@ -110,6 +117,13 @@ fn exact_multiples_and_mixed_scopes() -> Result<(), Error> {
     for bits in [8, 31, 64, 127, 256, 512] {
         for inputs in [
             CHAIN,
+            SIGNED_CHAIN,
+            [
+                "(-a)*x==y*y",
+                "b*x==c*(-u)",
+                "d*u==z*z",
+                "a*c*z*z <s y*y*b*d",
+            ],
             ["2*x==p*p", "6*x==2*u", "10*u==q*q", "q*q!=15*p*p"],
             [
                 "a*x+u==p*p",
@@ -199,8 +213,67 @@ fn decoys_keep_original_indices_and_replay_after_reordering() -> Result<(), Erro
 }
 
 #[test]
+fn long_products_preserve_assertion_and_assumption_indices() -> Result<(), Error> {
+    // All nine links are needed. Replacing square endpoints must use two
+    // occurrences. The unrelated products touch the same symbol a.
+    let mut cx = Context::new();
+    let mut es = clauses(
+        &mut cx,
+        Width::W64,
+        &[
+            "a*x==y*y",
+            "b2*x==c2*u2",
+            "b3*u2==c3*u3",
+            "b4*u3==c4*u4",
+            "b5*u4==c5*u5",
+            "b6*u5==c6*u6",
+            "b7*u6==c7*u7",
+            "b8*u7==c8*u8",
+            "b9*u8==z*z",
+            "a*c2*c3*c4*c5*c6*c7*c8*z*z!=y*y*b2*b3*b4*b5*b6*b7*b8*b9",
+        ],
+    )?;
+    let mut scope = Assumptions::new();
+    for &e in &es[..9] {
+        scope.assume_true(&mut cx, e)?;
+    }
+    let goal = cx.not(es[9])?;
+    assert!(matches!(
+        prove::valid_under(&mut cx, goal, Some(&scope), &limited())?,
+        Outcome::Proved(None)
+    ));
+
+    let opts = ParseOptions::width(Width::W64);
+    let mut solver = Solver::new(config());
+    let mut expected = Vec::new();
+    for i in 0..6 {
+        let noise = cx.parse(&format!("a*m{i}==p{i}*q{i}"), &opts)?;
+        solver.assert(&cx, noise)?;
+    }
+    es.reverse();
+    for &e in &es[..4] {
+        expected.push(CoreItem::Assertion(solver.assert(&cx, e)?));
+    }
+    expected.extend((0..6).map(CoreItem::Assumption));
+    assert_eq!(solver.check_assuming(&mut cx, &es[4..])?, Status::Unsat);
+    assert_eq!(solver.tier(), Some(Tier::Simplifier));
+    let mut actual = solver.unsat_core(&mut cx)?.unwrap();
+    actual.sort();
+    expected.sort();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        Solver::new(config()).check_assuming(&mut cx, &es)?,
+        Status::Unsat
+    );
+    Ok(())
+}
+
+#[test]
 fn nonunits_and_weakened_premises_keep_concrete_models() -> Result<(), Error> {
     for inputs in [
+        ["-(a*x)==y*y", "b*x==c*u", "d*u==z*z", "a*c*z*z!=y*y*b*d"],
+        ["-(a*x)==y*y", "b*x==c*u", "d*u==z*z", "a*c*z*k!=-(y*y*b*d)"],
+        ["-a*x==y*y", "h*x==h*u", "d*u==z*z", "a*z*z!=-(d*y*y)"],
         ["2*x==2*p", "4*x==4*u", "2*u==2*q", "p!=q"],
         ["a*x==a*p", "a*x==a*u", "a*u==a*q", "p!=q"],
         ["a*x==y*y", "b*x<=u c*u", "d*u==z*z", "a*c*z*z!=y*y*b*d"],
@@ -228,6 +301,11 @@ fn nonunits_and_weakened_premises_keep_concrete_models() -> Result<(), Error> {
 
 #[test]
 fn interrupted_chain_never_leaves_a_cached_proof() -> Result<(), Error> {
+    check_interrupted(&CHAIN)?;
+    check_interrupted(&SIGNED_CHAIN)
+}
+
+fn check_interrupted(inputs: &[&str]) -> Result<(), Error> {
     struct Ticks(Cell<u64>);
     impl Clock for Ticks {
         fn now_ticks(&self) -> u64 {
@@ -237,7 +315,7 @@ fn interrupted_chain_never_leaves_a_cached_proof() -> Result<(), Error> {
         }
     }
     let mut cx = Context::new();
-    let es = clauses(&mut cx, Width::W64, &CHAIN)?;
+    let es = clauses(&mut cx, Width::W64, inputs)?;
     for cfg in [config(), config().with_quick(None)] {
         for limit in 0..12 {
             let ticks = Ticks(Cell::new(0));

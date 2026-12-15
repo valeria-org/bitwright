@@ -256,6 +256,8 @@ fn translated_roots_need_no_sat_search() -> Result<(), Error> {
         ("12*x*x+10*x==108*y*y+246*y+138", "trunc<63>(x-3*y)==3"),
         ("2*x*x+4*x*y-6*y*y+3*x+49*y==65", "x+3*y==5"),
         ("x*x-2*x*y-3*y*y-3*x-11*y==10", "(x+y == -2) | (x-3*y == 5)"),
+        ("3*x*x+18*x==0x7fffffffffffffe5", "0:1"),
+        ("x*x+x*y+y*y-12*x-15*y!=0x7fffffffffffffc1", "1:1"),
     ] {
         let mut cx = Context::new();
         let opts = ParseOptions::width(Width::W64);
@@ -268,6 +270,238 @@ fn translated_roots_need_no_sat_search() -> Result<(), Error> {
             "{lhs}"
         );
         assert!(q.stats().simplification.decided);
+    }
+    Ok(())
+}
+
+#[test]
+fn odd_valuation_after_translation() -> Result<(), Error> {
+    for e in [compares(), Engine::standard()] {
+        for bits in [16, 17, 32, 63, 64, 65, 127, 128, 257, 512] {
+            // Largest odd index below the observed width.
+            let k = (bits - 2) | 1;
+            for (p, value) in [
+                (format!("3*x*x+18*x == (1<<{k})-27"), false),
+                (format!("x*x+x*y+y*y-12*x-15*y != (1<<{k})-63"), true),
+                (format!("7*(x+3*y-5)*(x+3*y-5) == 1<<{k}"), false),
+                // Strip one common bit before testing the target's valuation.
+                (
+                    format!("2*x*x+2*x*y+2*y*y-24*x-30*y == (1<<{})-126", k - 1),
+                    false,
+                ),
+            ] {
+                let mut cx = Context::new();
+                let input = cx.parse(&p, &ParseOptions::width(Width::new(bits)?))?;
+                let out = e.simplify(&mut cx, input)?;
+                assert_eq!(out.end, End::Completed);
+                assert!(out.relies_on.is_none());
+                assert_eq!(
+                    out.expr,
+                    cx.bool(value)?,
+                    "W{bits} {p} -> {}",
+                    cx.display(out.expr)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn translated_square_units_use_only_the_remaining_bits() -> Result<(), Error> {
+    let e = compares();
+    for bits in 2..=5 {
+        let w = Width::new(bits)?;
+        let modulus = 1u32 << bits;
+        let mut cx = Context::new();
+        let opts = ParseOptions::width(w);
+        for a in (1..modulus).step_by(2) {
+            let mut attainable = vec![false; modulus as usize];
+            for x in 0..modulus {
+                attainable[(a * (x + 1).pow(2) % modulus) as usize] = true;
+            }
+            for target in 1..modulus {
+                // Include a top-bit y*(y-1) term, identically zero.
+                let src = format!(
+                    "{a}*x*x+{}*x+{}*(y*y-y)=={}",
+                    2 * a % modulus,
+                    modulus / 2,
+                    (target + modulus - a) % modulus
+                );
+                let input = cx.parse(&src, &opts)?;
+                let out = e.simplify(&mut cx, input)?;
+                let impossible = cx.as_const(out.expr)?.is_some_and(|v| v.is_zero());
+                assert_eq!(impossible, !attainable[target as usize], "W{bits} {src}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "prove")]
+#[test]
+fn impossible_quadratics_stop_before_circuit_construction() -> Result<(), Error> {
+    use bitwright::prove::{Config, Outcome, Question};
+    let cfg = Config::default()
+        .with_strict(true)
+        .with_max_nodes(1)
+        .with_max_conflicts(0)
+        .with_enumeration_work(0)
+        .with_samples(0)
+        .with_algebra_work(0)
+        .with_escalation(false)
+        .with_simplify_budget(Budget::default().with_new_nodes(0));
+    for bits in [16, 32, 63, 64, 65, 127, 257, 512] {
+        let mut cx = Context::new();
+        let opts = ParseOptions::width(Width::new(bits)?);
+        let k = (bits - 2) | 1;
+        for src in [
+            format!("3*x*x+18*x != (1<<{k})-27"),
+            format!("x*x+x*y+y*y-12*x-15*y != (1<<{k})-63"),
+            "5*(x+3*y-1)*(x+3*y-1) != 4".to_owned(),
+            "trunc<11>(x*x+2*x) != 19:11".to_owned(),
+        ] {
+            let input = cx.parse(&src, &opts)?;
+            let mut q = Question::valid(&mut cx, input, &cfg)?;
+            let outcome = q.solve(&mut cx, cfg.limits())?;
+            assert!(
+                matches!(outcome, Outcome::Proved(None)),
+                "W{bits} {src}: {outcome:?}"
+            );
+            let stats = q.stats();
+            assert_eq!((stats.nodes, stats.searches), (0, 0));
+            let spent = stats.simplification.spent;
+            assert_eq!(
+                (spent.node_visits, spent.rewrites, spent.new_nodes),
+                (1, 1, 0)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn translated_valuation_requires_the_exact_residual() -> Result<(), Error> {
+    let e = compares();
+    for bits in 3..=6 {
+        let inputs = [
+            // A residual linear term or symbolic product can absorb the target.
+            "3*(x+1)*(x+1)+2*y==2",
+            "3*(x+1)*(x+1)+2*y*y==2",
+            "3*(x+1)*(x+1)+y*(x+1)==2",
+            "y*(x+1)*(x+1)==2",
+            "x*x+x*y+y*y==0",
+            "x*x+x*y+y*y==4",
+            "x*x+x*y+y*y!=2",
+            "(3*x*x+2)&5==0",
+            "extract<1,2>(3*x*x)==extract<1,2>(2)",
+            "trunc<2>(3*x*x+2)==0",
+            "((x*x+x*y+y*y+4)&3)==0",
+        ]
+        .map(str::to_owned);
+        exhaustive(&e, Width::new(bits)?, &inputs)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn contradiction_respects_budget_and_fold_veto() -> Result<(), Error> {
+    use bitwright::engine::Hooks;
+    struct Veto;
+    impl Hooks for Veto {
+        fn fold_known(&self, _: &Context, _: Expr) -> bool {
+            false
+        }
+    }
+    let engine = compares();
+    let mut cx = Context::new();
+    let opts = ParseOptions::width(Width::W64);
+    let lhs = cx.parse("x*x+x*y+y*y-12*x-15*y", &opts)?;
+    let pred = cx.parse("x*x+x*y+y*y-12*x-15*y==0x7fffffffffffffc1", &opts)?;
+    let tiny = Run::default().with_per_call(Budget::default().with_pass_work(1));
+    assert!(matches!(
+        engine.run(&mut cx, &[pred], tiny)?.roots[0].end,
+        End::BudgetTerminated(_)
+    ));
+    let veto = Run::default().with_hooks(&Veto);
+    assert_eq!(engine.run(&mut cx, &[pred], veto)?.roots[0].expr, pred);
+    let out = engine.run(&mut cx, &[pred, lhs], Run::default())?;
+    assert_eq!(out.roots[0].expr, cx.bool(false)?);
+    assert_eq!(out.roots[1].expr, lhs);
+    assert_eq!(engine.simplify(&mut cx, pred)?.expr, cx.bool(false)?);
+    Ok(())
+}
+
+#[cfg(feature = "prove")]
+#[test]
+fn expiry_on_the_last_simplifier_poll_cannot_cache_a_proof() -> Result<(), Error> {
+    use bitwright::engine::{Clock, Deadline};
+    use bitwright::prove::Unknown;
+    use bitwright::solve::{Answers, Solver, Status, Tier};
+    use std::cell::Cell;
+
+    struct Ticks(Cell<u64>);
+    impl Clock for Ticks {
+        fn now_ticks(&self) -> u64 {
+            let tick = self.0.get() + 1;
+            self.0.set(tick);
+            tick
+        }
+    }
+
+    // Calibrate on a fresh context so neither run inherits any cached work.
+    let run = |limit| -> Result<_, Error> {
+        let mut cx = Context::new();
+        let p = cx.parse("3*x*x+18*x==0x7fffffe5", &ParseOptions::width(Width::W32))?;
+        let mut solver = Solver::default().with_answers(Answers::new());
+        solver.assert(&cx, p)?;
+        let clock = Ticks(Cell::new(0));
+        let deadline = Deadline::new(&clock, limit).with_check_every(1);
+        let status = solver.check_within(&mut cx, &[], Some(deadline))?;
+        Ok((cx, solver, status, clock.0.get()))
+    };
+    let (_, reference, status, last) = run(u64::MAX)?;
+    assert_eq!(status, Status::Unsat);
+    assert_eq!(reference.tier(), Some(Tier::Simplifier));
+    assert_ne!(last, 0);
+
+    let (mut cx, mut solver, status, _) = run(last)?;
+    assert_eq!(status, Status::Unknown(Unknown::Deadline));
+    assert!(solver.answers().unwrap().is_empty());
+    assert_eq!(solver.check(&mut cx)?, Status::Unsat);
+    assert_eq!(solver.tier(), Some(Tier::Simplifier));
+    Ok(())
+}
+
+#[cfg(feature = "prove")]
+#[test]
+fn short_empty_trials_preserve_the_normal_simplifiers_budget() -> Result<(), Error> {
+    use bitwright::{
+        prove,
+        solve::{self, Solver, Status},
+    };
+
+    // After translation and normalization, x²+xy+y² or 3*x² would have
+    // to attain a target of odd valuation. The initial word
+    // trial only receives 1/16 of the available work. If it cannot even
+    // cover its smallest polynomial, keep the ordinary simplifier's budget.
+    for (bits, text, work) in [
+        (16, "x*x+x*y+y*y-12*x-15*y == 0x7fc1", 686),
+        (32, "x*x+x*y+y*y-12*x-15*y == 0x7fffffc1", 677),
+        (64, "x*x+x*y+y*y-12*x-15*y == 0x7fffffffffffffc1", 686),
+        (64, "3*x*x+18*x == 0x7fffffffffffffe5", 1371),
+        (32, "2*(x*x)+(2*(x*y)+(2*(y*y)+(-6)*y)) == 0x3ffffffa", 1821),
+    ] {
+        let mut cx = Context::new();
+        let e = cx.parse(text, &ParseOptions::width(Width::new(bits)?))?;
+        let p = prove::Config::default()
+            .with_strict(true)
+            .with_max_nodes(1)
+            .with_max_conflicts(0)
+            .with_simplify_budget(Budget::default().with_pass_work(work));
+        let mut solver = Solver::new(solve::Config::default().with_quick(None).with_prove(p));
+        solver.assert(&cx, e)?;
+        assert_eq!(solver.check(&mut cx)?, Status::Unsat, "{text}");
     }
     Ok(())
 }

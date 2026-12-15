@@ -6,6 +6,8 @@ use super::{
 use crate::engine::dispatch::bit;
 
 mod quadratic;
+#[cfg(feature = "prove")]
+pub(crate) use quadratic::WordQuadratic;
 
 /// x * (a*x ± b), including distributed forms. An omitted coefficient
 /// is one. The two polynomial coefficients must match across both sides.

@@ -27,7 +27,7 @@ fn inclusion_terms(bits: u16) -> String {
 }
 
 // Check both truth values. An incorrect fold to either constant fails.
-fn check_counterexample(e: &Engine, w: Width, src: &str, witness: [u64; 3]) -> Result<(), Error> {
+fn check_counterexample(e: &Engine, w: Width, src: &str, witness: [u128; 3]) -> Result<(), Error> {
     let mut cx = Context::new();
     let input = cx.parse(src, &ParseOptions::width(w))?;
     let out = e.simplify(&mut cx, input)?;
@@ -35,7 +35,7 @@ fn check_counterexample(e: &Engine, w: Width, src: &str, witness: [u64; 3]) -> R
     let oracle = Canonical::new(&mut cx, &[input, out.expr]);
     for ([x, y, z], expected) in [([0, 0, 0], true), (witness, false)] {
         let env = [("x", x), ("y", y), ("z", z)]
-            .map(|(k, v)| (SymbolKey::from(k), BitVec::wrapping_from_u64(w, v)));
+            .map(|(k, v)| (SymbolKey::from(k), BitVec::wrapping_from_u128(w, v)));
         let values = oracle.eval(&env, &[]);
         assert_eq!(values[0].bit(0), expected, "{src} at {env:?}");
         assert_eq!(values[0], values[1], "{src} at {env:?}");
@@ -46,7 +46,7 @@ fn check_counterexample(e: &Engine, w: Width, src: &str, witness: [u64; 3]) -> R
 #[test]
 fn forward_inclusion_and_its_negation_reduce_at_each_width() -> Result<(), Error> {
     let e = compares();
-    for bits in 2..=64 {
+    for bits in 2..=128 {
         let w = Width::new(bits)?;
         let mut cx = Context::new();
         let opts = ParseOptions::width(w);
@@ -151,6 +151,86 @@ fn check_direction_polarity_and_correlated_words_exhaustively() -> Result<(), Er
 }
 
 #[test]
+fn paired_wide_tests_preserve_the_observed_prefix() -> Result<(), Error> {
+    let e = compares();
+    for bits in [65, 96, 127, 128] {
+        let w = Width::new(bits)?;
+        let shift = bits - 64;
+        let terms = "let d=x^y; let f=7*x+9*y+2*(d&z)-16*(x&y);";
+        let mut cx = Context::new();
+        let same = format!("{terms} ((f<<{shift})==0) == ((d<<{shift})==0)");
+        let input = cx.parse(&same, &ParseOptions::width(w))?;
+        let out = e.simplify(&mut cx, input)?;
+        assert_eq!(
+            out.expr,
+            cx.bool(true)?,
+            "W={bits} {}",
+            cx.display(out.expr)
+        );
+        // Removing one additional bit from just one test changes its zero set.
+        let shorter = format!("{terms} ((f<<{shift})==0) == ((d<<{})==0)", shift + 1);
+        check_counterexample(&e, w, &shorter, [1 << 63, 0, 0])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn high_bits_of_constants_and_shift_counts_change_the_answer() -> Result<(), Error> {
+    let e = compares();
+    // A weight that differs only in bit 126 must still be distinguished
+    // after the outer shift. The observation differs in exactly bit 127.
+    let coefficient = (9u128 << 65) + (1u128 << 126);
+    let src = format!("let d=x^y; (5*d+(3*z<<65)!=0) | ((15*d+{coefficient}*z)<<1==0)");
+    check_counterexample(&e, Width::W128, &src, [3 << 65, 0, 0u128.wrapping_sub(5)])?;
+    // The first shift saturates. Truncating its count would turn it into
+    // the same shift used on the other side.
+    check_counterexample(
+        &e,
+        Width::W128,
+        "let a=17*(x^y); (a!=17) | (a+(z<<18446744073709551617)==17+(z<<1))",
+        [1, 0, 1],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn masked_nonlinear_cuts_preserve_distinct_high_bits() -> Result<(), Error> {
+    let mut cx = Context::new();
+    let engine = compares();
+    let opts = ParseOptions::width(Width::W128);
+    // The operands of a cast can be wider than the proof. Only identical
+    // projections may share a cut, even through masks and complements.
+    let terms = "\
+        let p=x:129*y:129; let m=0x8000000000000000000000000000000b;
+        let a=trunc<128>(p)&m; let b=(u*u)&m;
+        let f=7*((~a)^b)+(v<<65); let g=21*(a^(~b))+3*(v<<65);";
+    let good = cx.parse(&format!("{terms} (f!=-7) | (g==-21)"), &opts)?;
+    assert_eq!(engine.simplify(&mut cx, good)?.expr, cx.bool(true)?);
+    let bad = cx.parse(
+        &format!("{terms} (f!=-7) | (g+(extract<1,128>(p)&m)==-21)"),
+        &opts,
+    )?;
+    let out = engine.simplify(&mut cx, bad)?;
+    let oracle = Canonical::new(&mut cx, &[bad, out.expr]);
+    let wide = Width::new(129)?;
+    for high in [0, 1] {
+        let inputs = [
+            (
+                SymbolKey::from("x"),
+                BitVec::from_limbs(wide, &[0, 0, high])?,
+            ),
+            (SymbolKey::from("y"), BitVec::one(wide)),
+            (SymbolKey::from("u"), BitVec::zero(Width::W128)),
+            (SymbolKey::from("v"), BitVec::zero(Width::W128)),
+        ];
+        let vals = oracle.eval(&inputs, &[]);
+        assert_eq!(vals[0].bit(0), high == 0);
+        assert_eq!(vals[0], vals[1]);
+    }
+    Ok(())
+}
+
+#[test]
 fn oversized_and_mixed_widths_preserve_the_counterexample() -> Result<(), Error> {
     let e = compares();
     // Dropping the top bit from both signatures would erase y << 64.
@@ -158,6 +238,12 @@ fn oversized_and_mixed_widths_preserve_the_counterexample() -> Result<(), Error>
         &e,
         Width::new(65)?,
         "let f=(x^y)+2*z; (f!=0) | (f+(y<<64)==0)",
+        [1, 1, 0],
+    )?;
+    check_counterexample(
+        &e,
+        Width::new(129)?,
+        "let f=(x^y)+2*z; (f!=0) | (f+(y<<128)==0)",
         [1, 1, 0],
     )?;
     // The narrow zero only constrains eight of the sixteen columns.
@@ -175,28 +261,32 @@ fn oversized_and_mixed_widths_preserve_the_counterexample() -> Result<(), Error>
 const DELAYED: &str =
     "let d=x^y; (5*d+0x180000000*z!=0) | ((15*d+0x480000000*z+((d&a)<<32))<<1==0)";
 
+const DELAYED_WIDE: &str = "let d=x^y; (5*d+(3*z<<65)!=0) | ((15*d+(9*z<<65)+((d&a)<<62))<<1==0)";
+
 #[test]
 fn a_small_signature_budget_does_not_hide_a_later_reduction() -> Result<(), Error> {
     let e = compares();
     // At 4096 the main pass can complete while its smaller signature
     // allowance runs out. An inconclusive probe must not settle the root.
-    for cap in [0, 32, 256, 1024, 4096, 32768] {
-        let mut cx = Context::new();
-        let input = cx.parse(DELAYED, &ParseOptions::width(Width::W64))?;
-        let limited = e.run(
-            &mut cx,
-            &[input],
-            Run::default().with_per_call(Budget::default().with_pass_work(cap)),
-        )?;
-        assert!(limited.stats.pass_work <= cap);
-        let got = limited.roots[0];
-        assert!(got.relies_on.is_none());
-        if let Some(value) = cx.as_const(got.expr)? {
-            assert!(value.is_ones());
+    for (w, src) in [(Width::W64, DELAYED), (Width::W128, DELAYED_WIDE)] {
+        for cap in [0, 32, 256, 1024, 4096, 32768] {
+            let mut cx = Context::new();
+            let input = cx.parse(src, &ParseOptions::width(w))?;
+            let limited = e.run(
+                &mut cx,
+                &[input],
+                Run::default().with_per_call(Budget::default().with_pass_work(cap)),
+            )?;
+            assert!(limited.stats.pass_work <= cap);
+            let got = limited.roots[0];
+            assert!(got.relies_on.is_none());
+            if let Some(value) = cx.as_const(got.expr)? {
+                assert!(value.is_ones());
+            }
+            let again = e.simplify(&mut cx, input)?;
+            assert_eq!(again.end, End::Completed);
+            assert_eq!(again.expr, cx.bool(true)?, "W={w:?} cap={cap}");
         }
-        let again = e.simplify(&mut cx, input)?;
-        assert_eq!(again.end, End::Completed);
-        assert_eq!(again.expr, cx.bool(true)?, "cap={cap}");
     }
     Ok(())
 }
@@ -211,13 +301,15 @@ fn a_host_can_veto_a_previously_memoized_fold() -> Result<(), Error> {
         }
     }
     let e = compares();
-    let mut cx = Context::new();
-    let input = cx.parse(DELAYED, &ParseOptions::width(Width::W64))?;
-    let expected = cx.bool(true)?;
-    assert_eq!(e.simplify(&mut cx, input)?.expr, expected);
-    let veto = e.run(&mut cx, &[input], Run::default().with_hooks(&Veto))?;
-    assert!(cx.as_const(veto.roots[0].expr)?.is_none());
-    assert_eq!(e.simplify(&mut cx, input)?.expr, expected);
+    for (w, src) in [(Width::W64, DELAYED), (Width::W128, DELAYED_WIDE)] {
+        let mut cx = Context::new();
+        let input = cx.parse(src, &ParseOptions::width(w))?;
+        let expected = cx.bool(true)?;
+        assert_eq!(e.simplify(&mut cx, input)?.expr, expected);
+        let veto = e.run(&mut cx, &[input], Run::default().with_hooks(&Veto))?;
+        assert!(cx.as_const(veto.roots[0].expr)?.is_none());
+        assert_eq!(e.simplify(&mut cx, input)?.expr, expected);
+    }
     Ok(())
 }
 
@@ -225,24 +317,26 @@ fn a_host_can_veto_a_previously_memoized_fold() -> Result<(), Error> {
 #[test]
 fn native_inclusion_proof_needs_no_search() -> Result<(), Error> {
     use bitwright::prove::{Config, Outcome, Question};
-    let mut cx = Context::new();
-    let input = cx.parse(DELAYED, &ParseOptions::width(Width::W64))?;
-    let cfg = Config::default()
-        .with_strict(true)
-        .with_simplify_budget(Budget::fuel(65536))
-        .with_max_nodes(1)
-        .with_max_conflicts(0)
-        .with_max_propagations(0)
-        .with_samples(0)
-        .with_enumeration_work(0)
-        .with_algebra_work(0)
-        .with_escalation(false);
-    let mut q = Question::valid(&mut cx, input, &cfg)?;
-    assert!(matches!(
-        q.solve(&mut cx, cfg.limits())?,
-        Outcome::Proved(None)
-    ));
-    assert!(q.stats().simplification.decided);
+    for (w, src) in [(Width::W64, DELAYED), (Width::W128, DELAYED_WIDE)] {
+        let mut cx = Context::new();
+        let input = cx.parse(src, &ParseOptions::width(w))?;
+        let cfg = Config::default()
+            .with_strict(true)
+            .with_simplify_budget(Budget::fuel(65536))
+            .with_max_nodes(1)
+            .with_max_conflicts(0)
+            .with_max_propagations(0)
+            .with_samples(0)
+            .with_enumeration_work(0)
+            .with_algebra_work(0)
+            .with_escalation(false);
+        let mut q = Question::valid(&mut cx, input, &cfg)?;
+        assert!(matches!(
+            q.solve(&mut cx, cfg.limits())?,
+            Outcome::Proved(None)
+        ));
+        assert!(q.stats().simplification.decided);
+    }
     Ok(())
 }
 

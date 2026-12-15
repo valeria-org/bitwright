@@ -1393,11 +1393,27 @@ sharing and host checks.
   word preserves the first differing bit. A safely clipped sum of trailing
   zero counts gives the count for a product. Correcting a translated
   comparison requires the wrap flags for both operands.
-- **Zero sets and guards.** A bounded linear MBA signature can prove
-  equal zero sets without requiring equal word values. A separate
-  polynomial trial derives a contradiction only if a combination of two
-  original equations exactly reproduces the tested difference up to sign.
-  See the [derivations and boundary cases](word-predicate-research.md).
+- **Zero sets and guards.** Paired linear MBA signatures can prove zero-set
+  equality or inclusion through 128 bits, including comparisons whose word
+  values differ. For a directed inclusion at 65–128 bits, the prover can
+  compare signatures directly when all cut atoms are unconstrained symbols.
+  A nonconstant result can skip a redundant round but supplies no model.
+- **Quadratic identities.** A proposed zero set can use affine roots or the sum
+  of two full-width trailing-zero counts. The prover checks the proposal at
+  the observed precision. For a difference confined to the top bit, it
+  checks the four input parities where a zero is possible. Standalone
+  polynomial comparisons against literals can also be rejected by the
+  valuation and odd-part tests for translated squares.
+- **Modular conflicts.** The polynomial trial can combine two equations
+  or reduce a difference by multiples of up to eight premises. The product
+  trial can substitute equal signed factor pairs from longer chains. It
+  preserves multiplicity, never divides a premise by a shared factor and
+  records original assertion and assumption indices. The scheduler accounts
+  for atoms in mandatory rows. After a miss, a two-term goal of the form
+  `t*(M^k - N^k)` can follow from `t*(M - N) = 0` with the original scale t.
+  These searches share the polynomial conflict allowance. See the
+  [derivations](word-predicate-research.md), [word proof examples](word-residuals.md)
+  and [additional cases](word-variants.md).
 
 With simplification enabled, `prove::Question` can try one round of `Linear`,
 `Shuffle` and `Compares` on selected small predicates. It skips this round
@@ -1405,7 +1421,14 @@ for nonempty assumptions, supplied checked pairs, escalations and lane
 subproofs. The round needs 4,096 node visits left and gets at most one
 sixteenth of the remaining allowance, capped by `Budget::fuel(2048)`.
 The round proves validity only on a completed rewrite to true without reliance.
-Refutations require a model checked against the original question. Separate
+Refutations require a model checked against the original question. For small
+comparisons of two equalities, the solver can try a coordinate root during
+model repair. An even slope fixes only a prefix of low bits when the
+intercept has enough trailing zeros. For a quadratic equality against a
+literal, repair can reuse the translation from the proof pass and try the
+translated origin or a power-of-two step along one axis. Both methods
+only propose assignments. The solver checks each declared bit and each
+original assertion in the slice before accepting a model. Separate
 quotient/remainder and polynomial conflict checks can use scoped premises.
 Each gets at most one eighth of the remaining pass work, capped at 512 units.
 Certificate requests bypass both shortcuts and retain the original circuit.

@@ -9,6 +9,10 @@ use crate::facts::known::{bv_lshr, bv_shl, trailing_zeros};
 use crate::invert::mul_inverse;
 use crate::{Error, Width};
 use residue::Op;
+#[cfg(feature = "prove")]
+mod identity;
+#[cfg(feature = "prove")]
+pub(crate) use identity::WordQuadratic;
 
 fn add(a: BitVec, b: BitVec) -> BitVec {
     BitVec::bin_unchecked(BinOp::Add, &a, &b)
@@ -195,9 +199,43 @@ fn affine(mut p: Form, leaves: &mut [u32], rounds: u32) -> Option<(Test, Option<
     Some((root, Some(other)))
 }
 
-fn factor(mut p: Form, leaves: &mut [u32]) -> Option<Test> {
+// Keep the fixed-size coefficients on the stack, as in the affine branch.
+#[allow(clippy::large_enum_variant)]
+enum Factor {
+    Empty,
+    Roots(Test),
+}
+
+/// For an odd multiple of a square, or a homogeneous quadratic odd
+/// on every primitive pair, every nonzero value has even valuation.
+/// Removing 2^j from the argument(s) removes 2^(2j) from the result.
+/// A zero residue still has roots, including at odd word widths. For
+/// a single square, its odd coefficient supplies a second necessary test.
+fn even_valuation(
+    delta: BitVec,
+    square_unit: Option<BitVec>,
+    roots: impl FnOnce() -> Test,
+) -> Option<Factor> {
+    if delta.is_zero() {
+        return Some(Factor::Roots(roots()));
+    }
+    let k = trailing_zeros(&delta);
+    if !k.is_multiple_of(2) {
+        return Some(Factor::Empty);
+    }
+    // a*U² = -delta. After stripping 2^k, an odd square is 1 mod 8.
+    // Compare only the bits still observed, even at the last two bits.
+    let a = square_unit?;
+    let target = sub(BitVec::zero(delta.width()), delta);
+    let precision = u32::from(delta.width().bits()) - k;
+    (trailing_zeros(&sub(bv_lshr(&target, k), a)) < precision.min(3)).then_some(Factor::Empty)
+}
+
+/// Choose an odd leading coefficient, permuting leaves and coefficients
+/// together. Return the two shifts and the residual constant. For odd b
+/// the translated variables are (x+u, y+v), otherwise (x+u*y+v, y).
+fn translate(p: &mut Form, leaves: &mut [u32]) -> Option<(BitVec, BitVec, BitVec)> {
     let w = p[0].width();
-    let bits = w.bits();
     if p[0].bit(0) != Some(true) {
         if p[2].bit(0) != Some(true) || leaves.len() != 2 {
             return None;
@@ -206,11 +244,7 @@ fn factor(mut p: Form, leaves: &mut [u32]) -> Option<Test> {
         p.swap(3, 4);
         leaves.swap(0, 1);
     }
-    let [a, b, c, d, e, f] = p;
-    let s = bits.div_ceil(2);
-    let prefix = Width::new(s).ok()?;
-    let low = |v: BitVec| BitVec::wrapping_from_limbs(prefix, v.limbs());
-    let zero = BitVec::zero(w);
+    let [a, b, c, d, e, f] = *p;
     if b.bit(0) == Some(true) {
         // With all three quadratic coefficients odd, Q is odd on every
         // primitive pair. Translate by solving Hh=(d,e), det H = 4ac-b²
@@ -223,14 +257,8 @@ fn factor(mut p: Form, leaves: &mut [u32]) -> Option<Test> {
         let inv = mul_inverse(&sub(mul(aa, cc), mul(b, b)))?;
         let u = mul(inv, sub(mul(cc, d), mul(b, e)));
         let v = mul(inv, sub(mul(aa, e), mul(b, d)));
-        if add(mul(u, add(mul(a, u), mul(b, v))), mul(c, mul(v, v))) != f {
-            return None;
-        }
-        return Some(Test {
-            scale: low(zero),
-            offset: low(sub(zero, u)),
-            target: Some(low(sub(zero, v))),
-        });
+        let q = add(mul(u, add(mul(a, u), mul(b, v))), mul(c, mul(v, v)));
+        return Some((u, v, sub(f, q)));
     }
     if d.bit(0) != Some(false) {
         return None;
@@ -244,11 +272,32 @@ fn factor(mut p: Form, leaves: &mut [u32]) -> Option<Test> {
     };
     let u = bv_lshr(&mul(inv, b), 1);
     let v = bv_lshr(&mul(inv, d), 1);
+    Some((u, v, sub(f, mul(a, mul(v, v)))))
+}
+
+/// None declines. The empty set proves the equality impossible.
+fn factor(mut p: Form, leaves: &mut [u32]) -> Option<Factor> {
+    let (u, v, f) = translate(&mut p, leaves)?;
+    let [a, b, c, _, e, _] = p;
+    let w = a.width();
+    let bits = w.bits();
+    let s = bits.div_ceil(2);
+    let prefix = Width::new(s).ok()?;
+    let low = |v: BitVec| BitVec::wrapping_from_limbs(prefix, v.limbs());
+    let zero = BitVec::zero(w);
+    if odd(b) {
+        return even_valuation(f, None, || Test {
+            scale: low(zero),
+            offset: low(sub(zero, u)),
+            target: Some(low(sub(zero, v))),
+        });
+    }
     let c = sub(c, mul(a, mul(u, u)));
     let e = sub(e, mul(b, v));
-    let f = sub(f, mul(a, mul(v, v)));
-    if c.is_zero() {
-        return (e.is_zero() && f.is_zero()).then(|| Test {
+    // c*y² + e*y vanishes identically iff c+e = 2*c = 0, since
+    // y*(y-1) is even. This includes a cancelling pair of top bits.
+    if add(c, e).is_zero() && add(c, c).is_zero() {
+        return even_valuation(f, Some(a), || Test {
             scale: low(sub(zero, u)),
             offset: low(sub(zero, v)),
             target: None,
@@ -303,11 +352,11 @@ fn factor(mut p: Form, leaves: &mut [u32]) -> Option<Test> {
             sub(zero, h).limbs(),
         ))
     };
-    Some(Test {
+    Some(Factor::Roots(Test {
         scale: low(scale),
         offset: low(offset),
         target,
-    })
+    }))
 }
 
 fn magnitude(x: BitVec) -> BitVec {
@@ -485,10 +534,10 @@ pub(super) fn reduce(
         // constructing the roots and one per possible reversal.
         r.meter
             .charge(Counter::PassWork, 128 + 12 * u64::from(steps))?;
-        let Some(pair) = affine(p, &mut leaves, steps) else {
+        let Some((test, other)) = affine(p, &mut leaves, steps) else {
             return Ok(None);
         };
-        pair
+        (Factor::Roots(test), other)
     } else {
         let Some(test) = factor(p, &mut leaves) else {
             return Ok(None);
@@ -499,6 +548,9 @@ pub(super) fn reduce(
     let y = leaves.get(1).copied().unwrap_or(x);
     let before = cx.len() as u32;
     let result = r.build(cx, |cx| {
+        let Factor::Roots(test) = test else {
+            return cx.mk_const(&BitVec::from_bool(cmp == CmpOp::Ne));
+        };
         let mut emit = |test| emit_test(cx, cmp, x, y, test, lifted);
         let left = emit(test)?;
         if let Some(other) = other {

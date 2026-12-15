@@ -38,9 +38,9 @@ use crate::hash::IdMap;
 use crate::ops::{BinOp, UnOp};
 
 mod zero_set;
-#[cfg(feature = "prove")]
-pub(crate) use zero_set::directed_zero_pair;
 pub(super) use zero_set::reduce_predicate;
+#[cfg(feature = "prove")]
+pub(crate) use zero_set::{directed_zero_pair, try_wide_pair};
 
 /// The most atoms (the signature has 2^t entries).
 pub(crate) const MAX_ATOMS: usize = 8;
@@ -6655,7 +6655,7 @@ let %19 = %11 + (%8 | %10) - %9 - %0 * 0x223dab214e6d6bba - 3988;
         ));
     }
 
-    #[cfg(feature = "prove")]
+    #[cfg(all(feature = "prove", feature = "mba"))]
     #[test]
     fn swar_cse_canonicalization_and_low_zero_mul_linear_mbas() {
         use crate::engine::{Budget, End, Engine, Run, Strategy};

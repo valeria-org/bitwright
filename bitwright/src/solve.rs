@@ -986,9 +986,12 @@ impl Solver {
             let start = old.unwrap_or(&[]);
             let mut best_seed: Option<Model> = None;
             let mut probed = if self.cfg.probes > 0 {
-                match repair(cx, es, start)? {
-                    Some(m) => Some(m),
-                    None => match probe_with_best(cx, es, self.cfg.probes)? {
+                match repair(cx, es, start, deadline)? {
+                    RepairResult::Solved(m) => Some(m),
+                    RepairResult::Deadline => {
+                        return Ok((Err(Unknown::Deadline), None, DecidedBy::Probe, None, None));
+                    }
+                    RepairResult::Miss => match probe_with_best(cx, es, self.cfg.probes)? {
                         ProbeHit::Solved(m) => Some(m),
                         ProbeHit::Best(m) => {
                             best_seed = m;
@@ -4946,18 +4949,25 @@ const REPAIR_STEPS: u32 = 256;
 /// this has the fewest steps.
 const REPAIR_WORK: u32 = 1 << 19;
 
+enum RepairResult {
+    Solved(Model),
+    Miss,
+    Deadline,
+}
+
 /// A model of `es` made from `start` at the level of words: while a predicate is false, it
 /// is made true by giving one symbol the value that does it, found by going down through the
 /// operators that can be undone (an equality to either side, sums, differences, exclusive
 /// ors, complements, products by an odd constant, masks, shifts, extensions, extracts,
 /// concatenations and selections, and for an order the value beside the bound). A symbol is
-/// given a value at most twice. `None` when that does not end in a model: nothing is taken on trust,
-/// the result is evaluated.
+/// given a value at most twice. A miss can fall through to ordinary probes. An expired
+/// coordinate trial must stop the check before further work or caching a model.
 fn repair(
     cx: &mut Context,
     es: &[Expr],
     start: &[(crate::SymbolKey, BitVec)],
-) -> Result<Option<Model>, Error> {
+    deadline: Option<Deadline<'_>>,
+) -> Result<RepairResult, Error> {
     // Each step evaluates part of the question: fewer of them for a large one.
     let size = match cx.dag_size(es, REPAIR_WORK)? {
         crate::Bounded::Exact(n) => n.max(1),
@@ -4993,13 +5003,21 @@ fn repair(
             }
         }
         let Some((k, _)) = best else {
-            return Ok(Some(r.model));
+            return Ok(RepairResult::Solved(r.model));
         };
         if !r.make(cx, es[k], true)? {
-            return Ok(None);
+            // Only small problems received the full repair budget.
+            if size <= REPAIR_WORK / REPAIR_STEPS {
+                return r.by_coordinate(cx, es, es[k], deadline);
+            }
+            return Ok(RepairResult::Miss);
         }
     }
-    Ok(holds(cx, es, &r.model)?.then_some(r.model))
+    Ok(if holds(cx, es, &r.model)? {
+        RepairResult::Solved(r.model)
+    } else {
+        RepairResult::Miss
+    })
 }
 
 /// A model of `es` by word-level propagation local search (Bitwuzla `prop`-style walk from
@@ -5026,6 +5044,8 @@ fn local_search(
         Err(why) => Ok(Err(why)),
     }
 }
+
+mod coordinate;
 
 struct Repair {
     model: Model,

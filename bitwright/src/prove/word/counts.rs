@@ -7,9 +7,62 @@ use crate::engine::{Allowance, Budget, Deadline};
 use crate::expr::{Context, Node, OpCode};
 use crate::{BinOp, BitVec, CmpOp, Error, UnOp, Width};
 
-const MAX_TREE: u32 = 32_768;
+pub(super) const MAX_TREE: u32 = 32_768;
 const MAX_PEEL: usize = 6;
 const MIN_BITS: u16 = 3;
+
+fn scan_head(cx: &Context, s: Node) -> bool {
+    use OpCode::*;
+    s.op == Select
+        && matches!(
+            (cx.node(s.b).op, cx.node(s.c).op),
+            (Select, Const | Select) | (Const, Select)
+        )
+}
+
+/// Constant-time gate only. No descent into a native count's payload.
+pub(super) fn trailing_sum(cx: &Context, sum: u32) -> bool {
+    let n = cx.node(sum);
+    let possible = |id| {
+        let term = cx.node(id);
+        term.op == OpCode::Ctz || scan_head(cx, term)
+    };
+    n.op == OpCode::Add && n.width >= 3 && possible(n.a) && possible(n.b)
+}
+
+/// Recover both words only for full-width trailing-zero counts. Their sum
+/// cannot wrap because at W >= 3 even two zero sentinels fit in W bits.
+/// The caller charges the candidate and visit for the entire identity.
+pub(super) fn trailing_pair(cx: &Context, sum: u32, meter: &mut Meter<'_>) -> Option<(u32, u32)> {
+    let mut scan = Scan { cx, meter };
+    let n = scan.read(sum)?;
+    if n.op != OpCode::Add || n.width < 3 {
+        return None;
+    }
+    // Screen both immediate tests before traversing either tree. A complete
+    // low-first scan begins at bit 0 and ends at the original word width.
+    let mut start = |id| {
+        let term = scan.read(id)?;
+        let first = match term.op {
+            OpCode::Ctz => None,
+            OpCode::Select => Some(scan.first(term)?),
+            _ => return None,
+        };
+        let word = first.map_or(term.a, |f| f.word);
+        (first.is_none_or(|f| f.lo == 0) && scan.read(word)?.width == n.width)
+            .then_some((word, first))
+    };
+    let (a, left) = start(n.a)?;
+    let (b, right) = start(n.b)?;
+    for (id, test) in [(n.a, left), (n.b, right)] {
+        if let Some(first) = test
+            && scan.scan(id, first, false)?.len != n.width
+        {
+            return None;
+        }
+    }
+    Some((a, b))
+}
 
 /// O(1) admission only. A plain sum on both sides or an isolated selector
 /// is too common to justify scanning it.
@@ -21,19 +74,13 @@ pub(super) fn candidate(cx: &Context, n: Node, tree: u32) -> bool {
     // A scan of at least three bits must branch again. A clipped sum
     // may instead have a lowered addend. Do not look through native
     // counts: their payloads may contain arbitrary unrelated selectors.
-    let scan_head = |s: Node| {
-        s.op == Select
-            && matches!(
-                (cx.node(s.b).op, cx.node(s.c).op),
-                (Select, Const | Select) | (Const, Select)
-            )
+    let lowered_sum = |arm: Node| {
+        arm.op == Add && (scan_head(cx, cx.node(arm.a)) || scan_head(cx, cx.node(arm.b)))
     };
-    let lowered_sum =
-        |arm: Node| arm.op == Add && (scan_head(cx.node(arm.a)) || scan_head(cx.node(arm.b)));
     let possible = |s: Node, peer: Node| {
         s.op == Select
             && matches!(peer.op, Select | Add | Ctz | Clz)
-            && (scan_head(s)
+            && (scan_head(cx, s)
                 || cx.is_const(s.b) && lowered_sum(cx.node(s.c))
                 || cx.is_const(s.c) && lowered_sum(cx.node(s.b)))
     };
@@ -228,17 +275,22 @@ impl Scan<'_, '_> {
         (add.op == OpCode::Add).then_some((add.a, add.b, Some(bound)))
     }
 
+    fn first(&mut self, n: Node) -> Option<Test> {
+        let first = self.test(n.a)?;
+        let yes = if first.positive { n.b } else { n.c };
+        if first.hi - first.lo == 1 && !self.literal(yes)?.is_zero() {
+            return None;
+        }
+        Some(first)
+    }
+
     fn count(&mut self, id: u32) -> Option<Count> {
         let n = self.read(id)?;
         let op = match n.op {
             OpCode::Ctz => UnOp::Ctz,
             OpCode::Clz => UnOp::Clz,
             OpCode::Select => {
-                let first = self.test(n.a)?;
-                let yes = if first.positive { n.b } else { n.c };
-                if first.hi - first.lo == 1 && !self.literal(yes)?.is_zero() {
-                    return None;
-                }
+                let first = self.first(n)?;
                 let reverse = first.hi == self.read(first.word)?.width && first.lo != 0;
                 return self
                     .scan(id, first, reverse)
