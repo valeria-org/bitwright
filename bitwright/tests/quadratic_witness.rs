@@ -96,6 +96,35 @@ fn reject(cx: &mut Context, a: Expr, b: Expr, w: Width, x: u64, y: u64) -> Resul
 }
 
 #[test]
+fn top_bit_changes_can_preserve_only_the_zero_set() -> Result<(), Error> {
+    for bits in [3, 8, 17, 64, 65, 129, 512] {
+        let w = Width::new(bits)?;
+        let opts = ParseOptions::width(w);
+        let mut cx = Context::new();
+        let h = bits - 1;
+        // After removing the factor two, the product has parity x.
+        // The extra top bit can only change odd residues, including
+        // when the tested residue is the top bit instead of zero.
+        let sum = "ctz(x-2*y)+ctz(x+2*y)";
+        for term in ["x", "x*y"] {
+            let f = format!("6*(x*x-4*y*y)+(({term})<<{h})");
+            let a = cx.parse(&format!("{f}==0"), &opts)?;
+            let b = cx.parse(&format!("{sum}>=u{h}"), &opts)?;
+            prove(&mut cx, a, b)?;
+            let a = cx.parse(&format!("{f}!=1<<{h}"), &opts)?;
+            let b = cx.parse(&format!("{sum}!={}", h - 1), &opts)?;
+            prove(&mut cx, a, b)?;
+        }
+        // A correction active only at the even/even input pair, where
+        // the translated product is odd. All four coefficients matter.
+        let a = cx.parse(&format!("x*x+2*x+1-y*y+(((x+1)*(y+1))<<{h})==0"), &opts)?;
+        let b = cx.parse(&format!("ctz(x+y+1)+ctz(x-y+1)>=u{bits}"), &opts)?;
+        prove(&mut cx, a, b)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn preserve_zero_sentinels_precision_and_root_order() -> Result<(), Error> {
     for (bits, lhs, rhs, x, y) in [
         // The two zero sentinels wrap in the sum at W=2.
@@ -103,6 +132,11 @@ fn preserve_zero_sentinels_precision_and_root_order() -> Result<(), Error> {
         (8, "x*y==0", "ctz(x)+ctz(y)>=u7", 128, 1),
         (8, "x*y==0", "ctz(x)+ctz(y)==8", 0, 0),
         (8, "x*y+128*y==0", "ctz(x)+ctz(y)>=u8", 0, 1),
+        // A top-bit correction on an even residue can introduce a root.
+        (8, "x*y+(x<<7)==128", "ctz(x)+ctz(y)==7", 1, 0),
+        // Even when the parity test passes, a lower correction can
+        // destroy a root. At x=2 it contributes exactly the top bit.
+        (8, "x*x-4*y*y+(x<<6)==0", "ctz(x-2*y)+ctz(x+2*y)>=u8", 2, 1),
         (8, "x*y==0", "ctz(x)+ctz(y)>=u9", 0, 1),
         (3, "x*y==0", "ctz(x)+ctz(y)>=s3", 0, 0),
         // The gap has order one at y=0 but order two at y=1.

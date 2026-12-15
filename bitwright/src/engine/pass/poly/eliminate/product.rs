@@ -181,8 +181,13 @@ impl Products {
             }
         }
         let mut required = 0u16;
-        for (_, sides, owners) in atoms {
-            if sides == 0 || sides == 3 {
+        let mut occupied = 0;
+        for &(_, sides, owners) in &atoms {
+            if sides == 0 {
+                break;
+            }
+            occupied += 1;
+            if sides == 3 {
                 continue;
             }
             if owners == 0 {
@@ -192,7 +197,27 @@ impl Products {
                 required |= owners;
             }
         }
-        required.count_ones() > MAX_EQUATIONS
+        let count = required.count_ones();
+        if count > MAX_EQUATIONS {
+            return true;
+        }
+        // Each required row has at most four atoms and at least one
+        // belongs to the goal. Skip the scan if even the worst case fits.
+        if occupied + 3 * count as usize <= MAX_LEAVES {
+            return false;
+        }
+        // Both searches retain the goal and every chosen row in one
+        // leaf table on a successful path. Only forced rows count here.
+        while required != 0 {
+            let eq = cx.node(ids[required.trailing_zeros() as usize]);
+            for id in [eq.a, eq.b] {
+                if collect(cx, id, DEPTH, 3, &mut atoms).is_none() {
+                    return true;
+                }
+            }
+            required &= required - 1;
+        }
+        false
     }
 }
 

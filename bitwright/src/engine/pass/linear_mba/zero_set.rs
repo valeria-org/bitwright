@@ -7,6 +7,7 @@ use super::{
     signature_words, walk,
 };
 
+const LIMIT: u64 = 4096;
 /// The quick region walk allows five atoms. Keep the same bound on their union.
 const MAX_AXES: usize = 5;
 const MAX_ROWS: usize = 1 << MAX_AXES;
@@ -92,6 +93,14 @@ fn same_zero<T: Word>(f: &[T], g: &[T], n: u32) -> bool {
 /// solution must use only those rows through column m-1. Odd rows of g
 /// are then unconstrained. Otherwise apply the slope argument at the
 /// shorter precision. Failure says nothing about correlated cut atoms.
+///
+/// With independent columns and n,m > 0 the condition is necessary too.
+/// For any odd premise row p and even row e, use p in the columns given
+/// by the mask f[e]/(f[p]-f[e]) mod 2^n, e elsewhere. This zeros f. For
+/// m <= n it forces f[p]*g[e] == f[e]*g[p] mod 2^m. A least-valuation
+/// even row then forces all odd rows to have the same slope to the
+/// remaining precision. If m > n, freely changing column n forces all g
+/// rows to have equal parity, hence all odd by normalization.
 fn implies_zero<T: Word>(f: &[T], n: u32, g: &[T], m: u32) -> bool {
     if m == 0 || f.iter().all(|x| x.odd()) {
         return true;
@@ -129,6 +138,7 @@ fn project(f: &[u64], n: u32) -> Option<(u8, u64)> {
 
 enum Reduction {
     Constant(bool),
+    Variable,
     Gate {
         atoms: Vec<u32>,
         table: u8,
@@ -226,7 +236,13 @@ fn compare<T: Word>(
 /// node identity before subtracting. A constant inside a nonuniform Boolean
 /// term, a cast, or a nonlinear operation stays behind an opaque cut. The
 /// quick walk declines a conflict between readings of the same node.
-fn analyze(cx: &Context, s: &mut Scratch, id: u32, trial: &mut Trial) -> Option<Reduction> {
+fn analyze(
+    cx: &Context,
+    s: &mut Scratch,
+    id: u32,
+    trial: &mut Trial,
+    direct: bool,
+) -> Option<Reduction> {
     let node = cx.node(id);
     let pair = cx.wid(node.a) == 1;
     let predicates = [if pair { node.a } else { id }, node.b];
@@ -273,6 +289,15 @@ fn analyze(cx: &Context, s: &mut Scratch, id: u32, trial: &mut Trial) -> Option<
     if atoms.is_empty() || !regions.iter().any(|(_, reg)| reg.mixed) {
         return None;
     }
+    // Only the prover's direct trial can skip a later round on a miss.
+    // Leave correlated cuts and known-bit simplifications to that round.
+    if direct
+        && atoms
+            .iter()
+            .any(|&a| cx.node(a).op != OpCode::Sym || cx.declared_at(a).is_some())
+    {
+        return None;
+    }
     atoms.sort_by(|a, b| cx.order(*a, *b));
     let count = 1 << atoms.len();
     if w > 64 {
@@ -304,7 +329,20 @@ fn analyze(cx: &Context, s: &mut Scratch, id: u32, trial: &mut Trial) -> Option<
             Some(())
         })?;
         let [f, g] = &mut rows;
-        return compare(cx, id, trial, [&mut f[..count], &mut g[..count]], w.into());
+        let (f, g) = (&mut f[..count], &mut g[..count]);
+        let result = compare(cx, id, trial, [f, g], w.into());
+        // A failed implication on independent symbols has a counterexample
+        // by the two-row argument. Using an odd premise row everywhere
+        // gives the other truth value. Neither observation publishes a model.
+        if direct
+            && result.is_none()
+            && !trial.short
+            && f.iter().any(|x| x & 1 != 0)
+            && g.iter().any(|x| x & 1 != 0)
+        {
+            return Some(Reduction::Variable);
+        }
+        return result;
     }
     let mut rows = [[0u64; MAX_ROWS]; 2];
     visit_regions(trial, &regions, &atoms, |_, i, word, reg, positions| {
@@ -360,6 +398,48 @@ pub(crate) fn directed_zero_pair(cx: &Context, id: u32) -> bool {
             }))
 }
 
+/// Try the raw uniform relation before scheduling a whole simplifier round.
+/// A miss on correlated or unrecognized inputs still needs the ordinary trial.
+#[cfg(feature = "prove")]
+pub(crate) fn try_wide_pair(
+    cx: &Context,
+    id: u32,
+    meter: &mut crate::engine::budget::Meter<'_>,
+) -> std::ops::ControlFlow<Option<bool>> {
+    use std::ops::ControlFlow::{Break, Continue};
+    let node = cx.node(id);
+    // Opposite equality polarities at one common width. Narrow comparisons
+    // can still benefit from projecting individual predicates in the engine.
+    if !matches!(node.op, OpCode::Or | OpCode::And)
+        || !directed_zero_pair(cx, id)
+        || cx.wid(cx.node(node.a).a) <= 64
+        || meter.left_in(|b| b.pass_work) / 8 < LIMIT
+        || meter.left_in(|b| b.rewrites) == 0
+    {
+        return Continue(());
+    }
+    if meter.visit().is_err() || meter.charge(Counter::Candidates, 1).is_err() {
+        return Break(None);
+    }
+    let mut trial = Trial {
+        left: LIMIT,
+        short: false,
+    };
+    let answer = analyze(cx, &mut Scratch::default(), id, &mut trial, true);
+    if meter.charge(Counter::PassWork, LIMIT - trial.left).is_err()
+        || matches!(answer, Some(Reduction::Constant(_)))
+            && meter.charge(Counter::Rewrites, 1).is_err()
+        || meter.deadline_now().is_err()
+    {
+        return Break(None);
+    }
+    match answer {
+        Some(Reduction::Constant(value)) => Break(Some(value)),
+        Some(Reduction::Variable) => Break(None),
+        _ => Continue(()),
+    }
+}
+
 /// Compare zero sets, or project a single predicate to a Boolean gate.
 pub(in crate::engine::pass) fn reduce_predicate(
     r: &mut Runner<'_, '_>,
@@ -379,13 +459,12 @@ pub(in crate::engine::pass) fn reduce_predicate(
     }
     // Keep at least seven eighths of the remaining budget for the normal
     // comparison logic, including on inputs this probe cannot simplify.
-    const LIMIT: u64 = 4096;
     let cap = (r.meter.left_in(|b| b.pass_work) / 8).min(LIMIT);
     let mut trial = Trial {
         left: cap,
         short: false,
     };
-    let answer = analyze(cx, &mut r.linear_mba, id, &mut trial);
+    let answer = analyze(cx, &mut r.linear_mba, id, &mut trial, false);
     r.meter.charge(Counter::PassWork, cap - trial.left)?;
     if trial.short && cap < LIMIT {
         *fin = fin.and(Fin::PROVISIONAL);
@@ -466,6 +545,52 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "prove")]
+    #[test]
+    fn direct_trial_distinguishes_mixed_tables_from_fallbacks() {
+        use crate::engine::{Budget, budget::Meter};
+        use std::ops::ControlFlow::{Break, Continue};
+
+        let mut cx = Context::new();
+        let wide = Width::new(127).unwrap();
+        let parse = |cx: &mut Context, width, text: &str| {
+            cx.parse(text, &ParseOptions::width(width)).unwrap().index()
+        };
+        let check = |cx: &Context, id, budget| try_wide_pair(cx, id, &mut Meter::new(budget, None));
+        let full = Budget::fuel(2048);
+        let src = "let d=x^y; (5*d+(3*z<<63)!=0) | ((15*d+(9*z<<63)+((d&a)<<63))<<1==0)";
+        let good = parse(&mut cx, wide, src);
+        assert_eq!(check(&cx, good, full), Break(Some(true)));
+        let dual = parse(
+            &mut cx,
+            wide,
+            "let d=x^y; (5*d+(3*z<<63)==0) & ((15*d+(9*z<<63)+((d&a)<<63))<<1!=0)",
+        );
+        assert_eq!(check(&cx, dual, full), Break(Some(false)));
+        let early = parse(&mut cx, wide, &src.replace("d&a)<<63", "d&a)<<62"));
+        assert_eq!(check(&cx, early, full), Break(None));
+        for text in [
+            src.replace("x^y", "(x*y)^y"),
+            src.replace("!=0", "==0"),
+            src.replace(" | ", " ^ "),
+            "(5*(x^y)+z!=0) | (trunc<65>(x+y)==0)".to_owned(),
+        ] {
+            let id = parse(&mut cx, wide, &text);
+            assert_eq!(check(&cx, id, full), Continue(()), "{text}");
+        }
+        for width in [Width::W64, Width::new(129).unwrap()] {
+            let mut other = Context::new();
+            let id = parse(&mut other, width, src);
+            assert_eq!(check(&other, id, full), Continue(()));
+        }
+        assert_eq!(check(&cx, good, full.with_rewrites(0)), Continue(()));
+        assert_eq!(check(&cx, good, full.with_pass_work(1)), Continue(()));
+        let x = cx.symbol("x", wide).unwrap();
+        cx.declare_known(x, crate::KnownBits::constant(&crate::BitVec::zero(wide)))
+            .unwrap();
+        assert_eq!(check(&cx, good, full), Continue(()));
+    }
+
     #[test]
     fn weighted_and_translated_predicates() {
         for strategy in [
@@ -539,7 +664,10 @@ mod tests {
                 left: fuel,
                 short: false,
             };
-            assert!(analyze(&cx, &mut s, root, &mut trial).is_none(), "{text}");
+            assert!(
+                analyze(&cx, &mut s, root, &mut trial, false).is_none(),
+                "{text}"
+            );
         }
     }
 }

@@ -7,6 +7,7 @@ use crate::engine::pass::WordQuadratic;
 use crate::expr::{Context, Node, OpCode};
 
 enum Witness {
+    Empty,
     Sum { sum: u32, bits: Width, top: bool },
     Roots(u32, Option<u32>),
 }
@@ -20,10 +21,22 @@ pub(super) struct Trial {
 impl Trial {
     /// Recognize only the operand heads. Do not descend into a selector
     /// chain or expand a polynomial until a budget is in effect.
-    pub(super) fn candidate(cx: &Context, n: Node) -> Option<Self> {
+    pub(super) fn candidate(cx: &Context, mut n: Node) -> Option<Self> {
         use OpCode::*;
-        if !matches!(n.op, Eq | Ne) || cx.wid(n.a) != 1 {
+        if !matches!(n.op, Eq | Ne) {
             return None;
+        }
+        if cx.wid(n.a) != 1 {
+            // A standalone contradiction needs no proposed roots. Put
+            // the word first so a low projection is read at its source.
+            if cx.is_const(n.a) {
+                std::mem::swap(&mut n.a, &mut n.b);
+            }
+            return (cx.is_const(n.b) && WordQuadratic::standalone(cx, n.a)).then_some(Self {
+                source: n,
+                witness: Witness::Empty,
+                value: n.op == Ne,
+            });
         }
         let mut roots = None;
         for (src, dst) in [(n.a, n.b), (n.b, n.a)] {
@@ -54,13 +67,19 @@ impl Trial {
     }
 
     pub(super) fn check(&self, cx: &Context, meter: &mut Meter<'_>) -> Option<bool> {
-        if meter.left_in(|b| b.rewrites) == 0 {
+        // Leave the full budget for ordinary simplification if the
+        // standalone check cannot afford its smallest polynomial.
+        if meter.left_in(|b| b.rewrites) == 0
+            || matches!(self.witness, Witness::Empty)
+                && meter.left_in(|b| b.pass_work) < WordQuadratic::MIN_EMPTY_WORK
+        {
             return None;
         }
         meter.visit().ok()?;
         meter.charge(Counter::Candidates, 1).ok()?;
         let f = WordQuadratic::read(cx, self.source.a, self.source.b, meter)?;
         match self.witness {
+            Witness::Empty => f.empty(meter)?,
             Witness::Sum { sum, bits, top } => {
                 // Normalizing a product can only lower its precision.
                 if bits.bits() < f.precision() {

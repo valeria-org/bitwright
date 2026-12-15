@@ -38,9 +38,9 @@ use crate::hash::IdMap;
 use crate::ops::{BinOp, UnOp};
 
 mod zero_set;
-#[cfg(feature = "prove")]
-pub(crate) use zero_set::directed_zero_pair;
 pub(super) use zero_set::reduce_predicate;
+#[cfg(feature = "prove")]
+pub(crate) use zero_set::{directed_zero_pair, try_wide_pair};
 
 /// The most atoms (the signature has 2^t entries).
 pub(crate) const MAX_ATOMS: usize = 8;

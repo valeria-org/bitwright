@@ -104,6 +104,15 @@ pub(crate) fn constant(
         return Ok(None);
     }
     let mut budget = split::share(&allowance.remaining(), SHARE).min(&Budget::fuel(FUEL));
+    if ordinary && matches!(n.op, Or | And) && cx.wid(cx.node(n.a).a) > 64 {
+        let mut meter = crate::engine::budget::Meter::new(budget, deadline);
+        let result = crate::engine::pass::try_wide_pair(cx, p, &mut meter);
+        allowance.spend(&meter.spent);
+        if let std::ops::ControlFlow::Break(value) = result {
+            return Ok(value.map(|v| v ^ (p != id)));
+        }
+        budget = budget.saturating_sub(&meter.spent);
+    }
     if let Some(trial) = proposed {
         let mut meter = crate::engine::budget::Meter::new(budget, deadline);
         let result = trial.check(cx, &mut meter);

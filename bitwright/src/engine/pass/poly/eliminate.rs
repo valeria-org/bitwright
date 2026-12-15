@@ -2,6 +2,7 @@
 //! canceling one shared monomial from two equations. Longer proofs reduce
 //! the tested difference by exact multiples of the equations, preserving
 //! its zero set in Z/(2^W) at every step.
+mod power;
 mod product;
 
 use super::{
@@ -42,6 +43,8 @@ struct Trial {
     exhausted: bool,
     // Strict comparisons still eligible for either search, by original index.
     goals: u16,
+    // Attempt a powered pair only for a binomial read by a failed chain.
+    can_power: bool,
 }
 
 impl Trial {
@@ -348,9 +351,15 @@ impl Trial {
             if let Some(diff) = self.row(cx, goal)
                 && !self.constant_obstruction(cx, ids, width, &diff)?
                 && let Some(penalty) = self.isolated_rows(cx, ids, width)
-                && let Some(mask) = self.walk(cx, ids, width, &diff, 1 << i, penalty)
             {
-                return Some((0..ids.len()).filter(|k| mask & (1 << k) != 0).collect());
+                if let Some(mask) = self.walk(cx, ids, width, &diff, 1 << i, penalty) {
+                    return Some((0..ids.len()).filter(|k| mask & (1 << k) != 0).collect());
+                }
+                // Renumbering leaves cannot turn a first power into a higher one.
+                if self.goals.is_power_of_two() && !self.exhausted {
+                    self.can_power = matches!(diff.as_slice(), [(m, _), (n, _)]
+                        if !m.contains(&1) && !n.contains(&1));
+                }
             }
         }
         None
@@ -537,8 +546,12 @@ pub(crate) fn conflict(
         left: limit,
         exhausted: false,
         goals,
+        can_power: false,
     };
-    let result = trial.search_with_products(cx, &ids[..count], ops);
+    let ids = &ids[..count];
+    let result = trial
+        .search_with_products(cx, ids, ops)
+        .or_else(|| trial.powered_pair(cx, ids));
     allowance.spend(&Budget::ZERO.with_pass_work(limit - trial.left));
     result
 }

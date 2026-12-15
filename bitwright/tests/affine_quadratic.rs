@@ -308,6 +308,79 @@ fn odd_valuation_after_translation() -> Result<(), Error> {
 }
 
 #[test]
+fn translated_square_units_use_only_the_remaining_bits() -> Result<(), Error> {
+    let e = compares();
+    for bits in 2..=5 {
+        let w = Width::new(bits)?;
+        let modulus = 1u32 << bits;
+        let mut cx = Context::new();
+        let opts = ParseOptions::width(w);
+        for a in (1..modulus).step_by(2) {
+            let mut attainable = vec![false; modulus as usize];
+            for x in 0..modulus {
+                attainable[(a * (x + 1).pow(2) % modulus) as usize] = true;
+            }
+            for target in 1..modulus {
+                // Include a top-bit y*(y-1) term, identically zero.
+                let src = format!(
+                    "{a}*x*x+{}*x+{}*(y*y-y)=={}",
+                    2 * a % modulus,
+                    modulus / 2,
+                    (target + modulus - a) % modulus
+                );
+                let input = cx.parse(&src, &opts)?;
+                let out = e.simplify(&mut cx, input)?;
+                let impossible = cx.as_const(out.expr)?.is_some_and(|v| v.is_zero());
+                assert_eq!(impossible, !attainable[target as usize], "W{bits} {src}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "prove")]
+#[test]
+fn impossible_quadratics_stop_before_circuit_construction() -> Result<(), Error> {
+    use bitwright::prove::{Config, Outcome, Question};
+    let cfg = Config::default()
+        .with_strict(true)
+        .with_max_nodes(1)
+        .with_max_conflicts(0)
+        .with_enumeration_work(0)
+        .with_samples(0)
+        .with_algebra_work(0)
+        .with_escalation(false)
+        .with_simplify_budget(Budget::default().with_new_nodes(0));
+    for bits in [16, 32, 63, 64, 65, 127, 257, 512] {
+        let mut cx = Context::new();
+        let opts = ParseOptions::width(Width::new(bits)?);
+        let k = (bits - 2) | 1;
+        for src in [
+            format!("3*x*x+18*x != (1<<{k})-27"),
+            format!("x*x+x*y+y*y-12*x-15*y != (1<<{k})-63"),
+            "5*(x+3*y-1)*(x+3*y-1) != 4".to_owned(),
+            "trunc<11>(x*x+2*x) != 19:11".to_owned(),
+        ] {
+            let input = cx.parse(&src, &opts)?;
+            let mut q = Question::valid(&mut cx, input, &cfg)?;
+            let outcome = q.solve(&mut cx, cfg.limits())?;
+            assert!(
+                matches!(outcome, Outcome::Proved(None)),
+                "W{bits} {src}: {outcome:?}"
+            );
+            let stats = q.stats();
+            assert_eq!((stats.nodes, stats.searches), (0, 0));
+            let spent = stats.simplification.spent;
+            assert_eq!(
+                (spent.node_visits, spent.rewrites, spent.new_nodes),
+                (1, 1, 0)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn translated_valuation_requires_the_exact_residual() -> Result<(), Error> {
     let e = compares();
     for bits in 3..=6 {
@@ -397,5 +470,38 @@ fn expiry_on_the_last_simplifier_poll_cannot_cache_a_proof() -> Result<(), Error
     assert!(solver.answers().unwrap().is_empty());
     assert_eq!(solver.check(&mut cx)?, Status::Unsat);
     assert_eq!(solver.tier(), Some(Tier::Simplifier));
+    Ok(())
+}
+
+#[cfg(feature = "prove")]
+#[test]
+fn short_empty_trials_preserve_the_normal_simplifiers_budget() -> Result<(), Error> {
+    use bitwright::{
+        prove,
+        solve::{self, Solver, Status},
+    };
+
+    // After translation and normalization, x²+xy+y² or 3*x² would have
+    // to attain a target of odd valuation. The initial word
+    // trial only receives 1/16 of the available work. If it cannot even
+    // cover its smallest polynomial, keep the ordinary simplifier's budget.
+    for (bits, text, work) in [
+        (16, "x*x+x*y+y*y-12*x-15*y == 0x7fc1", 686),
+        (32, "x*x+x*y+y*y-12*x-15*y == 0x7fffffc1", 677),
+        (64, "x*x+x*y+y*y-12*x-15*y == 0x7fffffffffffffc1", 686),
+        (64, "3*x*x+18*x == 0x7fffffffffffffe5", 1371),
+        (32, "2*(x*x)+(2*(x*y)+(2*(y*y)+(-6)*y)) == 0x3ffffffa", 1821),
+    ] {
+        let mut cx = Context::new();
+        let e = cx.parse(text, &ParseOptions::width(Width::new(bits)?))?;
+        let p = prove::Config::default()
+            .with_strict(true)
+            .with_max_nodes(1)
+            .with_max_conflicts(0)
+            .with_simplify_budget(Budget::default().with_pass_work(work));
+        let mut solver = Solver::new(solve::Config::default().with_quick(None).with_prove(p));
+        solver.assert(&cx, e)?;
+        assert_eq!(solver.check(&mut cx)?, Status::Unsat, "{text}");
+    }
     Ok(())
 }

@@ -14,20 +14,59 @@ pub(crate) struct WordQuadratic {
 }
 
 impl WordQuadratic {
+    const READ: u64 = residue::MAX_NODES as u64 + 1;
+    const PER_OP: u64 = 8;
+    const NORMALIZE: u64 = 16;
+    const FACTOR: u64 = 48;
+    /// Even the smallest standalone comparison needs a leaf, a product,
+    /// the literal peer and the virtual comparison at the end of the walk.
+    pub(crate) const MIN_EMPTY_WORK: u64 =
+        Self::READ + 4 * Self::PER_OP + Self::NORMALIZE + Self::FACTOR;
+
+    /// Limit speculative factoring to small arithmetic expressions
+    /// opposite a literal. The reader still checks the degree and widths.
+    pub(crate) fn standalone(cx: &Context, word: u32) -> bool {
+        use super::super::bit;
+        use OpCode::*;
+        let word = low_word(cx, word);
+        let meta = cx.meta[word as usize];
+        let arithmetic =
+            bit(Sym) | bit(Const) | bit(Add) | bit(Sub) | bit(Neg) | bit(Not) | bit(Mul) | bit(Shl);
+        if meta.ops & !arithmetic != 0 || meta.height >= residue::MAX_NODES as u32 {
+            return false;
+        }
+        let n = cx.node(word);
+        meta.ops & (bit(Add) | bit(Sub)) != 0
+            || n.op == Mul && !cx.is_const(n.a) && !cx.is_const(n.b)
+    }
+
+    /// Share the comparison pass's empty-set proof. A declined
+    /// factorization or a root description says nothing about feasibility
+    /// when the two atoms are correlated.
+    pub(crate) fn empty(mut self, meter: &mut Meter<'_>) -> Option<()> {
+        meter.charge(Counter::PassWork, Self::FACTOR).ok()?;
+        matches!(
+            super::factor(self.form, &mut self.leaves)?,
+            super::Factor::Empty
+        )
+        .then_some(())
+    }
+
     /// Compile the two sides over at most two common atoms. The final
     /// virtual XOR is interpreted as subtraction by `expand`.
     pub(crate) fn read(cx: &Context, a: u32, b: u32, meter: &mut Meter<'_>) -> Option<Self> {
         let w = cx.width_of(a);
-        meter
-            .charge(Counter::PassWork, residue::MAX_NODES as u64 + 1)
-            .ok()?;
+        meter.charge(Counter::PassWork, Self::READ).ok()?;
         let (ops, leaves) =
             residue::compile(cx, low_word(cx, a), Some(low_word(cx, b)), &[], &mut 0)?;
         if !(1..=2).contains(&leaves.len()) || leaves.iter().any(|&i| cx.wid(i) < w.bits()) {
             return None;
         }
         meter
-            .charge(Counter::PassWork, (8 * ops.len() + 16) as u64)
+            .charge(
+                Counter::PassWork,
+                Self::PER_OP * ops.len() as u64 + Self::NORMALIZE,
+            )
             .ok()?;
         let form = normalize(expand(cx, &ops, w)?)?;
         form[..3]
@@ -125,7 +164,39 @@ impl WordQuadratic {
         // Check proportionality by an odd unit without computing its
         // inverse. An even pivot could silently discard the top bit.
         let i = q.iter().position(|v| odd(*v))?;
-        (odd(p[i]) && (0..6).all(|j| mul(p[j], q[i]) == mul(q[j], p[i]))).then_some(())
+        if !odd(p[i]) {
+            return None;
+        }
+        let mut exact = true;
+        let mut changed = [false; 6];
+        for j in 0..6 {
+            let left = mul(p[j], q[i]);
+            let right = mul(q[j], p[i]);
+            if left == right {
+                continue;
+            }
+            if exact {
+                // At most six differences and two four-entry parity tables.
+                meter.charge(Counter::PassWork, 24).ok()?;
+                exact = false;
+            }
+            if sub(left, right) != BitVec::smin(p[i].width()) {
+                return None;
+            }
+            changed[j] = true;
+        }
+        if exact {
+            return Some(());
+        }
+        // At the normalized precision m >= 2 the cross difference is
+        // 2^(m-1)*D. Only the input parities affect D mod 2. Wherever
+        // Q is even we require exact agreement. Else both forms are odd
+        // because the pivot coefficients are odd and the top bit is even.
+        parities(changed)
+            .into_iter()
+            .zip(parities(q.map(odd)))
+            .all(|(flip, nonzero)| !flip || nonzero)
+            .then_some(())
     }
 
     /// One low equality or the union of two of the same precision.
@@ -190,6 +261,13 @@ impl WordQuadratic {
             .then_some(())
         }
     }
+}
+
+/// Values modulo two at (0,0), (1,0), (0,1), (1,1). A bit is its own square.
+fn parities([xx, xy, yy, x, y, c]: [bool; 6]) -> [bool; 4] {
+    let a = xx ^ x;
+    let b = yy ^ y;
+    [c, a ^ c, b ^ c, a ^ b ^ xy ^ c]
 }
 
 /// Solve the affine equality for x modulo 2^p, choose arbitrary lifts

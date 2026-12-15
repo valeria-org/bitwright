@@ -209,15 +209,26 @@ enum Factor {
 /// For an odd multiple of a square, or a homogeneous quadratic odd
 /// on every primitive pair, every nonzero value has even valuation.
 /// Removing 2^j from the argument(s) removes 2^(2j) from the result.
-/// A zero residue still has roots, including at odd word widths.
-fn even_valuation(delta: BitVec, roots: impl FnOnce() -> Test) -> Option<Factor> {
+/// A zero residue still has roots, including at odd word widths. For
+/// a single square, its odd coefficient supplies a second necessary test.
+fn even_valuation(
+    delta: BitVec,
+    square_unit: Option<BitVec>,
+    roots: impl FnOnce() -> Test,
+) -> Option<Factor> {
     if delta.is_zero() {
-        Some(Factor::Roots(roots()))
-    } else if !trailing_zeros(&delta).is_multiple_of(2) {
-        Some(Factor::Empty)
-    } else {
-        None
+        return Some(Factor::Roots(roots()));
     }
+    let k = trailing_zeros(&delta);
+    if !k.is_multiple_of(2) {
+        return Some(Factor::Empty);
+    }
+    // a*U² = -delta. After stripping 2^k, an odd square is 1 mod 8.
+    // Compare only the bits still observed, even at the last two bits.
+    let a = square_unit?;
+    let target = sub(BitVec::zero(delta.width()), delta);
+    let precision = u32::from(delta.width().bits()) - k;
+    (trailing_zeros(&sub(bv_lshr(&target, k), a)) < precision.min(3)).then_some(Factor::Empty)
 }
 
 /// None declines. The empty set proves the equality impossible.
@@ -250,7 +261,7 @@ fn factor(mut p: Form, leaves: &mut [u32]) -> Option<Factor> {
         let u = mul(inv, sub(mul(cc, d), mul(b, e)));
         let v = mul(inv, sub(mul(aa, e), mul(b, d)));
         let q = add(mul(u, add(mul(a, u), mul(b, v))), mul(c, mul(v, v)));
-        return even_valuation(sub(f, q), || Test {
+        return even_valuation(sub(f, q), None, || Test {
             scale: low(zero),
             offset: low(sub(zero, u)),
             target: Some(low(sub(zero, v))),
@@ -271,11 +282,10 @@ fn factor(mut p: Form, leaves: &mut [u32]) -> Option<Factor> {
     let c = sub(c, mul(a, mul(u, u)));
     let e = sub(e, mul(b, v));
     let f = sub(f, mul(a, mul(v, v)));
-    if c.is_zero() {
-        if !e.is_zero() {
-            return None;
-        }
-        return even_valuation(f, || Test {
+    // c*y² + e*y vanishes identically iff c+e = 2*c = 0, since
+    // y*(y-1) is even. This includes a cancelling pair of top bits.
+    if add(c, e).is_zero() && add(c, c).is_zero() {
+        return even_valuation(f, Some(a), || Test {
             scale: low(sub(zero, u)),
             offset: low(sub(zero, v)),
             target: None,
