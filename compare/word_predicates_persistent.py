@@ -122,7 +122,7 @@ async def replay(args, cases):
     writer.writerow(("run", "case", "group", "expected", "tool", "answer",
                      "wall_ns", "capped_ns", "pid", "generation", "ordinal"))
     limit = args.timeout_ms * 1_000_000
-    # Use the same shuffle and paired tool order as word_predicates.py.
+    # Use the same case order as word_predicates.py and shuffle tools for each case.
     rng = random.Random(0xB17)
     for run in range(1, args.runs + 1):
         sessions = {name: Session(cmd) for name, cmd in tools}

@@ -169,13 +169,18 @@ python3 compare/word_predicates_persistent.py "$out/inputs" "$out/native.tsv" \
 ```
 
 Each repeat warms one process per solver and sends one query at a time in
-the same shuffled order as the fresh driver. The measured exchange includes
+the same shuffled case order as the fresh driver. The measured exchange includes
 pipes, parsing, solving and a push/pop scope. A timeout restarts that solver
 before its next query. Startup and warmup stay outside the timer. Use
-`--groups near other` for the nonmatches. Compare the sum of each tool's
-per-case median `capped_ns` values. Timeouts and unknowns cost the full
+`--groups near other` for the original 288 controls. The expanded solver
+now matches some of them. Use `--groups near` for the 48 original near misses.
+Compare the sum of each tool's per-case median `capped_ns` values. Timeouts and unknowns cost the full
 limit. Count a case as solved when a majority of its replies match the
 expected answer. Wrong answers or malformed replies fail the run.
+
+The [reproduction guide](../docs/word-predicates.md#reproduce-the-comparison)
+covers paired runs, the [summary script](word_predicates_report.py), the
+bundled questions and [additional controls](examples/word_controls.rs).
 
 **Identities.** `versus-smt --facts` runs the fact sets of [`facts/`](facts) instead: 580
 bit-vector identities and 71 floating-point ones, written from textbook mathematics and IEEE

@@ -1,12 +1,26 @@
 # Changelog
 
-## 0.34.6
+## 0.35.0
 
-- Simplify [five families of word predicates](docs/design.md#82-word-level-predicates) involving quotient and remainder pairs, quadratic equalities, ordered population counts, XORs of rotations and homogeneous zero tests.
-- Try inexpensive word proofs before circuit search, retain the original assertion indices for contradictory division constraints and replay sparse counterexamples against the original query. Certificate requests keep their existing proof path. Packed-lane proofs respect deadlines and propagation limits.
-- Fix a double application of some product coefficients when an attempted MBA factorization failed. Account for sibling outputs and their cached factorizations when costing shared rewrites.
-- Propagate facts from an equality class to the operands of a newly equal expression even when the class already determines its value. This restores precision when replaying the constraints a result relies on.
-- Add a [replayable comparison](docs/word-predicates.md) with Z3 and Bitwuzla, including near misses and independent checks of the returned terms.
+### Behavior changes
+
+Review simplified-expression snapshots when upgrading from 0.34.5. On the
+[376-query corpus](docs/word-predicate-results.tsv), 118 results got smaller
+and four changed spelling at the same size. None grew. The engine proved
+54 more identities and refuted three more conjectures without losing a
+decision. All 23 [bundled obfuscated inputs](docs/word-predicates.md#bundled-obfuscated-expressions)
+kept their simplified forms.
+
+- Simplify [word predicates](docs/design.md#82-word-level-predicates) using quotient and remainder reconstruction, modular quadratic factorization, homogeneous zero tests, population-count inclusion and XORs of rotations.
+- Reduce translated and weighted quadratic zero tests to low-bit constraints when the center and cancellation conditions hold.
+- Compare linear MBA zero sets, preserve the first differing bit across multiple words, pair counts across partial bit permutations, and simplify clipped counts, translated order tests and masked rotations. [Worked examples](docs/word-predicate-research.md) give the conditions and counterexamples.
+- Derive contradictions from two modular equations or split division constraints with the original premise indices. Try bounded word proofs before circuit search, validate sampled counterexamples against the original question and keep the certificate path for certificate requests.
+
+### Fixes and validation
+
+- Fix an unsound double scaling in `mba::opaque_predicate::distribute_matching_prods` when a product fails to factor. Recheck costs when cached expressions gain or lose shared outputs. Make demanded-bit candidates independent of the order in which the caller built unrelated nodes.
+- Propagate signed division and remainder constraints, including zero and minimum divisors. Forward facts through merged equalities. Respect deadlines and propagation limits on packed-lane proofs.
+- Add [reproducible benchmarks](docs/word-predicates.md) covering native decisions, fresh and persistent SMT sessions, simplification without a target, repeated batches and nonmatches. The native run decides all 376 test queries at the original limits.
 
 ## 0.34.5
 

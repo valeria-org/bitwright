@@ -11,6 +11,8 @@ cargo run --release -p bitwright-bench -- --quick           # a tenth of the ite
 cargo run --release -p bitwright-bench -- --corpus-diff     # MBA defaults against the signature solver
 cargo run --release -p bitwright-bench -- --prover-budgets  # the prover's simplification under budgets
 cargo run --release -p bitwright-bench -- --word-predicates target/words
+cargo run --release -p bitwright-bench -- --word-batches
+cargo run --release -p bitwright-bench --example word_corpus -- target/corpus-words
 ```
 
 The [word-predicate benchmark](word-predicates.md) separates simplification of an

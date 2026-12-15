@@ -1119,7 +1119,7 @@ Every pass runs in the same iterative walk as `Local` (operands first, a per-pha
 results in the context), proposes a replacement for the *region* rooted at a node (the subgraph of
 the pass's fragment, down to its *atoms*), and builds it through the builder.
 
-**Commit rule: the DAG must get strictly smaller.** A candidate is committed only when the nodes it
+**Cost of a rewrite.** Normally a candidate is committed only when the nodes it
 needs (those not already in the region or atoms, counted against the structure, not against which
 nodes happen to exist in the arena) are fewer than the nodes replacing the region frees. A node is
 freed when every use of it comes from freed nodes, with uses counted over the live DAG of the call
@@ -1129,14 +1129,20 @@ of the one it replaced until the walk has rebuilt those users over it, and is li
 arena held it before the phase: without that, a node several users share looked like one a
 rewrite at the first of them could free (`x & (p & z)` beside `popcnt(p & z)` was put in order
 as `p & x & z`, a second copy of the chain). The region is bounded (the nodes nearest the root),
-which only under-counts what is freed. Shared
-parts therefore never count as freed, so re-emitting a region that other roots still use is not a
-gain. Linear, xor and bitwise candidates are costed from their form before they are built, so a
-rejected candidate builds nothing. A rejection that happened only because of sharing is not final
-(the sharing may disappear as other users are simplified later in the walk), so a later round
-decides again; with rounds, results are idempotent. Equal-size rewrites are never made, so a pass
-cannot fight the rules or another pass; the one exception is `Division` replacing a bare
-`umulhi(x, M)` by the `udiv` it equals (both two nodes), which nothing rewrites back. Every commit then goes through the postconditions and the
+which only under-counts what is freed. With `Sharing::Roots`, a live use outside
+the region generally keeps that node in the cost estimate.
+Linear, xor and bitwise candidates are costed from their form before they are built, so a
+rejected candidate builds nothing.
+
+With `Sharing::Roots`, another output can keep an operand alive. The per-phase memo key
+omits the set of sibling roots. Word rewrites whose cost depends on sharing therefore
+recheck the current roots. A rewrite useful alone can cost more alongside a sibling.
+A refusal caused by sharing may cease to apply once the sibling disappears. The
+[batch benchmark](word-predicates.md#shared-outputs-and-cache-reuse) measures the extra work.
+
+Some directed rewrites allow equal cost, including `Division` replacing a bare
+`umulhi(x, M)` by the `udiv` it equals and `Compares` reducing the width of
+a comparison of extended operands. Every commit goes through the postconditions and the
 host veto (§6.4). Per-node descriptions are cached for the call and derived from a node's own
 structure. Work is charged to `Budget::pass_work`, fact queries to `fact_work`; `Stats::passes`
 counts `{calls, noop, changed, rejected_cost, rejected, atomized}` per pass, and for a pass that
@@ -1321,9 +1327,9 @@ sharing and host checks.
   mixed-width comparisons in strategies that run demanded bits.
 - **Population counts.** On sets of bit positions ordered by inclusion, full
   population count is strictly increasing along proper inclusions. Given
-  A ⊆ B, equal counts mean A = B. The structural submask test runs first.
-  Aligned Boolean truth tables over at most six atoms and, where needed,
-  the existing constant-mask column classes provide another sufficient test.
+  A ⊆ B, equal counts mean A = B. Small Boolean regions use a truth
+  table of up to six atoms. Structural submask checks and aligned
+  constant-mask column classes handle other cases.
   Truncated counts are excluded. Signed order needs a nonnegative range.
 - **Rotation sums.** Fix an assignment, including any data-dependent counts.
   At a power-of-two width the rotations commute and repeated squaring over
@@ -1344,16 +1350,56 @@ sharing and host checks.
   each attempt to 32 nodes, three leaves and 4,096 combinations. A smaller
   k can certify success too. A failed test provides no conclusion. Repeated
   factors may be treated consistently as independent opaque words.
+- **Translated quadratics.** Expand the difference on one or two word
+  inputs as `Q(x,y)+dx+ey+f` with `Q=ax²+bxy+cy²`. A common factor
+  `2^g` reduces the precision to `m=W−g≥2`. Choose odd a by swapping
+  inputs if necessary and let `s=ceil(m/2)`. For odd a, b and c the
+  gradient matrix has odd determinant `4ac−b²`. Solve for the translation
+  h and verify `Q(h)=f`. Since Q is odd on every primitive pair, both
+  translated words must vanish modulo `2^s`. For even b and d, complete
+  `aU²` with `U=x+uy+v`, `2au=b` and `2av=d`. Check that the residue
+  vanishes or is exactly `2^k C(y+h)²` with C odd. Odd k prevents equal
+  valuations. For even k, let `V=2^(k/2)(y+h)`. Odd squares equal one
+  modulo eight. When `t=ctz(a+C)<3`, only valuation `s−1` can cancel
+  below s. If `2(s−1)+t≥m`, require `U=V mod 2^s` and
+  `V=0 mod 2^(s−1)`. Otherwise both summands must vanish. The reader
+  declines deeper cancellation. It reuses the bounded residue compiler.
+- **Counts and order.** The count checker can transpose a partial bit
+  permutation through an intersection and test parity. With full counts
+  and at least two bits for count arithmetic, balance detects the absence
+  of carries or borrows. A common translation or multiplication by an odd
+  word preserves the first differing bit. A safely clipped sum of trailing
+  zero counts gives the count for a product. Correcting a translated
+  comparison requires the wrap flags for both operands.
+- **Zero sets and guards.** A bounded linear MBA signature can prove
+  equal zero sets without requiring equal word values. A separate
+  polynomial trial derives a contradiction only if a combination of two
+  original equations exactly reproduces the tested difference up to sign.
+  See the [derivations and boundary cases](word-predicate-research.md).
 
-The prover tries one bounded round of `Linear`, `Shuffle` and `Compares`
-on selected small goals. Only completed constants with no reliance can
-decide a goal this way. A miss leaves the original query available and
-debits the caller's allowance. The incremental solver can also recognize
-contradictory projection premises before the first circuit attempt.
-Skipping that attempt supplies no training evidence about search. Certificate
-requests retain the original circuit proof, and a sampled counterexample
-still has to satisfy the original constraints. See the [benchmark and
-validation report](word-predicates.md) for measurements and limitations.
+With simplification enabled, `prove::Question` can try one round of `Linear`,
+`Shuffle` and `Compares` on selected small predicates. It skips this round
+for nonempty assumptions, supplied checked pairs, escalations and lane
+subproofs. The round needs 4,096 node visits left and gets at most one
+sixteenth of the remaining allowance, capped by `Budget::fuel(2048)`.
+The round proves validity only on a completed rewrite to true without reliance.
+Refutations require a model checked against the original question. Separate
+quotient/remainder and polynomial conflict checks can use scoped premises.
+Each gets at most one eighth of the remaining pass work, capped at 512 units.
+Certificate requests bypass both shortcuts and retain the original circuit.
+Clause proofs use DRUP and can be converted to LRAT. Enumeration certificates
+have no clauses.
+
+Before incremental search, `solve::Solver` can reject one unconditionally
+false assertion or find a conflict in a slice of 3–16 assertions, including
+check-time assumptions. This requires simplification in the deciding prover,
+no certificate in either configuration, and a configured quick attempt with
+positive node, conflict and propagation limits. Arrays, a host simplifier or
+an external backend bypass this early check. Disabling quick or incremental
+search leaves the later prover's own settings intact. Misses debit the
+simplification allowance. The deadline is checked before accepting either
+shortcut. A skipped search supplies no training evidence. See the [benchmark
+and validation report](word-predicates.md) for measurements and limitations.
 
 ---
 
