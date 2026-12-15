@@ -182,6 +182,24 @@ The [reproduction guide](../docs/word-predicates.md#reproduce-the-comparison)
 covers paired runs, the [summary script](word_predicates_report.py), the
 bundled questions and [additional controls](examples/word_controls.rs).
 
+**Additional word proofs.** The [345-question comparison](../docs/word-extensions.md#reproduce)
+exports quadratics, modular systems and zero-set claims. Use its `inputs/`
+and `manifest.tsv` with either driver. Keep the two sets of trials separate.
+For example, after running the comparison in that guide, run the following
+in the same shell for one initial session per tool per repeat.
+
+```bash
+python3 compare/word_predicates_persistent.py "$out/extra/inputs" "$out/extra/manifest.tsv" \
+  "${args[@]}" >"$out/extra/persistent.tsv"
+python3 compare/word_extensions_report.py "$out/extra" --persistent \
+  --tsv "$out/extra/persistent-results.tsv"
+```
+
+For several independent sessions in parallel, use `--shard INDEX COUNT`.
+Each zero-based index selects a disjoint slice of the same seeded shuffle.
+Combine the logs with one header before scoring. Each shard starts new
+processes, so the session histories differ from the single-session run.
+
 **Identities.** `versus-smt --facts` runs the fact sets of [`facts/`](facts) instead: 580
 bit-vector identities and 71 floating-point ones, written from textbook mathematics and IEEE
 754, without mixed boolean-arithmetic ones.

@@ -2,7 +2,9 @@
 //! Every accepted identity holds for arbitrary values of the cut atoms, including
 //! correlated ones. Failure supplies no information about the original expressions.
 
-use super::{Context, Counter, OpCode, Runner, Scratch, Stop, bit, bitwise, signature_words, walk};
+use super::{
+    Context, Counter, Fin, OpCode, Runner, Scratch, Stop, bit, bitwise, signature_words, walk,
+};
 
 /// The quick region walk allows five atoms. Keep the same bound on their union.
 const MAX_AXES: usize = 5;
@@ -50,6 +52,24 @@ fn same_zero(f: &[u64], g: &[u64], n: u32) -> bool {
     })
 }
 
+/// Does f = 0 (mod 2^n) force g = 0 (mod 2^m)? The consequent only
+/// observes the first m columns. If all even f rows vanish there, a
+/// solution must use only those rows through column m-1. Odd rows of g
+/// are then unconstrained. Otherwise apply the slope argument at the
+/// shorter precision. Failure says nothing about correlated cut atoms.
+fn implies_zero(f: &[u64], n: u32, g: &[u64], m: u32) -> bool {
+    if m == 0 || f.iter().all(|x| x & 1 != 0) {
+        return true;
+    }
+    if n < m {
+        return false;
+    }
+    if f.iter().all(|x| x & 1 != 0 || x.trailing_zeros() >= m) {
+        return f.iter().zip(g).all(|(&x, &y)| x & 1 != 0 || y == 0);
+    }
+    same_zero(f, g, m)
+}
+
 /// If all even rows equal e and odd rows match p modulo 2^(n-v2(e)),
 /// the same argument lets us replace every odd row by p. For the Boolean
 /// word B marking odd rows, this gives -e + (p-e)*B == 0.
@@ -82,11 +102,26 @@ enum Reduction {
     },
 }
 
+/// A budget-dependent miss must not be cached as a normal form. Distinguish
+/// it from hitting this algorithm's own fixed bound on every call.
+struct Trial {
+    left: u64,
+    short: bool,
+}
+
+impl Trial {
+    fn reserve(&mut self, work: u64) -> Option<()> {
+        self.short = self.left < work;
+        self.left = self.left.checked_sub(work)?;
+        Some(())
+    }
+}
+
 /// Read each operand in its own region, then align its local coordinates by
 /// node identity before subtracting. A constant inside a nonuniform Boolean
 /// term, a cast, or a nonlinear operation stays behind an opaque cut. The
 /// quick walk declines a conflict between readings of the same node.
-fn analyze(cx: &Context, s: &mut Scratch, id: u32, left: &mut u64) -> Option<Reduction> {
+fn analyze(cx: &Context, s: &mut Scratch, id: u32, trial: &mut Trial) -> Option<Reduction> {
     let node = cx.node(id);
     let pair = cx.wid(node.a) == 1;
     let predicates = [if pair { node.a } else { id }, node.b];
@@ -111,13 +146,11 @@ fn analyze(cx: &Context, s: &mut Scratch, id: u32, left: &mut u64) -> Option<Red
         }
         for word in [test.a, test.b] {
             // The quick walk stops at its 161st distinct node.
-            if *left < 161 {
-                return None;
-            }
+            trial.reserve(161)?;
             s.forced.begin(cx.len());
             let mut visits = 0;
             let reg = walk::<true>(cx, word, s, &mut visits, false, false);
-            *left -= visits as u64;
+            trial.left += 161 - visits as u64;
             let reg = reg.ok()?;
             for &a in &reg.atoms {
                 if !atoms.contains(&a) {
@@ -139,7 +172,7 @@ fn analyze(cx: &Context, s: &mut Scratch, id: u32, left: &mut u64) -> Option<Red
     for (i, (word, reg)) in regions.iter().enumerate() {
         let cost = ((reg.order.len() + reg.atoms.len()) << reg.atoms.len())
             + count * (reg.atoms.len() + 4);
-        *left = left.checked_sub(cost as u64)?;
+        trial.reserve(cost as u64)?;
         let local = signature_words(cx, reg, *word, s)?;
         let mut positions = [0; MAX_AXES];
         for (&a, pos) in reg.atoms.iter().zip(&mut positions) {
@@ -162,7 +195,24 @@ fn analyze(cx: &Context, s: &mut Scratch, id: u32, left: &mut u64) -> Option<Red
     let n = normalize(f, w.into());
     if pair {
         let g = &mut b[..count];
-        if normalize(g, w.into()) != n || !same_zero(f, g, n) {
+        let m = normalize(g, w.into());
+        if matches!(node.op, OpCode::Or | OpCode::And) {
+            // !F | G proves true and F & !G proves false by the same
+            // implication F => G. The two comparisons may be swapped.
+            if cx.node(node.a).op == cx.node(node.b).op {
+                return None;
+            }
+            trial.reserve(4 * count as u64)?;
+            let disjunction = node.op == OpCode::Or;
+            let forward = (cx.node(node.a).op == OpCode::Ne) == disjunction;
+            let holds = if forward {
+                implies_zero(f, n, g, m)
+            } else {
+                implies_zero(g, m, f, n)
+            };
+            return holds.then_some(Reduction::Constant(disjunction));
+        }
+        if m != n || !same_zero(f, g, n) {
             return None;
         }
         let same = cx.node(node.a).op == cx.node(node.b).op;
@@ -180,26 +230,66 @@ fn analyze(cx: &Context, s: &mut Scratch, id: u32, left: &mut u64) -> Option<Red
     })
 }
 
-/// Called only for equality, disequality or a one-bit XOR. Do no signature
-/// work on predicates without an additive, scaled and Boolean component.
+fn scaled_bitwise(ops: u128) -> bool {
+    ops & (bit(OpCode::Mul) | bit(OpCode::Shl)) != 0
+        && ops & (bit(OpCode::And) | bit(OpCode::Or) | bit(OpCode::Xor)) != 0
+}
+
+/// Cheap admission test shared with the proof trial. Look below the Boolean
+/// connective, which would otherwise count as the required bitwise operation.
+pub(crate) fn directed_zero_pair(cx: &Context, id: u32) -> bool {
+    let node = cx.node(id);
+    let (a, b) = (cx.node(node.a), cx.node(node.b));
+    if !matches!(
+        (a.op, b.op),
+        (OpCode::Eq, OpCode::Ne) | (OpCode::Ne, OpCode::Eq)
+    ) {
+        return false;
+    }
+    let w = cx.wid(a.a);
+    if !(2..=64).contains(&w) || w != cx.wid(b.a) {
+        return false;
+    }
+    // Both sides contribute with opposite signs, even if the input has
+    // no explicit subtraction (for example 5*(x^y) == 6*z).
+    let ops = cx.meta[node.a as usize].ops | cx.meta[node.b as usize].ops;
+    scaled_bitwise(ops)
+        && (ops & (bit(OpCode::Add) | bit(OpCode::Sub)) != 0
+            || [a, b].iter().any(|cmp| {
+                cx.node(cmp.a).op != OpCode::Const && cx.node(cmp.b).op != OpCode::Const
+            }))
+}
+
+/// Compare zero sets, or project a single predicate to a Boolean gate.
 pub(in crate::engine::pass) fn reduce_predicate(
     r: &mut Runner<'_, '_>,
     cx: &mut Context,
     id: u32,
+    fin: &mut Fin,
 ) -> Result<Option<(u32, Vec<u32>)>, Stop> {
-    let ops = cx.meta[id as usize].ops;
-    if ops & (bit(OpCode::Add) | bit(OpCode::Sub)) == 0
-        || ops & (bit(OpCode::Mul) | bit(OpCode::Shl)) == 0
-        || ops & (bit(OpCode::And) | bit(OpCode::Or) | bit(OpCode::Xor)) == 0
-    {
+    let eligible = match cx.node(id).op {
+        OpCode::And | OpCode::Or => directed_zero_pair(cx, id),
+        _ => {
+            let ops = cx.meta[id as usize].ops;
+            ops & (bit(OpCode::Add) | bit(OpCode::Sub)) != 0 && scaled_bitwise(ops)
+        }
+    };
+    if !eligible {
         return Ok(None);
     }
     // Keep at least seven eighths of the remaining budget for the normal
     // comparison logic, including on inputs this probe cannot simplify.
-    let cap = (r.meter.left_in(|b| b.pass_work) / 8).min(4096);
-    let mut left = cap;
-    let answer = analyze(cx, &mut r.linear_mba, id, &mut left);
-    r.meter.charge(Counter::PassWork, cap - left)?;
+    const LIMIT: u64 = 4096;
+    let cap = (r.meter.left_in(|b| b.pass_work) / 8).min(LIMIT);
+    let mut trial = Trial {
+        left: cap,
+        short: false,
+    };
+    let answer = analyze(cx, &mut r.linear_mba, id, &mut trial);
+    r.meter.charge(Counter::PassWork, cap - trial.left)?;
+    if trial.short && cap < LIMIT {
+        *fin = fin.and(Fin::PROVISIONAL);
+    }
     match answer {
         Some(Reduction::Constant(value))
             if r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(id))) =>
@@ -263,6 +353,11 @@ mod tests {
             }
             for &(f, n, a) in &cases {
                 for &(g, m, b) in &cases {
+                    assert_eq!(
+                        implies_zero(&f, n, &g, m),
+                        a & !b == 0,
+                        "{f:?} at {n} implies {g:?} at {m}"
+                    );
                     if n == m {
                         assert_eq!(same_zero(&f, &g, n), a == b, "{f:?} vs {g:?} at {n}");
                     }
@@ -297,6 +392,11 @@ mod tests {
                     "0:1",
                 ),
                 (64, "3*p + 11*q == (p&q)*14", "(p^q) == 0"),
+                (
+                    64,
+                    "(5*(x^y) != 6442450944*z) | (30*(x^y) == 38654705664*z)",
+                    "1:1",
+                ),
             ] {
                 let mut cx = Context::new();
                 let opts = ParseOptions::width(Width::new(w).unwrap());
@@ -318,7 +418,7 @@ mod tests {
     #[test]
     fn nonmatches_and_limits_are_inconclusive() {
         let mut s = Scratch::default();
-        for (w, text, mut fuel) in [
+        for (w, text, fuel) in [
             (8, "3*p + 11*q - (p&q)*14 == 16", 4096),
             (8, "2*p + 6*q - (p&q)*8 == 4", 4096),
             (8, "(x+4*y == 0) == (2*x+8*y+128*(x&z) == 0)", 4096),
@@ -335,7 +435,11 @@ mod tests {
                 .parse(text, &ParseOptions::width(Width::new(w).unwrap()))
                 .unwrap()
                 .index();
-            assert!(analyze(&cx, &mut s, root, &mut fuel).is_none(), "{text}");
+            let mut trial = Trial {
+                left: fuel,
+                short: false,
+            };
+            assert!(analyze(&cx, &mut s, root, &mut trial).is_none(), "{text}");
         }
     }
 }

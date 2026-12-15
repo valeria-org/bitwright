@@ -1,0 +1,346 @@
+case	group	width	expected	expressions...
+quadratic-scaled_pair-16-unsat	quadratic	16	unsat	12*x*x+10*x == 12*y*y+10*y	trunc<15>(x)==trunc<15>(y)
+quadratic-scaled_single-16-unsat	quadratic	16	unsat	12*x*x+10*x == 138	trunc<15>(x)==3
+quadratic-translated_pair-16-unsat	quadratic	16	unsat	12*x*x+10*x == 12*y*y+82*y+138	trunc<15>(x-y)==3
+quadratic-scaled_translation-16-unsat	quadratic	16	unsat	12*x*x+10*x == 108*y*y+246*y+138	trunc<15>(x-3*y)==3
+quadratic-even_lift-16-unsat	quadratic	16	unsat	2*x*x+4*x*y-6*y*y+3*x+49*y == 65	x+3*y==5
+quadratic-top_null-16-unsat	quadratic	16	unsat	2*x*x+0x7ffe*y*y+3*x+0x7ffd*y == 0	x==y
+quadratic-odd_scaled_pair-16-unsat	quadratic	16	unsat	6*x*x+18*x == 6*y*y+18*y	(trunc<15>(x)==trunc<15>(y))|(trunc<15>(x+y)==-3)
+quadratic-two_branches-16-unsat	quadratic	16	unsat	x*x-2*x*y-3*y*y-3*x-11*y == 10	(x+y==-2)|(x-3*y==5)
+quadratic-odd_single-16-unsat	quadratic	16	unsat	3*x*x+5*x == -2	(x==-0x5556)|(x==-1)
+quadratic-nonascending-16-unsat	quadratic	16	unsat	x*x+9*x == -20	(x==-4)|(x==-5)
+quadratic-singular_roots-16-unsat	quadratic	16	unsat	x*x-10*x == -16	(trunc<15>(x)==2)|(trunc<15>(x)==8)
+quadratic-scaled_singular-16-unsat	quadratic	16	unsat	4*x*x-40*x == -64	(trunc<13>(x)==2)|(trunc<13>(x)==8)
+quadratic-translated_square-16-unsat	quadratic	16	unsat	x*x-4*x*y+4*y*y-10*x+20*y == -16	(trunc<15>(x-2*y)==2)|(trunc<15>(x-2*y)==8)
+quadratic-even_target-16-unsat	quadratic	16	unsat	x*x+6*x == 7	(trunc<13>(x)==1)|(trunc<13>(x)==-7)
+quadratic-nonsquare-16-unsat	quadratic	16	unsat	x*x+6*x == 71	0:1
+quadratic-odd_order-16-unsat	quadratic	16	unsat	x*x+6*x == 87	0:1
+quadratic-high_residue-16-unsat	quadratic	16	unsat	3*x*x+18*x == 0x7fe5	0:1
+quadratic-split_deep-16-unsat	quadratic	16	unsat	x*x+6*x*y-7*y*y+8*x+56*y == 0	ctz(x-y+8)+ctz(x+7*y)>=u16
+quadratic-split_odd-16-unsat	quadratic	16	unsat	x*x+4*x*y-5*y*y+6*x+30*y == 0	ctz(x-y+6)+ctz(x+5*y)>=u16
+quadratic-split_mixed-16-unsat	quadratic	16	unsat	2*x*x+5*x*y+2*y*y+7*x+5*y == -3	ctz(x+2*y+3)+ctz(2*x+y+1)>=u16
+quadratic-split_top-16-unsat	quadratic	16	unsat	2*x*x+5*x*y+2*y*y+7*x+5*y == 0x7ffd	ctz(x+2*y+3)+ctz(2*x+y+1)==15
+quadratic-deep_generic-16-unsat	quadratic	16	unsat	x*x+7*y*y == 0	ctz(x-0x3f4b*y)+ctz(x+0x3f4b*y)>=u16
+quadratic-generic_shift-16-unsat	quadratic	16	unsat	x*x+6*x*y+16*y*y+8*x+24*y == -16	ctz(x-0x3f48*y+4)+ctz(x+0x3f4e*y+4)>=u16
+quadratic-split_translated-16-unsat	quadratic	16	unsat	2*x*x+3*x*y+y*y+3*x == 9	ctz(x+y+3)+ctz(2*x+y-3)>=u16
+quadratic-square_huge_k-16-unsat	quadratic	16	unsat	x*x+6*x*y-0x3ff7*y*y+8*x+24*y == -16	trunc<8>(x-125*y)==-4
+quadratic-shell_odd-16-unsat	quadratic	16	unsat	x*x+x*y+y*y-12*x-15*y == -55	0:1
+quadratic-shell_top-16-unsat	quadratic	16	unsat	x*x+x*y+y*y-12*x-15*y == 0x7fc1	0:1
+quadratic-scaled_pair-32-unsat	quadratic	32	unsat	12*x*x+10*x == 12*y*y+10*y	trunc<31>(x)==trunc<31>(y)
+quadratic-scaled_single-32-unsat	quadratic	32	unsat	12*x*x+10*x == 138	trunc<31>(x)==3
+quadratic-translated_pair-32-unsat	quadratic	32	unsat	12*x*x+10*x == 12*y*y+82*y+138	trunc<31>(x-y)==3
+quadratic-scaled_translation-32-unsat	quadratic	32	unsat	12*x*x+10*x == 108*y*y+246*y+138	trunc<31>(x-3*y)==3
+quadratic-even_lift-32-unsat	quadratic	32	unsat	2*x*x+4*x*y-6*y*y+3*x+49*y == 65	x+3*y==5
+quadratic-top_null-32-unsat	quadratic	32	unsat	2*x*x+0x7ffffffe*y*y+3*x+0x7ffffffd*y == 0	x==y
+quadratic-odd_scaled_pair-32-unsat	quadratic	32	unsat	6*x*x+18*x == 6*y*y+18*y	(trunc<31>(x)==trunc<31>(y))|(trunc<31>(x+y)==-3)
+quadratic-two_branches-32-unsat	quadratic	32	unsat	x*x-2*x*y-3*y*y-3*x-11*y == 10	(x+y==-2)|(x-3*y==5)
+quadratic-odd_single-32-unsat	quadratic	32	unsat	3*x*x+5*x == -2	(x==-0x55555556)|(x==-1)
+quadratic-nonascending-32-unsat	quadratic	32	unsat	x*x+9*x == -20	(x==-4)|(x==-5)
+quadratic-singular_roots-32-unsat	quadratic	32	unsat	x*x-10*x == -16	(trunc<31>(x)==2)|(trunc<31>(x)==8)
+quadratic-scaled_singular-32-unsat	quadratic	32	unsat	4*x*x-40*x == -64	(trunc<29>(x)==2)|(trunc<29>(x)==8)
+quadratic-translated_square-32-unsat	quadratic	32	unsat	x*x-4*x*y+4*y*y-10*x+20*y == -16	(trunc<31>(x-2*y)==2)|(trunc<31>(x-2*y)==8)
+quadratic-even_target-32-unsat	quadratic	32	unsat	x*x+6*x == 7	(trunc<29>(x)==1)|(trunc<29>(x)==-7)
+quadratic-nonsquare-32-unsat	quadratic	32	unsat	x*x+6*x == 71	0:1
+quadratic-odd_order-32-unsat	quadratic	32	unsat	x*x+6*x == 87	0:1
+quadratic-high_residue-32-unsat	quadratic	32	unsat	3*x*x+18*x == 0x7fffffe5	0:1
+quadratic-split_deep-32-unsat	quadratic	32	unsat	x*x+6*x*y-7*y*y+8*x+56*y == 0	ctz(x-y+8)+ctz(x+7*y)>=u32
+quadratic-split_odd-32-unsat	quadratic	32	unsat	x*x+4*x*y-5*y*y+6*x+30*y == 0	ctz(x-y+6)+ctz(x+5*y)>=u32
+quadratic-split_mixed-32-unsat	quadratic	32	unsat	2*x*x+5*x*y+2*y*y+7*x+5*y == -3	ctz(x+2*y+3)+ctz(2*x+y+1)>=u32
+quadratic-split_top-32-unsat	quadratic	32	unsat	2*x*x+5*x*y+2*y*y+7*x+5*y == 0x7ffffffd	ctz(x+2*y+3)+ctz(2*x+y+1)==31
+quadratic-deep_generic-32-unsat	quadratic	32	unsat	x*x+7*y*y == 0	ctz(x-0x1c98c0b5*y)+ctz(x+0x1c98c0b5*y)>=u32
+quadratic-generic_shift-32-unsat	quadratic	32	unsat	x*x+6*x*y+16*y*y+8*x+24*y == -16	ctz(x-0x1c98c0b2*y+4)+ctz(x+0x1c98c0b8*y+4)>=u32
+quadratic-split_translated-32-unsat	quadratic	32	unsat	2*x*x+3*x*y+y*y+3*x == 9	ctz(x+y+3)+ctz(2*x+y-3)>=u32
+quadratic-square_huge_k-32-unsat	quadratic	32	unsat	x*x+6*x*y-0x3ffffff7*y*y+8*x+24*y == -16	trunc<16>(x-0x7ffd*y)==-4
+quadratic-shell_odd-32-unsat	quadratic	32	unsat	x*x+x*y+y*y-12*x-15*y == -55	0:1
+quadratic-shell_top-32-unsat	quadratic	32	unsat	x*x+x*y+y*y-12*x-15*y == 0x7fffffc1	0:1
+quadratic-scaled_pair-64-unsat	quadratic	64	unsat	12*x*x+10*x == 12*y*y+10*y	trunc<63>(x)==trunc<63>(y)
+quadratic-scaled_single-64-unsat	quadratic	64	unsat	12*x*x+10*x == 138	trunc<63>(x)==3
+quadratic-translated_pair-64-unsat	quadratic	64	unsat	12*x*x+10*x == 12*y*y+82*y+138	trunc<63>(x-y)==3
+quadratic-scaled_translation-64-unsat	quadratic	64	unsat	12*x*x+10*x == 108*y*y+246*y+138	trunc<63>(x-3*y)==3
+quadratic-even_lift-64-unsat	quadratic	64	unsat	2*x*x+4*x*y-6*y*y+3*x+49*y == 65	x+3*y==5
+quadratic-top_null-64-unsat	quadratic	64	unsat	2*x*x+0x7ffffffffffffffe*y*y+3*x+0x7ffffffffffffffd*y == 0	x==y
+quadratic-odd_scaled_pair-64-unsat	quadratic	64	unsat	6*x*x+18*x == 6*y*y+18*y	(trunc<63>(x)==trunc<63>(y))|(trunc<63>(x+y)==-3)
+quadratic-two_branches-64-unsat	quadratic	64	unsat	x*x-2*x*y-3*y*y-3*x-11*y == 10	(x+y==-2)|(x-3*y==5)
+quadratic-odd_single-64-unsat	quadratic	64	unsat	3*x*x+5*x == -2	(x==-0x5555555555555556)|(x==-1)
+quadratic-nonascending-64-unsat	quadratic	64	unsat	x*x+9*x == -20	(x==-4)|(x==-5)
+quadratic-singular_roots-64-unsat	quadratic	64	unsat	x*x-10*x == -16	(trunc<63>(x)==2)|(trunc<63>(x)==8)
+quadratic-scaled_singular-64-unsat	quadratic	64	unsat	4*x*x-40*x == -64	(trunc<61>(x)==2)|(trunc<61>(x)==8)
+quadratic-translated_square-64-unsat	quadratic	64	unsat	x*x-4*x*y+4*y*y-10*x+20*y == -16	(trunc<63>(x-2*y)==2)|(trunc<63>(x-2*y)==8)
+quadratic-even_target-64-unsat	quadratic	64	unsat	x*x+6*x == 7	(trunc<61>(x)==1)|(trunc<61>(x)==-7)
+quadratic-nonsquare-64-unsat	quadratic	64	unsat	x*x+6*x == 71	0:1
+quadratic-odd_order-64-unsat	quadratic	64	unsat	x*x+6*x == 87	0:1
+quadratic-high_residue-64-unsat	quadratic	64	unsat	3*x*x+18*x == 0x7fffffffffffffe5	0:1
+quadratic-split_deep-64-unsat	quadratic	64	unsat	x*x+6*x*y-7*y*y+8*x+56*y == 0	ctz(x-y+8)+ctz(x+7*y)>=u64
+quadratic-split_odd-64-unsat	quadratic	64	unsat	x*x+4*x*y-5*y*y+6*x+30*y == 0	ctz(x-y+6)+ctz(x+5*y)>=u64
+quadratic-split_mixed-64-unsat	quadratic	64	unsat	2*x*x+5*x*y+2*y*y+7*x+5*y == -3	ctz(x+2*y+3)+ctz(2*x+y+1)>=u64
+quadratic-split_top-64-unsat	quadratic	64	unsat	2*x*x+5*x*y+2*y*y+7*x+5*y == 0x7ffffffffffffffd	ctz(x+2*y+3)+ctz(2*x+y+1)==63
+quadratic-deep_generic-64-unsat	quadratic	64	unsat	x*x+7*y*y == 0	ctz(x-0x19b4bb639c98c0b5*y)+ctz(x+0x19b4bb639c98c0b5*y)>=u64
+quadratic-generic_shift-64-unsat	quadratic	64	unsat	x*x+6*x*y+16*y*y+8*x+24*y == -16	ctz(x-0x19b4bb639c98c0b2*y+4)+ctz(x+0x19b4bb639c98c0b8*y+4)>=u64
+quadratic-split_translated-64-unsat	quadratic	64	unsat	2*x*x+3*x*y+y*y+3*x == 9	ctz(x+y+3)+ctz(2*x+y-3)>=u64
+quadratic-square_huge_k-64-unsat	quadratic	64	unsat	x*x+6*x*y-0x3ffffffffffffff7*y*y+8*x+24*y == -16	trunc<32>(x-0x7ffffffd*y)==-4
+quadratic-shell_odd-64-unsat	quadratic	64	unsat	x*x+x*y+y*y-12*x-15*y == -55	0:1
+quadratic-shell_top-64-unsat	quadratic	64	unsat	x*x+x*y+y*y-12*x-15*y == 0x7fffffffffffffc1	0:1
+chain_2	elimination	64	unsat	a*x==y*y	b2*x==z*z	a*z*z!=y*y*b2
+chain_3	elimination	64	unsat	a*x==y*y	b2*x==c2*u2	b3*u2==z*z	a*c2*z*z!=y*y*b2*b3
+chain_4	elimination	64	unsat	a*x==y*y	b2*x==c2*u2	b3*u2==c3*u3	b4*u3==z*z	a*c2*c3*z*z!=y*y*b2*b3*b4
+chain_5	elimination	64	unsat	a*x==y*y	b2*x==c2*u2	b3*u2==c3*u3	b4*u3==c4*u4	b5*u4==z*z	a*c2*c3*c4*z*z!=y*y*b2*b3*b4*b5
+chain_6	elimination	64	unsat	a*x==y*y	b2*x==c2*u2	b3*u2==c3*u3	b4*u3==c4*u4	b5*u4==c5*u5	b6*u5==z*z	a*c2*c3*c4*c5*z*z!=y*y*b2*b3*b4*b5*b6
+chain_7	elimination	64	unsat	a*x==y*y	b2*x==c2*u2	b3*u2==c3*u3	b4*u3==c4*u4	b5*u4==c5*u5	b6*u5==c6*u6	b7*u6==z*z	a*c2*c3*c4*c5*c6*z*z!=y*y*b2*b3*b4*b5*b6*b7
+chain_8	elimination	64	unsat	a*x==y*y	b2*x==c2*u2	b3*u2==c3*u3	b4*u3==c4*u4	b5*u4==c5*u5	b6*u5==c6*u6	b7*u6==c7*u7	b8*u7==z*z	a*c2*c3*c4*c5*c6*c7*z*z!=y*y*b2*b3*b4*b5*b6*b7*b8
+chain_9	elimination	64	unsat	a*x==y*y	b2*x==c2*u2	b3*u2==c3*u3	b4*u3==c4*u4	b5*u4==c5*u5	b6*u5==c6*u6	b7*u6==c7*u7	b8*u7==c8*u8	b9*u8==z*z	a*c2*c3*c4*c5*c6*c7*c8*z*z!=y*y*b2*b3*b4*b5*b6*b7*b8*b9
+pair_too_many_terms	elimination	64	unsat	((a*d0+d1*d2)+(d3*d4+d5*d6))+((d7*d8+d9*d10)+(d11*d12+d13*d14))+d15*d16==d17	a*x==y*y	b2*x==z*z	a*z*z!=y*y*b2
+triple_too_many_terms	elimination	64	unsat	((a*d0+d1*d2)+(d3*d4+d5*d6))+((d7*d8+d9*d10)+(d11*d12+d13*d14))+d15*d16==d17	a*x==y*y	b2*x==c2*u2	b3*u2==z*z	a*c2*z*z!=y*y*b2*b3
+pair_degree_eight	elimination	64	unsat	((a*a)*(a*a))*((a*a)*(a*a))==e8	a*x==y*y	b2*x==z*z	a*z*z!=y*y*b2
+triple_degree_eight	elimination	64	unsat	((a*a)*(a*a))*((a*a)*(a*a))==e8	a*x==y*y	b2*x==c2*u2	b3*u2==z*z	a*c2*z*z!=y*y*b2*b3
+pair_many_leaves	elimination	64	unsat	((a*d0*d1+d2*d3*d4)+(d5*d6*d7+d8*d9*d10))+((d11*d12*d13+d14*d15*d16)+(d17*d18*d19+d20*d21*d22))==d23	a*x==y*y	b2*x==z*z	a*z*z!=y*y*b2
+triple_many_leaves	elimination	64	unsat	((a*d0*d1+d2*d3*d4)+(d5*d6*d7+d8*d9*d10))+((d11*d12*d13+d14*d15*d16)+(d17*d18*d19+d20*d21*d22))==d23	a*x==y*y	b2*x==c2*u2	b3*u2==z*z	a*c2*z*z!=y*y*b2*b3
+pair_coefficient_growth	elimination	64	unsat	(a+d0+d1)*(d2+d3+d4)==d5	a*x==y*y	b2*x==z*z	a*z*z!=y*y*b2
+triple_coefficient_growth	elimination	64	unsat	(a+d0+d1)*(d2+d3+d4)==d5	a*x==y*y	b2*x==c2*u2	b3*u2==z*z	a*c2*z*z!=y*y*b2*b3
+crowded_pair	elimination	64	unsat	a*w0==p0*q0	a*w1==p1*q1	a*w2==p2*q2	a*w3==p3*q3	a*w4==p4*q4	a*w5==p5*q5	a*w6==p6*q6	a*w7==p7*q7	a*w8==p8*q8	a*w9==p9*q9	a*w10==p10*q10	a*w11==p11*q11	a*w12==p12*q12	a*x==y*y	b2*x==z*z	a*z*z!=y*y*b2
+crowded_triple	elimination	64	unsat	a*w0==p0*q0	a*w1==p1*q1	a*w2==p2*q2	a*w3==p3*q3	a*w4==p4*q4	a*w5==p5*q5	a*w6==p6*q6	a*w7==p7*q7	a*w8==p8*q8	a*w9==p9*q9	a*w10==p10*q10	a*w11==p11*q11	a*x==y*y	b2*x==c2*u2	b3*u2==z*z	a*c2*z*z!=y*y*b2*b3
+crowded_four	elimination	64	unsat	a*w0==p0*q0	a*w1==p1*q1	a*w2==p2*q2	a*w3==p3*q3	a*w4==p4*q4	a*w5==p5*q5	a*w6==p6*q6	a*w7==p7*q7	a*w8==p8*q8	a*w9==p9*q9	a*w10==p10*q10	a*x==y*y	b2*x==c2*u2	b3*u2==c3*u3	b4*u3==z*z	a*c2*c3*z*z!=y*y*b2*b3*b4
+triple_odd	elimination	64	unsat	3*x==p*p	5*x==7*u	11*u==q*q	3*7*q*q!=5*11*p*p
+triple_even	elimination	64	unsat	2*x==p*p	6*x==2*u	10*u==q*q	q*q!=15*p*p
+unit_scale	elimination	64	unsat	x*a==p*p	b*x==q*q	3*a*q*q!=3*b*p*p
+nonunit_scale	elimination	64	unsat	x*a==p*p	b*x==q*q	2*a*q*q!=2*b*p*p
+mixed_opaque	elimination	64	unsat	(a|1)*x==p*p	(a^q)*x==w*d	w*(e&d)==r*r	(a|1)*d*r*r!=(a^q)*(e&d)*p*p
+offset	elimination	64	unsat	a*x+u==p*p	b*x+v==d*w	e*w+h==q*q	a*d*(q*q-h)!=b*e*(p*p-u)+a*e*v
+pair_offset	elimination	64	unsat	a*x+u==p*p	b*x+v==q*q	a*(q*q-v)!=b*(p*p-u)
+negative_pivot	elimination	64	unsat	0-a*x==p*p	b*x==w*d	w*e==q*q	a*d*q*q!=0-b*e*p*p
+reused_row	elimination	64	unsat	a*x==p*p	b*x==q*q	a*a*q*q*q*q!=b*b*p*p*p*p
+balanced_fork	elimination	64	unsat	x*a==y*y	x*b==w*w	v*c==z*z	v*d==u*u	a*c*w*w*u*u!=b*d*y*y*z*z
+pair_mixed_width	elimination	64	unsat	xa:32*xb:32==xc:32	a*x==y*y	b2*x==z*z	a*z*z!=y*y*b2
+drop_even	elimination	8	sat	2*x==2*p	2*x==2*q	p!=q
+drop_variable	elimination	8	sat	a*x==a*p	a*x==a*q	p!=q
+drop_square	elimination	8	sat	a*x==p*p	b*x==q*q	a*q!=b*p
+wrong_split	elimination	8	sat	2*x==p	2*x==2*u	2*u==2*q	p!=q
+wrong_odd_factor	elimination	8	sat	3*x==p*p	5*x==u	3*u==q*q	q*q!=3*p*p
+weak_order	elimination	8	sat	x*a<=u p*p	b*x==q*q	a*q*q!=b*p*p
+weak_equality	elimination	8	sat	x*a==p*p	b*x==q*q	a*q*q<=u b*p*p
+perturbed	elimination	8	sat	a*x==y*y	b2*x==c2*u2	b3*u2==z*z	a*c2*z*z!=y*y*b2*b3+1
+unsound_even_chain	elimination	8	sat	2*x==2*p	4*x==4*u	2*u==2*q	p!=q
+drop_modulus	elimination	8	sat	2*x==2*p	2*x==2*q	p<u q
+inclusion-union-8-unsat	inclusion	8	unsat	(((x + y) + (x & y)) == 0) == ((x | y) == 0)
+inclusion-union-8-sat	inclusion	8	sat	(((x + y) + (x & y)) == 0) == ((x ^ y) == 0)
+inclusion-equal-8-unsat	inclusion	8	unsat	(((3 * x) + (5 * y)) == (8 * (x & y))) == (x == y)
+inclusion-equal-8-sat	inclusion	8	sat	(((3 * x) + (5 * y)) == (8 * (x & y))) == ((x | y) == 0)
+inclusion-majority-8-unsat	inclusion	8	unsat	((((x & y) + (3 * (x & z))) + (5 * (y & z))) == 0) == ((((x & y) | (x & z)) | (y & z)) == 0)
+inclusion-majority-8-sat	inclusion	8	sat	((((x & y) + (3 * (x & z))) + (5 * (y & z))) == 0) == (((x & y) | (y & z)) == 0)
+inclusion-parity-8-unsat	inclusion	8	unsat	((((x + y) + z) + (6 * ((x & y) & z))) == (2 * (((x & y) | (x & z)) | (y & z)))) == (((x ^ y) ^ z) == 0)
+inclusion-parity-8-sat	inclusion	8	sat	((((x + y) + z) + (6 * ((x & y) & z))) == (2 * (((x & y) | (x & z)) | (y & z)))) == ((((x ^ y) ^ z) ^ ((x & y) & z)) == 0)
+inclusion-prefix-8-unsat	inclusion	8	unsat	((((((7 * x) + (9 * y)) + (2 * ((x ^ y) & z))) - (16 * (x & y))) << 4) == 0) == (((x ^ y) << 4) == 0)
+inclusion-prefix-8-sat	inclusion	8	sat	((((((7 * x) + (9 * y)) + (2 * ((x ^ y) & z))) - (16 * (x & y))) << 4) == 0) == (((x ^ y) << 5) == 0)
+inclusion-top-8-unsat	inclusion	8	unsat	((x + y) == 0) == (((x + y) + ((x & (~y)) << 7)) == 0)
+inclusion-top-8-sat	inclusion	8	sat	((x + y) == 0) == (((x + y) + ((x & (~y)) << 6)) == 0)
+inclusion-delay-8-unsat	inclusion	8	unsat	((x + (y << 4)) == 0) == ((((13 * x) + (208 * y)) + ((x & z) << 4)) == 0)
+inclusion-delay-8-sat	inclusion	8	sat	((x + (y << 4)) == 0) == ((((13 * x) + (208 * y)) + ((x & z) << 3)) == 0)
+inclusion-offset-8-unsat	inclusion	8	unsat	((((5 * (x ^ y)) + (48 * (y | z))) + 112) == 0) == (((((35 * (x ^ y)) + (80 * (y | z))) + 16) + ((x & (~y)) << 4)) == 0)
+inclusion-offset-8-sat	inclusion	8	sat	((((5 * (x ^ y)) + (48 * (y | z))) + 112) == 0) == (((((35 * (x ^ y)) + (80 * (y | z))) + 16) + ((x & (~y)) << 3)) == 0)
+inclusion-mux-8-unsat	inclusion	8	unsat	((((37 * ((x & y) | ((~x) & z))) + ((y ^ z) << 4)) + 80) == 0) == (((((111 * ((x & y) | ((~x) & z))) + (48 * (y ^ z))) + 240) + ((((x & y) | ((~x) & z)) & t) << 4)) == 0)
+inclusion-mux-8-sat	inclusion	8	sat	((((37 * ((x & y) | ((~x) & z))) + ((y ^ z) << 4)) + 80) == 0) == (((((111 * ((x & y) | ((~x) & z))) + (48 * (y ^ z))) + 240) + ((((x & y) | ((~x) & z)) & t) << 3)) == 0)
+inclusion-implies-8-unsat	inclusion	8	unsat	~((((3 * x) + (11 * y)) + (5 * (x & y))) == 0) | ((x & z) == 0)
+inclusion-implies-8-sat	inclusion	8	sat	~((((3 * x) + (11 * y)) + (5 * (x & y))) == 0) | ((x | z) == 0)
+inclusion-shorter-8-unsat	inclusion	8	unsat	~(((5 * (x ^ y)) + (48 * z)) == 0) | ((((15 * (x ^ y)) + (144 * z)) << 1) == 0)
+inclusion-shorter-8-sat	inclusion	8	sat	~(((5 * (x ^ y)) + (48 * z)) == 0) | ((((15 * (x ^ y)) + (128 * z)) << 1) == 0)
+inclusion-complement-8-unsat	inclusion	8	unsat	(((x + y) << 7) == 0) != (((~(x ^ y)) << 7) == 0)
+inclusion-complement-8-sat	inclusion	8	sat	(((x + y) << 7) == 0) != (((x ^ y) << 7) == 0)
+inclusion-dense3-8-unsat	inclusion	8	unsat	(((((((((12 * (((~x) & (~y)) & (~z))) + (9 * ((x & (~y)) & (~z)))) + (13 * (((~x) & y) & (~z)))) + (84 * ((x & y) & (~z)))) + (44 * (((~x) & (~y)) & z))) + (251 * ((x & (~y)) & z))) + (188 * (((~x) & y) & z))) + (188 * ((x & y) & z))) == 0) == (((((((((100 * (((~x) & (~y)) & (~z))) + (11 * ((x & (~y)) & (~z)))) + (23 * (((~x) & y) & (~z)))) + (188 * ((x & y) & (~z)))) + (196 * (((~x) & (~y)) & z))) + (193 * ((x & (~y)) & z))) + (116 * (((~x) & y) & z))) + (116 * ((x & y) & z))) == 0)
+inclusion-dense3-8-sat	inclusion	8	sat	(((((((((12 * (((~x) & (~y)) & (~z))) + (9 * ((x & (~y)) & (~z)))) + (13 * (((~x) & y) & (~z)))) + (84 * ((x & y) & (~z)))) + (44 * (((~x) & (~y)) & z))) + (251 * ((x & (~y)) & z))) + (188 * (((~x) & y) & z))) + (188 * ((x & y) & z))) == 0) == (((((((((100 * (((~x) & (~y)) & (~z))) + (11 * ((x & (~y)) & (~z)))) + (55 * (((~x) & y) & (~z)))) + (188 * ((x & y) & (~z)))) + (196 * (((~x) & (~y)) & z))) + (193 * ((x & (~y)) & z))) + (116 * (((~x) & y) & z))) + (116 * ((x & y) & z))) == 0)
+inclusion-dense4-8-unsat	inclusion	8	unsat	(((((((((((((((((12 * ((((~x) & (~y)) & (~z)) & (~t))) + (9 * (((x & (~y)) & (~z)) & (~t)))) + (13 * ((((~x) & y) & (~z)) & (~t)))) + (83 * (((x & y) & (~z)) & (~t)))) + (101 * ((((~x) & (~y)) & z) & (~t)))) + (65 * (((x & (~y)) & z) & (~t)))) + (249 * ((((~x) & y) & z) & (~t)))) + (76 * (((x & y) & z) & (~t)))) + (44 * ((((~x) & (~y)) & (~z)) & t))) + (103 * (((x & (~y)) & (~z)) & t))) + (124 * ((((~x) & y) & (~z)) & t))) + (35 * (((x & y) & (~z)) & t))) + (189 * ((((~x) & (~y)) & z) & t))) + (28 * (((x & (~y)) & z) & t))) + (76 * ((((~x) & y) & z) & t))) + (27 * (((x & y) & z) & t))) == 0) == (((((((((((((((((204 * ((((~x) & (~y)) & (~z)) & (~t))) + (89 * (((x & (~y)) & (~z)) & (~t)))) + (221 * ((((~x) & y) & (~z)) & (~t)))) + (131 * (((x & y) & (~z)) & (~t)))) + (117 * ((((~x) & (~y)) & z) & (~t)))) + (81 * (((x & (~y)) & z) & (~t)))) + (9 * ((((~x) & y) & z) & (~t)))) + (12 * (((x & y) & z) & (~t)))) + (236 * ((((~x) & (~y)) & (~z)) & t))) + (151 * (((x & (~y)) & (~z)) & t))) + (60 * ((((~x) & y) & (~z)) & t))) + (19 * (((x & y) & (~z)) & t))) + (13 * ((((~x) & (~y)) & z) & t))) + (220 * (((x & (~y)) & z) & t))) + (12 * ((((~x) & y) & z) & t))) + (75 * (((x & y) & z) & t))) == 0)
+inclusion-dense4-8-sat	inclusion	8	sat	(((((((((((((((((12 * ((((~x) & (~y)) & (~z)) & (~t))) + (9 * (((x & (~y)) & (~z)) & (~t)))) + (13 * ((((~x) & y) & (~z)) & (~t)))) + (83 * (((x & y) & (~z)) & (~t)))) + (101 * ((((~x) & (~y)) & z) & (~t)))) + (65 * (((x & (~y)) & z) & (~t)))) + (249 * ((((~x) & y) & z) & (~t)))) + (76 * (((x & y) & z) & (~t)))) + (44 * ((((~x) & (~y)) & (~z)) & t))) + (103 * (((x & (~y)) & (~z)) & t))) + (124 * ((((~x) & y) & (~z)) & t))) + (35 * (((x & y) & (~z)) & t))) + (189 * ((((~x) & (~y)) & z) & t))) + (28 * (((x & (~y)) & z) & t))) + (76 * ((((~x) & y) & z) & t))) + (27 * (((x & y) & z) & t))) == 0) == (((((((((((((((((204 * ((((~x) & (~y)) & (~z)) & (~t))) + (89 * (((x & (~y)) & (~z)) & (~t)))) + (253 * ((((~x) & y) & (~z)) & (~t)))) + (131 * (((x & y) & (~z)) & (~t)))) + (117 * ((((~x) & (~y)) & z) & (~t)))) + (81 * (((x & (~y)) & z) & (~t)))) + (9 * ((((~x) & y) & z) & (~t)))) + (12 * (((x & y) & z) & (~t)))) + (236 * ((((~x) & (~y)) & (~z)) & t))) + (151 * (((x & (~y)) & (~z)) & t))) + (60 * ((((~x) & y) & (~z)) & t))) + (19 * (((x & y) & (~z)) & t))) + (13 * ((((~x) & (~y)) & z) & t))) + (220 * (((x & (~y)) & z) & t))) + (12 * ((((~x) & y) & z) & t))) + (75 * (((x & y) & z) & t))) == 0)
+inclusion-union-32-unsat	inclusion	32	unsat	(((x + y) + (x & y)) == 0) == ((x | y) == 0)
+inclusion-union-32-sat	inclusion	32	sat	(((x + y) + (x & y)) == 0) == ((x ^ y) == 0)
+inclusion-equal-32-unsat	inclusion	32	unsat	(((3 * x) + (5 * y)) == (8 * (x & y))) == (x == y)
+inclusion-equal-32-sat	inclusion	32	sat	(((3 * x) + (5 * y)) == (8 * (x & y))) == ((x | y) == 0)
+inclusion-majority-32-unsat	inclusion	32	unsat	((((x & y) + (3 * (x & z))) + (5 * (y & z))) == 0) == ((((x & y) | (x & z)) | (y & z)) == 0)
+inclusion-majority-32-sat	inclusion	32	sat	((((x & y) + (3 * (x & z))) + (5 * (y & z))) == 0) == (((x & y) | (y & z)) == 0)
+inclusion-parity-32-unsat	inclusion	32	unsat	((((x + y) + z) + (6 * ((x & y) & z))) == (2 * (((x & y) | (x & z)) | (y & z)))) == (((x ^ y) ^ z) == 0)
+inclusion-parity-32-sat	inclusion	32	sat	((((x + y) + z) + (6 * ((x & y) & z))) == (2 * (((x & y) | (x & z)) | (y & z)))) == ((((x ^ y) ^ z) ^ ((x & y) & z)) == 0)
+inclusion-prefix-32-unsat	inclusion	32	unsat	((((((7 * x) + (9 * y)) + (2 * ((x ^ y) & z))) - (16 * (x & y))) << 16) == 0) == (((x ^ y) << 16) == 0)
+inclusion-prefix-32-sat	inclusion	32	sat	((((((7 * x) + (9 * y)) + (2 * ((x ^ y) & z))) - (16 * (x & y))) << 16) == 0) == (((x ^ y) << 17) == 0)
+inclusion-top-32-unsat	inclusion	32	unsat	((x + y) == 0) == (((x + y) + ((x & (~y)) << 31)) == 0)
+inclusion-top-32-sat	inclusion	32	sat	((x + y) == 0) == (((x + y) + ((x & (~y)) << 30)) == 0)
+inclusion-delay-32-unsat	inclusion	32	unsat	((x + (y << 16)) == 0) == ((((13 * x) + (851968 * y)) + ((x & z) << 16)) == 0)
+inclusion-delay-32-sat	inclusion	32	sat	((x + (y << 16)) == 0) == ((((13 * x) + (851968 * y)) + ((x & z) << 15)) == 0)
+inclusion-offset-32-unsat	inclusion	32	unsat	((((5 * (x ^ y)) + (196608 * (y | z))) + 458752) == 0) == (((((35 * (x ^ y)) + (1376256 * (y | z))) + 3211264) + ((x & (~y)) << 16)) == 0)
+inclusion-offset-32-sat	inclusion	32	sat	((((5 * (x ^ y)) + (196608 * (y | z))) + 458752) == 0) == (((((35 * (x ^ y)) + (1376256 * (y | z))) + 3211264) + ((x & (~y)) << 15)) == 0)
+inclusion-mux-32-unsat	inclusion	32	unsat	((((37 * ((x & y) | ((~x) & z))) + ((y ^ z) << 16)) + 327680) == 0) == (((((111 * ((x & y) | ((~x) & z))) + (196608 * (y ^ z))) + 983040) + ((((x & y) | ((~x) & z)) & t) << 16)) == 0)
+inclusion-mux-32-sat	inclusion	32	sat	((((37 * ((x & y) | ((~x) & z))) + ((y ^ z) << 16)) + 327680) == 0) == (((((111 * ((x & y) | ((~x) & z))) + (196608 * (y ^ z))) + 983040) + ((((x & y) | ((~x) & z)) & t) << 15)) == 0)
+inclusion-implies-32-unsat	inclusion	32	unsat	~((((3 * x) + (11 * y)) + (5 * (x & y))) == 0) | ((x & z) == 0)
+inclusion-implies-32-sat	inclusion	32	sat	~((((3 * x) + (11 * y)) + (5 * (x & y))) == 0) | ((x | z) == 0)
+inclusion-shorter-32-unsat	inclusion	32	unsat	~(((5 * (x ^ y)) + (196608 * z)) == 0) | ((((15 * (x ^ y)) + (589824 * z)) << 1) == 0)
+inclusion-shorter-32-sat	inclusion	32	sat	~(((5 * (x ^ y)) + (196608 * z)) == 0) | ((((15 * (x ^ y)) + (524288 * z)) << 1) == 0)
+inclusion-complement-32-unsat	inclusion	32	unsat	(((x + y) << 31) == 0) != (((~(x ^ y)) << 31) == 0)
+inclusion-complement-32-sat	inclusion	32	sat	(((x + y) << 31) == 0) != (((x ^ y) << 31) == 0)
+inclusion-dense3-32-unsat	inclusion	32	unsat	(((((((((3072 * (((~x) & (~y)) & (~z))) + (9 * ((x & (~y)) & (~z)))) + (13 * (((~x) & y) & (~z)))) + (2491313455 * ((x & y) & (~z)))) + (791794155 * (((~x) & (~y)) & z))) + (3587738624 * ((x & (~y)) & z))) + (1530467328 * (((~x) & y) & z))) + (3926795883 * ((x & y) & z))) == 0) == (((((((((4183211008 * (((~x) & (~y)) & (~z))) + (1786446093 * ((x & (~y)) & (~z)))) + (1152960673 * (((~x) & y) & (~z)))) + (1465543179 * ((x & y) & (~z)))) + (3847127607 * (((~x) & (~y)) & z))) + (1417755648 * ((x & (~y)) & z))) + (3085100032 * (((~x) & y) & z))) + (2188548279 * ((x & y) & z))) == 0)
+inclusion-dense3-32-sat	inclusion	32	sat	(((((((((3072 * (((~x) & (~y)) & (~z))) + (9 * ((x & (~y)) & (~z)))) + (13 * (((~x) & y) & (~z)))) + (2491313455 * ((x & y) & (~z)))) + (791794155 * (((~x) & (~y)) & z))) + (3587738624 * ((x & (~y)) & z))) + (1530467328 * (((~x) & y) & z))) + (3926795883 * ((x & y) & z))) == 0) == (((((((((4183211008 * (((~x) & (~y)) & (~z))) + (1786446093 * ((x & (~y)) & (~z)))) + (1150863521 * (((~x) & y) & (~z)))) + (1465543179 * ((x & y) & (~z)))) + (3847127607 * (((~x) & (~y)) & z))) + (1417755648 * ((x & (~y)) & z))) + (3085100032 * (((~x) & y) & z))) + (2188548279 * ((x & y) & z))) == 0)
+inclusion-dense4-32-unsat	inclusion	32	unsat	(((((((((((((((((3072 * ((((~x) & (~y)) & (~z)) & (~t))) + (9 * (((x & (~y)) & (~z)) & (~t)))) + (13 * ((((~x) & y) & (~z)) & (~t)))) + (2727988693 * (((x & y) & (~z)) & (~t)))) + (1543824384 * ((((~x) & (~y)) & z) & (~t)))) + (3014802432 * (((x & (~y)) & z) & (~t)))) + (3559314432 * ((((~x) & y) & z) & (~t)))) + (4237461761 * (((x & y) & z) & (~t)))) + (1586201895 * ((((~x) & (~y)) & (~z)) & t))) + (145269760 * (((x & (~y)) & (~z)) & t))) + (871388371 * ((((~x) & y) & (~z)) & t))) + (3259500211 * (((x & y) & (~z)) & t))) + (835096639 * ((((~x) & (~y)) & z) & t))) + (1409825489 * (((x & (~y)) & z) & t))) + (2846605215 * ((((~x) & y) & z) & t))) + (2977776640 * (((x & y) & z) & t))) == 0) == (((((((((((((((((1829841920 * ((((~x) & (~y)) & (~z)) & (~t))) + (3734097121 * (((x & (~y)) & (~z)) & (~t)))) + (625704261 * ((((~x) & y) & (~z)) & (~t)))) + (4241552845 * (((x & y) & (~z)) & (~t)))) + (3299492864 * ((((~x) & (~y)) & z) & (~t)))) + (3317160960 * (((x & (~y)) & z) & (~t)))) + (4047156224 * ((((~x) & y) & z) & (~t)))) + (3187264793 * (((x & y) & z) & (~t)))) + (2417915087 * ((((~x) & (~y)) & (~z)) & t))) + (900203520 * (((x & (~y)) & (~z)) & t))) + (603671707 * ((((~x) & y) & (~z)) & t))) + (4283837307 * (((x & y) & (~z)) & t))) + (3756042791 * ((((~x) & (~y)) & z) & t))) + (144435817 * (((x & (~y)) & z) & t))) + (1153354375 * ((((~x) & y) & z) & t))) + (636199936 * (((x & y) & z) & t))) == 0)
+inclusion-dense4-32-sat	inclusion	32	sat	(((((((((((((((((3072 * ((((~x) & (~y)) & (~z)) & (~t))) + (9 * (((x & (~y)) & (~z)) & (~t)))) + (13 * ((((~x) & y) & (~z)) & (~t)))) + (2727988693 * (((x & y) & (~z)) & (~t)))) + (1543824384 * ((((~x) & (~y)) & z) & (~t)))) + (3014802432 * (((x & (~y)) & z) & (~t)))) + (3559314432 * ((((~x) & y) & z) & (~t)))) + (4237461761 * (((x & y) & z) & (~t)))) + (1586201895 * ((((~x) & (~y)) & (~z)) & t))) + (145269760 * (((x & (~y)) & (~z)) & t))) + (871388371 * ((((~x) & y) & (~z)) & t))) + (3259500211 * (((x & y) & (~z)) & t))) + (835096639 * ((((~x) & (~y)) & z) & t))) + (1409825489 * (((x & (~y)) & z) & t))) + (2846605215 * ((((~x) & y) & z) & t))) + (2977776640 * (((x & y) & z) & t))) == 0) == (((((((((((((((((1829841920 * ((((~x) & (~y)) & (~z)) & (~t))) + (3734097121 * (((x & (~y)) & (~z)) & (~t)))) + (627801413 * ((((~x) & y) & (~z)) & (~t)))) + (4241552845 * (((x & y) & (~z)) & (~t)))) + (3299492864 * ((((~x) & (~y)) & z) & (~t)))) + (3317160960 * (((x & (~y)) & z) & (~t)))) + (4047156224 * ((((~x) & y) & z) & (~t)))) + (3187264793 * (((x & y) & z) & (~t)))) + (2417915087 * ((((~x) & (~y)) & (~z)) & t))) + (900203520 * (((x & (~y)) & (~z)) & t))) + (603671707 * ((((~x) & y) & (~z)) & t))) + (4283837307 * (((x & y) & (~z)) & t))) + (3756042791 * ((((~x) & (~y)) & z) & t))) + (144435817 * (((x & (~y)) & z) & t))) + (1153354375 * ((((~x) & y) & z) & t))) + (636199936 * (((x & y) & z) & t))) == 0)
+inclusion-union-64-unsat	inclusion	64	unsat	(((x + y) + (x & y)) == 0) == ((x | y) == 0)
+inclusion-union-64-sat	inclusion	64	sat	(((x + y) + (x & y)) == 0) == ((x ^ y) == 0)
+inclusion-equal-64-unsat	inclusion	64	unsat	(((3 * x) + (5 * y)) == (8 * (x & y))) == (x == y)
+inclusion-equal-64-sat	inclusion	64	sat	(((3 * x) + (5 * y)) == (8 * (x & y))) == ((x | y) == 0)
+inclusion-majority-64-unsat	inclusion	64	unsat	((((x & y) + (3 * (x & z))) + (5 * (y & z))) == 0) == ((((x & y) | (x & z)) | (y & z)) == 0)
+inclusion-majority-64-sat	inclusion	64	sat	((((x & y) + (3 * (x & z))) + (5 * (y & z))) == 0) == (((x & y) | (y & z)) == 0)
+inclusion-parity-64-unsat	inclusion	64	unsat	((((x + y) + z) + (6 * ((x & y) & z))) == (2 * (((x & y) | (x & z)) | (y & z)))) == (((x ^ y) ^ z) == 0)
+inclusion-parity-64-sat	inclusion	64	sat	((((x + y) + z) + (6 * ((x & y) & z))) == (2 * (((x & y) | (x & z)) | (y & z)))) == ((((x ^ y) ^ z) ^ ((x & y) & z)) == 0)
+inclusion-prefix-64-unsat	inclusion	64	unsat	((((((7 * x) + (9 * y)) + (2 * ((x ^ y) & z))) - (16 * (x & y))) << 32) == 0) == (((x ^ y) << 32) == 0)
+inclusion-prefix-64-sat	inclusion	64	sat	((((((7 * x) + (9 * y)) + (2 * ((x ^ y) & z))) - (16 * (x & y))) << 32) == 0) == (((x ^ y) << 33) == 0)
+inclusion-top-64-unsat	inclusion	64	unsat	((x + y) == 0) == (((x + y) + ((x & (~y)) << 63)) == 0)
+inclusion-top-64-sat	inclusion	64	sat	((x + y) == 0) == (((x + y) + ((x & (~y)) << 62)) == 0)
+inclusion-delay-64-unsat	inclusion	64	unsat	((x + (y << 32)) == 0) == ((((13 * x) + (55834574848 * y)) + ((x & z) << 32)) == 0)
+inclusion-delay-64-sat	inclusion	64	sat	((x + (y << 32)) == 0) == ((((13 * x) + (55834574848 * y)) + ((x & z) << 31)) == 0)
+inclusion-offset-64-unsat	inclusion	64	unsat	((((5 * (x ^ y)) + (12884901888 * (y | z))) + 30064771072) == 0) == (((((35 * (x ^ y)) + (90194313216 * (y | z))) + 210453397504) + ((x & (~y)) << 32)) == 0)
+inclusion-offset-64-sat	inclusion	64	sat	((((5 * (x ^ y)) + (12884901888 * (y | z))) + 30064771072) == 0) == (((((35 * (x ^ y)) + (90194313216 * (y | z))) + 210453397504) + ((x & (~y)) << 31)) == 0)
+inclusion-mux-64-unsat	inclusion	64	unsat	((((37 * ((x & y) | ((~x) & z))) + ((y ^ z) << 32)) + 21474836480) == 0) == (((((111 * ((x & y) | ((~x) & z))) + (12884901888 * (y ^ z))) + 64424509440) + ((((x & y) | ((~x) & z)) & t) << 32)) == 0)
+inclusion-mux-64-sat	inclusion	64	sat	((((37 * ((x & y) | ((~x) & z))) + ((y ^ z) << 32)) + 21474836480) == 0) == (((((111 * ((x & y) | ((~x) & z))) + (12884901888 * (y ^ z))) + 64424509440) + ((((x & y) | ((~x) & z)) & t) << 31)) == 0)
+inclusion-implies-64-unsat	inclusion	64	unsat	~((((3 * x) + (11 * y)) + (5 * (x & y))) == 0) | ((x & z) == 0)
+inclusion-implies-64-sat	inclusion	64	sat	~((((3 * x) + (11 * y)) + (5 * (x & y))) == 0) | ((x | z) == 0)
+inclusion-shorter-64-unsat	inclusion	64	unsat	~(((5 * (x ^ y)) + (12884901888 * z)) == 0) | ((((15 * (x ^ y)) + (38654705664 * z)) << 1) == 0)
+inclusion-shorter-64-sat	inclusion	64	sat	~(((5 * (x ^ y)) + (12884901888 * z)) == 0) | ((((15 * (x ^ y)) + (34359738368 * z)) << 1) == 0)
+inclusion-complement-64-unsat	inclusion	64	unsat	(((x + y) << 63) == 0) != (((~(x ^ y)) << 63) == 0)
+inclusion-complement-64-sat	inclusion	64	sat	(((x + y) << 63) == 0) != (((x ^ y) << 63) == 0)
+inclusion-dense3-64-unsat	inclusion	64	unsat	(((((((((6291456 * (((~x) & (~y)) & (~z))) + (9 * ((x & (~y)) & (~z)))) + (13 * (((~x) & y) & (~z)))) + (13013498668046718997 * ((x & y) & (~z)))) + (2516536795926102016 * (((~x) & (~y)) & z))) + (2287087514756499375 * ((x & (~y)) & z))) + (381889043119483349 * (((~x) & y) & z))) + (7676688032626813053 * ((x & y) & z))) == 0) == (((((((((7275615363786604544 * (((~x) & (~y)) & (~z))) + (9872666051140322069 * ((x & (~y)) & (~z)))) + (16310164655930104265 * (((~x) & y) & (~z)))) + (11378299533222395697 * ((x & y) & (~z)))) + (3935506168853561344 * (((~x) & (~y)) & z))) + (15973537815907667011 * ((x & (~y)) & z))) + (3612001231950839281 * (((~x) & y) & z))) + (2511451594209713529 * ((x & y) & z))) == 0)
+inclusion-dense3-64-sat	inclusion	64	sat	(((((((((6291456 * (((~x) & (~y)) & (~z))) + (9 * ((x & (~y)) & (~z)))) + (13 * (((~x) & y) & (~z)))) + (13013498668046718997 * ((x & y) & (~z)))) + (2516536795926102016 * (((~x) & (~y)) & z))) + (2287087514756499375 * ((x & (~y)) & z))) + (381889043119483349 * (((~x) & y) & z))) + (7676688032626813053 * ((x & y) & z))) == 0) == (((((((((7275615363786604544 * (((~x) & (~y)) & (~z))) + (9872666051140322069 * ((x & (~y)) & (~z)))) + (16310169053976615369 * (((~x) & y) & (~z)))) + (11378299533222395697 * ((x & y) & (~z)))) + (3935506168853561344 * (((~x) & (~y)) & z))) + (15973537815907667011 * ((x & (~y)) & z))) + (3612001231950839281 * (((~x) & y) & z))) + (2511451594209713529 * ((x & y) & z))) == 0)
+inclusion-dense4-64-unsat	inclusion	64	unsat	(((((((((((((((((6291456 * ((((~x) & (~y)) & (~z)) & (~t))) + (9 * (((x & (~y)) & (~z)) & (~t)))) + (13 * ((((~x) & y) & (~z)) & (~t)))) + (3169864155341804919 * (((x & y) & (~z)) & (~t)))) + (10362502191815589888 * ((((~x) & (~y)) & z) & (~t)))) + (2976508882380123457 * (((x & (~y)) & z) & (~t)))) + (17385399133351183713 * ((((~x) & y) & z) & (~t)))) + (18297321729785069568 * (((x & y) & z) & (~t)))) + (9185190837082003441 * ((((~x) & (~y)) & (~z)) & t))) + (13430856054038593536 * (((x & (~y)) & (~z)) & t))) + (2027238729791307776 * ((((~x) & y) & (~z)) & t))) + (616733347218980864 * (((x & y) & (~z)) & t))) + (10743795672703565824 * ((((~x) & (~y)) & z) & t))) + (4739691700129011039 * (((x & (~y)) & z) & t))) + (12150506716130760151 * ((((~x) & y) & z) & t))) + (16665789328456155136 * (((x & y) & z) & t))) == 0) == (((((((((((((((((3056336306584944640 * ((((~x) & (~y)) & (~z)) & (~t))) + (5049111300452926371 * (((x & (~y)) & (~z)) & (~t)))) + (7293169563413915855 * ((((~x) & y) & (~z)) & (~t)))) + (1958225762434042077 * (((x & y) & (~z)) & (~t)))) + (5099545852819537920 * ((((~x) & (~y)) & z) & (~t)))) + (2247538862808251147 * (((x & (~y)) & z) & (~t)))) + (12490735352856210539 * ((((~x) & y) & z) & (~t)))) + (17021650850010890240 * (((x & y) & z) & (~t)))) + (16018186507898711195 * ((((~x) & (~y)) & (~z)) & t))) + (5295462518794223616 * (((x & (~y)) & (~z)) & t))) + (16096470656150929408 * ((((~x) & y) & (~z)) & t))) + (6082186689803976704 * (((x & y) & (~z)) & t))) + (6738407261802070016 * ((((~x) & (~y)) & z) & t))) + (4513803518172965333 * (((x & (~y)) & z) & t))) + (11030901473689289981 * ((((~x) & y) & z) & t))) + (458890287232581632 * (((x & y) & z) & t))) == 0)
+inclusion-dense4-64-sat	inclusion	64	sat	(((((((((((((((((6291456 * ((((~x) & (~y)) & (~z)) & (~t))) + (9 * (((x & (~y)) & (~z)) & (~t)))) + (13 * ((((~x) & y) & (~z)) & (~t)))) + (3169864155341804919 * (((x & y) & (~z)) & (~t)))) + (10362502191815589888 * ((((~x) & (~y)) & z) & (~t)))) + (2976508882380123457 * (((x & (~y)) & z) & (~t)))) + (17385399133351183713 * ((((~x) & y) & z) & (~t)))) + (18297321729785069568 * (((x & y) & z) & (~t)))) + (9185190837082003441 * ((((~x) & (~y)) & (~z)) & t))) + (13430856054038593536 * (((x & (~y)) & (~z)) & t))) + (2027238729791307776 * ((((~x) & y) & (~z)) & t))) + (616733347218980864 * (((x & y) & (~z)) & t))) + (10743795672703565824 * ((((~x) & (~y)) & z) & t))) + (4739691700129011039 * (((x & (~y)) & z) & t))) + (12150506716130760151 * ((((~x) & y) & z) & t))) + (16665789328456155136 * (((x & y) & z) & t))) == 0) == (((((((((((((((((3056336306584944640 * ((((~x) & (~y)) & (~z)) & (~t))) + (5049111300452926371 * (((x & (~y)) & (~z)) & (~t)))) + (7293173961460426959 * ((((~x) & y) & (~z)) & (~t)))) + (1958225762434042077 * (((x & y) & (~z)) & (~t)))) + (5099545852819537920 * ((((~x) & (~y)) & z) & (~t)))) + (2247538862808251147 * (((x & (~y)) & z) & (~t)))) + (12490735352856210539 * ((((~x) & y) & z) & (~t)))) + (17021650850010890240 * (((x & y) & z) & (~t)))) + (16018186507898711195 * ((((~x) & (~y)) & (~z)) & t))) + (5295462518794223616 * (((x & (~y)) & (~z)) & t))) + (16096470656150929408 * ((((~x) & y) & (~z)) & t))) + (6082186689803976704 * (((x & y) & (~z)) & t))) + (6738407261802070016 * ((((~x) & (~y)) & z) & t))) + (4513803518172965333 * (((x & (~y)) & z) & t))) + (11030901473689289981 * ((((~x) & y) & z) & t))) + (458890287232581632 * (((x & y) & z) & t))) == 0)
+inclusion-union-127-unsat	inclusion	127	unsat	(((x + y) + (x & y)) == 0) == ((x | y) == 0)
+inclusion-union-127-sat	inclusion	127	sat	(((x + y) + (x & y)) == 0) == ((x ^ y) == 0)
+inclusion-equal-127-unsat	inclusion	127	unsat	(((3 * x) + (5 * y)) == (8 * (x & y))) == (x == y)
+inclusion-equal-127-sat	inclusion	127	sat	(((3 * x) + (5 * y)) == (8 * (x & y))) == ((x | y) == 0)
+inclusion-majority-127-unsat	inclusion	127	unsat	((((x & y) + (3 * (x & z))) + (5 * (y & z))) == 0) == ((((x & y) | (x & z)) | (y & z)) == 0)
+inclusion-majority-127-sat	inclusion	127	sat	((((x & y) + (3 * (x & z))) + (5 * (y & z))) == 0) == (((x & y) | (y & z)) == 0)
+inclusion-parity-127-unsat	inclusion	127	unsat	((((x + y) + z) + (6 * ((x & y) & z))) == (2 * (((x & y) | (x & z)) | (y & z)))) == (((x ^ y) ^ z) == 0)
+inclusion-parity-127-sat	inclusion	127	sat	((((x + y) + z) + (6 * ((x & y) & z))) == (2 * (((x & y) | (x & z)) | (y & z)))) == ((((x ^ y) ^ z) ^ ((x & y) & z)) == 0)
+inclusion-prefix-127-unsat	inclusion	127	unsat	((((((7 * x) + (9 * y)) + (2 * ((x ^ y) & z))) - (16 * (x & y))) << 63) == 0) == (((x ^ y) << 63) == 0)
+inclusion-prefix-127-sat	inclusion	127	sat	((((((7 * x) + (9 * y)) + (2 * ((x ^ y) & z))) - (16 * (x & y))) << 63) == 0) == (((x ^ y) << 64) == 0)
+inclusion-top-127-unsat	inclusion	127	unsat	((x + y) == 0) == (((x + y) + ((x & (~y)) << 126)) == 0)
+inclusion-top-127-sat	inclusion	127	sat	((x + y) == 0) == (((x + y) + ((x & (~y)) << 125)) == 0)
+inclusion-delay-127-unsat	inclusion	127	unsat	((x + (y << 63)) == 0) == ((((13 * x) + (119903836479112085504 * y)) + ((x & z) << 64)) == 0)
+inclusion-delay-127-sat	inclusion	127	sat	((x + (y << 63)) == 0) == ((((13 * x) + (119903836479112085504 * y)) + ((x & z) << 63)) == 0)
+inclusion-offset-127-unsat	inclusion	127	unsat	((((5 * (x ^ y)) + (27670116110564327424 * (y | z))) + 64563604257983430656) == 0) == (((((35 * (x ^ y)) + (193690812773950291968 * (y | z))) + 451945229805884014592) + ((x & (~y)) << 64)) == 0)
+inclusion-offset-127-sat	inclusion	127	sat	((((5 * (x ^ y)) + (27670116110564327424 * (y | z))) + 64563604257983430656) == 0) == (((((35 * (x ^ y)) + (193690812773950291968 * (y | z))) + 451945229805884014592) + ((x & (~y)) << 63)) == 0)
+inclusion-mux-127-unsat	inclusion	127	unsat	((((37 * ((x & y) | ((~x) & z))) + ((y ^ z) << 63)) + 46116860184273879040) == 0) == (((((111 * ((x & y) | ((~x) & z))) + (27670116110564327424 * (y ^ z))) + 138350580552821637120) + ((((x & y) | ((~x) & z)) & t) << 64)) == 0)
+inclusion-mux-127-sat	inclusion	127	sat	((((37 * ((x & y) | ((~x) & z))) + ((y ^ z) << 63)) + 46116860184273879040) == 0) == (((((111 * ((x & y) | ((~x) & z))) + (27670116110564327424 * (y ^ z))) + 138350580552821637120) + ((((x & y) | ((~x) & z)) & t) << 63)) == 0)
+inclusion-implies-127-unsat	inclusion	127	unsat	~((((3 * x) + (11 * y)) + (5 * (x & y))) == 0) | ((x & z) == 0)
+inclusion-implies-127-sat	inclusion	127	sat	~((((3 * x) + (11 * y)) + (5 * (x & y))) == 0) | ((x | z) == 0)
+inclusion-shorter-127-unsat	inclusion	127	unsat	~(((5 * (x ^ y)) + (27670116110564327424 * z)) == 0) | ((((15 * (x ^ y)) + (83010348331692982272 * z)) << 1) == 0)
+inclusion-shorter-127-sat	inclusion	127	sat	~(((5 * (x ^ y)) + (27670116110564327424 * z)) == 0) | ((((15 * (x ^ y)) + (73786976294838206464 * z)) << 1) == 0)
+inclusion-complement-127-unsat	inclusion	127	unsat	(((x + y) << 126) == 0) != (((~(x ^ y)) << 126) == 0)
+inclusion-complement-127-sat	inclusion	127	sat	(((x + y) << 126) == 0) != (((x ^ y) << 126) == 0)
+inclusion-dense3-127-unsat	inclusion	127	unsat	(((((((((13194139533312 * (((~x) & (~y)) & (~z))) + (9 * ((x & (~y)) & (~z)))) + (13 * (((~x) & y) & (~z)))) + (46685518877052595610809576440488525824 * ((x & y) & (~z)))) + (155821705995997483973225506329157697536 * (((~x) & (~y)) & z))) + (151280198560063623055692640707689832237 * ((x & (~y)) & z))) + (92007835296601265608561029178646331573 * (((~x) & y) & z))) + (82635842649287295889838088341615017984 * ((x & y) & z))) == 0) == (((((((((90948243710877124722060548436033273856 * (((~x) & (~y)) & (~z))) + (110768099390774274983140787744968914011 * ((x & (~y)) & (~z)))) + (141093789846660501520576883352336350567 * (((~x) & y) & (~z)))) + (126975100532781495460359421110295461888 * ((x & y) & (~z)))) + (19279504757426087286961648539369734144 * (((~x) & (~y)) & z))) + (30228777956764367790023888723684483783 * ((x & (~y)) & z))) + (88194282893638448269494389532407806303 * (((~x) & y) & z))) + (70900036769321426992797041674592190464 * ((x & y) & z))) == 0)
+inclusion-dense3-127-sat	inclusion	127	sat	(((((((((13194139533312 * (((~x) & (~y)) & (~z))) + (9 * ((x & (~y)) & (~z)))) + (13 * (((~x) & y) & (~z)))) + (46685518877052595610809576440488525824 * ((x & y) & (~z)))) + (155821705995997483973225506329157697536 * (((~x) & (~y)) & z))) + (151280198560063623055692640707689832237 * ((x & (~y)) & z))) + (92007835296601265608561029178646331573 * (((~x) & y) & z))) + (82635842649287295889838088341615017984 * ((x & y) & z))) == 0) == (((((((((90948243710877124722060548436033273856 * (((~x) & (~y)) & (~z))) + (110768099390774274983140787744968914011 * ((x & (~y)) & (~z)))) + (141093789846641158707463049285541051751 * (((~x) & y) & (~z)))) + (126975100532781495460359421110295461888 * ((x & y) & (~z)))) + (19279504757426087286961648539369734144 * (((~x) & (~y)) & z))) + (30228777956764367790023888723684483783 * ((x & (~y)) & z))) + (88194282893638448269494389532407806303 * (((~x) & y) & z))) + (70900036769321426992797041674592190464 * ((x & y) & z))) == 0)
+inclusion-dense4-127-unsat	inclusion	127	unsat	(((((((((((((((((13194139533312 * ((((~x) & (~y)) & (~z)) & (~t))) + (9 * (((x & (~y)) & (~z)) & (~t)))) + (13 * ((((~x) & y) & (~z)) & (~t)))) + (24554299514542234246497178672053616640 * (((x & y) & (~z)) & (~t)))) + (53214392755956072174013341235852830375 * ((((~x) & (~y)) & z) & (~t)))) + (42292100924128155649552393537127265639 * (((x & (~y)) & z) & (~t)))) + (62329768309645530742939637059007021056 * ((((~x) & y) & z) & (~t)))) + (123978986796481643937728772313001996899 * (((x & y) & z) & (~t)))) + (124713503892011002280923191338408672221 * ((((~x) & (~y)) & (~z)) & t))) + (1990647937618723761933514818677899264 * (((x & (~y)) & (~z)) & t))) + (166074109758204078249991294686339268608 * ((((~x) & y) & (~z)) & t))) + (168287514855918534238998826768108879872 * (((x & y) & (~z)) & t))) + (109285558487334168251359124213936947200 * ((((~x) & (~y)) & z) & t))) + (68838344033596152718524502117345836889 * (((x & (~y)) & z) & t))) + (62479589230660971807171878559301371899 * ((((~x) & y) & z) & t))) + (120998626774006549015729263794671359203 * (((x & y) & z) & t))) == 0) == (((((((((((((((((106125661831844337603350477979317698560 * ((((~x) & (~y)) & (~z)) & (~t))) + (151475142732114632867755096782231645843 * (((x & (~y)) & (~z)) & (~t)))) + (105369972750558111947415716564002460031 * ((((~x) & y) & (~z)) & (~t)))) + (108944098415278127704150194064898129920 * (((x & y) & (~z)) & (~t)))) + (45193079375697567489922546228289491965 * ((((~x) & (~y)) & z) & (~t)))) + (82382801915897547070824245375148907069 * (((x & (~y)) & z) & (~t)))) + (30025402407356217043304065671205224448 * ((((~x) & y) & z) & (~t)))) + (15405749129841771132564087784713750097 * (((x & y) & z) & (~t)))) + (89221944726560173618879850043143438959 * ((((~x) & (~y)) & (~z)) & t))) + (147219029062964786995373848647249690624 * (((x & (~y)) & (~z)) & t))) + (161545199375501460269816296087239000064 * ((((~x) & y) & (~z)) & t))) + (23929233316712730010477107482428702720 * (((x & y) & (~z)) & t))) + (47132426254749279880944809475152281600 * ((((~x) & (~y)) & z) & t))) + (79603398045304675629565188637273320963 * (((x & (~y)) & z) & t))) + (72200921816168922299442417491805883481 * ((((~x) & y) & z) & t))) + (152326918846834311464437172629203417553 * (((x & y) & z) & t))) == 0)
+inclusion-dense4-127-sat	inclusion	127	sat	(((((((((((((((((13194139533312 * ((((~x) & (~y)) & (~z)) & (~t))) + (9 * (((x & (~y)) & (~z)) & (~t)))) + (13 * ((((~x) & y) & (~z)) & (~t)))) + (24554299514542234246497178672053616640 * (((x & y) & (~z)) & (~t)))) + (53214392755956072174013341235852830375 * ((((~x) & (~y)) & z) & (~t)))) + (42292100924128155649552393537127265639 * (((x & (~y)) & z) & (~t)))) + (62329768309645530742939637059007021056 * ((((~x) & y) & z) & (~t)))) + (123978986796481643937728772313001996899 * (((x & y) & z) & (~t)))) + (124713503892011002280923191338408672221 * ((((~x) & (~y)) & (~z)) & t))) + (1990647937618723761933514818677899264 * (((x & (~y)) & (~z)) & t))) + (166074109758204078249991294686339268608 * ((((~x) & y) & (~z)) & t))) + (168287514855918534238998826768108879872 * (((x & y) & (~z)) & t))) + (109285558487334168251359124213936947200 * ((((~x) & (~y)) & z) & t))) + (68838344033596152718524502117345836889 * (((x & (~y)) & z) & t))) + (62479589230660971807171878559301371899 * ((((~x) & y) & z) & t))) + (120998626774006549015729263794671359203 * (((x & y) & z) & t))) == 0) == (((((((((((((((((106125661831844337603350477979317698560 * ((((~x) & (~y)) & (~z)) & (~t))) + (151475142732114632867755096782231645843 * (((x & (~y)) & (~z)) & (~t)))) + (105369972750538769134301882497207161215 * ((((~x) & y) & (~z)) & (~t)))) + (108944098415278127704150194064898129920 * (((x & y) & (~z)) & (~t)))) + (45193079375697567489922546228289491965 * ((((~x) & (~y)) & z) & (~t)))) + (82382801915897547070824245375148907069 * (((x & (~y)) & z) & (~t)))) + (30025402407356217043304065671205224448 * ((((~x) & y) & z) & (~t)))) + (15405749129841771132564087784713750097 * (((x & y) & z) & (~t)))) + (89221944726560173618879850043143438959 * ((((~x) & (~y)) & (~z)) & t))) + (147219029062964786995373848647249690624 * (((x & (~y)) & (~z)) & t))) + (161545199375501460269816296087239000064 * ((((~x) & y) & (~z)) & t))) + (23929233316712730010477107482428702720 * (((x & y) & (~z)) & t))) + (47132426254749279880944809475152281600 * ((((~x) & (~y)) & z) & t))) + (79603398045304675629565188637273320963 * (((x & (~y)) & z) & t))) + (72200921816168922299442417491805883481 * ((((~x) & y) & z) & t))) + (152326918846834311464437172629203417553 * (((x & y) & z) & t))) == 0)
+inclusion-delay0-8	inclusion	8	unsat	~((5*(x^y) + 24*z + 0)==0) | (((15*(x^y) + 72*z + 0 + (((x^y)&a)<<4)) << 1)==0)
+inclusion-early0-8	inclusion	8	sat	~((5*(x^y) + 24*z + 0)==0) | (((15*(x^y) + 72*z + 0 + (((x^y)&a)<<3)) << 1)==0)
+inclusion-reverse0-8	inclusion	8	sat	~(((15*(x^y) + 72*z + 0 + (((x^y)&a)<<4)) << 1)==0) | ((5*(x^y) + 24*z + 0)==0)
+inclusion-delay1-8	inclusion	8	unsat	~((5*(x|y) + 24*(z&t) + 24)==0) | (((15*(x|y) + 72*(z&t) + 72 + (((x|y)&a)<<3)) << 2)==0)
+inclusion-early1-8	inclusion	8	sat	~((5*(x|y) + 24*(z&t) + 24)==0) | (((15*(x|y) + 72*(z&t) + 72 + (((x|y)&a)<<2)) << 2)==0)
+inclusion-reverse1-8	inclusion	8	sat	~(((15*(x|y) + 72*(z&t) + 72 + (((x|y)&a)<<3)) << 2)==0) | ((5*(x|y) + 24*(z&t) + 24)==0)
+inclusion-delay2-8	inclusion	8	unsat	~((5*((x&y)|((~x)&z)) + 12*t + 24)==0) | (((15*((x&y)|((~x)&z)) + 36*t + 72 + ((((x&y)|((~x)&z))&a)<<3)) << 3)==0)
+inclusion-early2-8	inclusion	8	sat	~((5*((x&y)|((~x)&z)) + 12*t + 24)==0) | (((15*((x&y)|((~x)&z)) + 36*t + 72 + ((((x&y)|((~x)&z))&a)<<2)) << 3)==0)
+inclusion-reverse2-8	inclusion	8	sat	~(((15*((x&y)|((~x)&z)) + 36*t + 72 + ((((x&y)|((~x)&z))&a)<<3)) << 3)==0) | ((5*((x&y)|((~x)&z)) + 12*t + 24)==0)
+inclusion-delay3-8	inclusion	8	unsat	~((5*((x^z)&y) + 12*(y^t) + 36)==0) | (((15*((x^z)&y) + 36*(y^t) + 108 + (((x^z)&y&a)<<2)) << 4)==0)
+inclusion-early3-8	inclusion	8	sat	~((5*((x^z)&y) + 12*(y^t) + 36)==0) | (((15*((x^z)&y) + 36*(y^t) + 108 + (((x^z)&y&a)<<1)) << 4)==0)
+inclusion-reverse3-8	inclusion	8	sat	~(((15*((x^z)&y) + 36*(y^t) + 108 + (((x^z)&y&a)<<2)) << 4)==0) | ((5*((x^z)&y) + 12*(y^t) + 36)==0)
+inclusion-restricted-8	inclusion	8	unsat	~(3*x+5*y-8*(x&y)==0) | (((x^y)&z)==0)
+inclusion-unrestricted-8	inclusion	8	sat	~(3*x+5*y-8*(x&y)==0) | (((x|y)&z)==0)
+inclusion-delay0-16	inclusion	16	unsat	~((5*(x^y) + 384*z + 0)==0) | (((15*(x^y) + 1152*z + 0 + (((x^y)&a)<<8)) << 1)==0)
+inclusion-early0-16	inclusion	16	sat	~((5*(x^y) + 384*z + 0)==0) | (((15*(x^y) + 1152*z + 0 + (((x^y)&a)<<7)) << 1)==0)
+inclusion-reverse0-16	inclusion	16	sat	~(((15*(x^y) + 1152*z + 0 + (((x^y)&a)<<8)) << 1)==0) | ((5*(x^y) + 384*z + 0)==0)
+inclusion-delay1-16	inclusion	16	unsat	~((5*(x|y) + 384*(z&t) + 384)==0) | (((15*(x|y) + 1152*(z&t) + 1152 + (((x|y)&a)<<7)) << 2)==0)
+inclusion-early1-16	inclusion	16	sat	~((5*(x|y) + 384*(z&t) + 384)==0) | (((15*(x|y) + 1152*(z&t) + 1152 + (((x|y)&a)<<6)) << 2)==0)
+inclusion-reverse1-16	inclusion	16	sat	~(((15*(x|y) + 1152*(z&t) + 1152 + (((x|y)&a)<<7)) << 2)==0) | ((5*(x|y) + 384*(z&t) + 384)==0)
+inclusion-delay2-16	inclusion	16	unsat	~((5*((x&y)|((~x)&z)) + 192*t + 384)==0) | (((15*((x&y)|((~x)&z)) + 576*t + 1152 + ((((x&y)|((~x)&z))&a)<<7)) << 3)==0)
+inclusion-early2-16	inclusion	16	sat	~((5*((x&y)|((~x)&z)) + 192*t + 384)==0) | (((15*((x&y)|((~x)&z)) + 576*t + 1152 + ((((x&y)|((~x)&z))&a)<<6)) << 3)==0)
+inclusion-reverse2-16	inclusion	16	sat	~(((15*((x&y)|((~x)&z)) + 576*t + 1152 + ((((x&y)|((~x)&z))&a)<<7)) << 3)==0) | ((5*((x&y)|((~x)&z)) + 192*t + 384)==0)
+inclusion-delay3-16	inclusion	16	unsat	~((5*((x^z)&y) + 192*(y^t) + 576)==0) | (((15*((x^z)&y) + 576*(y^t) + 1728 + (((x^z)&y&a)<<6)) << 4)==0)
+inclusion-early3-16	inclusion	16	sat	~((5*((x^z)&y) + 192*(y^t) + 576)==0) | (((15*((x^z)&y) + 576*(y^t) + 1728 + (((x^z)&y&a)<<5)) << 4)==0)
+inclusion-reverse3-16	inclusion	16	sat	~(((15*((x^z)&y) + 576*(y^t) + 1728 + (((x^z)&y&a)<<6)) << 4)==0) | ((5*((x^z)&y) + 192*(y^t) + 576)==0)
+inclusion-restricted-16	inclusion	16	unsat	~(3*x+5*y-8*(x&y)==0) | (((x^y)&z)==0)
+inclusion-unrestricted-16	inclusion	16	sat	~(3*x+5*y-8*(x&y)==0) | (((x|y)&z)==0)
+inclusion-delay0-24	inclusion	24	unsat	~((5*(x^y) + 6144*z + 0)==0) | (((15*(x^y) + 18432*z + 0 + (((x^y)&a)<<12)) << 1)==0)
+inclusion-early0-24	inclusion	24	sat	~((5*(x^y) + 6144*z + 0)==0) | (((15*(x^y) + 18432*z + 0 + (((x^y)&a)<<11)) << 1)==0)
+inclusion-reverse0-24	inclusion	24	sat	~(((15*(x^y) + 18432*z + 0 + (((x^y)&a)<<12)) << 1)==0) | ((5*(x^y) + 6144*z + 0)==0)
+inclusion-delay1-24	inclusion	24	unsat	~((5*(x|y) + 6144*(z&t) + 6144)==0) | (((15*(x|y) + 18432*(z&t) + 18432 + (((x|y)&a)<<11)) << 2)==0)
+inclusion-early1-24	inclusion	24	sat	~((5*(x|y) + 6144*(z&t) + 6144)==0) | (((15*(x|y) + 18432*(z&t) + 18432 + (((x|y)&a)<<10)) << 2)==0)
+inclusion-reverse1-24	inclusion	24	sat	~(((15*(x|y) + 18432*(z&t) + 18432 + (((x|y)&a)<<11)) << 2)==0) | ((5*(x|y) + 6144*(z&t) + 6144)==0)
+inclusion-delay2-24	inclusion	24	unsat	~((5*((x&y)|((~x)&z)) + 3072*t + 6144)==0) | (((15*((x&y)|((~x)&z)) + 9216*t + 18432 + ((((x&y)|((~x)&z))&a)<<11)) << 3)==0)
+inclusion-early2-24	inclusion	24	sat	~((5*((x&y)|((~x)&z)) + 3072*t + 6144)==0) | (((15*((x&y)|((~x)&z)) + 9216*t + 18432 + ((((x&y)|((~x)&z))&a)<<10)) << 3)==0)
+inclusion-reverse2-24	inclusion	24	sat	~(((15*((x&y)|((~x)&z)) + 9216*t + 18432 + ((((x&y)|((~x)&z))&a)<<11)) << 3)==0) | ((5*((x&y)|((~x)&z)) + 3072*t + 6144)==0)
+inclusion-delay3-24	inclusion	24	unsat	~((5*((x^z)&y) + 3072*(y^t) + 9216)==0) | (((15*((x^z)&y) + 9216*(y^t) + 27648 + (((x^z)&y&a)<<10)) << 4)==0)
+inclusion-early3-24	inclusion	24	sat	~((5*((x^z)&y) + 3072*(y^t) + 9216)==0) | (((15*((x^z)&y) + 9216*(y^t) + 27648 + (((x^z)&y&a)<<9)) << 4)==0)
+inclusion-reverse3-24	inclusion	24	sat	~(((15*((x^z)&y) + 9216*(y^t) + 27648 + (((x^z)&y&a)<<10)) << 4)==0) | ((5*((x^z)&y) + 3072*(y^t) + 9216)==0)
+inclusion-restricted-24	inclusion	24	unsat	~(3*x+5*y-8*(x&y)==0) | (((x^y)&z)==0)
+inclusion-unrestricted-24	inclusion	24	sat	~(3*x+5*y-8*(x&y)==0) | (((x|y)&z)==0)
+inclusion-delay0-32	inclusion	32	unsat	~((5*(x^y) + 98304*z + 0)==0) | (((15*(x^y) + 294912*z + 0 + (((x^y)&a)<<16)) << 1)==0)
+inclusion-early0-32	inclusion	32	sat	~((5*(x^y) + 98304*z + 0)==0) | (((15*(x^y) + 294912*z + 0 + (((x^y)&a)<<15)) << 1)==0)
+inclusion-reverse0-32	inclusion	32	sat	~(((15*(x^y) + 294912*z + 0 + (((x^y)&a)<<16)) << 1)==0) | ((5*(x^y) + 98304*z + 0)==0)
+inclusion-delay1-32	inclusion	32	unsat	~((5*(x|y) + 98304*(z&t) + 98304)==0) | (((15*(x|y) + 294912*(z&t) + 294912 + (((x|y)&a)<<15)) << 2)==0)
+inclusion-early1-32	inclusion	32	sat	~((5*(x|y) + 98304*(z&t) + 98304)==0) | (((15*(x|y) + 294912*(z&t) + 294912 + (((x|y)&a)<<14)) << 2)==0)
+inclusion-reverse1-32	inclusion	32	sat	~(((15*(x|y) + 294912*(z&t) + 294912 + (((x|y)&a)<<15)) << 2)==0) | ((5*(x|y) + 98304*(z&t) + 98304)==0)
+inclusion-delay2-32	inclusion	32	unsat	~((5*((x&y)|((~x)&z)) + 49152*t + 98304)==0) | (((15*((x&y)|((~x)&z)) + 147456*t + 294912 + ((((x&y)|((~x)&z))&a)<<15)) << 3)==0)
+inclusion-early2-32	inclusion	32	sat	~((5*((x&y)|((~x)&z)) + 49152*t + 98304)==0) | (((15*((x&y)|((~x)&z)) + 147456*t + 294912 + ((((x&y)|((~x)&z))&a)<<14)) << 3)==0)
+inclusion-reverse2-32	inclusion	32	sat	~(((15*((x&y)|((~x)&z)) + 147456*t + 294912 + ((((x&y)|((~x)&z))&a)<<15)) << 3)==0) | ((5*((x&y)|((~x)&z)) + 49152*t + 98304)==0)
+inclusion-delay3-32	inclusion	32	unsat	~((5*((x^z)&y) + 49152*(y^t) + 147456)==0) | (((15*((x^z)&y) + 147456*(y^t) + 442368 + (((x^z)&y&a)<<14)) << 4)==0)
+inclusion-early3-32	inclusion	32	sat	~((5*((x^z)&y) + 49152*(y^t) + 147456)==0) | (((15*((x^z)&y) + 147456*(y^t) + 442368 + (((x^z)&y&a)<<13)) << 4)==0)
+inclusion-reverse3-32	inclusion	32	sat	~(((15*((x^z)&y) + 147456*(y^t) + 442368 + (((x^z)&y&a)<<14)) << 4)==0) | ((5*((x^z)&y) + 49152*(y^t) + 147456)==0)
+inclusion-restricted-32	inclusion	32	unsat	~(3*x+5*y-8*(x&y)==0) | (((x^y)&z)==0)
+inclusion-unrestricted-32	inclusion	32	sat	~(3*x+5*y-8*(x&y)==0) | (((x|y)&z)==0)
+inclusion-delay0-63	inclusion	63	unsat	~((5*(x^y) + 6442450944*z + 0)==0) | (((15*(x^y) + 19327352832*z + 0 + (((x^y)&a)<<31)) << 1)==0)
+inclusion-early0-63	inclusion	63	sat	~((5*(x^y) + 6442450944*z + 0)==0) | (((15*(x^y) + 19327352832*z + 0 + (((x^y)&a)<<30)) << 1)==0)
+inclusion-reverse0-63	inclusion	63	sat	~(((15*(x^y) + 19327352832*z + 0 + (((x^y)&a)<<31)) << 1)==0) | ((5*(x^y) + 6442450944*z + 0)==0)
+inclusion-delay1-63	inclusion	63	unsat	~((5*(x|y) + 3221225472*(z&t) + 3221225472)==0) | (((15*(x|y) + 9663676416*(z&t) + 9663676416 + (((x|y)&a)<<31)) << 2)==0)
+inclusion-early1-63	inclusion	63	sat	~((5*(x|y) + 3221225472*(z&t) + 3221225472)==0) | (((15*(x|y) + 9663676416*(z&t) + 9663676416 + (((x|y)&a)<<30)) << 2)==0)
+inclusion-reverse1-63	inclusion	63	sat	~(((15*(x|y) + 9663676416*(z&t) + 9663676416 + (((x|y)&a)<<31)) << 2)==0) | ((5*(x|y) + 3221225472*(z&t) + 3221225472)==0)
+inclusion-delay2-63	inclusion	63	unsat	~((5*((x&y)|((~x)&z)) + 3221225472*t + 6442450944)==0) | (((15*((x&y)|((~x)&z)) + 9663676416*t + 19327352832 + ((((x&y)|((~x)&z))&a)<<30)) << 3)==0)
+inclusion-early2-63	inclusion	63	sat	~((5*((x&y)|((~x)&z)) + 3221225472*t + 6442450944)==0) | (((15*((x&y)|((~x)&z)) + 9663676416*t + 19327352832 + ((((x&y)|((~x)&z))&a)<<29)) << 3)==0)
+inclusion-reverse2-63	inclusion	63	sat	~(((15*((x&y)|((~x)&z)) + 9663676416*t + 19327352832 + ((((x&y)|((~x)&z))&a)<<30)) << 3)==0) | ((5*((x&y)|((~x)&z)) + 3221225472*t + 6442450944)==0)
+inclusion-delay3-63	inclusion	63	unsat	~((5*((x^z)&y) + 1610612736*(y^t) + 4831838208)==0) | (((15*((x^z)&y) + 4831838208*(y^t) + 14495514624 + (((x^z)&y&a)<<30)) << 4)==0)
+inclusion-early3-63	inclusion	63	sat	~((5*((x^z)&y) + 1610612736*(y^t) + 4831838208)==0) | (((15*((x^z)&y) + 4831838208*(y^t) + 14495514624 + (((x^z)&y&a)<<29)) << 4)==0)
+inclusion-reverse3-63	inclusion	63	sat	~(((15*((x^z)&y) + 4831838208*(y^t) + 14495514624 + (((x^z)&y&a)<<30)) << 4)==0) | ((5*((x^z)&y) + 1610612736*(y^t) + 4831838208)==0)
+inclusion-restricted-63	inclusion	63	unsat	~(3*x+5*y-8*(x&y)==0) | (((x^y)&z)==0)
+inclusion-unrestricted-63	inclusion	63	sat	~(3*x+5*y-8*(x&y)==0) | (((x|y)&z)==0)
+inclusion-delay0-64	inclusion	64	unsat	~((5*(x^y) + 6442450944*z + 0)==0) | (((15*(x^y) + 19327352832*z + 0 + (((x^y)&a)<<32)) << 1)==0)
+inclusion-early0-64	inclusion	64	sat	~((5*(x^y) + 6442450944*z + 0)==0) | (((15*(x^y) + 19327352832*z + 0 + (((x^y)&a)<<31)) << 1)==0)
+inclusion-reverse0-64	inclusion	64	sat	~(((15*(x^y) + 19327352832*z + 0 + (((x^y)&a)<<32)) << 1)==0) | ((5*(x^y) + 6442450944*z + 0)==0)
+inclusion-delay1-64	inclusion	64	unsat	~((5*(x|y) + 6442450944*(z&t) + 6442450944)==0) | (((15*(x|y) + 19327352832*(z&t) + 19327352832 + (((x|y)&a)<<31)) << 2)==0)
+inclusion-early1-64	inclusion	64	sat	~((5*(x|y) + 6442450944*(z&t) + 6442450944)==0) | (((15*(x|y) + 19327352832*(z&t) + 19327352832 + (((x|y)&a)<<30)) << 2)==0)
+inclusion-reverse1-64	inclusion	64	sat	~(((15*(x|y) + 19327352832*(z&t) + 19327352832 + (((x|y)&a)<<31)) << 2)==0) | ((5*(x|y) + 6442450944*(z&t) + 6442450944)==0)
+inclusion-delay2-64	inclusion	64	unsat	~((5*((x&y)|((~x)&z)) + 3221225472*t + 6442450944)==0) | (((15*((x&y)|((~x)&z)) + 9663676416*t + 19327352832 + ((((x&y)|((~x)&z))&a)<<31)) << 3)==0)
+inclusion-early2-64	inclusion	64	sat	~((5*((x&y)|((~x)&z)) + 3221225472*t + 6442450944)==0) | (((15*((x&y)|((~x)&z)) + 9663676416*t + 19327352832 + ((((x&y)|((~x)&z))&a)<<30)) << 3)==0)
+inclusion-reverse2-64	inclusion	64	sat	~(((15*((x&y)|((~x)&z)) + 9663676416*t + 19327352832 + ((((x&y)|((~x)&z))&a)<<31)) << 3)==0) | ((5*((x&y)|((~x)&z)) + 3221225472*t + 6442450944)==0)
+inclusion-delay3-64	inclusion	64	unsat	~((5*((x^z)&y) + 3221225472*(y^t) + 9663676416)==0) | (((15*((x^z)&y) + 9663676416*(y^t) + 28991029248 + (((x^z)&y&a)<<30)) << 4)==0)
+inclusion-early3-64	inclusion	64	sat	~((5*((x^z)&y) + 3221225472*(y^t) + 9663676416)==0) | (((15*((x^z)&y) + 9663676416*(y^t) + 28991029248 + (((x^z)&y&a)<<29)) << 4)==0)
+inclusion-reverse3-64	inclusion	64	sat	~(((15*((x^z)&y) + 9663676416*(y^t) + 28991029248 + (((x^z)&y&a)<<30)) << 4)==0) | ((5*((x^z)&y) + 3221225472*(y^t) + 9663676416)==0)
+inclusion-restricted-64	inclusion	64	unsat	~(3*x+5*y-8*(x&y)==0) | (((x^y)&z)==0)
+inclusion-unrestricted-64	inclusion	64	sat	~(3*x+5*y-8*(x&y)==0) | (((x|y)&z)==0)
+inclusion-delay0-96	inclusion	96	unsat	~((5*(x^y) + 422212465065984*z + 0)==0) | (((15*(x^y) + 1266637395197952*z + 0 + (((x^y)&a)<<48)) << 1)==0)
+inclusion-early0-96	inclusion	96	sat	~((5*(x^y) + 422212465065984*z + 0)==0) | (((15*(x^y) + 1266637395197952*z + 0 + (((x^y)&a)<<47)) << 1)==0)
+inclusion-reverse0-96	inclusion	96	sat	~(((15*(x^y) + 1266637395197952*z + 0 + (((x^y)&a)<<48)) << 1)==0) | ((5*(x^y) + 422212465065984*z + 0)==0)
+inclusion-delay1-96	inclusion	96	unsat	~((5*(x|y) + 422212465065984*(z&t) + 422212465065984)==0) | (((15*(x|y) + 1266637395197952*(z&t) + 1266637395197952 + (((x|y)&a)<<47)) << 2)==0)
+inclusion-early1-96	inclusion	96	sat	~((5*(x|y) + 422212465065984*(z&t) + 422212465065984)==0) | (((15*(x|y) + 1266637395197952*(z&t) + 1266637395197952 + (((x|y)&a)<<46)) << 2)==0)
+inclusion-reverse1-96	inclusion	96	sat	~(((15*(x|y) + 1266637395197952*(z&t) + 1266637395197952 + (((x|y)&a)<<47)) << 2)==0) | ((5*(x|y) + 422212465065984*(z&t) + 422212465065984)==0)
+inclusion-delay2-96	inclusion	96	unsat	~((5*((x&y)|((~x)&z)) + 211106232532992*t + 422212465065984)==0) | (((15*((x&y)|((~x)&z)) + 633318697598976*t + 1266637395197952 + ((((x&y)|((~x)&z))&a)<<47)) << 3)==0)
+inclusion-early2-96	inclusion	96	sat	~((5*((x&y)|((~x)&z)) + 211106232532992*t + 422212465065984)==0) | (((15*((x&y)|((~x)&z)) + 633318697598976*t + 1266637395197952 + ((((x&y)|((~x)&z))&a)<<46)) << 3)==0)
+inclusion-reverse2-96	inclusion	96	sat	~(((15*((x&y)|((~x)&z)) + 633318697598976*t + 1266637395197952 + ((((x&y)|((~x)&z))&a)<<47)) << 3)==0) | ((5*((x&y)|((~x)&z)) + 211106232532992*t + 422212465065984)==0)
+inclusion-delay3-96	inclusion	96	unsat	~((5*((x^z)&y) + 211106232532992*(y^t) + 633318697598976)==0) | (((15*((x^z)&y) + 633318697598976*(y^t) + 1899956092796928 + (((x^z)&y&a)<<46)) << 4)==0)
+inclusion-early3-96	inclusion	96	sat	~((5*((x^z)&y) + 211106232532992*(y^t) + 633318697598976)==0) | (((15*((x^z)&y) + 633318697598976*(y^t) + 1899956092796928 + (((x^z)&y&a)<<45)) << 4)==0)
+inclusion-reverse3-96	inclusion	96	sat	~(((15*((x^z)&y) + 633318697598976*(y^t) + 1899956092796928 + (((x^z)&y&a)<<46)) << 4)==0) | ((5*((x^z)&y) + 211106232532992*(y^t) + 633318697598976)==0)
+inclusion-restricted-96	inclusion	96	unsat	~(3*x+5*y-8*(x&y)==0) | (((x^y)&z)==0)
+inclusion-unrestricted-96	inclusion	96	sat	~(3*x+5*y-8*(x&y)==0) | (((x|y)&z)==0)
+inclusion-delay0-127	inclusion	127	unsat	~((5*(x^y) + 27670116110564327424*z + 0)==0) | (((15*(x^y) + 83010348331692982272*z + 0 + (((x^y)&a)<<63)) << 1)==0)
+inclusion-early0-127	inclusion	127	sat	~((5*(x^y) + 27670116110564327424*z + 0)==0) | (((15*(x^y) + 83010348331692982272*z + 0 + (((x^y)&a)<<62)) << 1)==0)
+inclusion-reverse0-127	inclusion	127	sat	~(((15*(x^y) + 83010348331692982272*z + 0 + (((x^y)&a)<<63)) << 1)==0) | ((5*(x^y) + 27670116110564327424*z + 0)==0)
+inclusion-delay1-127	inclusion	127	unsat	~((5*(x|y) + 13835058055282163712*(z&t) + 13835058055282163712)==0) | (((15*(x|y) + 41505174165846491136*(z&t) + 41505174165846491136 + (((x|y)&a)<<63)) << 2)==0)
+inclusion-early1-127	inclusion	127	sat	~((5*(x|y) + 13835058055282163712*(z&t) + 13835058055282163712)==0) | (((15*(x|y) + 41505174165846491136*(z&t) + 41505174165846491136 + (((x|y)&a)<<62)) << 2)==0)
+inclusion-reverse1-127	inclusion	127	sat	~(((15*(x|y) + 41505174165846491136*(z&t) + 41505174165846491136 + (((x|y)&a)<<63)) << 2)==0) | ((5*(x|y) + 13835058055282163712*(z&t) + 13835058055282163712)==0)
+inclusion-delay2-127	inclusion	127	unsat	~((5*((x&y)|((~x)&z)) + 13835058055282163712*t + 27670116110564327424)==0) | (((15*((x&y)|((~x)&z)) + 41505174165846491136*t + 83010348331692982272 + ((((x&y)|((~x)&z))&a)<<62)) << 3)==0)
+inclusion-early2-127	inclusion	127	sat	~((5*((x&y)|((~x)&z)) + 13835058055282163712*t + 27670116110564327424)==0) | (((15*((x&y)|((~x)&z)) + 41505174165846491136*t + 83010348331692982272 + ((((x&y)|((~x)&z))&a)<<61)) << 3)==0)
+inclusion-reverse2-127	inclusion	127	sat	~(((15*((x&y)|((~x)&z)) + 41505174165846491136*t + 83010348331692982272 + ((((x&y)|((~x)&z))&a)<<62)) << 3)==0) | ((5*((x&y)|((~x)&z)) + 13835058055282163712*t + 27670116110564327424)==0)
+inclusion-delay3-127	inclusion	127	unsat	~((5*((x^z)&y) + 6917529027641081856*(y^t) + 20752587082923245568)==0) | (((15*((x^z)&y) + 20752587082923245568*(y^t) + 62257761248769736704 + (((x^z)&y&a)<<62)) << 4)==0)
+inclusion-early3-127	inclusion	127	sat	~((5*((x^z)&y) + 6917529027641081856*(y^t) + 20752587082923245568)==0) | (((15*((x^z)&y) + 20752587082923245568*(y^t) + 62257761248769736704 + (((x^z)&y&a)<<61)) << 4)==0)
+inclusion-reverse3-127	inclusion	127	sat	~(((15*((x^z)&y) + 20752587082923245568*(y^t) + 62257761248769736704 + (((x^z)&y&a)<<62)) << 4)==0) | ((5*((x^z)&y) + 6917529027641081856*(y^t) + 20752587082923245568)==0)
+inclusion-restricted-127	inclusion	127	unsat	~(3*x+5*y-8*(x&y)==0) | (((x^y)&z)==0)
+inclusion-unrestricted-127	inclusion	127	sat	~(3*x+5*y-8*(x&y)==0) | (((x|y)&z)==0)

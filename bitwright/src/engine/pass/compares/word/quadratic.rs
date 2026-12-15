@@ -5,9 +5,9 @@ use super::{
     BinOp, BitVec, CmpOp, Context, Counter, Fin, OpCode, Runner, Step, Stop, UnOp, finish_word,
     low_word, residue,
 };
-use crate::Width;
 use crate::facts::known::{bv_lshr, bv_shl, trailing_zeros};
 use crate::invert::mul_inverse;
+use crate::{Error, Width};
 use residue::Op;
 
 fn add(a: BitVec, b: BitVec) -> BitVec {
@@ -101,7 +101,7 @@ struct Test {
     target: Option<BitVec>,
 }
 
-fn factor(p: Form, leaves: &mut [u32]) -> Option<Test> {
+fn normalize(p: Form) -> Option<Form> {
     // Dividing by 2^g is valid only after lowering the modulus by g.
     let g = p.iter().map(trailing_zeros).min()?;
     let bits = p[0].width().bits() - g as u16;
@@ -109,7 +109,95 @@ fn factor(p: Form, leaves: &mut [u32]) -> Option<Test> {
         return None;
     }
     let w = Width::new(bits).ok()?;
-    let mut p = p.map(|v| BitVec::wrapping_from_limbs(w, bv_lshr(&v, g).limbs()));
+    Some(p.map(|v| BitVec::wrapping_from_limbs(w, bv_lshr(&v, g).limbs())))
+}
+
+fn odd(x: BitVec) -> bool {
+    x.bit(0) == Some(true)
+}
+
+fn evaluate(a: BitVec, b: BitVec, c: BitVec, x: BitVec) -> BitVec {
+    add(mul(add(mul(a, x), b), x), c)
+}
+
+/// Find a root t of G(x) = a*x² + d*x + f and the inverse of G'(t).
+/// d is odd. Start with one correct bit. Each Newton step doubles the
+/// precision of t. The derivative at the new t still has its old low
+/// bits, so one reciprocal step doubles the precision of h as well.
+fn lift(a: BitVec, d: BitVec, f: BitVec, rounds: u32) -> Option<(BitVec, BitVec)> {
+    let w = a.width();
+    let zero = BitVec::zero(w);
+    let one = BitVec::one(w);
+    if f.is_zero() {
+        return Some((zero, mul_inverse(&d)?));
+    }
+    if odd(a) && odd(f) {
+        // G vanishes at neither parity. There is no root at y=0.
+        return None;
+    }
+    let mut t = if odd(f) { one } else { zero };
+    let mut h = one;
+    let two = add(one, one);
+    for _ in 0..rounds {
+        t = sub(t, mul(h, evaluate(a, d, f, t)));
+        let derivative = add(mul(add(a, a), t), d);
+        h = mul(h, sub(two, mul(h, derivative)));
+    }
+    Some((t, h))
+}
+
+/// With b even, an odd linear coefficient gives an odd partial derivative.
+/// Seek an affine root L(y) = t + s*y, including translated roots.
+fn affine(mut p: Form, leaves: &mut [u32], rounds: u32) -> Option<(Test, Option<Test>)> {
+    if !odd(p[3]) {
+        if leaves.len() != 2 {
+            return None;
+        }
+        p.swap(0, 2);
+        p.swap(3, 4);
+        leaves.swap(0, 1);
+    }
+    let [a, b, c, d, e, f] = p;
+    debug_assert!(!odd(b) && odd(d) && a.width().bits() >= 2);
+    let zero = BitVec::zero(a.width());
+    let (t, h) = lift(a, d, f, rounds)?;
+
+    // F(L,y) = A*y² + B*y + G(t). First choose s to give B=0.
+    // A*y² + B*y vanishes for all y iff A+B=0 and 2*A=0 (test
+    // y=1,2 and use that y*(y-1) is even). Thus a solution can
+    // differ from the trial s only by the top bit. Subtracting A
+    // leaves A unchanged and sets B=-A when A is zero or that bit.
+    let linear = add(mul(b, t), e);
+    let trial = sub(zero, mul(linear, h));
+    let residual = evaluate(a, b, c, trial);
+    if !add(residual, residual).is_zero() {
+        return None;
+    }
+    let s = sub(trial, residual);
+    let root = Test {
+        scale: s,
+        offset: t,
+        target: None,
+    };
+
+    // F(x,y) = (x-L)*(a*(x+L)+b*y+d) as a word function. For
+    // even a the second factor is a unit. For odd a the factors
+    // have opposite parity, hence the even one must vanish in full.
+    if !odd(a) {
+        return Some((root, None));
+    }
+    let inv = mul_inverse(&a)?;
+    let other = Test {
+        scale: sub(zero, add(s, mul(b, inv))),
+        offset: sub(zero, add(t, mul(d, inv))),
+        target: None,
+    };
+    Some((root, Some(other)))
+}
+
+fn factor(mut p: Form, leaves: &mut [u32]) -> Option<Test> {
+    let w = p[0].width();
+    let bits = w.bits();
     if p[0].bit(0) != Some(true) {
         if p[2].bit(0) != Some(true) || leaves.len() != 2 {
             return None;
@@ -222,6 +310,101 @@ fn factor(p: Form, leaves: &mut [u32]) -> Option<Test> {
     })
 }
 
+fn magnitude(x: BitVec) -> BitVec {
+    if x.msb() {
+        sub(BitVec::zero(x.width()), x)
+    } else {
+        x
+    }
+}
+
+/// If s is a unit, x = s*y+t also means y = x/s - t/s. Prefer
+/// the smaller signed multiplier independently for each branch.
+fn orient(test: &mut Test, x: &mut u32, y: &mut u32) {
+    let s = test.scale;
+    if odd(s)
+        && !s.is_ones()
+        && s != BitVec::one(s.width())
+        && let Some(inv) = mul_inverse(&s)
+        && BitVec::cmp_unchecked(CmpOp::Ult, &magnitude(inv), &magnitude(s))
+    {
+        test.scale = inv;
+        test.offset = sub(BitVec::zero(s.width()), mul(test.offset, inv));
+        std::mem::swap(x, y);
+    }
+}
+
+fn emit_test(
+    cx: &mut Context,
+    cmp: CmpOp,
+    mut x: u32,
+    mut y: u32,
+    mut test: Test,
+    lifted: bool,
+) -> Result<u32, Error> {
+    if lifted {
+        orient(&mut test, &mut x, &mut y);
+        if !test.scale.is_zero() && !test.offset.is_zero() && cx.wid(x) == cx.wid(y) {
+            // Keep a single low projection around the difference. Either
+            // representative of the multiplier is exact at that precision.
+            let k = magnitude(test.scale);
+            let sy = if k == BitVec::one(k.width()) {
+                y
+            } else {
+                let v = BitVec::wrapping_from_limbs(cx.width_of(y), k.limbs());
+                let n = cx.mk_const(&v)?;
+                cx.c_bin(BinOp::Mul, y, n)?
+            };
+            let op = if test.scale.msb() {
+                BinOp::Add
+            } else {
+                BinOp::Sub
+            };
+            let diff = cx.c_bin(op, x, sy)?;
+            let lhs = cx.c_extract(diff, 0, test.offset.width().bits())?;
+            let rhs = cx.mk_const(&test.offset)?;
+            return cx.c_cmp(cmp, lhs, rhs);
+        }
+    }
+    let bits = test.offset.width().bits();
+    if !lifted
+        && test.target.is_none()
+        && test.scale == BitVec::one(test.scale.width())
+        && test.offset.is_zero()
+        && cx.wid(x) == cx.wid(y)
+    {
+        // A single exact bit test also combines with a masked XOR.
+        let diff = cx.c_bin(BinOp::Xor, x, y)?;
+        let prefix = cx.c_extract(diff, 0, bits)?;
+        let zero = cx.mk_const(&test.offset)?;
+        return cx.c_cmp(cmp, prefix, zero);
+    }
+    let mut lhs = cx.c_extract(x, 0, bits)?;
+    let mut rhs = if test.scale.is_zero() {
+        cx.mk_const(&test.offset)?
+    } else {
+        let mut value = cx.c_extract(y, 0, bits)?;
+        if test.scale.is_ones() {
+            value = cx.c_un(UnOp::Neg, value)?;
+        } else if test.scale != BitVec::one(test.scale.width()) {
+            let k = cx.mk_const(&test.scale)?;
+            value = cx.c_bin(BinOp::Mul, value, k)?;
+        }
+        if !test.offset.is_zero() {
+            let k = cx.mk_const(&test.offset)?;
+            value = cx.c_bin(BinOp::Add, value, k)?;
+        }
+        value
+    };
+    if let Some(t) = test.target {
+        let part = cx.c_extract(y, 0, t.width().bits())?;
+        lhs = cx.c_concat(lhs, part)?;
+        let k = cx.mk_const(&t)?;
+        rhs = cx.c_concat(rhs, k)?;
+    }
+    cx.c_cmp(cmp, lhs, rhs)
+}
+
 pub(super) fn reduce(
     r: &mut Runner<'_, '_>,
     cx: &mut Context,
@@ -252,12 +435,13 @@ pub(super) fn reduce(
         x = v.a;
         w = Width::new(bits).expect("a nonempty low mask");
     }
+    // Linear can already have factored a sum into a product.
     let sum = |i| {
         let v = cx.node(i);
-        matches!(v.op, OpCode::Add | OpCode::Sub)
-            || matches!(v.op, OpCode::Shl | OpCode::Mul)
-                && cx.is_const(v.b)
-                && matches!(cx.node(v.a).op, OpCode::Add | OpCode::Sub)
+        let is_sum = |op| matches!(op, OpCode::Add | OpCode::Sub);
+        is_sum(v.op)
+            || v.op == OpCode::Mul && (is_sum(cx.node(v.a).op) || is_sum(cx.node(v.b).op))
+            || v.op == OpCode::Shl && cx.is_const(v.b) && is_sum(cx.node(v.a).op)
     };
     if w.bits() < 2 || !(sum(x) || sum(y)) {
         return Ok(None);
@@ -291,49 +475,45 @@ pub(super) fn reduce(
     }
     r.meter
         .charge(Counter::PassWork, (8 * ops.len() + 64) as u64)?;
-    let Some(test) = expand(cx, &ops, w).and_then(|p| factor(p, &mut leaves)) else {
+    let Some(p) = expand(cx, &ops, w).and_then(normalize) else {
         return Ok(None);
+    };
+    let lifted = !odd(p[1]) && (odd(p[3]) || odd(p[4]));
+    let (test, other) = if lifted {
+        let steps = p[0].width().bits().next_power_of_two().ilog2();
+        // At most nine Newton steps. Allow two bounded inversions for
+        // constructing the roots and one per possible reversal.
+        r.meter
+            .charge(Counter::PassWork, 128 + 12 * u64::from(steps))?;
+        let Some(pair) = affine(p, &mut leaves, steps) else {
+            return Ok(None);
+        };
+        pair
+    } else {
+        let Some(test) = factor(p, &mut leaves) else {
+            return Ok(None);
+        };
+        (test, None)
     };
     let x = leaves[0];
     let y = leaves.get(1).copied().unwrap_or(x);
     let before = cx.len() as u32;
     let result = r.build(cx, |cx| {
-        let bits = test.offset.width().bits();
-        if test.target.is_none()
-            && test.scale == BitVec::one(test.scale.width())
-            && test.offset.is_zero()
-            && cx.wid(x) == cx.wid(y)
-        {
-            // A single exact bit test also combines with a masked XOR.
-            let diff = cx.c_bin(BinOp::Xor, x, y)?;
-            let prefix = cx.c_extract(diff, 0, bits)?;
-            let zero = cx.mk_const(&test.offset)?;
-            return cx.c_cmp(cmp, prefix, zero);
+        let mut emit = |test| emit_test(cx, cmp, x, y, test, lifted);
+        let left = emit(test)?;
+        if let Some(other) = other {
+            let right = emit(other)?;
+            return cx.c_bin(
+                if cmp == CmpOp::Eq {
+                    BinOp::Or
+                } else {
+                    BinOp::And
+                },
+                left,
+                right,
+            );
         }
-        let mut lhs = cx.c_extract(x, 0, bits)?;
-        let mut rhs = if test.scale.is_zero() {
-            cx.mk_const(&test.offset)?
-        } else {
-            let mut value = cx.c_extract(y, 0, bits)?;
-            if test.scale.is_ones() {
-                value = cx.c_un(UnOp::Neg, value)?;
-            } else if test.scale != BitVec::one(test.scale.width()) {
-                let k = cx.mk_const(&test.scale)?;
-                value = cx.c_bin(BinOp::Mul, value, k)?;
-            }
-            if !test.offset.is_zero() {
-                let k = cx.mk_const(&test.offset)?;
-                value = cx.c_bin(BinOp::Add, value, k)?;
-            }
-            value
-        };
-        if let Some(t) = test.target {
-            let part = cx.c_extract(y, 0, t.width().bits())?;
-            lhs = cx.c_concat(lhs, part)?;
-            let k = cx.mk_const(&t)?;
-            rhs = cx.c_concat(rhs, k)?;
-        }
-        cx.c_cmp(cmp, lhs, rhs)
+        Ok(left)
     })?;
     if cx.is_const(result) && r.hooks.is_some_and(|h| !h.fold_known(cx, cx.handle(id))) {
         super::super::super::discard(r, cx, before);
@@ -344,7 +524,7 @@ pub(super) fn reduce(
         Op::Const(_, id) | Op::Shl(_, _, id) => Some(id),
         _ => None,
     }));
-    // A tie discards a nonlinear product. The output comparison has
-    // only a linear expression on shorter fields or a concatenation.
-    finish_word(r, cx, id, result, before, &leaves, Fin::FINAL, true).map(Some)
+    // Keep the existing tie policy for shorter fields or a concatenation.
+    // Lifted roots must strictly shrink the live DAG, including shared uses.
+    finish_word(r, cx, id, result, before, &leaves, Fin::FINAL, !lifted).map(Some)
 }

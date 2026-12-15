@@ -3340,18 +3340,24 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             done => return Ok(done),
         }
     }
+    let mut varies = false;
     if node.width == 1
         && matches!(node.op, OpCode::Eq | OpCode::Ne | OpCode::And | OpCode::Or)
-        && let Some(step) = word::reduce(r, cx, n)?
+        && let Some(step) = word::reduce(r, cx, n, &mut varies)?
     {
         match step {
             Step::Normal(fin) => cut_fin = cut_fin.and(fin.unchanged()),
             done => return Ok(done),
         }
     }
-    if node.width == 1 && matches!(node.op, OpCode::Eq | OpCode::Ne | OpCode::Xor) {
+    if node.width == 1
+        && matches!(
+            node.op,
+            OpCode::Eq | OpCode::Ne | OpCode::Xor | OpCode::And | OpCode::Or
+        )
+    {
         let before = cx.len() as u32;
-        if let Some((e, atoms)) = super::linear_mba::reduce_predicate(r, cx, n)? {
+        if let Some((e, atoms)) = super::linear_mba::reduce_predicate(r, cx, n, &mut cut_fin)? {
             match finish_word(r, cx, n, e, before, &atoms, Fin::FINAL, false)? {
                 Step::Normal(fin) => cut_fin = cut_fin.and(fin.unchanged()),
                 done => return Ok(done),
@@ -3602,7 +3608,8 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
     // x != 0`, `popcnt(x) <=u 0 -> x == 0`, `0 <u popcnt(x) -> x != 0`, and all-ones counterparts
     // `popcnt(x) == W -> x == -1`, `popcnt(x) != W -> x != -1` across casts of `popcnt(x)`).
     if let Some(cmp) = node.op.as_cmp() {
-        if r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(n)))
+        if !varies
+            && r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(n)))
             && let Some(decided) = super::shuffle::decide_cmp_by_bits(r, cx, cmp, node.a, node.b)?
         {
             let before = cx.len() as u32;
@@ -4091,46 +4098,40 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                     }
                 }
             }
-            if matches!(node.op, OpCode::Eq | OpCode::Ne)
-                && cx.wid(node.a) > 1
-                && let Some(equal) = super::poly::compare(r, cx, node.a, node.b)?
-            {
-                let before = cx.len() as u32;
-                let c = bool_const(r, cx, equal == (node.op == OpCode::Eq))?;
-                return finish(r, cx, PassKind::Compares, n, c, before, &[], Fin::FINAL);
-            }
-            if matches!(node.op, OpCode::Eq | OpCode::Ne)
-                && cx.wid(node.a) > 1
-                && let (Some(same), fin) = super::bitwise::equal(r, cx, node.a, node.b)?
-            {
-                let before = cx.len() as u32;
-                let c = bool_const(r, cx, same == (node.op == OpCode::Eq))?;
-                return finish(r, cx, PassKind::Compares, n, c, before, &[], fin);
-            }
-            if matches!(node.op, OpCode::Eq | OpCode::Ne)
-                && let Some(same) = super::gf2::equal(r, cx, node.a, node.b)?
-            {
-                let before = cx.len() as u32;
-                let c = bool_const(r, cx, same == (node.op == OpCode::Eq))?;
-                return finish(r, cx, PassKind::Compares, n, c, before, &[], Fin::FINAL);
-            }
-            if matches!(node.op, OpCode::Eq | OpCode::Ne)
-                && cx.wid(node.a) > 1
-                && super::linear_mba::equal(r, cx, node.a, node.b)?
-            {
-                let before = cx.len() as u32;
-                let c = bool_const(r, cx, node.op == OpCode::Eq)?;
-                return finish(r, cx, PassKind::Compares, n, c, before, &[], Fin::FINAL);
-            }
-            if matches!(node.op, OpCode::Eq | OpCode::Ne)
-                && cx.wid(node.a) > 1
-                && r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(n)))
-                && let Some(wfin) =
-                    super::words::prove_equal(r, cx, node.a, node.b, cx.wid(node.a))?
-            {
-                let before = cx.len() as u32;
-                let c = bool_const(r, cx, node.op == OpCode::Eq)?;
-                return finish(r, cx, PassKind::Compares, n, c, before, &[], wfin);
+            if !varies && matches!(node.op, OpCode::Eq | OpCode::Ne) {
+                if cx.wid(node.a) > 1
+                    && let Some(equal) = super::poly::compare(r, cx, node.a, node.b)?
+                {
+                    let before = cx.len() as u32;
+                    let c = bool_const(r, cx, equal == (node.op == OpCode::Eq))?;
+                    return finish(r, cx, PassKind::Compares, n, c, before, &[], Fin::FINAL);
+                }
+                if cx.wid(node.a) > 1
+                    && let (Some(same), fin) = super::bitwise::equal(r, cx, node.a, node.b)?
+                {
+                    let before = cx.len() as u32;
+                    let c = bool_const(r, cx, same == (node.op == OpCode::Eq))?;
+                    return finish(r, cx, PassKind::Compares, n, c, before, &[], fin);
+                }
+                if let Some(same) = super::gf2::equal(r, cx, node.a, node.b)? {
+                    let before = cx.len() as u32;
+                    let c = bool_const(r, cx, same == (node.op == OpCode::Eq))?;
+                    return finish(r, cx, PassKind::Compares, n, c, before, &[], Fin::FINAL);
+                }
+                if cx.wid(node.a) > 1 && super::linear_mba::equal(r, cx, node.a, node.b)? {
+                    let before = cx.len() as u32;
+                    let c = bool_const(r, cx, node.op == OpCode::Eq)?;
+                    return finish(r, cx, PassKind::Compares, n, c, before, &[], Fin::FINAL);
+                }
+                if cx.wid(node.a) > 1
+                    && r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(n)))
+                    && let Some(wfin) =
+                        super::words::prove_equal(r, cx, node.a, node.b, cx.wid(node.a))?
+                {
+                    let before = cx.len() as u32;
+                    let c = bool_const(r, cx, node.op == OpCode::Eq)?;
+                    return finish(r, cx, PassKind::Compares, n, c, before, &[], wfin);
+                }
             }
             if matches!(node.op, OpCode::Eq | OpCode::Ne)
                 && cx.wid(node.a) > 1
@@ -4186,7 +4187,7 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                     }
                 }
             }
-            if matches!(node.op, OpCode::Eq | OpCode::Ne) {
+            if !varies && matches!(node.op, OpCode::Eq | OpCode::Ne) {
                 let (pa, pb, bits) = peel_congruence(cx, node.a, node.b);
                 let mut fin = Fin::FINAL;
                 let mut proved = pa == pb || bits == 0;
@@ -4288,6 +4289,8 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                     let c = bool_const(r, cx, node.op == OpCode::Eq)?;
                     return finish(r, cx, PassKind::Compares, n, c, before, &[], fin);
                 }
+            }
+            if matches!(node.op, OpCode::Eq | OpCode::Ne) {
                 // Partial-arm `select` congruence: `select(c, X, A) == select(c, X, B)` is
                 // `c | (A == B)` (and `select(c, A, X) == select(c, B, X)` is `!c | (A == B)`),
                 // dropping a `select` node and exposing `A == B` directly.
@@ -4531,12 +4534,12 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             if let Some(step) = packed_zero_or(r, cx, n)? {
                 return Ok(step);
             }
-            if let Some(b) = residue_decide(r, cx, n)? {
+            if !varies && let Some(b) = residue_decide(r, cx, n)? {
                 let before = cx.len() as u32;
                 let c = bool_const(r, cx, b)?;
                 return finish(r, cx, PassKind::Compares, n, c, before, &[], Fin::FINAL);
             }
-            if let Some(b) = super::predicate::decide(r, cx, n)? {
+            if !varies && let Some(b) = super::predicate::decide(r, cx, n)? {
                 let before = cx.len() as u32;
                 let c = bool_const(r, cx, b)?;
                 return finish(r, cx, PassKind::Compares, n, c, before, &[], Fin::FINAL);
@@ -4623,7 +4626,7 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         });
     }
     // Not smaller (`0 <=s x·x` as `x·x <=u smax`): residues may still show it constant.
-    if let Some(b) = super::predicate::decide(r, cx, n)? {
+    if !varies && let Some(b) = super::predicate::decide(r, cx, n)? {
         let before = cx.len() as u32;
         let c = bool_const(r, cx, b)?;
         return Ok(

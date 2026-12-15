@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import csv
 import random
+import re
 import sys
 import time
 from pathlib import Path
@@ -21,16 +22,37 @@ WARMUP = (
 )
 
 
+def one_command(line):
+    """Check the boundaries of one line in the benchmark exporter's subset."""
+    if not line.startswith((b"(declare-const ", b"(define-fun ", b"(assert ")):
+        return False
+    # Parentheses inside quoted symbols are data. The exporter does not
+    # emit strings, comments or multi-line commands.
+    line = re.sub(rb"\|[^|\\]*\|", b"x", line.rstrip())
+    if b"|" in line or b'"' in line or b";" in line or not line.endswith(b")"):
+        return False
+    depth = 0
+    for byte in line[:-1]:
+        if byte == ord("("):
+            depth += 1
+        elif byte == ord(")"):
+            depth -= 1
+            if depth == 0:
+                return False
+    return depth == 1
+
+
 def request(path):
     # The benchmark exporter writes one command per line. Only the common
     # set-logic moves outside the scope. Reject embedded scope changes.
     logic, _, body = path.read_bytes().partition(b"\n")
-    lines = body.splitlines()
-    allowed = (b"(declare-const ", b"(define-fun ", b"(assert ")
+    # Exporters can leave a blank line between definitions and assertions.
+    # Skip it for validation only. Send the original body to every solver.
+    lines = [line for line in body.splitlines() if line.strip()]
     if (logic.rstrip() != b"(set-logic QF_BV)" or not lines
             or lines[-1] != b"(check-sat)"
             or not any(line.startswith(b"(assert ") for line in lines)
-            or not all(line.startswith(allowed) for line in lines[:-1])):
+            or not all(one_command(line) for line in lines[:-1])):
         raise ValueError(f"{path}: expected a single QF_BV benchmark query")
     return b"(push 1)\n" + body.rstrip(b"\r\n") + b"\n(pop 1)\n"
 
@@ -149,6 +171,17 @@ async def replay(args, cases):
                 await session.close(abort=True)
 
 
+def partition(cases, index, count):
+    """Partition a validated manifest before generating any timed sessions."""
+    if not 0 <= index < count <= len(cases):
+        raise ValueError("need a zero-based shard index and no more shards than cases")
+    if count == 1:
+        return cases
+    order = list(cases)
+    random.Random(0xB17).shuffle(order)
+    return order[index::count]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("inputs", type=Path, help="directory of .smt2 benchmark exports")
@@ -160,6 +193,8 @@ def main():
     parser.add_argument("--timeout-ms", type=int, default=1000)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--groups", nargs="+", help="restrict to these manifest groups")
+    parser.add_argument("--shard", type=int, nargs=2, metavar=("INDEX", "COUNT"), default=(0, 1),
+                        help="run one disjoint partition of the manifest (zero-based)")
     args = parser.parse_args()
     if min(args.runs, args.timeout_ms) <= 0:
         parser.error("runs and timeout-ms must be positive")
@@ -177,6 +212,10 @@ def main():
             cases.append((case, row["group"], expected, request(path)))
     if not cases or len({case for case, _, _, _ in cases}) != len(cases):
         parser.error("empty or duplicate case list")
+    try:
+        cases = partition(cases, *args.shard)
+    except ValueError as error:
+        parser.error(str(error))
     asyncio.run(replay(args, cases))
 
 

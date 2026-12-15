@@ -2,6 +2,8 @@
 //! full simplifier. On a miss, keep the original goal, including its scope.
 use super::{Config, Context, Error, Expr, OpCode, split};
 
+mod counts;
+
 /// One round can recover counts and rotations from SMT-LIB encodings and
 /// fold their comparisons. Accept only complete unconditional constants.
 pub(crate) fn constant(
@@ -14,6 +16,7 @@ pub(crate) fn constant(
     use crate::engine::{Budget, End, Engine, Phase, Run, Sharing, Strategy};
     use OpCode::*;
     const FUEL: u64 = 2048;
+    const MAX_TREE: u32 = 1024;
     const SHARE: u64 = 16;
     // A partial allowance already covers small native predicates.
     // Reserve the full trial only for larger, lowered SMT terms.
@@ -23,7 +26,7 @@ pub(crate) fn constant(
     if cfg.certificate
         || !cfg.simplify
         || allowance.remaining().node_visits < MIN_FUEL * SHARE
-        || input.tree > 1024
+        || input.tree > MAX_TREE && input.ops & bit(Select) == 0
         // The core bit-vector operations precede extension calls, floats
         // and arrays in the operator mask.
         || input.ops >= bit(Ext1o0)
@@ -70,6 +73,7 @@ pub(crate) fn constant(
     let p = if n.op == Not { n.a } else { id };
     let n = cx.node(p);
     let worth_it = match n.op {
+        Or | And => crate::engine::pass::directed_zero_pair(cx, p),
         Eq | Ne if cx.wid(n.a) == 1 => candidate(n.a, true) || candidate(n.b, true),
         Eq | Ne if input.ops & bit(Ctz) != 0 => {
             // A word-valued count compared with another count, a clipped
@@ -85,9 +89,24 @@ pub(crate) fn constant(
         Ule | Ult | Slt | Sle => candidate(p, false),
         _ => false,
     };
-    if !worth_it {
+    // Only the read-only scan gets a larger tree cap. The compact predicate
+    // and the usual trial share the original work limits. Never substitute
+    // a partly recovered goal into the caller's assertions.
+    let lowered = input.ops & bit(Select) != 0 && counts::candidate(cx, n, input.tree);
+    let ordinary = worth_it && input.tree <= MAX_TREE;
+    if !ordinary && !lowered {
         return Ok(None);
     }
+    let mut budget = split::share(&allowance.remaining(), SHARE).min(&Budget::fuel(FUEL));
+    let goal = if lowered {
+        match counts::recover(cx, n, p != id, &mut budget, allowance, deadline)? {
+            Some(i) if cx.meta[i as usize].tree <= MAX_TREE => i,
+            _ if ordinary => id,
+            _ => return Ok(None),
+        }
+    } else {
+        id
+    };
     static FOLD: std::sync::LazyLock<Engine> = std::sync::LazyLock::new(|| {
         let strategy = Strategy::new(
             "predicates",
@@ -101,13 +120,13 @@ pub(crate) fn constant(
             .expect("fixed passes")
     });
     let run = Run {
-        per_call: split::share(&allowance.remaining(), SHARE).min(&Budget::fuel(FUEL)),
+        per_call: budget,
         allowance: Some(allowance),
         deadline,
         ..Default::default()
     };
-    let out = FOLD.run(cx, &[cx.handle(id)], run)?.roots[0];
-    if out.end != End::Completed || !out.changed || !out.relies_on.is_none() {
+    let out = FOLD.run(cx, &[cx.handle(goal)], run)?.roots[0];
+    if out.end != End::Completed || (!out.changed && goal == id) || !out.relies_on.is_none() {
         return Ok(None);
     }
     Ok(cx.as_const(out.expr)?.map(|v| !v.is_zero()))

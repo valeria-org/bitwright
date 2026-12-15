@@ -3040,7 +3040,7 @@ pub(crate) fn dedup_root(
     if has_wide {
         super::views::eval_sigs(r, cx, &order)?;
     }
-    let pinned = super::views::other_roots_reach(r, cx);
+    let mut pinned = super::views::Pinned::default();
 
     const LANES: usize = 16;
     let splitmix = |mut z: u64| -> u64 {
@@ -3333,8 +3333,8 @@ pub(crate) fn dedup_root(
                 let mark = cx.len() as u32;
                 // When `v_cur` is pinned by another root and `u_orig` is not, and `m_v` covers
                 // all bits demanded of `u_orig`, prefer merging `u_orig -> v` instead!
-                let prefer_v = pinned.contains_key(&v_cur)
-                    && !pinned.contains_key(&u_cur)
+                let prefer_v = pinned.contains(r, cx, v_cur)
+                    && !pinned.contains(r, cx, u_cur)
                     && w_u == w_v
                     && read
                         .get(&u_orig)
