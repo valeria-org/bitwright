@@ -338,6 +338,29 @@ fn translated_square_units_use_only_the_remaining_bits() -> Result<(), Error> {
     Ok(())
 }
 
+#[test]
+fn linked_inputs_can_force_a_nonzero_low_bit() -> Result<(), Error> {
+    let e = compares();
+    for bits in [16, 65, 257, 512] {
+        // With y=x+1 these become 36*(6*x+1)^2 and
+        // 17*x^2+319*x+9437. Divide out the common scale first.
+        reduces(
+            &e,
+            bits,
+            "let y=x+1; 9*x*x+198*x*y+1089*y*y-162*x-1782*y+729==16",
+            "0:1",
+        )?;
+        reduces(
+            &e,
+            bits,
+            "let y=x+1; 2*(7*x*x-3*x*y+13*y*y-301*x+597*y+8827)!=32",
+            "1:1",
+        )?;
+        reduces(&e, bits, "trunc<5>(4*(x*x-x+2*x*y+y*y-y))==4:5", "0:1")?;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "prove")]
 #[test]
 fn impossible_quadratics_stop_before_circuit_construction() -> Result<(), Error> {
@@ -360,6 +383,9 @@ fn impossible_quadratics_stop_before_circuit_construction() -> Result<(), Error>
             format!("x*x+x*y+y*y-12*x-15*y != (1<<{k})-63"),
             "5*(x+3*y-1)*(x+3*y-1) != 4".to_owned(),
             "trunc<11>(x*x+2*x) != 19:11".to_owned(),
+            "let y=x+1; 9*x*x+198*x*y+1089*y*y-162*x-1782*y+729!=16".to_owned(),
+            "let y=x+1; 2*(7*x*x-3*x*y+13*y*y-301*x+597*y+8827)!=32".to_owned(),
+            "x*x-x+2*x*y+y*y-y!=1".to_owned(),
         ] {
             let input = cx.parse(&src, &opts)?;
             let mut q = Question::valid(&mut cx, input, &cfg)?;
@@ -397,6 +423,12 @@ fn translated_valuation_requires_the_exact_residual() -> Result<(), Error> {
             "extract<1,2>(3*x*x)==extract<1,2>(2)",
             "trunc<2>(3*x*x+2)==0",
             "((x*x+x*y+y*y+4)&3)==0",
+            // Each term can be the one that changes the output parity.
+            "x*x-x+x*y+y*y-y==1",
+            "x*x+2*x*y+y*y-y==1",
+            "x*x-x+2*x*y+y*y==1",
+            "x*x-x+2*x*y+y*y-y==0",
+            "extract<1,2>(x*x-x+y*y-y)==1:2",
         ]
         .map(str::to_owned);
         exhaustive(&e, Width::new(bits)?, &inputs)?;

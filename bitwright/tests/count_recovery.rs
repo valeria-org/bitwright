@@ -263,3 +263,135 @@ fn expired_session_does_not_cache_a_proof() -> Result<(), Error> {
     }
     Ok(())
 }
+
+fn rank_selector(
+    cx: &mut Context,
+    word: bitwright::Expr,
+    rank: Width,
+    bad_zero: bool,
+    miss_bit: bool,
+) -> Result<bitwright::Expr, Error> {
+    let w = cx.width(word)?.bits();
+    let mut tail = cx.constant_u64(rank, u64::from(w - u16::from(bad_zero)))?;
+    for i in (0..w).rev() {
+        let bit = cx.extract(word, if miss_bit && i == 1 { 2 } else { i }, Width::W1)?;
+        let pos = cx.constant_u64(rank, u64::from(i))?;
+        tail = cx.select(bit, pos, tail)?;
+    }
+    Ok(tail)
+}
+
+fn probe_only() -> solve::Config {
+    solve::Config::default()
+        .with_quick(None)
+        .with_prove(limited().with_simplify(false))
+        .with_probes(1)
+        .with_local_search(0)
+        .with_halves(false)
+        .with_solve_equations(false)
+        .with_affine_bits(false)
+        .with_hensel(false)
+}
+
+#[test]
+fn two_affine_count_sources_propose_only_checked_models() -> Result<(), Error> {
+    use bitwright::{BinOp, CmpOp};
+    let cfg = probe_only();
+    for bits in [17, 129] {
+        let w = Width::new(bits)?;
+        let opts = ParseOptions::width(w);
+        for case in [
+            "cut",
+            "wrap",
+            "sentinel",
+            "index",
+            "dependent",
+            "identity",
+            "nonlinear",
+        ] {
+            let mut cx = Context::new();
+            let (left, right) = match case {
+                "dependent" => ("x-5*y-9", "x-y-1"),
+                "nonlinear" => ("3*x-2*y+7+x*(x-1)", "6*x+9*y-11"),
+                _ => ("3*x-2*y+7", "6*x+9*y-11"),
+            };
+            let a = cx.parse(left, &opts)?;
+            let b = cx.parse(right, &opts)?;
+            let mut product = cx.bin(BinOp::Mul, a, b)?;
+            if case == "dependent" {
+                let delta = cx.parse(&format!("y<<{}", bits - 1), &opts)?;
+                product = cx.bin(BinOp::Add, product, delta)?;
+            }
+            let zero = cx.zero(w)?;
+            let eq = cx.eq(product, zero)?;
+            let rank = if case == "wrap" {
+                Width::new(bits.ilog2() as u16 + 1)?
+            } else {
+                w
+            };
+            let l = rank_selector(&mut cx, a, rank, case == "sentinel", case == "index")?;
+            let r = rank_selector(&mut cx, b, rank, false, false)?;
+            let sum = cx.bin(BinOp::Add, l, r)?;
+            let cut = cx.constant_u64(rank, u64::from(bits - u16::from(case == "cut")))?;
+            let test = cx.cmp(CmpOp::Ule, cut, sum)?;
+            let goal = cx.cmp(CmpOp::Ne, eq, test)?;
+            let mut solver = solve::Solver::new(cfg.clone());
+            solver.assert(&cx, goal)?;
+            let status = solver.check(&mut cx)?;
+            if matches!(case, "identity" | "nonlinear") {
+                assert_ne!(status, solve::Status::Sat);
+                continue;
+            }
+            assert_eq!(status, solve::Status::Sat, "{bits} {case}");
+            assert!(cx.eval(&[goal], &solver.model().unwrap()[..])?[0].is_ones());
+            let x = cx.parse("x==0", &opts)?;
+            let y = cx.parse("y==0", &opts)?;
+            assert_ne!(solver.check_assuming(&mut cx, &[x, y])?, solve::Status::Sat);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn no_odd_coordinate_polls_before_returning_to_the_generic_probe() -> Result<(), Error> {
+    use bitwright::{BinOp, CmpOp, engine::Deadline};
+    use std::cell::Cell;
+    struct Ticks(Cell<u64>);
+    impl Clock for Ticks {
+        fn now_ticks(&self) -> u64 {
+            let prev = self.0.get();
+            self.0.set(prev + 1);
+            prev
+        }
+    }
+    // Both rows have only even slopes. At all ones the ordinary
+    // probe can satisfy the goal after the count trial declines.
+    let mut cx = Context::new();
+    let w = Width::W8;
+    let o = ParseOptions::width(w);
+    let a = cx.parse("x*x+x+1", &o)?;
+    let b = cx.parse("y*y+3*y+3", &o)?;
+    let product = cx.bin(BinOp::Mul, a, b)?;
+    let one = cx.one(w)?;
+    let eq = cx.eq(product, one)?;
+    let l = rank_selector(&mut cx, a, w, false, false)?;
+    let r = rank_selector(&mut cx, b, w, false, false)?;
+    let sum = cx.bin(BinOp::Add, l, r)?;
+    let bound = cx.constant_u64(w, 8)?;
+    let count = cx.cmp(CmpOp::Ule, bound, sum)?;
+    let goal = cx.cmp(CmpOp::Ne, eq, count)?;
+    for cutoff in [2, 3] {
+        let clock = Ticks(Cell::new(0));
+        let end = Deadline::new(&clock, cutoff).with_check_every(1);
+        let mut solver = solve::Solver::new(probe_only()).with_answers(solve::Answers::new());
+        solver.assert(&cx, goal)?;
+        assert!(matches!(
+            solver.check_within(&mut cx, &[], Some(end))?,
+            solve::Status::Unknown(prove::Unknown::Deadline)
+        ));
+        assert!(solver.model().is_none());
+        assert_eq!(solver.answers().unwrap().len(), 0);
+        assert_eq!(solver.check(&mut cx)?, solve::Status::Sat);
+    }
+    Ok(())
+}

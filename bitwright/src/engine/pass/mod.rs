@@ -19,7 +19,7 @@ pub(crate) use compares::div_rem::conflict as div_rem_conflict;
 #[cfg(feature = "prove")]
 pub(crate) use linear_mba::{directed_zero_pair, try_wide_pair};
 #[cfg(feature = "prove")]
-pub(crate) use poly::eliminate::conflict as polynomial_conflict;
+pub(crate) use poly::eliminate::{MAX_PRODUCT_ASSERTIONS, conflict as polynomial_conflict};
 mod conditions;
 pub(crate) mod context;
 #[cfg(feature = "prove")]

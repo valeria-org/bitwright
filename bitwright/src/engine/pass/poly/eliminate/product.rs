@@ -1,5 +1,7 @@
 //! Factor replacement for signed products and chains longer than the
 //! polynomial expansion supports. Every equality is used at its own width.
+mod mixed;
+
 use super::{CLAUSES, Context, DEPTH, MAX_EQUATIONS, MAX_LEAVES, OpCode, Trial, bit};
 use crate::hash::IdMap;
 
@@ -41,26 +43,35 @@ struct Link {
 }
 
 impl Link {
-    // At most an outer sign and one sign per factor. Shared factors
-    // need a more general proof, since removing them may lose solutions.
+    // Strip at most one sign from the product and each of its factors.
+    // The opaque-factor planner must see the original children first.
+    fn signed_pair(
+        cx: &Context,
+        root: u32,
+        negative: &mut bool,
+        accepts: impl FnOnce([u32; 2]) -> bool,
+    ) -> Option<[u32; 2]> {
+        let mut peel = |id| {
+            let n = cx.node(id);
+            if n.op == OpCode::Neg {
+                *negative ^= true;
+                n.a
+            } else {
+                id
+            }
+        };
+        let n = cx.node(peel(root));
+        if n.op != OpCode::Mul || !accepts([n.a, n.b]) {
+            return None;
+        }
+        Some([peel(n.a), peel(n.b)])
+    }
+
     fn read(cx: &Context, id: u32) -> Option<Self> {
         let eq = cx.node(id);
         let mut negative = false;
-        let mut peel = |i| {
-            let n = cx.node(i);
-            if n.op == OpCode::Neg {
-                negative ^= true;
-                n.a
-            } else {
-                i
-            }
-        };
         let mut pair = |i| {
-            let n = cx.node(peel(i));
-            if n.op != OpCode::Mul {
-                return None;
-            }
-            let ids = [peel(n.a), peel(n.b)];
+            let ids = Self::signed_pair(cx, i, &mut negative, |_| true)?;
             ids.iter()
                 .all(|&id| cx.node(id).op == OpCode::Sym)
                 .then_some(ids)
@@ -89,7 +100,10 @@ impl Products {
         if !goals.is_power_of_two() {
             return None;
         }
-        let target = ids[goals.trailing_zeros() as usize];
+        Self::for_target(cx, ids, ids[goals.trailing_zeros() as usize], ops)
+    }
+
+    fn for_target(cx: &Context, ids: &[u32], target: u32, ops: u128) -> Option<Self> {
         let goal = cx.node(target);
         let a = cx.meta[goal.a as usize];
         let b = cx.meta[goal.b as usize];
@@ -227,6 +241,7 @@ impl Trial {
         cx: &Context,
         root: u32,
         side: i16,
+        degree_limit: usize,
         out: &mut Difference,
     ) -> Option<usize> {
         let mut stack = vec![root];
@@ -246,7 +261,7 @@ impl Trial {
                 }
                 _ => {
                     degree += 1;
-                    if degree > CLAUSES {
+                    if degree > degree_limit {
                         return None;
                     }
                     out.shift(i, side);
@@ -266,6 +281,11 @@ impl Trial {
             return None;
         }
         let Some(plan) = Products::read(cx, ids, self.goals, ops) else {
+            if ops & bit(OpCode::Neg) != 0
+                && let Some(proof) = mixed::Plan::read(cx, ids, self.goals)
+            {
+                return proof.prove(self, cx, ids);
+            }
             return self.search(cx, ids);
         };
         // Preserve the original search and cost whenever it can close
@@ -277,6 +297,51 @@ impl Trial {
                 return result;
             }
         }
+        let used = self.replace_products(cx, plan, setup, CLAUSES)?;
+        Some((0..ids.len()).filter(|k| used & (1 << k) != 0).collect())
+    }
+
+    /// Keep a full mask of product premises and index the one goal
+    /// separately. No other trial can address this many assertions.
+    pub(super) fn full_products(
+        &mut self,
+        cx: &Context,
+        ids: &[u32],
+        goal: usize,
+        ops: u128,
+    ) -> Option<Vec<usize>> {
+        debug_assert_eq!(ids.len(), CLAUSES + 1);
+        debug_assert_eq!(self.goals, 0);
+        let setup = ids.len() + 10 * CLAUSES;
+        if self.left < setup as u64 {
+            return None;
+        }
+        let mut premises = [0; CLAUSES];
+        premises[..goal].copy_from_slice(&ids[..goal]);
+        premises[goal..].copy_from_slice(&ids[goal + 1..]);
+        let plan = Products::for_target(cx, &premises, ids[goal], ops)?;
+        if plan.pending != u16::MAX {
+            return None;
+        }
+        let used = self.replace_products(cx, plan, setup, CLAUSES + 1)?;
+        // Restore the original order, including a possible final goal.
+        let mut core = vec![goal];
+        for i in 0..CLAUSES {
+            if used & (1 << i) != 0 {
+                core.push(i + usize::from(i >= goal));
+            }
+        }
+        core.sort_unstable();
+        Some(core)
+    }
+
+    fn replace_products(
+        &mut self,
+        cx: &Context,
+        plan: Products,
+        setup: usize,
+        degree_limit: usize,
+    ) -> Option<u16> {
         let Products {
             target,
             links,
@@ -286,8 +351,8 @@ impl Trial {
         // Six signed term nodes and four index insertions per link.
         self.charge(setup)?;
         let mut d = Difference::default();
-        let a = self.read_product(cx, goal.a, 1, &mut d)?;
-        let b = self.read_product(cx, goal.b, -1, &mut d)?;
+        let a = self.read_product(cx, goal.a, 1, degree_limit, &mut d)?;
+        let b = self.read_product(cx, goal.b, -1, degree_limit, &mut d)?;
         if a != b || d.solved() {
             return None;
         }
@@ -321,7 +386,7 @@ impl Trial {
                 }
                 d.negated ^= link.negative;
                 if d.solved() {
-                    return Some((0..ids.len()).filter(|k| used & (1 << k) != 0).collect());
+                    return Some(used);
                 }
                 break;
             }

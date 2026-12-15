@@ -47,6 +47,9 @@ impl WordQuadratic {
     /// when the two atoms are correlated.
     pub(crate) fn empty(mut self, meter: &mut Meter<'_>) -> Option<()> {
         meter.charge(Counter::PassWork, Self::FACTOR).ok()?;
+        if super::always_odd(&self.form) {
+            return Some(());
+        }
         matches!(
             super::factor(self.form, &mut self.leaves)?,
             super::Factor::Empty
@@ -72,30 +75,46 @@ impl WordQuadratic {
             return None;
         }
         meter.charge(Counter::PassWork, Self::FACTOR).ok()?;
-        let (u, v, delta) = super::translate(&mut q.form, &mut q.leaves)?;
-        let [a, b, c, _, e, _] = q.form;
-        let zero = BitVec::zero(a.width());
-        let (mut x, mut y, linear_y) = if odd(b) {
-            (sub(zero, u), sub(zero, v), zero)
+        let [a, b, c, d, e, f] = q.form;
+        let (x, y) = if odd(b) {
+            // The translated homogeneous form has no linear terms.
+            let (u, v, delta) = super::translate(&mut q.form, &mut q.leaves)?;
+            let target = sub(BitVec::zero(a.width()), delta);
+            let (dx, dy) = Self::step(target, a, |k| Some((bv_shl(&c, k), bv_shl(&b, k))))?;
+            (sub(dx, u), sub(dy, v))
         } else {
-            // At x = -v, moving y by h adds c*h² + (e-b*v)*h.
-            (sub(zero, v), zero, sub(e, mul(b, v)))
+            // At x = -v, 2*a*v = d. Write r = d/2. Then a*v = r
+            // modulo 2^(W-1), so (a*v)² = r² and b*a*v = b*r in full.
+            // Test the equation scaled by a. Only a hit needs the inverse.
+            let pair = q.leaves.len() == 2;
+            let axis = |a, c, d, e| {
+                if !odd(a) || odd(d) {
+                    return None;
+                }
+                let r = super::bv_lshr(&d, 1);
+                let target = sub(mul(r, r), mul(a, f));
+                let (dx, dy) = Self::step(target, mul(a, a), |k| {
+                    if !pair {
+                        return None;
+                    }
+                    let linear = sub(mul(a, e), mul(b, r));
+                    let y = add(bv_shl(&mul(a, c), k), bv_shl(&linear, k / 2));
+                    Some((y, bv_shl(&mul(a, b), k)))
+                })?;
+                let (_, v) = super::square_shift(a, d)?;
+                Some((sub(dx, v), dy))
+            };
+            // Preserve the first successful pivot. The other translation
+            // can expose a root even when the first one cannot.
+            axis(a, c, d, e)
+                .or_else(|| {
+                    if !pair || (odd(a) && d.is_zero() && e.is_zero()) {
+                        return None;
+                    }
+                    axis(c, a, e, d).map(|(y, x)| (x, y))
+                })
+                .or_else(|| Self::centered(q.form))?
         };
-        if !delta.is_zero() {
-            let k = trailing_zeros(&delta);
-            if !k.is_multiple_of(2) {
-                return None;
-            }
-            let target = sub(zero, delta);
-            let h = bv_shl(&BitVec::one(a.width()), k / 2);
-            if bv_shl(&a, k) == target {
-                x = add(x, h);
-            } else if q.leaves.len() == 2 && add(bv_shl(&c, k), mul(linear_y, h)) == target {
-                y = add(y, h);
-            } else {
-                return None;
-            }
-        }
         q.leaves
             .into_iter()
             .zip([x, y])
@@ -103,13 +122,208 @@ impl WordQuadratic {
             .collect()
     }
 
+    /// Try h on either axis before the diagonals (±h,h). For h² = 2^k,
+    /// `other` supplies the y increment and the signed cross increment.
+    fn step(
+        target: BitVec,
+        xx: BitVec,
+        other: impl FnOnce(u32) -> Option<(BitVec, BitVec)>,
+    ) -> Option<(BitVec, BitVec)> {
+        let zero = BitVec::zero(target.width());
+        if target.is_zero() {
+            return Some((zero, zero));
+        }
+        let k = trailing_zeros(&target);
+        if !k.is_multiple_of(2) {
+            return None;
+        }
+        let h = bv_shl(&BitVec::one(target.width()), k / 2);
+        let x = bv_shl(&xx, k);
+        if x == target {
+            return Some((h, zero));
+        }
+        let (y, cross) = other(k)?;
+        if y == target {
+            return Some((zero, h));
+        }
+        let sum = add(x, y);
+        if add(sum, cross) == target {
+            Some((h, h))
+        } else {
+            (sub(sum, cross) == target).then(|| (sub(zero, h), h))
+        }
+    }
+
+    /// Last trial after both partial translations missed. For b = 2*s,
+    /// d = 2*r and e = 2*t, the form has symmetric matrix (a,s; s,c).
+    /// Its determinant chooses the construction. Invert only on a hit.
+    fn centered([a, b, c, d, e, f]: Form) -> Option<(BitVec, BitVec)> {
+        if !odd(a) || !odd(c) || odd(d) || odd(e) {
+            return None;
+        }
+        let [r, s, t] = [d, b, e].map(|v| super::bv_lshr(&v, 1));
+        let det = sub(mul(a, c), mul(s, s));
+        let zero = BitVec::zero(a.width());
+        if det.is_zero() {
+            // a*F = (a*x + s*y + r)^2 + (a*e - b*r)*y + a*f - r².
+            // Set the square to zero and solve the linear congruence.
+            // The linear coefficient is even. If this target is odd,
+            // only the other pivot can work.
+            let swap = odd(r) != odd(f);
+            let (a, r, e) = if swap { (c, t, d) } else { (a, r, e) };
+            let linear = sub(mul(a, e), mul(b, r));
+            let target = sub(mul(r, r), mul(a, f));
+            let k = trailing_zeros(&linear);
+            if linear.is_zero() || trailing_zeros(&target) < k {
+                return None;
+            }
+            // One inversion supplies both odd reciprocals.
+            let unit = super::bv_lshr(&linear, k);
+            let inv = mul_inverse(&mul(a, unit))?;
+            let y = mul(mul(a, inv), super::bv_lshr(&target, k));
+            let x = mul(mul(unit, inv), sub(zero, add(r, mul(s, y))));
+            return Some(if swap { (y, x) } else { (x, y) });
+        }
+        // Both diagonal coefficients are even, so an odd target misses.
+        if !odd(det) || (odd(r) ^ odd(t) ^ odd(f)) {
+            return None;
+        }
+        // (u,v)/det is the exact shift. Keep the target and the two
+        // diagonal increments scaled by det until a step is selected.
+        let u = sub(mul(c, r), mul(s, t));
+        let v = sub(mul(a, t), mul(s, r));
+        let target = sub(add(mul(r, u), mul(t, v)), mul(det, f));
+        let diagonal = |coefficient| {
+            let scaled = mul(det, coefficient);
+            let k = trailing_zeros(&target).checked_sub(trailing_zeros(&scaled))?;
+            (k.is_multiple_of(2) && bv_shl(&scaled, k) == target)
+                .then(|| bv_shl(&BitVec::one(a.width()), k / 2))
+        };
+        let sum = add(a, c);
+        let (dx, dy) = if target.is_zero() {
+            (zero, zero)
+        } else if let Some(h) = diagonal(add(sum, b)) {
+            (h, h)
+        } else {
+            let h = diagonal(sub(sum, b))?;
+            (sub(zero, h), h)
+        };
+        let inv = mul_inverse(&det)?;
+        Some((sub(dx, mul(u, inv)), sub(dy, mul(v, inv))))
+    }
+
+    /// Return the source, mask and aligned literal of a single observed
+    /// field [lo, hi). Use precision hi so only the low gap needs care.
+    pub(crate) fn observation(
+        cx: &Context,
+        word: u32,
+        literal: u32,
+    ) -> Option<(u32, BitVec, BitVec)> {
+        use crate::facts::known::{bv_and, leading_zeros};
+        let n = cx.node(word);
+        match n.op {
+            OpCode::Extract if matches!(n.b, 1 | 2) => {
+                let w = Width::new(n.width + n.b as u16).ok()?;
+                let target = cx.const_val(literal)?.zext(w).ok()?;
+                Some((n.a, bv_shl(&BitVec::ones(w), n.b), bv_shl(&target, n.b)))
+            }
+            OpCode::And => {
+                let (src, m) = if cx.is_const(n.a) {
+                    (n.b, n.a)
+                } else {
+                    (n.a, n.b)
+                };
+                let mask = cx.const_val(m)?;
+                let lo = trailing_zeros(&mask);
+                if !matches!(lo, 1 | 2) {
+                    return None;
+                }
+                let hi = Width::new(n.width - leading_zeros(&mask) as u16).ok()?;
+                let field = mask.trunc(hi).ok()?;
+                let value = cx.const_val(literal)?;
+                if field != bv_shl(&BitVec::ones(hi), lo) || bv_and(&value, &mask) != value {
+                    return None;
+                }
+                Some((src, field, value.trunc(hi).ok()?))
+            }
+            _ => None,
+        }
+    }
+
+    /// The observed field is a filter on the result, never an arithmetic
+    /// operand. Evaluate the polynomial through the field's high endpoint.
+    pub(crate) fn field_model(
+        cx: &Context,
+        word: u32,
+        mask: BitVec,
+        target: BitVec,
+        meter: &mut Meter<'_>,
+    ) -> Option<Vec<(u32, BitVec)>> {
+        use crate::facts::known::bv_and;
+        let w = mask.width();
+        let width = cx.width_of(word);
+        let mut q = Self::read_at(cx, word, None, w, meter)?;
+        let [a, b, c, ..] = q.form;
+        if a.width() != w
+            || !odd(a)
+            || !odd(b)
+            || !odd(c)
+            || q.leaves.len() != 2
+            || q.leaves
+                .iter()
+                .any(|&id| cx.node(id).op != OpCode::Sym || cx.width_of(id) != width)
+        {
+            return None;
+        }
+        meter.charge(Counter::PassWork, Self::FACTOR).ok()?;
+        let (u, v, delta) = super::translate(&mut q.form, &mut q.leaves)?;
+        // Every power-of-two step larger than one changes the value by
+        // a multiple of four. The hidden one or two low bits stay equal
+        // to delta's, giving exactly one possible increment at width w.
+        let aligned = sub(target, bv_and(&delta, &mask));
+        let (dx, dy) =
+            Self::step(aligned, a, |k| Some((bv_shl(&c, k), bv_shl(&b, k)))).or_else(|| {
+                // A unit step can carry across the gap. Test it directly.
+                let zero = BitVec::zero(w);
+                let one = BitVec::one(w);
+                let fits = |inc| bv_and(&add(delta, inc), &mask) == target;
+                if fits(a) {
+                    Some((one, zero))
+                } else if fits(c) {
+                    Some((zero, one))
+                } else if fits(add(add(a, c), b)) {
+                    Some((one, one))
+                } else {
+                    fits(sub(add(a, c), b)).then(|| (sub(zero, one), one))
+                }
+            })?;
+        Some(vec![
+            (q.leaves[0], sub(dx, u).zext(width).ok()?),
+            (q.leaves[1], sub(dy, v).zext(width).ok()?),
+        ])
+    }
+
     /// Compile the two sides over at most two common atoms. The final
     /// virtual XOR is interpreted as subtraction by `expand`.
     pub(crate) fn read(cx: &Context, a: u32, b: u32, meter: &mut Meter<'_>) -> Option<Self> {
-        let w = cx.width_of(a);
+        Self::read_at(cx, a, Some(b), cx.width_of(a), meter)
+    }
+
+    fn read_at(
+        cx: &Context,
+        a: u32,
+        b: Option<u32>,
+        w: Width,
+        meter: &mut Meter<'_>,
+    ) -> Option<Self> {
         meter.charge(Counter::PassWork, Self::READ).ok()?;
-        let (ops, leaves) =
-            residue::compile(cx, low_word(cx, a), Some(low_word(cx, b)), &[], &mut 0)?;
+        let (ops, leaves) = residue::compile(
+            cx,
+            low_word(cx, a),
+            b.map(|id| low_word(cx, id)),
+            &[],
+            &mut 0,
+        )?;
         if !(1..=2).contains(&leaves.len()) || leaves.iter().any(|&i| cx.wid(i) < w.bits()) {
             return None;
         }
@@ -219,7 +433,7 @@ impl WordQuadratic {
             return None;
         }
         let mut exact = true;
-        let mut changed = [false; 6];
+        let mut changed = [0; 6];
         for j in 0..6 {
             let left = mul(p[j], q[i]);
             let right = mul(q[j], p[i]);
@@ -231,19 +445,37 @@ impl WordQuadratic {
                 meter.charge(Counter::PassWork, 24).ok()?;
                 exact = false;
             }
-            if sub(left, right) != BitVec::smin(p[i].width()) {
+            // Record the difference in units of 2^(m-2), rejecting
+            // every lower bit before spending work on a residue table.
+            let delta = sub(left, right);
+            changed[j] = if delta == BitVec::smin(delta.width()) {
+                2
+            } else if trailing_zeros(&delta) + 2 == u32::from(self.precision()) {
+                1 + 2 * u16::from(delta.msb())
+            } else {
                 return None;
-            }
-            changed[j] = true;
+            };
         }
         if exact {
             return Some(());
+        }
+        if changed.iter().any(|v| v & 1 != 0) {
+            // At most sixteen residue pairs, with two gradients per pair.
+            meter.charge(Counter::PassWork, 64).ok()?;
+            let low = |v: &BitVec| (v.limbs()[0] & 15) as u16;
+            return two_high_bits(
+                p.each_ref().map(low),
+                q.each_ref().map(low),
+                changed,
+                u32::from(self.precision()),
+            )
+            .then_some(());
         }
         // At the normalized precision m >= 2 the cross difference is
         // 2^(m-1)*D. Only the input parities affect D mod 2. Wherever
         // Q is even we require exact agreement. Else both forms are odd
         // because the pivot coefficients are odd and the top bit is even.
-        parities(changed)
+        parities(changed.map(|v| v != 0))
             .into_iter()
             .zip(parities(q.map(odd)))
             .all(|(flip, nonzero)| !flip || nonzero)
@@ -319,6 +551,37 @@ fn parities([xx, xy, yy, x, y, c]: [bool; 6]) -> [bool; 4] {
     let a = xx ^ x;
     let b = yy ^ y;
     [c, a ^ c, b ^ c, a ^ b ^ xy ^ c]
+}
+
+/// The cross difference is 2^(m-2)*D. On each pair of residues mod 4,
+/// D mod 4 is fixed. Either the difference vanishes on the whole class
+/// or we must exclude zero for both forms. Only their low four bits are
+/// needed. With coefficients <= 15 and inputs <= 3 the value fits in u16.
+fn two_high_bits(p: [u16; 6], q: [u16; 6], delta: [u16; 6], bits: u32) -> bool {
+    let value = |[a, b, c, d, e, f]: [u16; 6], x: u16, y: u16| {
+        (a * x + b * y + d) * x + (c * y + e) * y + f
+    };
+    let nonzero = |form: [u16; 6], x, y| {
+        let v = value(form, x, y);
+        if v & 3 != 0 {
+            return true;
+        }
+        // F(z+4h) = F(z) + 4*grad(F)(z)·h mod 16. Even partials
+        // fix another bit or two, capped by the normalized precision.
+        let [a, b, c, d, e, _] = form;
+        let dx = 2 * a * x + b * y + d;
+        let dy = b * x + 2 * c * y + e;
+        let fixed = (2 + (dx | dy).trailing_zeros()).min(4).min(bits);
+        v.trailing_zeros() < fixed
+    };
+    for x in 0..4 {
+        for y in 0..4 {
+            if value(delta, x, y) & 3 != 0 && !(nonzero(p, x, y) && nonzero(q, x, y)) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Solve the affine equality for x modulo 2^p, choose arbitrary lifts
