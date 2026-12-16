@@ -6463,6 +6463,39 @@ let %19 = %11 + (%8 | %10) - %9 - %0 * 0x223dab214e6d6bba - 3988;
         );
     }
 
+    /// `a + (a >>u 31)` carries out of bit 0 when both low bits are set: the lane reading of the
+    /// sum must not treat the bits above as `a`'s (which turned this `srem(a, 2)` into `y & 1`).
+    #[cfg(all(feature = "mba", feature = "prove"))]
+    #[test]
+    fn lane_sums_of_two_varying_bits_carry() {
+        use crate::engine::{Engine, Strategy};
+        use crate::{ParseOptions, Width};
+
+        let engine = Engine::builder()
+            .builtin()
+            .strategy(Strategy::deobfuscate())
+            .build()
+            .unwrap();
+        let prove_cfg = crate::prove::Config::default().with_simplify(false);
+        for src in [
+            "let %0 = (y + 0x80000) ^ 0xe6b933ee; %0 - ((%0 + (%0 >>u 31)) & 0xfffffffe)",
+            "let %0 = (y + 1) ^ 2; %0 - ((%0 + (%0 >>u 31) * 3) & 0xfffffffc)",
+        ] {
+            let mut cx = Context::new();
+            let e = cx.parse(src, &ParseOptions::width(Width::W32)).unwrap();
+            let out = engine.simplify(&mut cx, e).unwrap().expr;
+            let eq = cx.eq(e, out).unwrap();
+            assert!(
+                matches!(
+                    crate::prove::valid(&mut cx, eq, &prove_cfg).unwrap(),
+                    crate::prove::Outcome::Proved(_)
+                ),
+                "{src} => {}",
+                cx.display(out)
+            );
+        }
+    }
+
     #[cfg(all(feature = "mba", feature = "prove"))]
     #[test]
     fn swar_split_masks_and_mixed_byte_lane_mbas_canonicalize_within_budget() {

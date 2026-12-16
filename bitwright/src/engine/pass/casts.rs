@@ -2682,13 +2682,6 @@ fn narrow_to_pushed_wide(
         return Ok(Step::Normal(Fin::FINAL));
     }
     super::refresh_uses(r, cx)?;
-    // Weighing sharing: a narrow operand other nodes read too is an atom of their forms (one
-    // masked word times nine constants in the terms of a linear MBA, which the linear forms
-    // add up as one product). Its product read off a wide one is a slice of another atom, so
-    // the terms no longer add up. Not final: the other readers may go first.
-    if !super::alone(r) && r.life.live.uses(tr).is_some_and(|u| u > 1) {
-        return Ok(Step::Normal(Fin::PROVISIONAL));
-    }
     let mut candidates = Vec::with_capacity(MAX_PUSHED_WIDE);
     let mut scanned = 0;
     let index = &r.wide_index.by_const[start..];
@@ -2706,6 +2699,16 @@ fn narrow_to_pushed_wide(
         }
     }
     r.meter.charge(Counter::PassWork, scanned)?;
+    if candidates.is_empty() {
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+    // Weighing sharing: a narrow operand other nodes read too is an atom of their forms (one
+    // masked word times nine constants in the terms of a linear MBA, which the linear forms
+    // add up as one product). Its product read off a wide one is a slice of another atom, so
+    // the terms no longer add up. Not final: the other readers may go first.
+    if !super::alone(r) && r.life.live.uses(tr).is_some_and(|u| u > 1) {
+        return Ok(Step::Normal(Fin::PROVISIONAL));
+    }
     let before = cx.len() as u32;
     for wide in candidates {
         let wn = cx.node(wide);

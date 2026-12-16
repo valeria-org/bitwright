@@ -4908,11 +4908,43 @@ fn abstracted(
     };
     let mut circuit = prove::Incremental::on(search, max_nodes.max(1));
     let mut question = asked;
+    let expired = || deadline.is_some_and(|d| d.clock.now_ticks() >= d.at);
     for round in 0..ABSTRACTION_ROUNDS {
-        if round > 0 && deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
+        if round > 0 && expired() {
             return Ok(Err(Unknown::Deadline));
         }
-        match circuit.solve(cx, &question, limits)? {
+        // Under a deadline the search runs in slices with the clock read between them (it
+        // reads none itself); what it learned stays for the next slice.
+        let answer = match deadline {
+            None => circuit.solve(cx, &question, limits)?,
+            Some(_) => {
+                let (c0, p0) = (circuit.conflicts(), circuit.propagations());
+                let (mut left_c, mut left_p) = (limits.conflicts, limits.propagations);
+                loop {
+                    let slice = Limits {
+                        conflicts: left_c.min(ABSTRACTION_SLICE.conflicts),
+                        propagations: left_p.min(ABSTRACTION_SLICE.propagations),
+                    };
+                    let before = (circuit.conflicts(), circuit.propagations());
+                    let a = circuit.solve(cx, &question, slice)?;
+                    let now = (circuit.conflicts(), circuit.propagations());
+                    left_c = limits.conflicts.saturating_sub(now.0 - c0);
+                    left_p = limits.propagations.saturating_sub(now.1 - p0);
+                    // (A slice that made no progress is the last.)
+                    match a {
+                        prove::IncrementalAnswer::Unknown(Unknown::Budget { .. })
+                            if left_c > 0 && left_p > 0 && now != before =>
+                        {
+                            if expired() {
+                                return Ok(Err(Unknown::Deadline));
+                            }
+                        }
+                        a => break a,
+                    }
+                }
+            }
+        };
+        match answer {
             prove::IncrementalAnswer::Sat(m) => {
                 if holds(cx, es, &m)? {
                     return Ok(Ok(Some(prove::IncrementalAnswer::Sat(m))));
@@ -4939,6 +4971,12 @@ fn abstracted(
     }
     Ok(Ok(None))
 }
+
+/// One slice of an abstraction round's search under a deadline: about a tenth of a second.
+const ABSTRACTION_SLICE: Limits = Limits {
+    conflicts: 10_000,
+    propagations: 1 << 20,
+};
 
 /// The predicates a repair makes true one after another, and the operators it looks through
 /// for all of them, before it gives up.

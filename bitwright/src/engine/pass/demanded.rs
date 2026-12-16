@@ -3495,9 +3495,11 @@ pub(crate) fn dedup_root(
         let floor = pos[&target];
         let mut stack = vec![from];
         let mut seen: IdMap<u32, ()> = IdMap::default();
+        let mut found = false;
         while let Some(x) = stack.pop() {
             if x == target {
-                return Ok(true);
+                found = true;
+                break;
             }
             if seen.insert(x, ()).is_some() || cx.is_opaque_call(x) {
                 continue;
@@ -3508,8 +3510,9 @@ pub(crate) fn dedup_root(
                 }
             }
         }
+        // A walk that finds `target` costs what it visited as one that does not.
         r.meter.charge(Counter::PassWork, seen.len() as u64)?;
-        Ok(false)
+        Ok(found)
     }
     let mut wider_tried = 0u32;
 

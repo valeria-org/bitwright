@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.37.7
+
+- Fixed two wrong simplifications: in bit-position linear MBA, a carry the constants make out of a chunk on their own was taken off twice (`let %0 = 0x60 - (x & 31); (%0 & y) + (%0 | y) - (%0 & 0x3f)` gave `y + 128`, not `y + 64`); and in byte-lane linear MBA, a sum of two values that vary at one bit was read as carry-free above it (a signed remainder by 2 became `y & 1`).
+- Fixed two stack overflows: bit-position linear MBA read a chain of sums one level a link (`%i = (%{i-1} + y) ^ %{i-1}` overflowed from 270 links) and now reads at most 32 levels deep; the prover's lane projection restarted its depth at each select condition (divisions wider than 512 bits).
+- `solve --timeout` (and every caller's deadline) is read while preparing a question's sweep and between slices of `--abstraction` searches.
+- `cases` reports contradicting assumptions as `simplify` does, and writes each path as one expression on one line.
+- Faster: bit-position linear MBA keeps the tables a failed trial read without the slots it added (exponential on chains before), undoes a trial by its own entries, and meters its reads; the zero-slice comparison reading counts pairs by hash and charges them; and other bounded-work fixes in `casts`, `demanded` and `lanes`.
+
 ## 0.37.6
 
 - Fixed a stack overflow in bit-position linear MBA: a narrow sum unified with a wider word whose operands read the sum again (`zext<64>(e) - (x + 1 - zext<64>(e))`, equal to `e` modulo `2^32`) no longer recurses without bound.

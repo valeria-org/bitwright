@@ -140,7 +140,7 @@ fn try_prove_ne(
             let ne = proj.canon_cx.ne(pl, pr)?;
             let mut lcons = proj.declared_constraints()?;
             for &c in &flat_cons {
-                if let Some(pc) = proj.project_bool(c)? {
+                if let Some(pc) = proj.project_bool(c, 0)? {
                     lcons.push(pc);
                 }
             }
@@ -212,7 +212,7 @@ fn try_lane_width(
         let goal_e = lane_goal.expect("eqs non-empty");
         let mut lcons = proj.declared_constraints()?;
         for &c in flat_cons {
-            if let Some(pc) = proj.project_bool(c)? {
+            if let Some(pc) = proj.project_bool(c, 0)? {
                 lcons.push(pc);
             }
         }
@@ -557,11 +557,13 @@ impl<'a> LaneProjector<'a> {
         Ok(out)
     }
 
-    fn project_bool(&mut self, node: u32) -> Result<Option<Expr>, Error> {
+    /// The projection of the condition `node`, `depth` projections down (see
+    /// [`project`](Self::project)).
+    fn project_bool(&mut self, node: u32, depth: u16) -> Result<Option<Expr>, Error> {
         if self.cx.wid(node) != 1 {
             return Ok(None);
         }
-        self.project(node, 0, 1, BitVec::one(Width::W1), 0)
+        self.project(node, 0, 1, BitVec::one(Width::W1), depth)
     }
 
     fn project(
@@ -981,7 +983,9 @@ impl<'a> LaneProjector<'a> {
                 self.canon_cx.mul(pa, pb)?
             }
             OpCode::Select => {
-                let Some(pc) = self.project_bool(nd.a)? else {
+                // (A condition is one level down too: the select chains of a wide division,
+                // each read through the next condition, recursed past any stack.)
+                let Some(pc) = self.project_bool(nd.a, depth + 1)? else {
                     return Ok(None);
                 };
                 let Some(pt) = self.project(nd.b, lo, len, dem, depth + 1)? else {

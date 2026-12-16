@@ -5914,7 +5914,11 @@ fn lane_add_sigs(cx: &Context, a: &LaneSig, b: &LaneSig) -> LaneSig {
                 merged[i] = x;
             }
             _ => {
-                merged[i] = BitLane::Opaque;
+                // Both sides vary at bit `i`: their sum may carry out of it, so this bit and
+                // every bit above it are unknown (`lane_add_const` reads an opaque bit as one
+                // operand's, which never carries without a constant bit beside it).
+                merged[i..usize::from(w)].fill(BitLane::Opaque);
+                break;
             }
         }
     }

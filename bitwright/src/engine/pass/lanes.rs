@@ -317,11 +317,6 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<O
     {
         return Ok(None);
     }
-    // (What the pass work left or the root's floor declines is not final: another call may
-    // have the work, another root no floor.)
-    if r.meter.left_in(|b| b.pass_work) < 4 * MAX_PROPAGATIONS {
-        return Ok(Some(Step::Normal(Fin::capped(Exhausted::PassWork))));
-    }
     if r.bitwise.lanes_tried.insert(n, ()).is_some() {
         return Ok(None);
     }
@@ -332,6 +327,8 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<O
     if order.len() < MIN_REGION {
         return Ok(None);
     }
+    // (What the pass work left or the root's floor declines is not final: another call may
+    // have the work, another root no floor.)
     // A word about as large as one the prover gave up on in this root is not asked again.
     if r.bitwise
         .lanes_floor
@@ -339,6 +336,11 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<O
     {
         r.bitwise.lanes_tried.remove(&n);
         return Ok(Some(Step::Normal(Fin::PROVISIONAL)));
+    }
+    // A word cut as lanes are, which the proof below may not have the pass work for.
+    if r.meter.left_in(|b| b.pass_work) < 4 * MAX_PROPAGATIONS {
+        r.bitwise.lanes_tried.remove(&n);
+        return Ok(Some(Step::Normal(Fin::capped(Exhausted::PassWork))));
     }
     let stops: Vec<u32> = core::iter::once(base).chain(cond).collect();
     // The adder: three masks and their two ands, the add and its constant, the xor of the

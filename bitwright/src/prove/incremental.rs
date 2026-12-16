@@ -266,6 +266,11 @@ impl<B: Backend> Incremental<B> {
         self.solver.conflicts()
     }
 
+    /// The propagations of every search so far.
+    pub(crate) fn propagations(&self) -> u64 {
+        self.solver.propagations()
+    }
+
     /// Whether the 1-bit `predicates` hold together, within `limits` of search (counted from
     /// this call). A symbol's declared bits ([`Context::declare_known`]) are assumed as they
     /// stand in `cx` at this call, so changing or withdrawing a declaration stays sound.

@@ -4346,7 +4346,7 @@ impl Question {
                 conflicts: cfg.max_conflicts / 2,
                 propagations: cfg.max_propagations / 2,
             };
-            swept = sweep::sweep(&pending, &cnf, &mut solver, share);
+            swept = sweep::sweep(&pending, &cnf, &mut solver, share, env.deadline);
             q.stats.sweeping = Sweeping {
                 ran: swept.ran,
                 skipped: swept.skipped,

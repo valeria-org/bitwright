@@ -238,8 +238,14 @@ fn batch(b: usize, words: &[Vec<L>], ordinal: &[Option<u32>], inputs: usize) -> 
 }
 
 /// Sweeps the circuit of `p`, whose question's clauses `cnf` encoded into `main`, within
-/// `limits`; the equivalences proved are added to `main`.
-pub(super) fn sweep(p: &Pending, cnf: &Cnf, main: &mut Solver, limits: Limits) -> Work {
+/// `limits` and until `deadline`; the equivalences proved are added to `main`.
+pub(super) fn sweep(
+    p: &Pending,
+    cnf: &Cnf,
+    main: &mut Solver,
+    limits: Limits,
+    deadline: Option<crate::engine::Deadline<'_>>,
+) -> Work {
     let mut work = Work::default();
     let n = p.aig.len();
     if n > MAX_NODES || limits.conflicts == 0 || limits.propagations == 0 {
@@ -299,6 +305,10 @@ pub(super) fn sweep(p: &Pending, cnf: &Cnf, main: &mut Solver, limits: Limits) -
         loop {
             let (spent_c, spent_p) = (s.conflicts - c0, s.propagations - p0);
             if spent_c >= limits.conflicts || spent_p >= limits.propagations {
+                break 'candidates;
+            }
+            // A pair takes at most `PAIR_CONFLICTS`: the clock is read between pairs.
+            if deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
                 break 'candidates;
             }
             let key = sigs.key(c);

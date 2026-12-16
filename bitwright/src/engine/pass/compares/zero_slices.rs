@@ -600,24 +600,31 @@ pub(super) fn reduce(
         }
         spent += rd.work;
     }
-    // Pairs of equally wide nodes a test reads, the most read first.
+    // Pairs of equally wide nodes a test reads, the most read first (ties in the order met).
     let mut pairs: Vec<((u32, u32), usize)> = Vec::new();
+    let mut pair_at: crate::hash::IdMap<(u32, u32), usize> = crate::hash::IdMap::default();
     for t in &tests {
         let mut ids: Vec<u32> = t.e.terms.iter().map(|t| t.0).collect();
         ids.dedup();
+        spent += ids.len() * ids.len().saturating_sub(1) / 2;
         for (i, &x) in ids.iter().enumerate() {
             for &y in &ids[i + 1..] {
                 let w = cx.wid(x);
                 if w != cx.wid(y) || w < 2 {
                     continue;
                 }
-                match pairs.iter_mut().find(|p| p.0 == (x, y)) {
-                    Some(p) => p.1 += 1,
-                    None => pairs.push(((x, y), 1)),
+                match pair_at.entry((x, y)) {
+                    std::collections::hash_map::Entry::Occupied(at) => pairs[*at.get()].1 += 1,
+                    std::collections::hash_map::Entry::Vacant(at) => {
+                        at.insert(pairs.len());
+                        pairs.push(((x, y), 1));
+                    }
                 }
             }
         }
     }
+    r.meter.charge(Counter::PassWork, spent as u64)?;
+    spent = 0;
     pairs.sort_by_key(|p| core::cmp::Reverse(p.1));
     let mut best: Option<(u32, u32, u16, Vec<bool>)> = None;
     for &((a, b), _) in pairs.iter().take(MAX_PAIRS) {

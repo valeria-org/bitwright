@@ -1747,6 +1747,15 @@ fn cases_cmd(rest: &[String]) -> Result<String, Fail> {
             .assume_true(&mut cx, pe)
             .map_err(|e| Fail::Err(2, format!("--assume: {e}")))?;
     }
+    if let Some(c) = assumptions.conflict() {
+        return Err(Fail::Err(
+            1,
+            format!(
+                "the assumptions contradict each other ({})",
+                constraint_ids(c)
+            ),
+        ));
+    }
     let mut cfg = bitwright::cases::Config::default();
     if let Some(d) = a.value("max-depth") {
         let d: u8 = d
@@ -1779,23 +1788,27 @@ fn cases_cmd(rest: &[String]) -> Result<String, Fail> {
     let assump = (!assumptions.is_empty()).then_some(&assumptions);
     let dec = bitwright::cases::decompose(&mut cx, &engine, root, assump, &cfg)
         .map_err(|e| Fail::Err(2, format!("{e}")))?;
+    // Each case on one line, its path one expression (the conjunction of its guards, as the
+    // printer writes it: shared parts in `let`s, operands parenthesized as they parse).
+    let one_line = |cx: &Context, e: Expr| cx.display(e).to_string().replace('\n', " ");
     let mut out = String::new();
     for (path, leaf) in dec.cases.leaves() {
-        if path.is_empty() {
-            writeln!(out, "{}", cx.display(leaf)).ok();
-        } else {
-            let conds: Vec<String> = path
-                .into_iter()
-                .map(|(g, holds)| {
-                    if holds {
-                        format!("{}", cx.display(g))
-                    } else {
-                        format!("~({})", cx.display(g))
-                    }
-                })
-                .collect();
-            writeln!(out, "when {} => {}", conds.join(" & "), cx.display(leaf)).ok();
+        let mut cond: Option<Expr> = None;
+        for (g, holds) in path {
+            let c = if holds {
+                g
+            } else {
+                cx.not(g).map_err(|e| Fail::Err(2, format!("{e}")))?
+            };
+            cond = Some(match cond {
+                None => c,
+                Some(p) => cx.and(p, c).map_err(|e| Fail::Err(2, format!("{e}")))?,
+            });
         }
+        match cond {
+            None => writeln!(out, "{}", one_line(&cx, leaf)).ok(),
+            Some(c) => writeln!(out, "when {} => {}", one_line(&cx, c), one_line(&cx, leaf)).ok(),
+        };
     }
     Ok(out)
 }

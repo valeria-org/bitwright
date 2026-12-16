@@ -3016,7 +3016,7 @@ enum BpVar {
     Cond(u32),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct BpSlot {
     members: Vec<(BpVar, u64)>,
     used: u64,
@@ -3597,7 +3597,7 @@ fn affine_mod_fingerprint(
     (out_len > 0).then_some((k & m, out, out_len))
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 struct AddChunk {
     base: u32,
     lo: u16,
@@ -4319,9 +4319,96 @@ struct BpCtx<'a> {
     expand_add: bool,
     /// Wider words whose tables step 0 of `bp_add_table` is computing.
     unifying: Vec<u32>,
+    /// The call's work, one unit a table read (memo hits are free), against `max_work`.
+    work: &'a mut u64,
+    max_work: u64,
+    /// Table reads in progress, nested (at most [`MAX_BP_DEPTH`]).
+    depth: u16,
+    /// [`structural_live_bits`] by node and depth: a pure function of both, asked again at
+    /// every read of a sum or a word.
+    live: IdMap<(u32, u8), u64>,
+    /// The keys of `memo` in the order they were added (see [`BpCtx::undo`]).
+    memo_log: Vec<(u32, u16, u16)>,
+}
+
+/// The most table reads [`BpCtx::bp_table`] nests before reading a node as an opaque word.
+/// Each level holds a few stack frames of about 10 KiB in a release build: a chain of 270
+/// sums overflowed an 8 MiB stack, and a thread's is often 2 MiB.
+const MAX_BP_DEPTH: u16 = 32;
+
+/// What a trial reading of [`BpCtx`] may change, as it was before the trial (the memo by the
+/// length of its journal).
+struct BpSaved {
+    vars: Vec<BpSlot>,
+    memo_len: usize,
+    add_chunks: Vec<AddChunk>,
+    has_special: bool,
 }
 
 impl BpCtx<'_> {
+    fn save(&self) -> BpSaved {
+        BpSaved {
+            vars: self.vars.clone(),
+            memo_len: self.memo_log.len(),
+            add_chunks: self.add_chunks.clone(),
+            has_special: self.has_special,
+        }
+    }
+
+    /// Memoizes `t`, journaled for [`undo`](Self::undo).
+    fn remember(&mut self, key: (u32, u16, u16), t: &BpTable) {
+        self.memo.insert(key, t.clone());
+        self.memo_log.push(key);
+    }
+
+    /// Undoes a trial that failed after [`save`](Self::save): the slots it allocated or
+    /// widened go back, and so do the tables it memoized that read them. A table that reads
+    /// only slots the trial left as they were stays: it is exact in those slots, which keep
+    /// their meaning. (Dropping every table read each operand of a failed trial twice, so a
+    /// chain of such nodes, each reading the one below, was read exponentially often in its
+    /// length.) Only the trial's own entries are looked at.
+    fn undo(&mut self, saved: BpSaved) {
+        let slot_bits = self.cap_slots.trailing_zeros() as usize;
+        let mut changed = 0usize;
+        for j in 0..slot_bits {
+            if saved.vars.get(j) != self.vars.get(j) {
+                changed |= 1 << j;
+            }
+        }
+        if changed != 0 {
+            let cap = self.cap_slots;
+            let mut kept = saved.memo_len;
+            for at in saved.memo_len..self.memo_log.len() {
+                let key = self.memo_log[at];
+                let reads_changed = self.memo.get(&key).is_some_and(|t| {
+                    let s = t.as_slice();
+                    (0..slot_bits).filter(|j| changed >> j & 1 == 1).any(|j| {
+                        (0..cap)
+                            .filter(|i| i >> j & 1 == 0)
+                            .any(|i| s[i] != s[i | 1 << j])
+                    })
+                });
+                if reads_changed {
+                    self.memo.remove(&key);
+                } else {
+                    self.memo_log[kept] = key;
+                    kept += 1;
+                }
+            }
+            self.memo_log.truncate(kept);
+        }
+        self.vars = saved.vars;
+        self.add_chunks = saved.add_chunks;
+        self.has_special = saved.has_special;
+    }
+
+    fn live_bits(&mut self, cx: &Context, id: u32, depth: u8) -> u64 {
+        *self
+            .live
+            .entry((id, depth))
+            .or_insert_with(|| structural_live_bits(cx, id, depth))
+    }
+
     fn bp_var(&mut self, cx: &Context, var: BpVar, vm: u64) -> Option<BpTable> {
         self.bp_var_masked(cx, var, vm, None).map(|(t, _)| t)
     }
@@ -4338,7 +4425,7 @@ impl BpCtx<'_> {
     ) -> Option<(BpTable, Option<usize>)> {
         let full = low_u64(self.root_w);
         let struct_live = match var {
-            BpVar::Word(w) if self.expand_add => structural_live_bits(cx, w, 8) & full,
+            BpVar::Word(w) if self.expand_add => self.live_bits(cx, w, 8) & full,
             _ => full,
         };
         let need = vm & struct_live;
@@ -4370,11 +4457,9 @@ impl BpCtx<'_> {
                     *d |= s;
                 }
                 covered |= take;
-                single_slot = if single_slot.is_none() && covered == need {
-                    Some(j)
-                } else {
-                    None
-                };
+                // One slot only when it alone holds every bit asked for: a word whose bits
+                // two slots share is no one slot's.
+                single_slot = (take == need).then_some(j);
             }
             if covered == need {
                 return Some((acc, single_slot));
@@ -4489,7 +4574,36 @@ impl BpCtx<'_> {
         Ok(self.bp_var(cx, BpVar::Word(w), vm))
     }
 
+    /// [`bp_table_at`](Self::bp_table_at), one level deeper; at [`MAX_BP_DEPTH`] a node that is
+    /// not memoized or constant is read as an opaque word.
     fn bp_table(
+        &mut self,
+        cx: &mut Context,
+        e: u32,
+        valid_bits: u16,
+        out_shift: u16,
+    ) -> Result<Option<BpTable>, Error> {
+        if self.depth >= MAX_BP_DEPTH
+            && valid_bits != 0
+            && out_shift < self.root_w
+            && const_u64(cx, e).is_none()
+        {
+            let valid_bits = valid_bits.min(self.root_w - out_shift);
+            if let Some(t) = self.memo.get(&(e, valid_bits, out_shift)) {
+                return Ok(Some(t.clone()));
+            }
+            if !(1..=64).contains(&cx.wid(e)) {
+                return Ok(None);
+            }
+            return self.bp_leaf(cx, e, out_shift, low_u64(valid_bits) << out_shift);
+        }
+        self.depth += 1;
+        let t = self.bp_table_at(cx, e, valid_bits, out_shift);
+        self.depth -= 1;
+        t
+    }
+
+    fn bp_table_at(
         &mut self,
         cx: &mut Context,
         e: u32,
@@ -4503,6 +4617,13 @@ impl BpCtx<'_> {
         if let Some(t) = self.memo.get(&(e, valid_bits, out_shift)) {
             return Ok(Some(t.clone()));
         }
+        // A failed trial's tables are undone with the slots they read, and read again after
+        // it: a chain of trials, each over the one below, reads exponentially often without
+        // a cap. Over the cap the reading fails as an overflow does.
+        *self.work += 1;
+        if *self.work > self.max_work {
+            return Ok(None);
+        }
         let vm = low_u64(valid_bits) << out_shift;
         if let Some(kv) = const_u64(cx, e) {
             let mv = (kv << out_shift) & vm;
@@ -4510,7 +4631,7 @@ impl BpCtx<'_> {
                 self.has_special = true;
             }
             let t = BpTable::splat(mv, self.cap_slots);
-            self.memo.insert((e, valid_bits, out_shift), t.clone());
+            self.remember((e, valid_bits, out_shift), &t);
             return Ok(Some(t));
         }
         let ew = cx.wid(e);
@@ -4521,7 +4642,7 @@ impl BpCtx<'_> {
             let Some(t) = self.bp_leaf(cx, e, out_shift, vm)? else {
                 return Ok(None);
             };
-            self.memo.insert((e, valid_bits, out_shift), t.clone());
+            self.remember((e, valid_bits, out_shift), &t);
             return Ok(Some(t));
         }
         let node = cx.node(e);
@@ -4847,10 +4968,7 @@ impl BpCtx<'_> {
                     self.has_special = true;
                     BpTable::zeros(self.cap_slots)
                 } else if let Some((runs, nruns)) = mask_bit_runs(mask) {
-                    let saved_vars = self.vars.clone();
-                    let saved_memo = self.memo.clone();
-                    let saved_chunks = self.add_chunks.clone();
-                    let saved_special = self.has_special;
+                    let saved = self.save();
                     let expanded = (|| -> Result<Option<BpTable>, Error> {
                         let mut acc = BpTable::zeros(self.cap_slots);
                         let mut dst_lo = 0u16;
@@ -4884,10 +5002,7 @@ impl BpCtx<'_> {
                         self.has_special = true;
                         t
                     } else {
-                        self.vars = saved_vars;
-                        self.memo = saved_memo;
-                        self.add_chunks = saved_chunks;
-                        self.has_special = saved_special;
+                        self.undo(saved);
                         let Some(t) = self.bp_leaf(cx, e, out_shift, vm)? else {
                             return Ok(None);
                         };
@@ -4906,10 +5021,7 @@ impl BpCtx<'_> {
                     self.has_special = true;
                     BpTable::zeros(self.cap_slots)
                 } else if let Some((runs, nruns)) = mask_bit_runs(mask) {
-                    let saved_vars = self.vars.clone();
-                    let saved_memo = self.memo.clone();
-                    let saved_chunks = self.add_chunks.clone();
-                    let saved_special = self.has_special;
+                    let saved = self.save();
                     let expanded = (|| -> Result<Option<BpTable>, Error> {
                         let mut acc = BpTable::zeros(self.cap_slots);
                         let mut src_lo = 0u16;
@@ -4939,10 +5051,7 @@ impl BpCtx<'_> {
                         self.has_special = true;
                         t
                     } else {
-                        self.vars = saved_vars;
-                        self.memo = saved_memo;
-                        self.add_chunks = saved_chunks;
-                        self.has_special = saved_special;
+                        self.undo(saved);
                         let Some(t) = self.bp_leaf(cx, e, out_shift, vm)? else {
                             return Ok(None);
                         };
@@ -5141,7 +5250,7 @@ impl BpCtx<'_> {
                 t
             }
         };
-        self.memo.insert((e, valid_bits, out_shift), table.clone());
+        self.remember((e, valid_bits, out_shift), &table);
         Ok(Some(table))
     }
 
@@ -5368,10 +5477,7 @@ impl BpCtx<'_> {
                 return Ok(Some(Some(ta)));
             }
             if matches!(cx.node(base).op, OpCode::Xor | OpCode::And | OpCode::Or) {
-                let saved_vars = self.vars.clone();
-                let saved_memo = self.memo.clone();
-                let saved_chunks = self.add_chunks.clone();
-                let saved_special = self.has_special;
+                let saved = self.save();
                 if let Some(mut ta) = self.bp_table(cx, base, valid_bits, out_shift)? {
                     let slots = 1usize << self.vars.len();
                     let sl = &ta.as_slice()[..slots];
@@ -5404,16 +5510,10 @@ impl BpCtx<'_> {
                         }
                         refined_const_ka = Some(ka);
                     } else {
-                        self.vars = saved_vars;
-                        self.memo = saved_memo;
-                        self.add_chunks = saved_chunks;
-                        self.has_special = saved_special;
+                        self.undo(saved);
                     }
                 } else {
-                    self.vars = saved_vars;
-                    self.memo = saved_memo;
-                    self.add_chunks = saved_chunks;
-                    self.has_special = saved_special;
+                    self.undo(saved);
                 }
             }
         }
@@ -5446,7 +5546,7 @@ impl BpCtx<'_> {
         };
         if let Some((a_id, base_id, peeled_shift)) = neg_shift_case {
             let s = if peeled_shift == 0 {
-                (structural_live_bits(cx, base_id, 6) & low_m).trailing_zeros() as u16
+                (self.live_bits(cx, base_id, 6) & low_m).trailing_zeros() as u16
             } else {
                 peeled_shift
             };
@@ -5497,10 +5597,7 @@ impl BpCtx<'_> {
             _ => None,
         };
         if let Some((lhs, rhs)) = sub_pair {
-            let saved_vars = self.vars.clone();
-            let saved_memo = self.memo.clone();
-            let saved_chunks = self.add_chunks.clone();
-            let saved_special = self.has_special;
+            let saved = self.save();
             let trial = (|| -> Result<Option<BpTable>, Error> {
                 let Some(ta) = self.bp_table(cx, lhs, valid_bits, out_shift)? else {
                     return Ok(None);
@@ -5528,16 +5625,13 @@ impl BpCtx<'_> {
                 self.has_special = true;
                 return Ok(Some(Some(out)));
             }
-            self.vars = saved_vars;
-            self.memo = saved_memo;
-            self.add_chunks = saved_chunks;
-            self.has_special = saved_special;
+            self.undo(saved);
         }
         // 4. Disjoint `add(a, b)` -> `a | b` (structural or truth-table disjointness across all
         //    assignments, e.g. `(a & b) + ~a` where `a` and `~a` share no 1-bits).
         if node.op == OpCode::Add {
-            let la = structural_live_bits(cx, node.a, 6);
-            let lb = structural_live_bits(cx, node.b, 6);
+            let la = self.live_bits(cx, node.a, 6);
+            let lb = self.live_bits(cx, node.b, 6);
             if (la & lb & low_m) == 0 {
                 let Some(mut ta) = self.bp_table(cx, node.a, valid_bits, out_shift)? else {
                     return Ok(None);
@@ -5552,10 +5646,7 @@ impl BpCtx<'_> {
                 return Ok(Some(Some(ta)));
             }
             if const_case.is_none() {
-                let saved_vars = self.vars.clone();
-                let saved_memo = self.memo.clone();
-                let saved_chunks = self.add_chunks.clone();
-                let saved_special = self.has_special;
+                let saved = self.save();
                 let trial = (|| -> Result<Option<BpTable>, Error> {
                     let Some(mut ta) = self.bp_table(cx, node.a, valid_bits, out_shift)? else {
                         return Ok(None);
@@ -5577,10 +5668,7 @@ impl BpCtx<'_> {
                     self.has_special = true;
                     return Ok(Some(Some(out)));
                 }
-                self.vars = saved_vars;
-                self.memo = saved_memo;
-                self.add_chunks = saved_chunks;
-                self.has_special = saved_special;
+                self.undo(saved);
             }
         }
         // 5. Carry-wall decomposition of `base + K` / `base - K` / `K - base`:
@@ -5775,8 +5863,12 @@ impl BpCtx<'_> {
                     let px_var = eff_px & bm_chunk;
                     let const_xor_bits = eff_px & !bm_chunk;
                     let cin_add = if lo_cin == 1 { 1u64 << lo } else { 0 };
-                    let k_eff =
-                        k_chunk.wrapping_add(const_xor_bits).wrapping_add(cin_add) & chunk_m;
+                    let k_sum =
+                        u128::from(k_chunk) + u128::from(const_xor_bits) + u128::from(cin_add);
+                    let k_eff = k_sum as u64 & chunk_m;
+                    // The constants' own carry out of bit `hi`, which `k_eff` drops: of the
+                    // carry `hi_cout` counts, this much is not `x + k_eff`'s.
+                    let k_out = (k_sum >> hi) as u8;
                     let below_top = low_u64(hi - 1) & !low_u64(lo);
                     let hit_opt = self.add_chunks.iter().find_map(|c| {
                         if c.out_shift != out_shift || c.lo != lo || c.hi < hi {
@@ -5990,21 +6082,69 @@ impl BpCtx<'_> {
                             let fpx = feff_px & fbm;
                             let fconst_xor = feff_px & !fbm;
                             let fk_chunk = k & full_cm;
-                            let fk_eff = fk_chunk
-                                .wrapping_add(fconst_xor)
-                                .wrapping_add(cin_add)
-                                & full_cm;
+                            let fk_sum =
+                                u128::from(fk_chunk) + u128::from(fconst_xor) + u128::from(cin_add);
+                            let fk_eff = fk_sum as u64 & full_cm;
                             let cvm = (low_u64(ext_hi) & !low_u64(lo + 1)) << out_shift;
-                            (ext_hi, ext_cout, fb, fbm, fpx, fk_eff, cvm)
+                            let fk_out = (fk_sum >> ext_hi) as u8;
+                            (
+                                ext_hi,
+                                own_carry(ext_cout, fk_out),
+                                fb,
+                                fbm,
+                                fpx,
+                                fk_eff,
+                                cvm,
+                            )
                         } else {
-                            (hi, hi_cout, pbase, bm_chunk, px_var, k_eff, out_vm)
+                            (
+                                hi,
+                                own_carry(hi_cout, k_out),
+                                pbase,
+                                bm_chunk,
+                                px_var,
+                                k_eff,
+                                out_vm,
+                            )
                         };
                     let Some((t, slot_opt)) =
                         self.bp_var_masked(cx, BpVar::Word(word_for_e), out_vm, Some(claim_vm))
                     else {
                         return Ok(None);
                     };
-                    if let Some(slot) = slot_opt {
+                    // The elimination reads the slot's bits under `claim_vm` as the chunk's: not
+                    // where another word packed into the slot holds some of them (a slot found
+                    // already holding the word was not claimed up to `rec_hi` for it). The bits
+                    // no word holds yet are given to the chunk's, so none is packed there later.
+                    let held = slot_opt.and_then(|slot| {
+                        let same = |w: u32| {
+                            w == word_for_e
+                                || matches!(
+                                    sum_form_relation(cx, word_for_e, w, self.root_w, claim_vm),
+                                    Some(SumRel::Equal(m)) if m & claim_vm == claim_vm
+                                )
+                        };
+                        let mut own = None;
+                        for (mi, &(v, live)) in self.vars[slot].members.iter().enumerate() {
+                            match v {
+                                BpVar::Word(w) if same(w) => {
+                                    if own.is_none() || w == word_for_e {
+                                        own = Some(mi);
+                                    }
+                                }
+                                _ if live & claim_vm != 0 => return None,
+                                _ => {}
+                            }
+                        }
+                        own.map(|mi| (slot, mi))
+                    });
+                    if let Some((slot, mi)) = held {
+                        let sl = &mut self.vars[slot];
+                        let free = claim_vm & !sl.used;
+                        sl.members[mi].1 |= free;
+                        sl.used |= free;
+                    }
+                    if let Some((slot, _)) = held {
                         self.add_chunks.push(AddChunk {
                             base: rec_base,
                             lo,
@@ -7315,6 +7455,11 @@ fn run_bit_parallel_shifted(
         stop,
         expand_add,
         unifying: Vec::new(),
+        work,
+        max_work: cfg.max_work,
+        depth: 0,
+        live: IdMap::default(),
+        memo_log: Vec::new(),
     };
     let mut extra_k = 0u64;
     // Normalize `concat(extract<off, k>(x), 0:lw)` (`lw >= off`) -> `(x & (low(k) << off)) * 2^(lw-off)`,
@@ -7940,10 +8085,10 @@ fn run_bit_parallel_shifted(
         (slots as u64).saturating_mul((nvars as u64).max(1) + collected.len() as u64),
     ) / 8
         + 1;
-    if work.saturating_add(mobius_cost) > cfg.max_work {
+    if bctx.work.saturating_add(mobius_cost) > cfg.max_work {
         return Ok(None);
     }
-    *work = work.saturating_add(mobius_cost);
+    *bctx.work = bctx.work.saturating_add(mobius_cost);
 
     let mut groups: Vec<Vec<(u64, u64)>> = vec![Vec::new(); slots];
     let mut poly = vec![0u64; slots];
@@ -8232,6 +8377,17 @@ fn run_bit_parallel_shifted(
     )
 }
 
+/// The carry out of a chunk's top of `x + k_eff`, where the carry of the whole sum is `cout`
+/// (`2`: unknown) and the constants added into `k_eff` carry `k_out` out on their own. A known
+/// carry is the sum of the two, which cannot both be 1.
+fn own_carry(cout: u8, k_out: u8) -> u8 {
+    if cout < 2 {
+        cout.saturating_sub(k_out)
+    } else {
+        cout
+    }
+}
+
 /// Post-Möbius carry-free affine-peer elimination for [`AddChunk`] slots.
 ///
 /// For any `AddChunk` representing bits `(t+1)..hi` of `Y = (((B & Bm) ^ P) & M[t..hi)) + K`
@@ -8405,20 +8561,14 @@ fn eliminate_add_chunks(
             continue;
         }
         let saved_max = bctx.max_vars;
-        let saved_vars = bctx.vars.clone();
-        let saved_memo = bctx.memo.clone();
-        let saved_chunks = bctx.add_chunks.clone();
-        let saved_special = bctx.has_special;
+        let saved = bctx.save();
         bctx.max_vars = nvars;
         let tb_opt = bctx.bp_table(cx, chunk.base, chunk.hi, chunk.out_shift)?;
         bctx.max_vars = saved_max;
         if let Some(tb) = tb_opt.filter(|_| bctx.vars.len() == nvars) {
             prepared.push((chunk, tb));
         } else {
-            bctx.vars = saved_vars;
-            bctx.memo = saved_memo;
-            bctx.add_chunks = saved_chunks;
-            bctx.has_special = saved_special;
+            bctx.undo(saved);
         }
     }
     if prepared.is_empty() {
@@ -8906,6 +9056,73 @@ mod tests {
     use super::*;
     use crate::ParseOptions;
     use crate::value::Width;
+
+    /// `0x60 - (x & 31)` is `~(x & 31) + 0x61`: the bits above the mask are known 1, and with
+    /// bit 5 of the constant they carry out of the chunk `[0, 6)` on their own. That carry is
+    /// the constants', not the chunk's: eliminating the chunk must not take `2^6` off again.
+    #[test]
+    fn chunk_elimination_counts_a_carry_the_constants_make_once() {
+        let engine = crate::engine::Engine::deobfuscate();
+        let mut cx = Context::new();
+        let o = ParseOptions::width(Width::W64);
+        for src in [
+            "let %0 = 0x60 - (x & 31); (%0 & y) + (%0 | y) - (%0 & 0x3f)",
+            "let %0 = 0x1000000020 - (x & 31); (%0 & y) + (%0 | y) - (%0 & 0x3f)",
+        ] {
+            let orig = cx.parse(src, &o).unwrap();
+            let out = engine.simplify(&mut cx, orig).unwrap();
+            for (xv, yv) in [(0, 0), (5, 0x1234), (31, u64::MAX), (0x40, 7)] {
+                let env = crate::FnEnv(|k: &crate::SymbolKey, w| {
+                    let v = match k {
+                        crate::SymbolKey::Str(s) if s.as_ref() == "x" => xv,
+                        _ => yv,
+                    };
+                    Some(BitVec::wrapping_from_u64(w, v))
+                });
+                let vals = cx.eval(&[orig, out.expr], &env).unwrap();
+                assert_eq!(vals[0], vals[1], "{src} at x={xv:#x}, y={yv:#x}");
+            }
+        }
+    }
+
+    /// A chain of sums each reading the one below is read to a bounded depth, not one stack
+    /// frame set a link (1000 links overflowed a 16 MiB stack).
+    #[test]
+    fn a_long_chain_is_read_to_a_bounded_depth() {
+        let mut src = String::from("let %0 = x ^ y;");
+        for i in 1..1000 {
+            src.push_str(&format!(" let %{i} = (%{p} + y) ^ %{p};", p = i - 1));
+        }
+        src.push_str(" %999 + y");
+        let mut cx = Context::new();
+        let orig = cx.parse(&src, &ParseOptions::width(Width::W64)).unwrap();
+        let (mut cx, orig, out) = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(move || {
+                let mut ws = LinearWorkspace::new();
+                let id = cx.id(orig).unwrap();
+                let cfg = LinearConfig::default().with_xorsum(false);
+                let mut work = 0;
+                let out = normalize_linear_mod_engine(&mut cx, id, 64, &cfg, &mut ws, &mut work)
+                    .unwrap()
+                    .map_or(orig, |o| cx.handle(o));
+                (cx, orig, out)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        for (xv, yv) in [(0, 1), (0x1234_5678, u64::MAX)] {
+            let env = crate::FnEnv(|k: &crate::SymbolKey, w| {
+                let v = match k {
+                    crate::SymbolKey::Str(s) if s.as_ref() == "x" => xv,
+                    _ => yv,
+                };
+                Some(BitVec::wrapping_from_u64(w, v))
+            });
+            let vals = cx.eval(&[orig, out], &env).unwrap();
+            assert_eq!(vals[0], vals[1], "x={xv:#x}, y={yv:#x}");
+        }
+    }
 
     /// A narrow sum unified with a wider registered word whose operands read the sum again
     /// (`zext<64>(e) - (x + 1 - zext<64>(e)) == e` mod `2^32`) must not recurse without bound.
