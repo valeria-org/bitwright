@@ -3593,6 +3593,10 @@ impl Runner<'_, '_> {
         self.mba.kept.clear();
         self.demanded.dedup_runs = 0;
         self.demanded.dedup_tried = None;
+        // What a root's readers made a pass give up on is not given up on in another root.
+        self.bitwise.lanes_tried.clear();
+        self.bitwise.lanes_floor = None;
+        self.gf2.low_refused.clear();
         let whole = match self.inner.strategy.whole_first {
             true => self
                 .inner

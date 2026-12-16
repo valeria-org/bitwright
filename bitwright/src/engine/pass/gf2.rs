@@ -681,6 +681,9 @@ enum AtomPlan {
     Zext(u32, SquarePlan),
     Sext(u32),
     Slices(Vec<(u32, u16, u16, bool, SquarePlan)>),
+    /// A map that reads only `len` bits of `x` from `lo` and writes only the low `len` bits:
+    /// the square plan at width `len` over `extract<lo, len>(x)`, zero-extended.
+    Low(u32, u16, Width, SquarePlan),
 }
 
 impl AtomPlan {
@@ -696,6 +699,7 @@ impl AtomPlan {
                     .sum();
                 sum + (chunks.len() as u32).saturating_sub(1)
             }
+            AtomPlan::Low(_, _, _, p) => 2 + p.cost(),
         }
     }
 
@@ -720,6 +724,11 @@ impl AtomPlan {
                     });
                 }
                 Ok(acc.expect("non-empty slices"))
+            }
+            AtomPlan::Low(x, lo, len, p) => {
+                let s = cx.c_extract(*x, *lo, len.bits())?;
+                let e = p.emit(cx, s, *len)?;
+                cx.c_zext(e, wb)
             }
         }
     }
@@ -755,7 +764,52 @@ fn col_bounds(rows: &[Row], wx: usize) -> Option<(usize, usize)> {
     (lo <= hi).then_some((lo, hi))
 }
 
-fn plan_atom(x: u32, wx: usize, rows: &[Row], w: Width) -> Option<AtomPlan> {
+/// The narrowest word width [`AtomPlan::Low`] plans at.
+const MIN_LOW_WIDTH: usize = 8;
+
+/// The plan for atom `x`'s matrix `rows`: [`plan_wide`], or, where the map reads a
+/// power-of-two window of `x` (of at least [`MIN_LOW_WIDTH`] bits) and writes only as many low
+/// bits, and is there a sum of whole rotations of the window, [`AtomPlan::Low`] when that is
+/// cheaper (a SHA-256 `Σ₀` of the low word of a 64-bit `x` is `zext<64>` of three 32-bit
+/// rotations, where at 64 bits each rotation is two masked diagonals). A window of another
+/// width, or one with masked terms, would only respell the wide plan in pieces the passes that
+/// join slices into words no longer see as one. Without `low`, [`plan_wide`] alone.
+fn plan_atom(x: u32, wx: usize, rows: &[Row], w: Width, low: bool) -> Option<AtomPlan> {
+    let wide = plan_wide(x, wx, rows, w)?;
+    if !low {
+        return Some(wide);
+    }
+    let wb = usize::from(w.bits());
+    let (lo_col, hi_col) = col_bounds(rows, wx)?;
+    let high_row = rows.iter().rposition(|r| !row_is_zero(r))?;
+    let len = (high_row + 1)
+        .max(hi_col - lo_col + 1)
+        .max(MIN_LOW_WIDTH)
+        .next_power_of_two();
+    if len >= wb || len >= wx {
+        return Some(wide);
+    }
+    let Ok(lw) = Width::new(len as u16) else {
+        return Some(wide);
+    };
+    let base = lo_col.min(wx - len);
+    let sub = shift_cols_right(&rows[..len], base, len);
+    let plan = plan_square(&sub, lw, len);
+    let rotations = matches!(
+        &plan,
+        SquarePlan::Diags { pre: None, terms }
+            if terms.iter().any(|t| matches!(t, DiagTerm::RotL(_)))
+                && terms.iter().all(|t| matches!(t, DiagTerm::RotL(_) | DiagTerm::Id))
+    );
+    let low = AtomPlan::Low(x, base as u16, lw, plan);
+    Some(if rotations && low.cost() < wide.cost() {
+        low
+    } else {
+        wide
+    })
+}
+
+fn plan_wide(x: u32, wx: usize, rows: &[Row], w: Width) -> Option<AtomPlan> {
     let wb = usize::from(w.bits());
     let (lo_col, hi_col) = col_bounds(rows, wx)?;
     if wx == wb {
@@ -893,42 +947,80 @@ fn step_region(
     let Some(aff) = gf2::affine(cx, &atoms, &nodes) else {
         return Ok(None);
     };
-    let mut plans: Vec<AtomPlan> = Vec::new();
-    for (idx, &x) in atoms.iter().enumerate() {
-        if let Some(rows) = &aff.mats[idx]
-            && let Some(p) = plan_atom(x, usize::from(cx.wid(x)), rows, w)
-        {
-            plans.push(p);
+    let plan_all = |low: bool| {
+        let mut plans: Vec<AtomPlan> = Vec::new();
+        for (idx, &x) in atoms.iter().enumerate() {
+            if let Some(rows) = &aff.mats[idx]
+                && let Some(p) = plan_atom(x, usize::from(cx.wid(x)), rows, w, low)
+            {
+                plans.push(p);
+            }
         }
-    }
+        plans
+    };
+    let estimate_of = |plans: &[AtomPlan]| {
+        let konst_cost = if plans.is_empty() {
+            1
+        } else if aff.konst.is_zero() {
+            0
+        } else if aff.konst.is_ones() {
+            1
+        } else {
+            2
+        };
+        let body_cost: u32 = plans.iter().map(AtomPlan::cost).sum();
+        let joins = (plans.len() as u32).saturating_sub(1);
+        body_cost + joins + konst_cost
+    };
+    // (Refused only weighing sharing: a decision sharing made, so provisional.)
+    let refused = r.gf2.low_refused.contains_key(&n);
+    let mut shared_fin = if refused {
+        Fin::PROVISIONAL
+    } else {
+        Fin::FINAL
+    };
+    let mut plans = plan_all(!refused);
     if require_cancel && plans.len() > 1 && plans.len() >= atoms.len() {
         return Ok(None);
     }
-    let konst_cost = if plans.is_empty() {
-        1
-    } else if aff.konst.is_zero() {
-        0
-    } else if aff.konst.is_ones() {
-        1
-    } else {
-        2
-    };
-    let body_cost: u32 = plans.iter().map(AtomPlan::cost).sum();
-    let joins = (plans.len() as u32).saturating_sub(1);
-    let estimate = body_cost + joins + konst_cost;
+    let mut estimate = estimate_of(&plans);
     // Constant collapse (`plans.is_empty()`) always commits; otherwise pre-reject when clearly
     // larger than everything the region could free.
     if !plans.is_empty() {
         if estimate >= 2 * nodes.len() as u32 {
             return Ok(None);
         }
-        if let Some(f) = worth_building(r, cx, n, &atoms, estimate)? {
+        let mut verdict = worth_building(r, cx, n, &atoms, estimate)?;
+        // A narrower plan is a second spelling of what the region's wide nodes compute: where
+        // something outside the region reads any of them (whatever the commit rule counts),
+        // they stay, and the narrow spelling beside them splits what the passes after see as
+        // one (the nibble sums of a SHA-256 round read prefixes of the wide `Σ` terms). Asked
+        // only of a plan that would be built (a wide one costs more, so it would not be), and
+        // only weighing sharing: ignoring it, the region is the node's alone.
+        if verdict.is_none()
+            && !super::alone(r)
+            && plans.iter().any(|p| matches!(p, AtomPlan::Low(..)))
+        {
+            let cap = nodes.len() as u32 + 1;
+            let alone = super::dying_in(r, cx, n, false, cap, false)?;
+            if super::dying_in(r, cx, n, false, cap, true)? < alone {
+                shared_fin = Fin::PROVISIONAL;
+                r.gf2.low_refused.insert(n, ());
+                plans = plan_all(false);
+                estimate = estimate_of(&plans);
+                if estimate >= 2 * nodes.len() as u32 {
+                    return Ok(Some(Step::Normal(shared_fin)));
+                }
+                verdict = worth_building(r, cx, n, &atoms, estimate)?;
+            }
+        }
+        if let Some(f) = verdict {
             r.stats
                 .passes
                 .entry(PassKind::Xor.name())
                 .or_default()
                 .rejected_cost += 1;
-            return Ok(Some(Step::Normal(f)));
+            return Ok(Some(Step::Normal(f.and(shared_fin))));
         }
     }
     let before = cx.len() as u32;
@@ -962,7 +1054,7 @@ fn step_region(
         e,
         before,
         &atoms,
-        Fin::FINAL,
+        shared_fin,
     )?))
 }
 
@@ -996,6 +1088,8 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<O
 pub(crate) struct State {
     pub(crate) summaries: Vec<Summary>,
     pub(crate) stack: Vec<(u32, bool)>,
+    /// The region roots whose narrower plans were refused for sharing (asked once a root).
+    pub(crate) low_refused: crate::hash::IdMap<u32, ()>,
 }
 
 #[cfg(test)]
@@ -1132,5 +1226,130 @@ mod tests {
             ),
             "plan_square must not emit multi-diagonal Bswap plans"
         );
+    }
+
+    /// The matrix of `zext<64>` of the sum of 32-bit right rotations of `x`'s low word by `ks`,
+    /// with `extra` (row, column) coefficients added.
+    fn low_rotations(ks: &[usize], extra: &[(usize, usize)]) -> Rows {
+        let mut rows = vec![ZERO_ROW; 64];
+        for &k in ks {
+            for (i, row) in rows.iter_mut().enumerate().take(32) {
+                row[0] ^= 1 << ((i + k) % 32);
+            }
+        }
+        for &(i, j) in extra {
+            row_set(&mut rows[i], j);
+        }
+        rows
+    }
+
+    #[test]
+    fn low_word_map_plans_at_its_own_width() {
+        let rows = low_rotations(&[2, 13, 22], &[]);
+        match plan_atom(7, 64, &rows, Width::W64, true) {
+            Some(AtomPlan::Low(7, 0, w, SquarePlan::Diags { pre: None, terms }))
+                if w == Width::W32 =>
+            {
+                assert!(
+                    terms.iter().all(|t| matches!(t, DiagTerm::RotL(_))),
+                    "expected unmasked 32-bit rotations"
+                );
+                assert_eq!(terms.len(), 3);
+            }
+            _ => panic!("expected a 32-bit plan over the low word"),
+        }
+        // A coefficient writing bit 40 is outside the 32-bit square.
+        let wide = low_rotations(&[2, 13, 22], &[(40, 3)]);
+        assert!(!matches!(
+            plan_atom(7, 64, &wide, Width::W64, true),
+            Some(AtomPlan::Low(_, _, w, _)) if w == Width::W32
+        ));
+        // A low-word shift (`zext<64>(trunc<32>(x) << 3)`) is no sum of whole rotations: the
+        // wide plan's shift and mask stay.
+        let mut shifted = vec![ZERO_ROW; 64];
+        for (i, row) in shifted.iter_mut().enumerate().take(32).skip(3) {
+            row_set(row, i - 3);
+        }
+        assert!(!matches!(
+            plan_atom(7, 64, &shifted, Width::W64, true),
+            Some(AtomPlan::Low(..))
+        ));
+        // A coefficient reading bit 33 into the low word widens the window past 32 bits.
+        let read_high = low_rotations(&[2, 13, 22], &[(0, 33)]);
+        assert!(!matches!(
+            plan_atom(7, 64, &read_high, Width::W64, true),
+            Some(AtomPlan::Low(_, _, w, _)) if w == Width::W32
+        ));
+    }
+
+    #[test]
+    fn low_word_rotations_of_a_wide_value_fold_and_agree() {
+        use crate::engine::{Budget, Engine, Run, Strategy};
+        use crate::{ParseOptions, Width};
+
+        let engine = Engine::builder()
+            .builtin()
+            .strategy(Strategy::deobfuscate())
+            .build()
+            .unwrap();
+        let o64 = ParseOptions::width(Width::W64);
+        // SHA-256 `Σ₀` of the low word of `x`, each rotation spelled as a masked 64-bit
+        // rotation and the zero-extended slice it wraps.
+        let sigma = "rotl(x, 30) & 0xc0000000 ^ (rotl(x, 19) & 0xfff80000 ^ rotl(x, 10) & 0xfffffc00) \
+                     ^ zext<64>(extract<22, 10>(x)) ^ zext<64>(extract<13, 19>(x)) \
+                     ^ zext<64>(extract<2, 30>(x))";
+        // The same with one more bit (bit 32 of `x`, in place) that a 32-bit plan cannot hold.
+        let near = format!("{sigma} ^ x & 0x100000000");
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let points: Vec<u64> = [
+            0,
+            u64::MAX,
+            0x8000_0000,
+            0x8000_0000_0000_0000,
+            0xffff_ffff,
+            0xffff_ffff_0000_0000,
+            1,
+        ]
+        .into_iter()
+        .chain((0..32).map(|_| next()))
+        .collect();
+        for (text, low) in [(sigma, true), (near.as_str(), false)] {
+            let mut cx = Context::new();
+            let e = cx.parse(text, &o64).unwrap();
+            let out = engine
+                .run(
+                    &mut cx,
+                    &[e],
+                    Run::default().with_per_call(Budget::fuel(1 << 14)),
+                )
+                .unwrap();
+            let got = out.roots[0].expr;
+            let rendered = cx.display(got).to_string();
+            if low {
+                assert!(
+                    rendered.starts_with("let %0 = trunc<32>(x);\nzext<64>(")
+                        && ["rotl(%0, 10)", "rotl(%0, 19)", "rotl(%0, 30)"]
+                            .iter()
+                            .all(|t| rendered.contains(t))
+                        && !rendered.contains('&'),
+                    "{rendered}"
+                );
+            }
+            for &xv in &points {
+                let env =
+                    crate::FnEnv(|_: &crate::SymbolKey, w| Some(BitVec::wrapping_from_u64(w, xv)));
+                let vals = cx.eval(&[e, got], &env).unwrap();
+                assert_eq!(
+                    vals[0], vals[1],
+                    "{text}: mismatch at x={xv:#x}: {rendered}"
+                );
+            }
+        }
     }
 }

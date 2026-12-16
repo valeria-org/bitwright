@@ -9853,6 +9853,72 @@ fn carries_recombines_sums_split_at_any_boundary() {
 
 #[cfg(feature = "prove")]
 #[test]
+fn carries_reads_a_limb_its_facts_folded_as_the_word() {
+    // `(x << 3) + y` in digits of 4 bits with the carries written out, the top digit of `x`
+    // known 0 and so gone from the top limb (as the fact fold leaves it): the limbs are the
+    // sum where the facts hold, and nowhere else.
+    let src = "let %0 = (zext<16>(trunc<4>(x)) << 3) + zext<16>(trunc<4>(y)); \
+               let %1 = (zext<16>(extract<4, 4>(x)) << 3) + zext<16>(extract<4, 4>(%0)) \
+                 + zext<16>(extract<4, 4>(y)); \
+               let %2 = (zext<16>(extract<8, 4>(x)) << 3) + zext<16>(extract<4, 4>(%1)) \
+                 + zext<16>(extract<8, 4>(y)); \
+               concat(extract<4, 4>(%2) + extract<12, 4>(y), \
+                 concat(trunc<4>(%2), concat(trunc<4>(%1), trunc<4>(%0))))";
+    let eng = engine(vec![Phase::Carries]);
+    let w = Width::new(16).unwrap();
+    let o = ParseOptions::width(w);
+    let size = |cx: &mut Context, e: Expr| match cx.dag_size(&[e], 1 << 20).unwrap() {
+        crate::expr::Bounded::Exact(n) => n,
+        other => panic!("{other:?}"),
+    };
+    let edges = [0u64, 0xffff, 0x8000, 0x0fff, 0x0800, 0x1111, 0x7fff];
+    let mut rng = Rng(0x3b1);
+    for known in [true, false] {
+        let mut cx = Context::new();
+        let x = cx.symbol("x", w).unwrap();
+        if known {
+            let kb = crate::KnownBits::new(
+                BitVec::from_u64(w, 0xf000).unwrap(),
+                BitVec::from_u64(w, 0).unwrap(),
+            )
+            .unwrap();
+            cx.declare_known(x, kb).unwrap();
+        }
+        let e = cx.parse(src, &o).unwrap();
+        let sum = cx.parse("(x << 3) + y", &o).unwrap();
+        let r = eng.simplify(&mut cx, e).unwrap().expr;
+        // The input and the result at `x` within its facts: boundary values, then random.
+        let mut points: Vec<(u64, u64)> = Vec::new();
+        for &a in &edges {
+            for &b in &edges {
+                points.push((a, b));
+            }
+        }
+        points.extend((0..512).map(|_| (rng.next(), rng.next())));
+        for (a, b) in points {
+            let a = if known { a & 0x0fff } else { a };
+            let env = FnEnv(|k: &crate::SymbolKey, _| {
+                let v = if *k == crate::SymbolKey::from("x") {
+                    a
+                } else {
+                    b
+                };
+                Some(BitVec::wrapping_from_u64(w, v))
+            });
+            let got = cx.eval(&[e, r], &env).unwrap();
+            assert_eq!(got[0], got[1], "x = {a:#x}, y = {b:#x}: {}", cx.display(r));
+        }
+        if known {
+            assert!(size(&mut cx, r) <= size(&mut cx, sum), "{}", cx.display(r));
+        } else {
+            // Without the facts the top limb adds no `x`: not the sum.
+            assert_ne!(r, sum, "{}", cx.display(r));
+        }
+    }
+}
+
+#[cfg(feature = "prove")]
+#[test]
 fn carries_is_sound_on_split_sums() {
     // Every split point of every width from 4 to 10 bits, with the carry right, missing, or
     // read a bit too low: every result is checked, and the right ones are the sum.

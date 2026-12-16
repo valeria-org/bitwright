@@ -2109,6 +2109,22 @@ fn factor_broadcast(
 /// The bitwise pass at `n`. What a candidate it declines contributes stays in the result (see
 /// the linear pass's `step`).
 pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
+    // A word written lane by lane is a packed byte adder (see `lanes`).
+    #[cfg(feature = "prove")]
+    if let Some(step) = super::lanes::step(r, cx, n)? {
+        let Step::Normal(lanes) = step else {
+            return Ok(step);
+        };
+        return Ok(match regions(r, cx, n)? {
+            Step::Normal(fin) => Step::Normal(fin.and(lanes)),
+            step => step,
+        });
+    }
+    regions(r, cx, n)
+}
+
+/// [`step`] past the lane reading.
+fn regions(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
     let op = cx.node(n).op;
     // Collapse diamond nested selects (`select(a, select(b, x, y), x) -> select(a & ~b, y, x)`
     // and symmetric arm matches) into a single `select` over a combined 1-bit guard.
@@ -2634,8 +2650,13 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             true,
         );
     }
+    // A node a field of a few bits decides is its table's smallest form (see `domain`).
+    let small = match super::domain::step(r, cx, n)? {
+        Step::Normal(f) => f,
+        done => return Ok(done),
+    };
     if !bitwise_op(op) {
-        return Ok(Step::Normal(Fin::FINAL));
+        return Ok(Step::Normal(small));
     }
     // Reassociate `(x op c1) op c2 -> x op (c1 op c2)` for `op ∈ {And, Or, Xor}` even when
     // `x op c1` has other users (a 1-for-1 DAG size tie that strictly reduces tree depth and
@@ -2733,7 +2754,7 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             }
         }
     }
-    let mut pre_fin = Fin::FINAL;
+    let mut pre_fin = small;
     // Redundant known-bit field splice: `(x & m) | c -> x` (and `(x & m) ^ c -> x` when `c & m == 0`,
     // including `zext<w>(trunc<k>(x)) | c -> x`) whenever `KnownBits(x)` proves every 1-bit of `c`
     // is already 1 in `x` and every cleared bit `~m & ~c` is already 0 in `x`.
@@ -7740,4 +7761,8 @@ pub(crate) struct State {
     pub(crate) beyond: crate::hash::IdMap<u32, ()>,
     /// Candidate `(root, dominator)` pairs already tested for value-level inverse composition.
     pub(crate) composed_tried: crate::hash::IdMap<(u32, u32), ()>,
+    /// Words already read for byte lanes in this root (see `pass::lanes`).
+    pub(crate) lanes_tried: crate::hash::IdMap<u32, ()>,
+    /// The fewest nodes below a lane adder the prover left undecided in this root.
+    pub(crate) lanes_floor: Option<usize>,
 }

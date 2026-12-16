@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.37.5
+
+- Recovered packed byte-lane adders (`(x & 0x7f..7f) + k ^ x & 0x80..80`, keyed by a constant or a select) from words written lane by lane in the new `lanes` reading of `bitwise`, proved by circuit equality before commit.
+- Rewrote nodes that a field of at most 8 bits decides as the smallest form of their table (`a·t + b`, `t·a ^ b`, or parity) in the new `domain` reading of `bitwise`.
+- Joined limb-by-limb carry and borrow chains into one comparison of the joined words, and read nibble equalities and borrows that slices below hold at zero, in `compares` (`carry_chains`, `zero_slices`).
+- Read ripple adders whose limbs the facts have folded, ragged complemented ripples, and digits of a product xored with its shift as words, in `carries` and `words`.
+- Planned sums of 32-bit rotations of a 64-bit word's low half at the low width in `gf2`, and read concatenations of bits as slices of one word and narrow sums and products off live wide ones in `casts`.
+- Under `Sharing::Ignored`, decisions that ask who reads a node count only the readers below it, so results again depend on the node alone and not on the other values of the call. Under `Sharing::Roots`, a refusal made only by sharing is no longer memoized as final.
+
 ## 0.37.4
 
 - Merged words read on a low prefix into the low bits of strictly wider words that agree there in `demanded` (a 32-bit hash lane becomes the truncation of the 64-bit state it follows).

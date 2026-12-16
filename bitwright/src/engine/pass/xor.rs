@@ -524,7 +524,7 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
 }
 
 /// The xor pass at `n` over its form as computed.
-fn plain(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32, form: Form) -> Result<Step, Stop> {
+fn plain(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32, mut form: Form) -> Result<Step, Stop> {
     // A pure XOR tree is flattened into disjoint occurrences of its atoms, with
     // pairs cancelled. If these atoms and their joining XORs already account for
     // the entire tree, at most terms.len() - 1 gates can die. Re-emission needs
@@ -576,14 +576,18 @@ fn plain(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32, form: Form) -> Result
     // The constant goes into the arms of a select of two constants among the terms
     // (`select(c, k1, k2) ^ x ^ k` is `select(c, k1 ^ k, k2 ^ k) ^ x`): where that select
     // dies, the xor with the constant goes with it. Only where the other terms are read
-    // nowhere else: a word read again elsewhere keeps `x ^ k` as the base its other readers
-    // (lane sums, carry chains) are taken against, and new arms would split it.
+    // nowhere else (as `n` counts readers: see `few_readers`): a word read again elsewhere
+    // keeps `x ^ k` as the base its other readers (lane sums, carry chains) are taken
+    // against, and new arms would split it. Nor into a select with a zero arm: that is the
+    // condition's bits under a mask (`select(c, 16, 0)` is bit 4 of a word moved there), which
+    // the bitwise passes read as such, and two arms that are not would hide it.
     let const_arms = |cx: &Context, a: u32| {
         let nd = cx.node(a);
         if nd.op != OpCode::Select {
             return None;
         }
-        Some((nd.a, cx.const_val(nd.b)?, cx.const_val(nd.c)?))
+        let (k1, k2) = (cx.const_val(nd.b)?, cx.const_val(nd.c)?);
+        (!k1.is_zero() && !k2.is_zero()).then_some((nd.a, k1, k2))
     };
     if !or
         && !form.konst.is_zero()
@@ -593,11 +597,18 @@ fn plain(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32, form: Form) -> Result
             .position(|(a, m)| m.is_ones() && const_arms(cx, *a).is_some())
         && let Some((cond, k1, k2)) = const_arms(cx, form.terms[i].0)
         && {
-            super::refresh_uses(r, cx)?;
-            form.terms
-                .iter()
-                .enumerate()
-                .all(|(j, (a, _))| j == i || r.life.live.uses(*a).unwrap_or(0) <= 1)
+            let mut once = true;
+            for j in 0..form.terms.len() {
+                if j != i {
+                    let (one, fin) = super::few_readers(r, cx, n, form.terms[j].0, 1)?;
+                    form.fin = form.fin.and(fin);
+                    if !one {
+                        once = false;
+                        break;
+                    }
+                }
+            }
+            once
         }
     {
         let mut fatoms = atoms.clone();

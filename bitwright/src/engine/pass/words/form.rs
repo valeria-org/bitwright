@@ -1351,6 +1351,40 @@ impl Algebra {
         iv
     }
 
+    /// The terms of `f` that are the low bits of an XOR atom, scaled: `s·(a − 2^k·floor(a /
+    /// 2^k))` for the floor atom `m`, as `(m, a, s, k)`.
+    fn low_bits(&self, f: &Form) -> Vec<(AtomId, AtomId, Int, u32)> {
+        let mut out = Vec::new();
+        for &(m, cm) in &f.t {
+            let Atom::Floor(ri, k) = self.atom(m) else {
+                continue;
+            };
+            let e = self.form(ri);
+            let [(a, ca)] = e.t[..] else {
+                continue;
+            };
+            if !matches!(self.atom(a), Atom::Xor(..)) {
+                continue;
+            }
+            let step = Int::ONE << u32::from(k);
+            if cm % step != 0 {
+                continue;
+            }
+            let s = -(cm / step);
+            if s != 0 && ca.checked_mul(s) == Some(f.coeff(a)) {
+                out.push((m, a, s, u32::from(k)));
+            }
+        }
+        out
+    }
+
+    /// Whether `f` holds the low bits of an XOR atom scaled by more than 1 (see
+    /// [`low_bits`](Self::low_bits)): a digit read as a number (an index scaled into an
+    /// address), not placed among other bits.
+    fn low_bits_scaled(&self, f: &Form) -> bool {
+        self.low_bits(f).iter().any(|x| x.2 != 1 && x.2 != -1)
+    }
+
     fn search(&mut self, f: &Form, depth: u8) -> Iv {
         if self.spend(f.t.len() + 1).is_err() {
             return Iv::ALL;
@@ -1361,6 +1395,32 @@ impl Algebra {
         }
         if depth >= BOUND_DEPTH || iv.value().is_some() {
             return iv;
+        }
+        // The low bits of an XOR atom among the terms, `s·(a − 2^k·floor(a / 2^k))`, lie
+        // between 0 and `s·(2^k − 1)`, whatever the bounds of `a` (the low bits of an XOR of
+        // whole words, scaled into an address).
+        for (m, a, s, k) in self.low_bits(f) {
+            let step = Int::ONE << k;
+            let Atom::Floor(ri, _) = self.atom(m) else {
+                continue;
+            };
+            let c = self.form(ri).c;
+            let (Some(top), Some(rc)) = (
+                s.checked_mul(step - 1),
+                s.checked_mul(c).and_then(|sc| f.c.checked_sub(sc)),
+            ) else {
+                continue;
+            };
+            let rest = Form {
+                c: rc,
+                t: f.t
+                    .iter()
+                    .copied()
+                    .filter(|x| x.0 != m && x.0 != a)
+                    .collect(),
+            };
+            let slice = Iv::new(top.min(Int::ZERO), top.max(Int::ZERO));
+            iv = iv.meet(self.interval(&rest).plus(slice));
         }
         // A bitwise combination: `α·x + β·y + γ·(x & y) + δ·(x ^ y)` takes, bit by bit, one
         // of the values 0, α + δ, β + δ and α + β + γ times the bit's weight.
@@ -1683,6 +1743,15 @@ impl Algebra {
         if k > max_shift() {
             return Err(Over);
         }
+        // Where the bounds of `f` hold one multiple of 2^k, the floor is constant: a sum of
+        // digits that cannot carry out of its width (`zext<5>(lo(a)) + zext<5>(lo(b))` is below
+        // 32) is not wrapped, whatever the residues below keep of its terms. (A form with an
+        // AND atom is left to the residues: its floors are how the AND's bounds and its
+        // relation with the XOR are read, and a floor taken for a constant there loses that.)
+        let ands = f.t.iter().any(|x| matches!(self.atom(x.0), Atom::And(..)));
+        if !ands && let Some(v) = hint.and_then(|h| h.floored(k).value()) {
+            return Ok(Form::konst(v));
+        }
         // floor((E + 2^k·Q) / 2^k) = floor(E / 2^k) + Q: every coefficient leaves its multiple
         // of 2^k outside, and keeps the residue nearest 0.
         let m = (Int::ONE << k) - 1;
@@ -1707,6 +1776,16 @@ impl Algebra {
             return Ok(out);
         }
         let whole = out.t.is_empty();
+        // The low bits of an XOR atom, scaled, are split between the floor and what is moved
+        // out of it, each part unbounded where the whole is not (the low bits of an XOR of
+        // whole words, scaled into an address): there the form's own bounds come first.
+        if !whole
+            && !ands
+            && self.low_bits_scaled(f)
+            && let Some(v) = self.interval(f).floored(k).value()
+        {
+            return Ok(Form::konst(v));
+        }
         let shift = k;
         // floor(2^t·E / 2^k) = floor(E / 2^(k − t)); what of the constant is below 2^t cannot
         // carry.

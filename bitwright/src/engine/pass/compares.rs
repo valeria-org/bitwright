@@ -37,12 +37,14 @@ use crate::ops::{BinOp, CmpOp, UnOp};
 use crate::{BitVec, Width};
 
 mod byte_tests;
+mod carry_chains;
 mod columns;
 mod counts;
 pub(super) mod div_rem;
 mod modular;
 mod valuation;
 mod word;
+mod zero_slices;
 #[cfg(feature = "prove")]
 pub(crate) use word::WordQuadratic;
 pub(in crate::engine) use word::{paired_rotations, rotations_first};
@@ -3422,6 +3424,26 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
     } else {
         Fin::FINAL
     };
+    if node.width == 1
+        && let Some(step) = carry_chains::reduce(r, cx, n)?
+    {
+        match step {
+            Step::Normal(fin) => cut_fin = cut_fin.and(fin),
+            done => return Ok(done),
+        }
+    }
+    if let Some(step) = zero_slices::reduce(r, cx, n)? {
+        match step {
+            Step::Normal(fin) => cut_fin = cut_fin.and(fin),
+            done => return Ok(done),
+        }
+    }
+    if let Some(step) = zero_slices::bounded_borrow(r, cx, n)? {
+        match step {
+            Step::Normal(fin) => cut_fin = cut_fin.and(fin),
+            done => return Ok(done),
+        }
+    }
     if matches!(node.op, OpCode::Ctz | OpCode::Eq | OpCode::Ne)
         && cx.meta[n as usize].ops & super::super::dispatch::bit(OpCode::Ctz) != 0
         && let Some(step) = valuation::reduce(r, cx, n)?

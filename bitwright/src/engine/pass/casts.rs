@@ -1500,6 +1500,10 @@ fn rejoined(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, St
             super::discard(r, cx, before);
         }
     }
+    match sliced_word(r, cx, n)? {
+        Step::Normal(_) => {}
+        done => return Ok(done),
+    }
     let mut declined = Fin::FINAL;
     // Single-source partial rotation wrap:
     // `concat(extract<0, hw>(s), extract<W - lw, lw>(s))` -> `extract<0, lw + hw>(rotl(s, lw))`
@@ -1686,6 +1690,202 @@ fn rejoined(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, St
         }
     }
     Ok(Step::Normal(declined))
+}
+
+/// `concat(a, b) op concat(c, d)` for a bitwise `op` and halves split at the same bit, as
+/// `concat(a op c, b op d)`: as many nodes, and a slice within one half (the limbs of a
+/// 128-bit `concat(x >>u 27, y >>u 27) ^ concat(x, y)` read as two words) is then that half's
+/// operation, so the joined value dies with its last reader. Nothing joins the halves' operations
+/// back, so a tie commits.
+fn split_concats(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
+    let node = cx.node(n);
+    let (p, q) = (cx.node(node.a), cx.node(node.b));
+    if p.op != OpCode::Concat || q.op != OpCode::Concat || cx.wid(p.b) != cx.wid(q.b) {
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+    let op = match node.op {
+        OpCode::And => BinOp::And,
+        OpCode::Or => BinOp::Or,
+        _ => BinOp::Xor,
+    };
+    let before = cx.len() as u32;
+    let e = r.build(cx, |cx| {
+        let hi = cx.c_bin(op, p.a, q.a)?;
+        let lo = cx.c_bin(op, p.b, q.b)?;
+        cx.c_concat(hi, lo)
+    })?;
+    super::finish_with(
+        r,
+        cx,
+        PassKind::Casts,
+        n,
+        e,
+        before,
+        &[p.a, p.b, q.a, q.b],
+        Fin::FINAL,
+        true,
+    )
+}
+
+/// The most bitwise operations of a low half [`sliced_word`] reads as one word's.
+const MAX_SLICED_OPS: usize = 8;
+
+/// The word whose low `lw` bits the bitwise `l` reads slice by slice, and how many of its
+/// low bits may be set: each leaf `extract<o, lw>(s)` (all `s` of one width `ws`, the word's)
+/// becomes `s >>u o` (its low `ws - o` bits), and each operation (`& | ^ ~`) is done at the
+/// word's width, so the word's truncation to `lw` bits is `l` again. `None` where `l` is
+/// anything else, or more than [`MAX_SLICED_OPS`] operations.
+fn slice_word(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    l: u32,
+    ws: &mut u16,
+    ops: &mut usize,
+    leaves: &mut Vec<u32>,
+) -> Result<Option<(u32, u16)>, Stop> {
+    let node = cx.node(l);
+    match node.op {
+        OpCode::Extract => {
+            let s = node.a;
+            if *ws == 0 {
+                *ws = cx.wid(s);
+            }
+            if cx.wid(s) != *ws {
+                return Ok(None);
+            }
+            leaves.push(s);
+            if node.b == 0 {
+                return Ok(Some((s, *ws)));
+            }
+            let o = node.b;
+            let w = cx.width_of(s);
+            let e = r.build(cx, |cx| {
+                let k = cx.mk_const(&BitVec::wrapping_from_u64(w, u64::from(o)))?;
+                cx.c_bin(BinOp::LShr, s, k)
+            })?;
+            Ok(Some((e, *ws - o as u16)))
+        }
+        OpCode::And | OpCode::Or | OpCode::Xor | OpCode::Not => {
+            *ops += 1;
+            if *ops > MAX_SLICED_OPS {
+                return Ok(None);
+            }
+            let Some((a, sa)) = slice_word(r, cx, node.a, ws, ops, leaves)? else {
+                return Ok(None);
+            };
+            if node.op == OpCode::Not {
+                return Ok(Some((r.build(cx, |cx| cx.c_un(UnOp::Not, a))?, *ws)));
+            }
+            let Some((b, sb)) = slice_word(r, cx, node.b, ws, ops, leaves)? else {
+                return Ok(None);
+            };
+            let (op, sig) = match node.op {
+                OpCode::And => (BinOp::And, sa.min(sb)),
+                OpCode::Or => (BinOp::Or, sa.max(sb)),
+                _ => (BinOp::Xor, sa.max(sb)),
+            };
+            Ok(Some((r.build(cx, |cx| cx.c_bin(op, a, b))?, sig)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The bits `m` of `x` a 1-bit test `(x & m) == m` (all of them set) reads. (Its `!= 0`
+/// counterpart, the `|` of the bits, never covers a word [`sliced_word`] takes: of one `x`
+/// the bit above such a word is always `x`'s top bit alone, a sign test.)
+fn mask_test(cx: &Context, h: u32) -> Option<(u32, BitVec)> {
+    let node = cx.node(h);
+    if node.op != OpCode::Eq {
+        return None;
+    }
+    let (masked, k) = match (cx.const_val(node.a), cx.const_val(node.b)) {
+        (None, Some(k)) => (node.a, k),
+        (Some(k), None) => (node.b, k),
+        _ => return None,
+    };
+    let (x, m) = masked_word(cx, masked, OpCode::And)?;
+    (k == m && !m.is_zero()).then_some((x, m))
+}
+
+/// Whether the 1-bit `g` is the `&` of exactly the bits `m` of `x`, each read as
+/// `extract<i, 1>(x)`.
+fn joins_bits(cx: &Context, g: u32, x: u32, m: &BitVec) -> bool {
+    let want = m.limbs();
+    let mut seen = vec![0u64; want.len()];
+    let mut stack = vec![g];
+    let mut count = 0;
+    while let Some(i) = stack.pop() {
+        count += 1;
+        if count > 2 * usize::from(m.width().bits()) {
+            return false;
+        }
+        let node = cx.node(i);
+        if node.op == OpCode::And {
+            stack.extend([node.a, node.b]);
+            continue;
+        }
+        if node.op != OpCode::Extract || node.a != x || node.width != 1 {
+            return false;
+        }
+        let (limb, bit) = (node.b as usize / 64, 1u64 << (node.b % 64));
+        if want[limb] & bit == 0 || seen[limb] & bit != 0 {
+            return false;
+        }
+        seen[limb] |= bit;
+    }
+    seen == want
+}
+
+/// `concat(h, l)` where the low half `l` is a bitwise operation over slices of words of one
+/// width (`trunc<36>(x) & extract<27, 36>(x)`), read slice by slice: `l` is the truncation of
+/// the word that operation computes over the words shifted down by the slices' offsets
+/// (`x & (x >>u 27)`, see [`slice_word`]). Where `h` is that word's next bits (pushed into
+/// it the same way, or, a single bit, as the test of a mask's bits that the bit is the `&`
+/// of: `(x & 1<<63 | 1<<36) == 1<<63 | 1<<36` is bit 36 of `x & (x >>u 27)`), and those
+/// are all the bits the word may set, the whole `concat` is the word's low slice (the word
+/// itself once zero-extended), and the bitwise passes see the word.
+fn sliced_word(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
+    let node = cx.node(n);
+    let (h, l) = (node.a, node.b);
+    let (hw, lw) = (cx.wid(h), cx.wid(l));
+    if !matches!(
+        cx.node(l).op,
+        OpCode::And | OpCode::Or | OpCode::Xor | OpCode::Not
+    ) {
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+    let before = cx.len() as u32;
+    let (mut ws, mut ops) = (0u16, 0usize);
+    let mut leaves = Vec::new();
+    let word = slice_word(r, cx, l, &mut ws, &mut ops, &mut leaves)?;
+    // The `concat` must be every bit the word may set (it is then the word, where something
+    // zero-extends it); a slice of a word with more is a slice of another reading (the nibbles
+    // of a 32-bit rotation of a 64-bit value's low word are no slice of its 64-bit shifts).
+    let Some((word, _)) = word.filter(|&(_, sig)| sig <= hw + lw && hw + lw <= ws) else {
+        super::discard(r, cx, before);
+        return Ok(Step::Normal(Fin::FINAL));
+    };
+    r.meter
+        .charge(Counter::PassWork, ops as u64 + leaves.len() as u64)?;
+    let Some((g, fin, _)) = narrowed_from(r, cx, word, lw, hw)? else {
+        super::discard(r, cx, before);
+        return Ok(Step::Normal(Fin::FINAL));
+    };
+    let same =
+        g == h || (hw == 1 && mask_test(cx, h).is_some_and(|(x, m)| joins_bits(cx, g, x, &m)));
+    if !same {
+        super::discard(r, cx, before);
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+    let e = if hw + lw == ws {
+        word
+    } else {
+        r.build(cx, |cx| cx.c_extract(word, 0, hw + lw))?
+    };
+    super::discard_but(r, cx, before, e);
+    leaves.sort_unstable();
+    leaves.dedup();
+    finish(r, cx, PassKind::Casts, n, e, before, &leaves, fin)
 }
 
 /// The most operations of a `select`'s arms read as the same.
@@ -2233,13 +2433,39 @@ fn hoisted(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Sto
     Ok(Step::Normal(fin))
 }
 
-/// Index wide operations by the operand they share with a narrow expression.
+/// Index wide operations by the operand they share with a narrow expression, and by their
+/// operation and constant alone (for a narrow operand that is the wide one's truncation
+/// already pushed into it).
 /// Reversing the constant's bits places every low-prefix match in one sorted range.
-/// Built lazily once from the run's roots. Candidates still need a current use check.
+/// Built lazily once from the run's roots (the second also takes the nodes built since, as
+/// it is asked: those are found by operand otherwise). Candidates still need a current use
+/// check.
 #[derive(Default)]
 pub(in crate::engine) struct WideIndex {
     ready: bool,
     entries: Vec<(u32, OpCode, bool, u64, u32)>,
+    by_const: Vec<(OpCode, bool, u64, u32)>,
+    /// The arena length `by_const` has taken the nodes below.
+    by_const_len: u32,
+}
+
+/// The operand, whether the constant is on the left of a subtraction, and the constant of a
+/// wide operation [`WideIndex`] holds.
+fn wide_entry(cx: &Context, id: u32) -> Option<(u32, OpCode, bool, u64)> {
+    let n = cx.node(id);
+    if n.width > 64
+        || !matches!(
+            n.op,
+            OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::And | OpCode::Or | OpCode::Xor
+        )
+    {
+        return None;
+    }
+    let (x, reversed, k) = match cx.const_val(n.b) {
+        Some(k) => (n.a, false, k),
+        None => (n.b, n.op == OpCode::Sub, cx.const_val(n.a)?),
+    };
+    Some((x, n.op, reversed, k.limbs()[0].reverse_bits()))
 }
 
 fn index_wide(r: &mut Runner<'_, '_>, cx: &mut Context) -> Result<(), Stop> {
@@ -2259,30 +2485,52 @@ fn index_wide(r: &mut Runner<'_, '_>, cx: &mut Context) -> Result<(), Stop> {
     });
     r.meter.charge(Counter::PassWork, visits)?;
     r.meter.check()?;
+    r.wide_index.by_const_len = cx.len() as u32;
     let Ok(order) = order else { return Ok(()) };
-    let entries = &mut r.wide_index.entries;
+    let index = &mut r.wide_index;
     for id in order {
-        let n = cx.node(id);
-        if n.width > 64
-            || !matches!(
-                n.op,
-                OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::And | OpCode::Or | OpCode::Xor
-            )
-        {
-            continue;
+        if let Some((x, op, reversed, k)) = wide_entry(cx, id) {
+            index.entries.push((x, op, reversed, k, id));
         }
-        let (x, reversed, k) = if let Some(k) = cx.const_val(n.b) {
-            (n.a, false, k)
-        } else if let Some(k) = cx.const_val(n.a) {
-            (n.b, n.op == OpCode::Sub, k)
-        } else {
-            continue;
-        };
-        entries.push((x, n.op, reversed, k.limbs()[0].reverse_bits(), id));
     }
-    entries.sort_unstable();
+    index.entries.sort_unstable();
+    index.by_const.extend(
+        index
+            .entries
+            .iter()
+            .map(|&(_, op, rev, k, id)| (op, rev, k, id)),
+    );
+    index.by_const.sort_unstable();
     Ok(())
 }
+
+/// [`index_wide`], with the wide operations built since it last looked added to the index
+/// by operation and constant.
+fn index_wide_by_const(r: &mut Runner<'_, '_>, cx: &mut Context) -> Result<(), Stop> {
+    index_wide(r, cx)?;
+    let index = &mut r.wide_index;
+    let (from, to) = (index.by_const_len, cx.len() as u32);
+    if from >= to {
+        return Ok(());
+    }
+    let had = index.by_const.len();
+    for id in from..to {
+        if let Some((_, op, reversed, k)) = wide_entry(cx, id) {
+            index.by_const.push((op, reversed, k, id));
+        }
+    }
+    index.by_const_len = to;
+    if index.by_const.len() > had {
+        index.by_const.sort_unstable();
+    }
+    r.meter.charge(Counter::PassWork, u64::from(to - from))?;
+    Ok(())
+}
+
+/// The most wide operations compared with a narrow operand that is no truncation, and the
+/// most index entries looked at to find them (most entries of a common constant are dead).
+const MAX_PUSHED_WIDE: usize = 4;
+const MAX_PUSHED_SCAN: usize = 64;
 
 /// Rewrite `trunc<nw>(X) op C` (for `op ∈ {Add, Sub, Mul, And, Or, Xor, Shl}`) to `trunc<nw>(wide)`
 /// whenever a live `wide = X op C_w` (with `trunc<nw>(C_w) == C`) already exists in `cx`.
@@ -2318,7 +2566,7 @@ fn narrow_to_live_wide(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Resu
     }
     let tn = cx.node(tr);
     if tn.op != OpCode::Extract || tn.b != 0 {
-        return Ok(Step::Normal(Fin::FINAL));
+        return narrow_to_pushed_wide(r, cx, n, tr, &cval, tr_is_lhs);
     }
     let x = tn.a;
     let w = cx.wid(x);
@@ -2396,6 +2644,120 @@ fn narrow_to_live_wide(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Resu
     }
     super::discard(r, cx, before);
     Ok(Step::Normal(Fin::FINAL))
+}
+
+/// [`narrow_to_live_wide`] for a sum, difference or product where the narrow operand `tr` is no
+/// truncation: `trunc<nw>(X)` the
+/// casts pass (or a rule) has already pushed into `X`, so that `trunc<8>(y) * -21`, its
+/// truncation narrowed through the sums and products below `y`, still reads the live
+/// `y * 0x94d049bb133111eb`. A live wide `X op C_w` with `trunc<nw>(C_w) == C` is the
+/// candidate when `X` and `tr` have the same low `nw` bits by their narrowed forms (which
+/// both are, so the comparison is exact).
+fn narrow_to_pushed_wide(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+    tr: u32,
+    cval: &BitVec,
+    tr_is_lhs: bool,
+) -> Result<Step, Stop> {
+    let node = cx.node(n);
+    let nw = node.width;
+    // Only for arithmetic: a bitwise operation with a constant is as cheap at the narrow width
+    // as its truncation, and reading it off a wide one ties a word's slices back to the wide
+    // value they were narrowed from.
+    if !matches!(node.op, OpCode::Add | OpCode::Sub | OpCode::Mul) || cx.is_const(tr) {
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+    index_wide_by_const(r, cx)?;
+    let comm = node.op.as_bin().is_some_and(BinOp::is_commutative);
+    let key = (node.op, !comm && !tr_is_lhs);
+    let prefix = cval.limbs()[0].reverse_bits();
+    let mask = u64::MAX << (64 - nw);
+    let index = &r.wide_index.by_const;
+    let start = index.partition_point(|&(op, rev, k, _)| (op, rev, k) < (key.0, key.1, prefix));
+    let matches =
+        |&(op, rev, k, _): &(OpCode, bool, u64, u32)| (op, rev) == key && k & mask == prefix;
+    if !index.get(start).is_some_and(matches) {
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+    super::refresh_uses(r, cx)?;
+    // Weighing sharing: a narrow operand other nodes read too is an atom of their forms (one
+    // masked word times nine constants in the terms of a linear MBA, which the linear forms
+    // add up as one product). Its product read off a wide one is a slice of another atom, so
+    // the terms no longer add up. Not final: the other readers may go first.
+    if !super::alone(r) && r.life.live.uses(tr).is_some_and(|u| u > 1) {
+        return Ok(Step::Normal(Fin::PROVISIONAL));
+    }
+    let mut candidates = Vec::with_capacity(MAX_PUSHED_WIDE);
+    let mut scanned = 0;
+    let index = &r.wide_index.by_const[start..];
+    for &(_, _, _, id) in index
+        .iter()
+        .take_while(|e| matches(e))
+        .take(MAX_PUSHED_SCAN)
+    {
+        scanned += 1;
+        if cx.wid(id) > nw && is_live(r, id) {
+            candidates.push(id);
+            if candidates.len() == MAX_PUSHED_WIDE {
+                break;
+            }
+        }
+    }
+    r.meter.charge(Counter::PassWork, scanned)?;
+    let before = cx.len() as u32;
+    for wide in candidates {
+        let wn = cx.node(wide);
+        let x = if cx.is_const(wn.b) { wn.a } else { wn.b };
+        let Some(fin) = same_spelled_low(r, cx, x, tr)? else {
+            super::discard(r, cx, before);
+            continue;
+        };
+        let e = r.build(cx, |cx| cx.c_extract(wide, 0, nw))?;
+        let mut stops = vec![wide];
+        if e < before {
+            stops.push(e);
+        }
+        match finish(r, cx, PassKind::Casts, n, e, before, &stops, fin)? {
+            Step::Normal(_) => {}
+            step => return Ok(step),
+        }
+    }
+    super::discard(r, cx, before);
+    Ok(Step::Normal(Fin::FINAL))
+}
+
+/// What the equality of the low `wid(t)` bits of `x` with `t` relied on, where both, spelled
+/// with every slice met pushed into its operand (as [`pushed`] does with `whole`), are one
+/// node or one linear form: `trunc<8>(x0 + 0x15) + 21` and `trunc<8>(x0) + 42` are.
+fn same_spelled_low(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    x: u32,
+    t: u32,
+) -> Result<Option<Fin>, Stop> {
+    use super::forms::Parts as _;
+    let o = cx.wid(t);
+    if o > cx.wid(x) {
+        return Ok(None);
+    }
+    let (Some((a, fa, _)), Some((b, fb, _))) =
+        (pushed(r, cx, x, 0, o, true)?, pushed(r, cx, t, 0, o, true)?)
+    else {
+        return Ok(None);
+    };
+    if a == b {
+        return Ok(Some(fa.and(fb)));
+    }
+    let (f, g) = (
+        super::linear::form_of(r, cx, a)?,
+        super::linear::form_of(r, cx, b)?,
+    );
+    if f.parts().0 != g.parts().0 || f.parts().1 != g.parts().1 {
+        return Ok(None);
+    }
+    Ok(Some(fa.and(fb).and(f.fin).and(g.fin)))
 }
 
 /// Find existing `w`-bit nodes `id` in `cx` (`cx.find` only, zero allocations) that satisfy
@@ -2984,6 +3346,12 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             | OpCode::Shl
     ) {
         match narrow_to_live_wide(r, cx, n)? {
+            Step::Normal(f) => declined = declined.and(f),
+            step => return Ok(step),
+        }
+    }
+    if matches!(node.op, OpCode::And | OpCode::Or | OpCode::Xor) {
+        match split_concats(r, cx, n)? {
             Step::Normal(f) => declined = declined.and(f),
             step => return Ok(step),
         }
@@ -4894,5 +5262,120 @@ mod extra_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod slice_word_tests {
+    use crate::engine::{Budget, Engine, Run, Strategy};
+    use crate::{BitVec, Context, ParseOptions, Width};
+
+    /// Simplifies `text` with the deobfuscation strategy; the result rendered, after checking
+    /// it agrees with `text` at boundary and pseudo-random values of every symbol.
+    fn simplified(text: &str) -> String {
+        let engine = Engine::builder()
+            .builtin()
+            .strategy(Strategy::deobfuscate())
+            .build()
+            .unwrap();
+        let mut cx = Context::new();
+        let e = cx.parse(text, &ParseOptions::width(Width::W64)).unwrap();
+        let out = engine
+            .run(
+                &mut cx,
+                &[e],
+                Run::default().with_per_call(Budget::fuel(1 << 15)),
+            )
+            .unwrap();
+        let got = out.roots[0].expr;
+        let rendered = cx.display(got).to_string();
+        let mut s = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let boundary = [
+            0,
+            u64::MAX,
+            1,
+            0x8000_0000_0000_0000,
+            0x8000_0010_0000_0000,
+            0x7fff_ffef_ffff_ffff,
+            0xff,
+            0x0000_000f_ffff_ffff,
+        ];
+        let points: Vec<(u64, u64)> = boundary
+            .iter()
+            .flat_map(|&a| boundary.iter().map(move |&b| (a, b)))
+            .chain((0..64).map(|_| (next(), next())))
+            .collect();
+        for (av, bv) in points {
+            let env = crate::FnEnv(|k: &crate::SymbolKey, w| {
+                let first = matches!(k, crate::SymbolKey::Str(s) if s.as_ref() == "a");
+                Some(BitVec::wrapping_from_u64(w, if first { av } else { bv }))
+            });
+            let vals = cx.eval(&[e, got], &env).unwrap();
+            assert_eq!(
+                vals[0], vals[1],
+                "{text}: mismatch at a={av:#x}, b={bv:#x}: {rendered}"
+            );
+        }
+        rendered
+    }
+
+    #[test]
+    fn concat_read_slice_by_slice_is_the_word() {
+        // The mask test is bit 36 of `y & (y >>u 27)`, the low half its other bits: the
+        // `concat` is that word, and `~(y & y >>u 27) & (y | y >>u 27)` is `y ^ y >>u 27`.
+        let y = "let y = (a ^ a >>u 30) * 0xbf58476d1ce4e5b9;";
+        let word = simplified(&format!(
+            "{y} ~zext<64>(concat(y & 0x8000001000000000 == 0x8000001000000000, \
+             trunc<36>(y) & extract<27, 36>(y))) & (y | y >>u 27)"
+        ));
+        assert!(
+            word.ends_with(";\n%0 ^ %0 >>u 27") && word.matches('\n').count() == 1,
+            "{word}"
+        );
+        // Near misses: the test reads bit 37 (not bit 63), or wants a bit clear; neither is the
+        // word's bit 36, and nothing folds them into it.
+        for text in [
+            "~zext<64>(concat(a & 0x2000001000000000 == 0x2000001000000000, \
+             trunc<36>(a) & extract<27, 36>(a))) & (a | a >>u 27)",
+            "~zext<64>(concat(a & 0x8000001000000000 == 0x8000000000000000, \
+             trunc<36>(a) & extract<27, 36>(a))) & (a | a >>u 27)",
+        ] {
+            assert_ne!(simplified(text), "a ^ a >>u 27");
+        }
+    }
+
+    #[test]
+    fn bitwise_of_concats_splits_and_low_product_reads_the_wide_one() {
+        // Every reader of the 128-bit value reads within one half: the halves are words of
+        // their own, and the low byte of each product the existing 64-bit one.
+        let text = "let p = (a ^ a >>u 30) * 0xbf58476d1ce4e5b9; \
+                    let q = (b ^ b >>u 30) * 0xbf58476d1ce4e5b9; \
+                    let v = concat(p >>u 27, q >>u 27) ^ concat(p, q); \
+                    zext<64>(concat(extract<64, 8>(v) * -21 ^ extract<31, 8>(extract<64, 64>(v) * 0x94d049bb133111eb), \
+                    trunc<8>(v) * -21 ^ extract<31, 8>(trunc<64>(v) * 0x94d049bb133111eb)))";
+        let out = simplified(text);
+        assert!(
+            !out.contains("concat(p") && !out.contains("* -21") && !out.contains("extract<64"),
+            "{out}"
+        );
+        assert_eq!(out.matches("0x94d049bb133111eb").count(), 2, "{out}");
+        // The low byte of a product by a constant with another low byte stays its own product.
+        let near = simplified(
+            "let t = a ^ a >>u 27; trunc<8>(t) * -22 ^ extract<31, 8>(t * 0x94d049bb133111eb)",
+        );
+        assert!(near.contains("* -22"), "{near}");
+        let folded = simplified(
+            "let t = a ^ a >>u 27; trunc<8>(t) * -21 ^ extract<31, 8>(t * 0x94d049bb133111eb)",
+        );
+        assert_eq!(
+            folded,
+            "let %0 = (a >>u 27 ^ a) * 0x94d049bb133111eb;\ntrunc<8>(%0) ^ extract<31, 8>(%0)"
+        );
     }
 }

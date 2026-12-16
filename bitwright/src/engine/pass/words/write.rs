@@ -558,20 +558,31 @@ struct Variant {
     words: bool,
     /// What of the rest is a multiple of a word's atoms goes into the word.
     absorb: bool,
+    /// A word that is an XOR is written at the bits its runs read, not at its whole width
+    /// (an XOR has no carries: its low bits are the XOR of the operands' low bits).
+    narrow: bool,
 }
 
-const VARIANTS: [Variant; 3] = [
+const VARIANTS: [Variant; 4] = [
     Variant {
         words: true,
         absorb: true,
+        narrow: false,
     },
     Variant {
         words: true,
         absorb: false,
+        narrow: false,
     },
     Variant {
         words: false,
         absorb: false,
+        narrow: false,
+    },
+    Variant {
+        words: true,
+        absorb: true,
+        narrow: true,
     },
 ];
 
@@ -615,6 +626,9 @@ pub(super) struct Search<'a> {
     node_of: IdMap<(FormId, u16), u32>,
     /// The first node that is the atom.
     atom_of: IdMap<AtomId, u32>,
+    /// The nodes that are a floor of a form, `floor(E / 2^k)` (`umulhi(x, c)`, a right
+    /// shift): by `E`, the shift and the node, the first of each.
+    floors: IdMap<FormId, Vec<(u32, u32)>>,
     /// The nodes that are XOR atoms: how many operands, the atom, the node and how many of
     /// the atom's low bits it is (all of them, or as many as its width); the longest first,
     /// then by structure.
@@ -633,6 +647,8 @@ pub(super) struct Search<'a> {
     /// Whether the candidate wrote floors as runs of a word, and moved terms into one.
     ran: bool,
     absorbed: bool,
+    /// Whether it wrote an XOR word at its whole width where its runs read fewer bits.
+    widened: bool,
     nest: u32,
     variant: Variant,
     /// Scratch nodes made and terms handled, charged to the meter as they come; and how
@@ -667,6 +683,7 @@ impl<'a> Search<'a> {
             first_of: IdMap::default(),
             node_of: IdMap::default(),
             atom_of: IdMap::default(),
+            floors: IdMap::default(),
             xors: Vec::new(),
             wide: IdMap::default(),
             below: 0,
@@ -677,6 +694,7 @@ impl<'a> Search<'a> {
             mark: 0,
             ran: false,
             absorbed: false,
+            widened: false,
             nest: 0,
             variant: VARIANTS[0],
             charged: 0,
@@ -774,6 +792,12 @@ impl<'a> Search<'a> {
                 && !self.atom_of.contains_key(&a)
             {
                 self.atom_of.insert(a, i as u32);
+                if let Atom::Floor(ri, k) = self.lift.alg.atom(a) {
+                    self.floors
+                        .entry(ri)
+                        .or_default()
+                        .push((u32::from(k), i as u32));
+                }
             }
             for (a, bits) in [
                 (own, u32::MAX),
@@ -1540,10 +1564,50 @@ impl<'a> Search<'a> {
                 continue;
             }
             self.ran = true;
-            let word = self.form(r, cx, &e, top)?;
+            // Where a node below is a floor of the word, `floor(E / 2^j)` for a `j` no run
+            // starts below (`umulhi(x, c)` beside the high bits of `x·c`), the runs are its
+            // bits: the word is not written again.
+            let lowest = runs.iter().map(|x| x.0).min().unwrap_or(0);
+            let at = if lam == 0 && drop == 0 {
+                let id = self.lift.alg.intern(&e)?;
+                self.floors.get(&id).and_then(|v| {
+                    v.iter()
+                        .filter(|&&(j, place)| {
+                            j <= lowest
+                                && place < self.below
+                                && runs.iter().all(|x| {
+                                    x.0 + x.1 - j
+                                        <= u32::from(cx.node(self.cone[place as usize]).width)
+                                })
+                        })
+                        .max_by_key(|x| x.0)
+                        .copied()
+                })
+            } else {
+                None
+            };
+            let (word, shift) = match at {
+                Some((j, place)) => (self.cur[place as usize], j),
+                None => {
+                    // An XOR word is written at the bits the runs read in the narrow way;
+                    // the others write it whole, where its other readers may share it.
+                    let need = runs.iter().map(|x| x.0 + x.1).max().unwrap_or(top).min(top);
+                    let bitwise = e
+                        .single()
+                        .is_some_and(|a| matches!(self.lift.alg.atom(a), Atom::Xor(..)));
+                    let scaled = runs.iter().any(|x| x.2 != 1);
+                    let at = if bitwise && scaled && need < top {
+                        self.widened = true;
+                        if self.variant.narrow { need } else { top }
+                    } else {
+                        top
+                    };
+                    (self.form(r, cx, &e, at)?, 0)
+                }
+            };
             *f = g;
             for (lo, len, c0) in runs {
-                let mut piece = self.b.extract(word, lo, len);
+                let mut piece = self.b.extract(word, lo - shift, len);
                 let p = m - c0.trailing_zeros();
                 if len > p {
                     piece = self.b.resize(piece, p);
@@ -1709,6 +1773,7 @@ impl<'a> Search<'a> {
         if variant == VARIANTS[0] {
             self.ran = false;
             self.absorbed = false;
+            self.widened = false;
         }
         let f = self.forms[i].clone();
         let w = u32::from(cx.node(self.cone[i]).width);
@@ -1790,6 +1855,7 @@ impl<'a> Search<'a> {
                     // (Without what the first way did not do, the others are the first.)
                     if (variant == VARIANTS[1] && !self.absorbed)
                         || (variant == VARIANTS[2] && !self.ran)
+                        || (variant == VARIANTS[3] && !self.widened)
                     {
                         continue;
                     }

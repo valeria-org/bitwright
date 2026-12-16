@@ -298,6 +298,14 @@ impl Lift {
                 let (a, b) = (self.value(cx, node.a)?, self.value(cx, node.b)?);
                 // (Of values that are 0 or 1 at any width, as of single bits.)
                 let bit = |k: Option<Known>| k.is_some_and(|k| k.hi <= 1);
+                // (Digits of products before single bits: one bit of their XOR is its slice
+                // as the digits beside it are.)
+                if node.op == OpCode::Xor
+                    && !self.alg.plain
+                    && let Some(f) = self.digits(cx, node.a, node.b, w)?
+                {
+                    return Ok(f);
+                }
                 if w == 1 || (bit(self.known(cx, node.a)) && bit(self.known(cx, node.b))) {
                     return self.gate(node.op, &a, &b);
                 }
@@ -343,6 +351,64 @@ impl Lift {
             }
             _ => self.leaf(cx, n),
         }
+    }
+
+    /// `(V, lo)` when node `x` is the bits `[lo, lo + n)` of node `V`, `n` its width: a slice
+    /// of `V`, or the top bits of `V` zero-extended (`zext<n>(extract<w − m, m>(V))`, and
+    /// `zext<n>(V <s 0)`, its sign bit), which have no bits above `V`'s.
+    fn digit(cx: &Context, x: u32) -> Option<(u32, u32)> {
+        let node = cx.node(x);
+        let (v, lo) = match node.op {
+            OpCode::Extract => (node.a, node.b),
+            OpCode::Zext => {
+                let inner = cx.node(node.a);
+                let wv = |v: u32| u32::from(cx.node(v).width);
+                match inner.op {
+                    OpCode::Extract if inner.b + u32::from(inner.width) == wv(inner.a) => {
+                        (inner.a, inner.b)
+                    }
+                    OpCode::Slt if cx.const_val(inner.b).is_some_and(|c| c.is_zero()) => {
+                        (inner.a, wv(inner.a) - 1)
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        (u32::from(cx.node(v).width) <= WORD).then_some((v, lo))
+    }
+
+    /// The XOR of digits `x` and `y` of `n` bits (see [`digit`](Self::digit)), one of a
+    /// product, as the digit of the XOR of their words, each shifted down to the lower one's
+    /// bits: `extract<l, n>(V) ^ extract<l + s, n>(U)` is `extract<l, n>(V ^ (U >>u s))`. A
+    /// product's floors spell its digits with the digits of its constant, other ones at every
+    /// digit, so the XOR of two of its digits is no slice of one form ([`Algebra::bxor`] finds
+    /// those of the others); here a product is the value it is, and the words are XORed whole
+    /// (at the widest of them), so every digit of `x ^ (x >>u s)`, cut at any bits, is a
+    /// slice of the one atom: its limbs added digit by digit join into the word.
+    fn digits(&mut self, cx: &Context, x: u32, y: u32, n: u32) -> R<Option<Form>> {
+        let (Some((vx, lx)), Some((vy, ly))) = (Self::digit(cx, x), Self::digit(cx, y)) else {
+            return Ok(None);
+        };
+        let product = |v: u32| matches!(cx.node(v).op, OpCode::Mul | OpCode::UMulHi);
+        if !product(vx) && !product(vy) {
+            return Ok(None);
+        }
+        let l = lx.min(ly);
+        let mut q = l + n;
+        let mut inner = Vec::with_capacity(2);
+        for (v, lo) in [(vx, lx), (vy, ly)] {
+            let f = if product(v) {
+                self.leaf(cx, v)?
+            } else {
+                self.value(cx, v)?
+            };
+            let d = lo - l;
+            inner.push(self.alg.floor(&f, d, self.range(cx, v))?);
+            q = q.max(u32::from(cx.node(v).width).saturating_sub(d));
+        }
+        let xor = self.alg.bxor(q, &inner)?;
+        Ok(Some(self.alg.slice(&xor, l, n, None)?))
     }
 
     /// Whether node `x` is a link of a chain of `op` at `w` bits: that operation on two

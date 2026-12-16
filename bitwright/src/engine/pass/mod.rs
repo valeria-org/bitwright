@@ -26,11 +26,14 @@ pub(crate) mod context;
 pub(crate) mod cse;
 pub(super) mod demanded;
 mod division;
+mod domain;
 pub(super) mod forms;
 mod gated;
 pub(crate) mod gf2;
 pub(crate) mod intervals;
 pub(super) mod invert;
+#[cfg(feature = "prove")]
+mod lanes;
 mod limbs;
 pub(super) mod linear;
 pub(super) mod linear_mba;
@@ -1389,6 +1392,78 @@ pub(super) fn refresh_uses(r: &mut Runner<'_, '_>, cx: &Context) -> Result<(), S
     }
     r.life.uses_upto = len;
     Ok(())
+}
+
+/// The reads of `t` by the nodes below one of `from` (those included), counted to one more
+/// than `most`, and the nodes walked; `None` past `cap` nodes. Ignoring sharing, the region
+/// below a node is used by that node alone ([`Sharing::Ignored`]): this, not a live use
+/// count, is what a decision at the node may ask of a node's readers, a reader elsewhere
+/// being none. Only a node higher than `t` reads it, so the walk stays above `t`'s height;
+/// what it walks and answers depends on the structure below `from` alone.
+pub(super) fn reads_below(
+    cx: &Context,
+    from: &[u32],
+    t: u32,
+    most: u32,
+    cap: usize,
+) -> (Option<u32>, usize) {
+    let h = cx.meta[t as usize].height;
+    let mut seen = crate::hash::IdMap::<u32, ()>::default();
+    let mut stack: Vec<u32> = from
+        .iter()
+        .copied()
+        .filter(|&p| cx.meta[p as usize].height > h)
+        .collect();
+    let mut reads = 0u32;
+    while let Some(p) = stack.pop() {
+        if seen.insert(p, ()).is_some() {
+            continue;
+        }
+        if seen.len() > cap {
+            return (None, cap);
+        }
+        for c in cx.node(p).children() {
+            if c == t {
+                reads += 1;
+                if reads > most {
+                    return (Some(reads), seen.len());
+                }
+            } else if cx.meta[c as usize].height > h {
+                stack.push(c);
+            }
+        }
+    }
+    (Some(reads), seen.len())
+}
+
+/// The most nodes [`few_readers`] walks below the node deciding.
+const READERS_CAP: usize = 1 << 10;
+
+/// Whether at most `most` nodes read `t` as a decision at `n` counts them, and the finality
+/// of the decision: ignoring sharing, the reads below `n` ([`reads_below`]), a decision on `n`
+/// alone; weighing it, the reads in the live roots, and a "no" where the reads below `n` say
+/// "yes" is one sharing made (not final: it never enters the per-node memo).
+pub(super) fn few_readers(
+    r: &mut Runner<'_, '_>,
+    cx: &Context,
+    n: u32,
+    t: u32,
+    most: u32,
+) -> Result<(bool, Fin), Stop> {
+    if !alone(r) {
+        refresh_uses(r, cx)?;
+        if r.life.live.uses(t).unwrap_or(0) <= most {
+            return Ok((true, Fin::FINAL));
+        }
+    }
+    let (reads, walked) = reads_below(cx, &[n], t, most, READERS_CAP);
+    r.meter.charge(Counter::PassWork, walked as u64)?;
+    let below = reads.is_some_and(|k| k <= most);
+    Ok(match (alone(r), below) {
+        (true, _) => (below, Fin::FINAL),
+        (false, true) => (false, Fin::PROVISIONAL),
+        (false, false) => (false, Fin::FINAL),
+    })
 }
 
 /// A cast or extension can survive a rewrite through a shared ancestor

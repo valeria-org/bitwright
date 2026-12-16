@@ -1984,3 +1984,209 @@ mod gap_regression_tests {
         );
     }
 }
+
+/// A ripple of `n` digit sums of 4 bits, each 5 bits wide with its carry out on top and
+/// the carry in its top bit shifted down (`(s >>u 4)`, or `s <s 0` with `slt`): digit `k`
+/// adds `x(k)`, `y(k)` and the carry, the digits joined by `concat`, the top one whole
+/// (its carry out too) with `top`.
+fn ripple(
+    n: u32,
+    x: &dyn Fn(u32) -> String,
+    y: &dyn Fn(u32) -> String,
+    slt: bool,
+    top: bool,
+) -> String {
+    let mut lets = Vec::new();
+    for k in 0..n {
+        let carry = match (k, slt) {
+            (0, _) => String::new(),
+            (_, false) => format!(" + (%{} >>u 4)", k - 1),
+            (_, true) => format!(" + zext<5>(%{} <s 0)", k - 1),
+        };
+        lets.push(format!(
+            "let %{k} = zext<5>({}) + zext<5>({}){carry};",
+            x(k),
+            y(k)
+        ));
+    }
+    let mut word = "trunc<4>(%0)".to_string();
+    for k in 1..n {
+        let digit = if k == n - 1 && top {
+            format!("%{k}")
+        } else {
+            format!("trunc<4>(%{k})")
+        };
+        word = format!("concat({digit}, {word})");
+    }
+    format!("{} {word}", lets.join(" "))
+}
+
+/// `e` and `r` at each assignment of the symbols to the values in `at` (by name, all of
+/// them for each), then at random ones.
+fn agree(cx: &mut Context, e: Expr, r: Expr, at: &[u64], rng: &mut Rng) {
+    let syms = cx.symbols_in(&[e, r]).unwrap();
+    let keys: Vec<(SymbolKey, Width)> = syms
+        .iter()
+        .map(|&s| {
+            (
+                cx.symbol_key(s).unwrap().clone(),
+                cx.symbol_width(s).unwrap(),
+            )
+        })
+        .collect();
+    let mut rows: Vec<Vec<u64>> = Vec::new();
+    for &v in at {
+        for &u in at {
+            rows.push(
+                (0..keys.len())
+                    .map(|i| if i % 2 == 0 { v } else { u })
+                    .collect(),
+            );
+        }
+    }
+    for _ in 0..512 {
+        rows.push(keys.iter().map(|_| rng.next()).collect());
+    }
+    for row in rows {
+        let vals: Vec<(SymbolKey, BitVec)> = keys
+            .iter()
+            .zip(&row)
+            .map(|((k, w), &v)| (k.clone(), BitVec::wrapping_from_u64(*w, v)))
+            .collect();
+        let env =
+            crate::FnEnv(|k: &SymbolKey, _| vals.iter().find(|(kk, _)| kk == k).map(|(_, v)| *v));
+        let got = cx.eval(&[e, r], &env).unwrap();
+        assert_eq!(got[0], got[1], "{} at {vals:?}", cx.display(e));
+    }
+}
+
+fn nodes(cx: &mut Context, e: Expr) -> u32 {
+    match cx.dag_size(&[e], 1 << 20).unwrap() {
+        crate::expr::Bounded::Exact(n) => n,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Boundary values of the symbols: 0, all ones, the sign bits of 32 and 64 bits, values
+/// that carry through every digit.
+const EDGES: [u64; 7] = [
+    0,
+    u64::MAX,
+    1 << 63,
+    1 << 31,
+    0x0fff_ffff_ffff_ffff,
+    0x7fff_ffff,
+    0x8000_0001,
+];
+
+#[test]
+fn words_reads_digit_sums_that_cannot_carry_out_as_the_word() {
+    // Each digit sum is 5 bits and below 32: its wrap is none. The digits of `a` and `c`
+    // and the carries between them are then the sum of the words, with the carry out of
+    // the top digit too, and with a complement taken digit by digit.
+    let eng = engine(vec![Phase::Words]);
+    let mut rng = Rng(0x2b1);
+    let a = |k: u32| format!("extract<{}, 4>(a:32)", 4 * k);
+    let na = |k: u32| format!("~extract<{}, 4>(a:32)", 4 * k);
+    let c = |k: u32| format!("extract<{}, 4>(c:32)", 4 * k);
+    for (src, most) in [
+        (ripple(4, &a, &c, false, false), 5),
+        (ripple(4, &a, &c, true, true), 7),
+        (ripple(4, &na, &c, false, true), 9),
+    ] {
+        let mut cx = Context::new();
+        let e = cx
+            .parse(&src, &ParseOptions::width(Width::new(16).unwrap()))
+            .unwrap();
+        let r = eng.simplify(&mut cx, e).unwrap().expr;
+        assert!(nodes(&mut cx, r) <= most, "{src}\n  got {}", cx.display(r));
+        agree(&mut cx, e, r, &EDGES, &mut rng);
+    }
+}
+
+#[test]
+fn words_reads_digits_of_the_xor_of_a_product_with_its_shift_as_one_word() {
+    // `~(m ^ (m >>u 7)) + u` in digits of 4 bits, `m` a product: digit `k` XORs the digits of
+    // `m` at `4k` and `4k + 7`, the top ones the sign bit of `m` (`zext<4>(m <s 0)`) and
+    // nothing, the top digit kept with its carry out. Each digit is a slice of the one XOR,
+    // and the digits join into the sum of the words.
+    let m = "(p:32 * 0x94d049bb)";
+    let x = |k: u32| match k {
+        6 => format!("~(zext<4>({m} <s 0) ^ extract<24, 4>({m}))"),
+        7 => format!("~extract<28, 4>({m})"),
+        _ => format!(
+            "~(extract<{}, 4>({m}) ^ extract<{}, 4>({m}))",
+            4 * k,
+            4 * k + 7
+        ),
+    };
+    let u = |k: u32| format!("extract<{}, 4>(u:32)", 4 * k);
+    let src = ripple(8, &x, &u, true, true);
+    let eng = engine(vec![Phase::Words]);
+    let mut cx = Context::new();
+    let e = cx
+        .parse(&src, &ParseOptions::width(Width::new(33).unwrap()))
+        .unwrap();
+    let before = nodes(&mut cx, e);
+    let r = eng.simplify(&mut cx, e).unwrap().expr;
+    assert!(
+        nodes(&mut cx, r) <= 16,
+        "{before} nodes -> {}",
+        cx.display(r)
+    );
+    let mut rng = Rng(0x2b2);
+    agree(&mut cx, e, r, &EDGES, &mut rng);
+    // Digits of the product cut at other bits than the XOR's word has (`4k + 6` at the
+    // second digit): no word of the others; whatever is read stays the value.
+    let off = |k: u32| match k {
+        1 => format!("~(extract<4, 4>({m}) ^ extract<10, 4>({m}))"),
+        _ => x(k),
+    };
+    let src = ripple(8, &off, &u, true, true);
+    let mut cx = Context::new();
+    let e = cx
+        .parse(&src, &ParseOptions::width(Width::new(33).unwrap()))
+        .unwrap();
+    let r = eng.simplify(&mut cx, e).unwrap().expr;
+    agree(&mut cx, e, r, &EDGES, &mut rng);
+}
+
+#[test]
+fn words_writes_high_bits_of_a_product_as_bits_of_its_high_half() {
+    // `umulhi(x, c)` is `floor(x·c / 2^64)`: the bits of `x·c` from 104 up are its bits
+    // from 40 up, not a slice of the 127-bit product written anew.
+    let eng = engine(vec![Phase::Words]);
+    let src = "umulhi(x:64, 0x47ae147ae147ae15) \
+               + zext<64>(extract<104, 23>(zext<127>(x) * 0x47ae147ae147ae15))";
+    let mut cx = Context::new();
+    let e = cx.parse(src, &ParseOptions::width(Width::W64)).unwrap();
+    let r = eng.simplify(&mut cx, e).unwrap().expr;
+    assert!(nodes(&mut cx, r) <= 6, "{}", cx.display(r));
+    let mut rng = Rng(0x2b3);
+    agree(&mut cx, e, r, &EDGES, &mut rng);
+}
+
+#[test]
+fn words_drops_a_mask_a_scaled_digit_of_a_product_xor_stays_under() {
+    // The low 9 bits of `m ^ (m >>u 33)`, `m` a product, scaled by 24 and offset: the sum
+    // stays below the next multiple of `2^14`, so the mask keeps all of it, and the digit
+    // stays a 9-bit XOR.
+    let eng = engine(vec![Phase::Words]);
+    let m = "(p:64 * 0xff51afd7ed558ccd)";
+    let src = format!(
+        "(zext<64>(extract<33, 9>({m}) ^ trunc<9>({m})) * 24 + 0x180714ee0 & 16376) + 0x180714008"
+    );
+    let want = format!("zext<64>(extract<33, 9>({m}) ^ trunc<9>({m})) * 24 + 0x180714ee8");
+    let mut cx = Context::new();
+    let o = ParseOptions::width(Width::W64);
+    let e = cx.parse(&src, &o).unwrap();
+    let want = cx.parse(&want, &o).unwrap();
+    let r = eng.simplify(&mut cx, e).unwrap().expr;
+    assert!(
+        nodes(&mut cx, r) <= nodes(&mut cx, want),
+        "{}",
+        cx.display(r)
+    );
+    let mut rng = Rng(0x2b4);
+    agree(&mut cx, e, r, &EDGES, &mut rng);
+}

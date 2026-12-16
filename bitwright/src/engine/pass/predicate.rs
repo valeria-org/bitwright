@@ -135,7 +135,7 @@ enum V {
 /// Whether node `i` is an operation the programs interpret: its operands and its result at
 /// most 128 bits (an extension or a concatenation is wider than what it reads, and a program's
 /// values are `u128`s: a wider one is a leaf).
-fn interpreted(cx: &Context, i: u32) -> bool {
+pub(super) fn interpreted(cx: &Context, i: u32) -> bool {
     let node = cx.node(i);
     let op = node.op;
     let ok = match op {

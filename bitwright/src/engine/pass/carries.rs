@@ -123,6 +123,9 @@ pub(crate) struct Scratch {
     /// The interior nodes, operands first.
     order: Vec<u32>,
     atoms: Vec<u32>,
+    /// Per atom, in `atoms`' order, the bits its facts say are 0 (see [`known_zeros`]): the
+    /// points and the proof hold them at 0. Empty where no atom has any.
+    zero: Vec<u64>,
     /// The region's constants but 0 and all-ones, sorted, at most [`MAX_CONSTS`].
     consts: Vec<u64>,
     /// `LANES` values per row.
@@ -256,6 +259,7 @@ fn walk(cx: &Context, n: u32, s: &mut Scratch, mode: Mode) -> (bool, bool, u32) 
     s.seen.begin(cx.len());
     s.order.clear();
     s.atoms.clear();
+    s.zero.clear();
     s.consts.clear();
     s.stack.clear();
     s.stack.push((n, false));
@@ -454,8 +458,9 @@ fn evaluate(cx: &Context, s: &mut Scratch, lanes: core::ops::Range<usize>) {
     for j in 0..t {
         // An atom's values are of its own width: a region read through slices mixes them.
         let own = u64::MAX >> (64 - u64::from(cx.wid(s.atoms[j])));
+        let open = !s.zero.get(j).copied().unwrap_or(0);
         for k in lanes.clone() {
-            s.rows[j * LANES + k] = lane_value(t, j, k, own, &s.consts);
+            s.rows[j * LANES + k] = lane_value(t, j, k, own, &s.consts) & open;
         }
     }
     for (row, &i) in s.order.iter().enumerate() {
@@ -599,7 +604,14 @@ fn copy(
     let mut map: Vec<u32> = Vec::with_capacity(s.atoms.len() + s.order.len());
     for (j, &a) in s.atoms.iter().enumerate() {
         let e = scx.symbol(SymbolKey::from(j as u64), cx.width_of(a))?;
-        map.push(scx.id(e)?);
+        let mut x = scx.id(e)?;
+        // The bits the atom's facts say are 0 are 0 here too: the identity is proved where
+        // the facts hold, which is everywhere the atom is.
+        if let Some(&z) = s.zero.get(j).filter(|&&z| z != 0) {
+            let open = scx.mk_const(&BitVec::wrapping_from_u64(cx.width_of(a), !z))?;
+            x = scx.c_bin(BinOp::And, x, open)?;
+        }
+        map.push(x);
     }
     let operand = |scx: &mut Context, map: &[u32], x: u32| -> Result<u32, Error> {
         match cx.const_val(x) {
@@ -714,9 +726,68 @@ fn proved(
     })
 }
 
+/// The bits of each atom (left by [`walk`], in its order) that its facts say are 0, into
+/// `zero`, and what that relied on. An atom whose lowest bit is known 0 is read whole: the
+/// fit's point for it is 1.
+fn known_zeros(r: &mut Runner<'_, '_>, cx: &mut Context) -> Result<Fin, Stop> {
+    let mut fin = Fin::FINAL;
+    let mut zero = core::mem::take(&mut r.carries.zero);
+    zero.clear();
+    for j in 0..r.carries.atoms.len() {
+        let (known, f) = super::known_words(r, cx, r.carries.atoms[j])?;
+        let z = known.map_or(0, |[z, _]| z);
+        if z & 1 != 0 {
+            zero.push(0);
+            continue;
+        }
+        if z != 0 || !f.done {
+            fin = fin.and(f);
+        }
+        zero.push(z);
+    }
+    if zero.iter().all(|&z| z == 0) {
+        zero.clear();
+    }
+    r.carries.zero = zero;
+    Ok(fin)
+}
+
 /// The affine form the region (left by [`walk`]) can only be, `konst + Σ coeffs[j]·atom j`,
-/// when it agrees with the region at every point; `None` otherwise.
-fn fit(r: &mut Runner<'_, '_>, cx: &Context, mask: u64) -> Result<Option<(u64, Vec<u64>)>, Stop> {
+/// and what it relies on; `None` otherwise. For limbs joined by a `concat` (`facts`), where
+/// no form agrees with the region at every point, the points are taken again with the bits
+/// the atoms' facts say are 0 held at 0 (see [`known_zeros`]), and the proof then holds them
+/// at 0 too: limbs the facts have folded (the term of a limb they know is 0 gone) are read as
+/// the word they are where they hold. The high limb of `(x << 3) + y` with the top digit of
+/// `x` known 0 adds no `x` at all, which is `(x << 3) + y` only there. A region that is a
+/// form everywhere is read as before, without the facts. (Other regions are not: an XOR of
+/// values with no bit in common, their sum under the facts, is the bitwise passes'.)
+fn fit(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    mask: u64,
+    facts: bool,
+) -> Result<Option<(u64, Vec<u64>, Fin)>, Stop> {
+    r.carries.zero.clear();
+    if let Some((konst, coeffs)) = fit_at(r, cx, mask)? {
+        return Ok(Some((konst, coeffs, Fin::FINAL)));
+    }
+    if !facts {
+        return Ok(None);
+    }
+    let known = known_zeros(r, cx)?;
+    if r.carries.zero.is_empty() {
+        return Ok(None);
+    }
+    Ok(fit_at(r, cx, mask)?.map(|(konst, coeffs)| (konst, coeffs, known)))
+}
+
+/// The affine form the region (left by [`walk`]) can only be at the points (the atoms held
+/// to `zero`), when it agrees with the region at every one; `None` otherwise.
+fn fit_at(
+    r: &mut Runner<'_, '_>,
+    cx: &Context,
+    mask: u64,
+) -> Result<Option<(u64, Vec<u64>)>, Stop> {
     let t = r.carries.atoms.len();
     let rows = (t + r.carries.order.len()) as u64;
     // The fit and the first points, then the rest: almost every region that is not affine
@@ -1540,9 +1611,10 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                     return Ok(Step::Normal(csa_declined));
                 }
                 let coeff = if k < u64::from(bits) { 1u64 << k } else { 0 };
-                found = Some((0, vec![coeff], true));
+                found = Some((0, vec![coeff], true, Fin::FINAL));
             } else {
-                found = fit(r, cx, mask)?.map(|(konst, coeffs)| (konst, coeffs, false));
+                found = fit(r, cx, mask, slices)?
+                    .map(|(konst, coeffs, known)| (konst, coeffs, false, known));
             }
         }
     }
@@ -1566,7 +1638,8 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             if fits {
                 r.meter.charge(Counter::PassWork, u64::from(reached))?;
                 r.carries.atoms.sort_by(|a, b| cx.order(*a, *b));
-                found = fit(r, cx, mask)?.map(|(konst, coeffs)| (konst, coeffs, false));
+                found = fit(r, cx, mask, false)?
+                    .map(|(konst, coeffs, known)| (konst, coeffs, false, known));
             }
         }
     }
@@ -1575,10 +1648,11 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         r.meter.charge(Counter::PassWork, u64::from(reached))?;
         if fits {
             r.carries.atoms.sort_by(|a, b| cx.order(*a, *b));
-            found = fit(r, cx, mask)?.map(|(konst, coeffs)| (konst, coeffs, false));
+            found = fit(r, cx, mask, false)?
+                .map(|(konst, coeffs, known)| (konst, coeffs, false, known));
         }
     }
-    let Some((konst, coeffs, exact)) = found else {
+    let Some((konst, coeffs, exact, known)) = found else {
         // A sum of digits and the carries between them, written as comparisons.
         let mut own = csa_declined;
         if matches!(op, OpCode::Add | OpCode::Sub) {
@@ -1651,5 +1725,5 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         terms: terms.iter().map(|&(a, k)| (cx.handle(a), k)).collect(),
         proved: !exact,
     });
-    finish(r, cx, PassKind::Carries, n, e, before, &atoms, Fin::FINAL)
+    finish(r, cx, PassKind::Carries, n, e, before, &atoms, known)
 }
