@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.37.6
+
+- Fixed a stack overflow in bit-position linear MBA: a narrow sum unified with a wider word whose operands read the sum again (`zext<64>(e) - (x + 1 - zext<64>(e))`, equal to `e` modulo `2^32`) no longer recurses without bound.
+
 ## 0.37.5
 
 - Recovered packed byte-lane adders (`(x & 0x7f..7f) + k ^ x & 0x80..80`, keyed by a constant or a select) from words written lane by lane in the new `lanes` reading of `bitwise`, proved by circuit equality before commit.

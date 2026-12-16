@@ -4317,6 +4317,8 @@ struct BpCtx<'a> {
     has_special: bool,
     stop: Option<&'a IdSet<u32>>,
     expand_add: bool,
+    /// Wider words whose tables step 0 of `bp_add_table` is computing.
+    unifying: Vec<u32>,
 }
 
 impl BpCtx<'_> {
@@ -5309,25 +5311,31 @@ impl BpCtx<'_> {
         //    wider `BpVar::Word` BEFORE decomposing into `add_const_bitwise` / carry-walls (so
         //    even `valid_bits == 1` on `~trunc<32>(x52) + trunc<32>(x49) + 31` reuses `x49 - x52 + 30`
         //    instead of allocating a separate `~trunc<32>(x52) + trunc<32>(x49)` slot).
+        //    A word already being unified is skipped: its operands may read `e` again
+        //    (`zext<64>(e) - (x + 1 - zext<64>(e))`), and unifying with it there would never end.
         if ew < self.root_w
             && let Some(fp_e) = affine_mod_fingerprint(cx, e, ew)
-            && let Some(w_id) = self
-                .vars
-                .iter()
-                .flat_map(|sl| sl.members.iter())
-                .find_map(|&(bv, _)| match bv {
-                    BpVar::Word(w_id)
-                        if cx.wid(w_id) > ew
-                            && matches!(cx.node(w_id).op, OpCode::Add | OpCode::Sub) =>
-                    {
-                        (affine_mod_fingerprint(cx, w_id, ew) == Some(fp_e)).then_some(w_id)
-                    }
-                    _ => None,
-                })
+            && let Some(w_id) =
+                self.vars
+                    .iter()
+                    .flat_map(|sl| sl.members.iter())
+                    .find_map(|&(bv, _)| match bv {
+                        BpVar::Word(w_id)
+                            if cx.wid(w_id) > ew
+                                && matches!(cx.node(w_id).op, OpCode::Add | OpCode::Sub)
+                                && !self.unifying.contains(&w_id) =>
+                        {
+                            (affine_mod_fingerprint(cx, w_id, ew) == Some(fp_e)).then_some(w_id)
+                        }
+                        _ => None,
+                    })
         {
             self.has_special = true;
             let avail = valid_bits.min(ew);
-            let Some(t) = self.bp_table(cx, w_id, avail, out_shift)? else {
+            self.unifying.push(w_id);
+            let t = self.bp_table(cx, w_id, avail, out_shift);
+            self.unifying.pop();
+            let Some(t) = t? else {
                 return Ok(None);
             };
             return Ok(Some(Some(t)));
@@ -7306,6 +7314,7 @@ fn run_bit_parallel_shifted(
         has_special: valid_bits < root_w || base_shift > 0,
         stop,
         expand_add,
+        unifying: Vec::new(),
     };
     let mut extra_k = 0u64;
     // Normalize `concat(extract<off, k>(x), 0:lw)` (`lw >= off`) -> `(x & (low(k) << off)) * 2^(lw-off)`,
@@ -8897,6 +8906,46 @@ mod tests {
     use super::*;
     use crate::ParseOptions;
     use crate::value::Width;
+
+    /// A narrow sum unified with a wider registered word whose operands read the sum again
+    /// (`zext<64>(e) - (x + 1 - zext<64>(e)) == e` mod `2^32`) must not recurse without bound.
+    #[test]
+    fn narrow_sum_unification_does_not_reenter_its_word() {
+        let mut cx = Context::new();
+        let o = ParseOptions::width(Width::W64);
+        let orig = cx
+            .parse(
+                "let %0 = zext<64>(trunc<32>(x) + 1); \
+                 let %1 = (%0 - ((x + 1) - %0)) & y; \
+                 let %2 = (%0 ^ y) & ((y | ~z) ^ (z & ~y) ^ (y ^ (z | (y & ~z))) \
+                     ^ ((z ^ y) & (~y | z & y))); \
+                 %1 + %2",
+                &o,
+            )
+            .unwrap();
+        let mut ws = LinearWorkspace::new();
+        let out = normalize_linear(&mut cx, orig, &LinearConfig::default(), &mut ws).unwrap();
+        for (xv, yv, zv) in [
+            (0, 0, 0),
+            (u64::MAX, u64::MAX, u64::MAX),
+            (0xffff_ffff, 0x8000_0000_ffff_0000, 0x0f0f),
+            (0x1234_5678_ffff_fffe, 0xdead_beef_0000_0001, u64::MAX << 31),
+        ] {
+            let env = crate::FnEnv(|k: &crate::SymbolKey, w| {
+                let v = match k {
+                    crate::SymbolKey::Str(s) if s.as_ref() == "x" => xv,
+                    crate::SymbolKey::Str(s) if s.as_ref() == "y" => yv,
+                    _ => zv,
+                };
+                Some(BitVec::wrapping_from_u64(w, v))
+            });
+            let vals = cx.eval(&[orig, out.expr], &env).unwrap();
+            assert_eq!(
+                vals[0], vals[1],
+                "mismatch at x={xv:#x}, y={yv:#x}, z={zv:#x}"
+            );
+        }
+    }
 
     #[test]
     fn classifier_charges_failed_walks_and_bounds_descent_before_the_first_leaf() {
