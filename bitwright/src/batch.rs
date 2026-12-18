@@ -4271,8 +4271,20 @@ impl Session {
             in_lane_proof: false,
         };
         let before_build = cost.simplify;
-        let mut q = Question::build(&mut cx, root, assumptions, &[], cfg, env)?;
-        let total = cfg.limits();
+        let mut second_cfg;
+        let q_cfg = if hub && constant.is_some() && cfg.simplify {
+            // `engine.run_with_scratch` already simplified the expression with the full
+            // `cfg.simplify_budget`; bound the equality check's pre-simplification so an
+            // unresolved intermediate hub does not pay for a second full MBA/words sweep.
+            second_cfg = *cfg;
+            let cap = Budget::fuel(1 << 11);
+            second_cfg.simplify_budget = second_cfg.simplify_budget.min(&cap);
+            &second_cfg
+        } else {
+            cfg
+        };
+        let mut q = Question::build(&mut cx, root, assumptions, &[], q_cfg, env)?;
+        let total = q_cfg.limits();
         let before = q.stats();
         let outcome = loop {
             let now = q.stats();

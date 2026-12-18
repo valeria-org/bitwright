@@ -771,7 +771,7 @@ impl<'a> SubProver<'a> {
         if !self.expired() && allowance.remaining().pass_work > 0 {
             let init_words = dag_size_capped(cx, goal, SUB_SAT_MAX_WORD_NODES);
             if init_words <= SUB_SAT_MAX_WORD_NODES {
-                match mini_sat_probe(cx, goal, self.cfg, allowance, 16_384, 256, 8_192, 512)? {
+                match mini_sat_probe(cx, goal, self.cfg, allowance, 32_768, 512, 16_384, 512)? {
                     MiniSat::Proved => return Ok(true),
                     MiniSat::Disproved => return Ok(false),
                     MiniSat::Unknown => {}
@@ -867,6 +867,7 @@ fn mini_sat_probe(
         return Ok(MiniSat::Unknown);
     }
     let mut b = Blaster::new(cx, max_nodes);
+    b.abstract_heavy = true;
     b.g.limit_nodes(max_nodes);
     b.compact_adders = true;
     let result = b.blast(goal);
@@ -882,7 +883,11 @@ fn mini_sat_probe(
         return Ok(MiniSat::Proved);
     }
     if lit == aig::FALSE {
-        return Ok(MiniSat::Disproved);
+        return Ok(if b.abstract_ops.is_empty() {
+            MiniSat::Disproved
+        } else {
+            MiniSat::Unknown
+        });
     }
     let algebra_work = allowance
         .remaining()
@@ -896,8 +901,8 @@ fn mini_sat_probe(
         }
         match verdict {
             anf::Verdict::Valid => return Ok(MiniSat::Proved),
-            anf::Verdict::Fails(_) => return Ok(MiniSat::Disproved),
-            anf::Verdict::Unknown => {}
+            anf::Verdict::Fails(_) if b.abstract_ops.is_empty() => return Ok(MiniSat::Disproved),
+            anf::Verdict::Fails(_) | anf::Verdict::Unknown => {}
         }
     }
     if cfg.max_conflicts == 0
@@ -926,8 +931,8 @@ fn mini_sat_probe(
     }
     Ok(match answer {
         Answer::Unsat => MiniSat::Proved,
-        Answer::Sat(_) => MiniSat::Disproved,
-        Answer::Unknown => MiniSat::Unknown,
+        Answer::Sat(_) if b.abstract_ops.is_empty() => MiniSat::Disproved,
+        Answer::Sat(_) | Answer::Unknown => MiniSat::Unknown,
     })
 }
 
@@ -1409,5 +1414,35 @@ mod tests {
         let before = fresh.spent();
         assert!(!mini_sat_valid(&mut cx, true_id, &cfg.with_max_nodes(1), &mut fresh).unwrap());
         assert_eq!(fresh.spent(), before);
+    }
+
+    #[test]
+    fn mini_sat_probe_abstracts_heavy_ops_without_false_disproof() -> Result<(), Error> {
+        let mut cx = Context::new();
+        let x = cx.symbol("x", Width::W64)?;
+        let y = cx.symbol("y", Width::W64)?;
+        let z = cx.symbol("z", Width::W64)?;
+        let d = cx.udiv(x, y)?;
+        let one = cx.constant_u128(Width::W64, 1)?;
+        let lhs = cx.bin(BinOp::Xor, d, z)?;
+        let rhs = cx.bin(BinOp::Xor, z, d)?;
+        let valid_id = cx.eq(lhs, rhs)?.index();
+        let cfg = Config::default();
+        let mut a1 = Allowance::new(Budget::fuel(65_536));
+        assert_eq!(
+            mini_sat_probe(&mut cx, valid_id, &cfg, &mut a1, 32_768, 512, 16_384, 512)?,
+            MiniSat::Proved
+        );
+        // `udiv(x, x | 1) <=u 1` holds for all `x`, so abstracting `udiv` makes the
+        // uninterpreted relaxation SAT; `mini_sat_probe` must return Unknown, never Disproved.
+        let denom = cx.bin(BinOp::Or, x, one)?;
+        let q_bounded = cx.udiv(x, denom)?;
+        let prop = cx.cmp(CmpOp::Ule, q_bounded, one)?.index();
+        let mut a2 = Allowance::new(Budget::fuel(65_536));
+        assert_eq!(
+            mini_sat_probe(&mut cx, prop, &cfg, &mut a2, 32_768, 512, 16_384, 512)?,
+            MiniSat::Unknown
+        );
+        Ok(())
     }
 }

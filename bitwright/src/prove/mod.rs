@@ -2558,15 +2558,21 @@ impl Question {
                     return decided(q, outcome);
                 }
             }
-            if !env.escalated && cfg.simplify_budget.node_visits >= 65_536 {
+            if !env.escalated && cfg.simplify_budget.node_visits >= 16_384 {
                 let mut roots_handles = Vec::with_capacity(1 + cons.len());
                 roots_handles.push(cx.handle(goal_node));
                 for &c in &cons {
                     roots_handles.push(cx.handle(c));
                 }
+                let (max_dag, max_nodes, max_conflicts, max_props) =
+                    if cfg.simplify_budget.node_visits >= 65_536 {
+                        (1_536u32, 32_768usize, 512u64, 32_768u64)
+                    } else {
+                        (1_024u32, 16_384usize, 256u64, 16_384u64)
+                    };
                 if matches!(
-                    cx.dag_size(&roots_handles, 1_024)?,
-                    crate::expr::Bounded::Exact(n) if (128..=1_024).contains(&n)
+                    cx.dag_size(&roots_handles, max_dag)?,
+                    crate::expr::Bounded::Exact(n) if n >= 128 && n <= max_dag
                 ) {
                     match try_bounded_sat_probe(
                         cx,
@@ -2575,9 +2581,9 @@ impl Question {
                         cfg,
                         env.deadline,
                         true,
-                        cfg.max_nodes.min(16_384),
-                        cfg.max_conflicts.min(256),
-                        cfg.max_propagations.min(8_192),
+                        cfg.max_nodes.min(max_nodes),
+                        cfg.max_conflicts.min(max_conflicts),
+                        cfg.max_propagations.min(max_props),
                         true,
                     )? {
                         Some(ProbeOutcome::Proved) => {
