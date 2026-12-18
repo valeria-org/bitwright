@@ -137,3 +137,28 @@ fn hub_constant_check_decides_truth_and_falsity_with_capped_recheck() -> Result<
     );
     Ok(())
 }
+
+#[test]
+fn sparse_unconditional_bool_hubs_are_skipped_while_nested_mba_hubs_are_kept() -> Result<(), Error>
+{
+    let mut cx = Context::new();
+    let o = ParseOptions::width(Width::W64);
+    let mk_session = || {
+        Session::new(
+            Config::default()
+                .with_threads(1)
+                .with_split(Split::shared().with_equivalences(false).with_cases(0)),
+        )
+    };
+    let s1 = mk_session();
+    let sparse_cmp = cx.parse("((x + 1) == 0x12345678) & ((y ^ 3) != 0)", &o)?;
+    let _ = s1.run(&mut cx, &[Ask::simplify(sparse_cmp)])?;
+    assert_eq!(s1.stats().hubs, 0);
+
+    let s2 = mk_session();
+    let nested_mba = cx.parse("(((x ^ y) + 2 * (x & y) - x - y) + z) == 0x12345678", &o)?;
+    let _ = s2.run(&mut cx, &[Ask::simplify(nested_mba)])?;
+    let st = s2.stats();
+    assert!(st.hubs >= 1 && st.hubs_proved >= 1);
+    Ok(())
+}

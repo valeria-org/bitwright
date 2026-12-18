@@ -2558,7 +2558,11 @@ impl Question {
                     return decided(q, outcome);
                 }
             }
-            if !env.escalated && cfg.simplify_budget.node_visits >= 16_384 {
+            if !env.escalated
+                && (cfg.simplify_budget.node_visits >= 65_536
+                    || (cfg.simplify_budget.node_visits >= 16_384
+                        && cx.node(goal_node).op == OpCode::Eq))
+            {
                 let mut roots_handles = Vec::with_capacity(1 + cons.len());
                 roots_handles.push(cx.handle(goal_node));
                 for &c in &cons {

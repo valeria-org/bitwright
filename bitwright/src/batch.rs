@@ -1279,14 +1279,38 @@ fn probes(cx: &mut Context, es: &[u32]) -> Result<Vec<Model>, Error> {
 /// samples though something below it varies: where noise cancels. Of a chain of such nodes
 /// that only add a literal constant to the one below (or negate it, or mask it), the lowest
 /// is the hub: what many questions share is the noise, and each has its own constant on top.
+/// A 1-bit predicate that evaluates to its default/sparse side (`Eq == 0`, `Ne == 1`,
+/// `And == 0`, `Or == 1`) at all random samples is almost always satisfiable rather than
+/// unconditionally constant; skipping it as a bottom-up unconditional hub avoids spawning
+/// doomed per-comparison proof tasks while preserving all word-width MBA hubs, `Eq == 1` /
+/// `Ne == 0` identities, and assumption-driven hubs.
+fn is_sparse_unconditional_bool_hub(cx: &Context, h: u32, val: &BitVec) -> bool {
+    let n = cx.node(h);
+    if n.width != 1 {
+        return false;
+    }
+    let is_zero = val.is_zero();
+    matches!(
+        (n.op, is_zero),
+        (OpCode::Eq | OpCode::And, true) | (OpCode::Ne | OpCode::Or, false)
+    )
+}
+
+/// The hubs nearest below `from` (not taking `skip`, which is a question's own root, unless it
+/// cancels below itself): where noise cancels or where a subtree evaluates to a single value.
 fn hubs_below(
     cx: &Context,
     s: &Sampled,
+    uncond: Option<(&Sampled, &HashSet<u32>)>,
     from: &[u32],
     split: &Split,
     skip: Option<u32>,
 ) -> Vec<u32> {
     let cancels = |i: u32| s.get(&i).is_some_and(|x| x.0 && x.2);
+    let is_unconditional = |i: u32| match uncond {
+        None => true,
+        Some((us, moves)) => us.get(&i).is_some_and(|x| x.0) && !moves.contains(&i),
+    };
     let mut seen: HashSet<u32> = HashSet::new();
     let mut stack: Vec<u32> = from.to_vec();
     let mut hubs = Vec::new();
@@ -1302,7 +1326,11 @@ fn hubs_below(
         if split.bottom_up {
             // Where something that varies is cancelled; above that, constants meet.
             let meets = n.children().any(|c| s.get(&c).is_some_and(|x| !x.0));
-            if !meets {
+            if !meets
+                || (is_unconditional(i)
+                    && s.get(&i)
+                        .is_some_and(|x| is_sparse_unconditional_bool_hub(cx, i, &x.1)))
+            {
                 stack.extend(n.children());
             } else if cx
                 .tree_size(cx.handle(i))
@@ -2943,8 +2971,15 @@ impl Session {
             self.sample_under(st, &assume, &from, &[])?;
             let under = split.assumed && st.views.get(&assume).is_some_and(View::tells);
             let found = match under {
-                true => hubs_below(&st.cx, &st.views[&assume].sampled, &from, &split, skip),
-                false => hubs_below(&st.cx, &st.sampled, &from, &split, skip),
+                true => hubs_below(
+                    &st.cx,
+                    &st.views[&assume].sampled,
+                    Some((&st.sampled, &st.views[&assume].moves)),
+                    &from,
+                    &split,
+                    skip,
+                ),
+                false => hubs_below(&st.cx, &st.sampled, None, &from, &split, skip),
             };
             for h in found {
                 let everywhere = !under
