@@ -1138,6 +1138,41 @@ impl Poly {
         {
             return self.clone();
         }
+        if classes.len() == 1
+            && let Terms::Few(v) = &self.terms
+        {
+            let mut mapped: Vec<(Mono, BitVec)> = Vec::with_capacity(v.len());
+            for (m, c) in v {
+                let mut m2 = Mono::new();
+                for &(mut s, e) in m {
+                    if s.class == FULL {
+                        s.class = 0;
+                    }
+                    m2.push((s, e));
+                }
+                mapped.push((m2, *c));
+            }
+            mapped.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut collapsed: Vec<(Mono, BitVec)> = Vec::with_capacity(mapped.len());
+            for (m, c) in mapped {
+                if let Some(last) = collapsed.last_mut()
+                    && last.0 == m
+                {
+                    let s = add(&last.1, &c);
+                    if s.is_zero() {
+                        collapsed.pop();
+                    } else {
+                        last.1 = s;
+                    }
+                } else if !c.is_zero() {
+                    collapsed.push((m, c));
+                }
+            }
+            return Poly {
+                w,
+                terms: Terms::from_sorted(collapsed),
+            };
+        }
         let mut out = Poly::zero(w);
         for (m, c) in &self.terms {
             // The monomials of the expansion, built factor by factor.

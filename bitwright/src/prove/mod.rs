@@ -4109,8 +4109,13 @@ impl Question {
             if let Some(jf) = joint_fallback {
                 sum_roots.push(jf);
             }
+            let share_cap = if cfg.escalation {
+                1usize << 19
+            } else {
+                cfg.max_nodes.saturating_mul(4).min(1 << 19)
+            };
             if let Some((factored, _)) =
-                crate::engine::pass::cse::share_sums(cx, &sum_roots, 1 << 19)?
+                crate::engine::pass::cse::share_sums(cx, &sum_roots, share_cap)?
             {
                 goal_node = factored[0];
                 let cons_end = 1 + cons.len();
@@ -4226,6 +4231,7 @@ impl Question {
                 ref res
                     if !compact_retry
                         && !cfg.certificate
+                        && (cfg.escalation || cfg.max_nodes >= 16_384)
                         && (!cfg.shared_sums
                             || !cfg.carry_save_multiplication
                             || !cfg.join_factoring)
