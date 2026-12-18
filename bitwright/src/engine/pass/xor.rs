@@ -488,6 +488,64 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                 } else {
                     declined = declined.and(kfin.unchanged());
                 }
+            } else if inn.op == OpCode::Concat {
+                let (hi, lo) = (inn.a, inn.b);
+                let wl = cx.width_of(lo);
+                let wh = cx.width_of(hi);
+                if let (Ok(k_lo), Ok(k_hi)) = (k_bv.extract(0, wl), k_bv.extract(wl.bits(), wh)) {
+                    let cancel_extract = |cx: &Context, part: u32, kp: &BitVec| -> Option<u32> {
+                        let pn = cx.node(part);
+                        if pn.op != OpCode::Extract {
+                            return None;
+                        }
+                        let off = u16::try_from(pn.b).ok()?;
+                        let xi = cx.node(pn.a);
+                        if xi.op != OpCode::Xor {
+                            return None;
+                        }
+                        let (base, c_bv) = match (cx.const_val(xi.a), cx.const_val(xi.b)) {
+                            (Some(c), None) => (xi.b, c),
+                            (None, Some(c)) => (xi.a, c),
+                            _ => return None,
+                        };
+                        (c_bv.extract(off, kp.width()).ok().as_ref() == Some(kp)).then_some(base)
+                    };
+                    let hi_ext_base = (!k_hi.is_zero())
+                        .then(|| cancel_extract(cx, hi, &k_hi))
+                        .flatten();
+                    let lo_ext_base = (!k_lo.is_zero())
+                        .then(|| cancel_extract(cx, lo, &k_lo))
+                        .flatten();
+                    if hi_ext_base.is_some() || lo_ext_base.is_some() {
+                        let before = cx.len() as u32;
+                        let part_xor =
+                            |cx: &mut Context, p: u32, ext_base: Option<u32>, kp: &BitVec| {
+                                if kp.is_zero() {
+                                    Ok(p)
+                                } else if let Some(base) = ext_base {
+                                    let pn = cx.node(p);
+                                    let off = pn.b as u16;
+                                    let pw = pn.width;
+                                    cx.c_extract(base, off, pw)
+                                } else if kp.is_ones() {
+                                    cx.c_un(UnOp::Not, p)
+                                } else {
+                                    let kc = cx.mk_const(kp)?;
+                                    cx.c_bin(BinOp::Xor, p, kc)
+                                }
+                            };
+                        let e = r.build(cx, |cx| {
+                            let nh = part_xor(cx, hi, hi_ext_base, &k_hi)?;
+                            let nl = part_xor(cx, lo, lo_ext_base, &k_lo)?;
+                            cx.c_concat(nh, nl)
+                        })?;
+                        let stops = [hi_ext_base.unwrap_or(hi), lo_ext_base.unwrap_or(lo)];
+                        match finish(r, cx, PassKind::Xor, n, e, before, &stops, Fin::FINAL)? {
+                            Step::Normal(f) => declined = declined.and(f),
+                            step => return Ok(step),
+                        }
+                    }
+                }
             }
         }
     }

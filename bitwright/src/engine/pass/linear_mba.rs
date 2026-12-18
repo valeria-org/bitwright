@@ -5667,29 +5667,30 @@ pub(super) fn simplify_prefix(
         }
         return Ok(None);
     };
-    let try_bitpos_prefix = |r: &mut Runner<'_, '_>, cx: &mut Context| -> Result<Option<u32>, Stop> {
-        if !has_bitpos_candidate(cx, n) {
-            return Ok(None);
-        }
-        let cap = (r.meter.left_in(|b| b.pass_work) / 16).min(1 << 11);
-        if cap < 64 {
-            return Ok(None);
-        }
-        let bcfg = super::bitpos_mba::LinearConfig::default().with_max_work(cap);
-        let mut work = 0u64;
-        r.linear_mba.bitpos.proof_cut = false;
-        let res = super::bitpos_mba::normalize_linear_mod_engine(
-            cx,
-            n,
-            k,
-            &bcfg,
-            &mut r.linear_mba.bitpos,
-            &mut work,
-        )
-        .map_err(Stop::Error)?;
-        r.meter.charge(Counter::PassWork, work)?;
-        Ok(res.filter(|&e| e != n))
-    };
+    let try_bitpos_prefix =
+        |r: &mut Runner<'_, '_>, cx: &mut Context| -> Result<Option<u32>, Stop> {
+            if !has_bitpos_candidate(cx, n) {
+                return Ok(None);
+            }
+            let cap = (r.meter.left_in(|b| b.pass_work) / 16).min(1 << 11);
+            if cap < 64 {
+                return Ok(None);
+            }
+            let bcfg = super::bitpos_mba::LinearConfig::default().with_max_work(cap);
+            let mut work = 0u64;
+            r.linear_mba.bitpos.proof_cut = false;
+            let res = super::bitpos_mba::normalize_linear_mod_engine(
+                cx,
+                n,
+                k,
+                &bcfg,
+                &mut r.linear_mba.bitpos,
+                &mut work,
+            )
+            .map_err(Stop::Error)?;
+            r.meter.charge(Counter::PassWork, work)?;
+            Ok(res.filter(|&e| e != n))
+        };
     if !reg.mixed || !reg.lifts.is_empty() || reg.atoms.is_empty() || reg.order.len() < 3 {
         if let Some(e) = try_bitpos_prefix(r, cx)? {
             return Ok(Some(e));

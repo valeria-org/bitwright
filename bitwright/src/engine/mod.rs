@@ -1509,6 +1509,7 @@ impl Scratch {
             self.demanded.view_refuted.clear();
             self.demanded.view_sigs.clear();
             self.demanded.view_work = 0;
+            self.demanded.lens_work = 0;
             self.demanded.classes_work = 0;
         }
         self.demanded.memo.clear();

@@ -172,13 +172,12 @@ pub(super) fn find(
         if matches!(n.op, OpCode::Eq | OpCode::Ne) && cx.wid(n.a) >= MIN_WIDTH {
             tried += 1;
             // The preflight (or the goal's height) already established its minimum size.
-            let minimum = if i == goal
-                || (goal_bit_table && has_bit_table(cx, i, BIT_TABLE_SELECTS))
-            {
-                0
-            } else {
-                min_nodes
-            };
+            let minimum =
+                if i == goal || (goal_bit_table && has_bit_table(cx, i, BIT_TABLE_SELECTS)) {
+                    0
+                } else {
+                    min_nodes
+                };
             if let Some(common) = opaque(cx, i, n.a, n.b, assumptions, minimum)? {
                 return Ok(Some(Check { node: i, common }));
             }

@@ -1919,8 +1919,12 @@ fn sample_and_complete_values_certify_exact_value_set() {
 fn udiv_urem_leading_zero_narrowing_matches_smtlib_total_semantics() {
     let mut cx = Context::new();
     let opts = ParseOptions::width(Width::W64);
-    let q = cx.parse("udiv(x & 0xffffffff, y & 0xffffffff)", &opts).unwrap();
-    let r = cx.parse("urem(x & 0xffffffff, y & 0xffffffff)", &opts).unwrap();
+    let q = cx
+        .parse("udiv(x & 0xffffffff, y & 0xffffffff)", &opts)
+        .unwrap();
+    let r = cx
+        .parse("urem(x & 0xffffffff, y & 0xffffffff)", &opts)
+        .unwrap();
     let q_id = cx.id(q).unwrap();
     let r_id = cx.id(r).unwrap();
 
@@ -2003,7 +2007,9 @@ fn udiv_urem_leading_zero_narrowing_matches_smtlib_total_semantics() {
 fn abstract_heavy_urem_proves_equivalent_spellings_and_never_falsely_refutes() {
     let mut cx = Context::new();
     let opts = ParseOptions::width(Width::W64);
-    let eq_guard = cx.parse("urem(zext<64>(trunc<32>(x)), y) == z", &opts).unwrap();
+    let eq_guard = cx
+        .parse("urem(zext<64>(trunc<32>(x)), y) == z", &opts)
+        .unwrap();
     let goal = cx.parse("urem(x & 0xffffffff, y) == z", &opts).unwrap();
     let goal_id = cx.id(goal).unwrap();
     let eq_guard_id = cx.id(eq_guard).unwrap();

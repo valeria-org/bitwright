@@ -5797,6 +5797,21 @@ fn try_prove_linear_goal(
     if gw <= 1 || gw > 64 {
         return Ok(false);
     }
+    const fn bit(op: OpCode) -> u128 {
+        1u128 << (op as u8)
+    }
+    const RING_OPS: u128 = bit(OpCode::Sym)
+        | bit(OpCode::Const)
+        | bit(OpCode::Add)
+        | bit(OpCode::Sub)
+        | bit(OpCode::Neg)
+        | bit(OpCode::Mul)
+        | bit(OpCode::Eq)
+        | bit(OpCode::Ne);
+    let ops = cx.meta[goal_node as usize].ops;
+    if ops & !RING_OPS == 0 && ops & bit(OpCode::Mul) != 0 {
+        return Ok(false);
+    }
     let remaining = cfg
         .simplify_budget
         .pass_work
@@ -5865,7 +5880,11 @@ fn try_prove_common_mul_factor(
     };
     let (lhs, rhs) = match (cx.const_val(lhs), cx.const_val(rhs)) {
         (None, Some(z)) | (Some(z), None) if z.is_zero() => {
-            let inner = if cx.const_val(lhs).is_some() { rhs } else { lhs };
+            let inner = if cx.const_val(lhs).is_some() {
+                rhs
+            } else {
+                lhs
+            };
             let n = cx.node(inner);
             if matches!(n.op, OpCode::Xor | OpCode::Sub) && n.a != n.b {
                 (n.a, n.b)

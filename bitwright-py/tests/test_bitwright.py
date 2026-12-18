@@ -763,7 +763,7 @@ def test_host_rewrites(cx):
 
 def test_the_site(cx, monkeypatch):
     b = cx.symbol("b", 8)
-    e = b.zext(32).urem(7)
+    e = b.zext(32).urem(1000)
     seen = []
 
     def inspect(site, n):
@@ -773,8 +773,8 @@ def test_the_site(cx, monkeypatch):
         seen.append(site)
         assert site.kind(n) == "binary" and site.kind(x) == "zext" and site.kind(c) == "const"
         assert site.width(n) == 32 and site.width(0) is None and site.kind(0) is None
-        assert site.value(c) == 7 and site.value(x) is None
-        assert site.to_string(n) == "urem(zext<32>(b), 7)"
+        assert site.value(c) == 1000 and site.value(x) is None
+        assert site.to_string(n) == "urem(zext<32>(b), 1000)"
         assert site.lo(site.extract(x, 2, 4)) == 2 and site.lo(x) is None
         assert site.children(0) == []
         facts = site.facts(x)

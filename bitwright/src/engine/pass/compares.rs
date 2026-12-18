@@ -3365,8 +3365,7 @@ fn sdiv_sext_overflow(
         }
         None
     };
-    let Some((a, b, w, wa)) =
-        match_pair(node.a, node.b).or_else(|| match_pair(node.b, node.a))
+    let Some((a, b, w, wa)) = match_pair(node.a, node.b).or_else(|| match_pair(node.b, node.a))
     else {
         return Ok(None);
     };
@@ -4603,7 +4602,7 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                     return finish(r, cx, PassKind::Compares, n, e, before, &stops, spec_fin);
                 }
             }
-    // Aligned `select` comparison push-through for ordering comparisons (`Ult`/`Ule`/`Slt`/`Sle`).
+            // Aligned `select` comparison push-through for ordering comparisons (`Ult`/`Ule`/`Slt`/`Sle`).
             if let Some(cmp_op) = node.op.as_cmp()
                 && !matches!(cmp_op, CmpOp::Eq | CmpOp::Ne)
             {
@@ -7755,9 +7754,17 @@ mod low_bit_and_sdiv_tests {
             for lo in 0u64..128 {
                 let v = hi | lo;
                 let env = FnEnv(|_: &SymbolKey, w| Some(BitVec::wrapping_from_u64(w, v)));
-                let got = cx.eval(&[p_319b_const, s_319b_const, w_319b], &env).unwrap();
-                assert_eq!(got[0], got[1], "319b_const orig vs simp mismatch at v={v:#x}");
-                assert_eq!(got[1], got[2], "319b_const simp vs want mismatch at v={v:#x}");
+                let got = cx
+                    .eval(&[p_319b_const, s_319b_const, w_319b], &env)
+                    .unwrap();
+                assert_eq!(
+                    got[0], got[1],
+                    "319b_const orig vs simp mismatch at v={v:#x}"
+                );
+                assert_eq!(
+                    got[1], got[2],
+                    "319b_const simp vs want mismatch at v={v:#x}"
+                );
             }
         }
 
@@ -7805,7 +7812,8 @@ mod low_bit_and_sdiv_tests {
             let got = cx.eval(&[p_319b_exact, s_319b_exact], &env).unwrap();
             assert_eq!(got[0], got[1], "319b_exact mismatch at v={v:#x}");
         }
-        let ce_env = FnEnv(|_: &SymbolKey, w| Some(BitVec::wrapping_from_u64(w, 0x5b8dc00226829e05)));
+        let ce_env =
+            FnEnv(|_: &SymbolKey, w| Some(BitVec::wrapping_from_u64(w, 0x5b8dc00226829e05)));
         let ce = cx.eval(&[p_319b_exact, s_319b_exact], &ce_env).unwrap();
         assert_eq!(ce[0], BitVec::zero(Width::W1));
         assert_eq!(ce[1], BitVec::zero(Width::W1));
@@ -7955,8 +7963,14 @@ mod low_bit_and_sdiv_tests {
                         Width::W1,
                         u64::from(if is_eq { !overflow } else { overflow }),
                     );
-                    assert_eq!(got[0], expect, "orig mismatch at a={av}, b={bv} for `{src}`");
-                    assert_eq!(got[1], expect, "simp mismatch at a={av}, b={bv} for `{src}`");
+                    assert_eq!(
+                        got[0], expect,
+                        "orig mismatch at a={av}, b={bv} for `{src}`"
+                    );
+                    assert_eq!(
+                        got[1], expect,
+                        "simp mismatch at a={av}, b={bv} for `{src}`"
+                    );
                 }
             }
         }
@@ -8021,7 +8035,8 @@ mod low_bit_and_sdiv_tests {
                     });
                     let got = cx.eval(&[orig, simp], &env).unwrap();
                     assert_eq!(
-                        got[0], got[1],
+                        got[0],
+                        got[1],
                         "W=1 soundness violation at a={av}, b={bv} for `{src}` -> `{}`",
                         cx.display(simp)
                     );
@@ -8071,8 +8086,14 @@ mod low_bit_and_sdiv_tests {
                     Width::W1,
                     u64::from(if is_eq { !overflow } else { overflow }),
                 );
-                assert_eq!(got[0], expect, "64->128 orig mismatch at a={av:#x}, b={bv:#x}");
-                assert_eq!(got[1], expect, "64->128 simp mismatch at a={av:#x}, b={bv:#x}");
+                assert_eq!(
+                    got[0], expect,
+                    "64->128 orig mismatch at a={av:#x}, b={bv:#x}"
+                );
+                assert_eq!(
+                    got[1], expect,
+                    "64->128 simp mismatch at a={av:#x}, b={bv:#x}"
+                );
             }
         }
     }

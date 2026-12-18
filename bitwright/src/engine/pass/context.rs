@@ -685,7 +685,8 @@ fn fixes_at<E>(
                 // x <u y implies y != 0, quotient zero and remainder x. Probe the
                 // intern table so an unrelated guard does not trigger an arm walk.
                 if let Some(q) = cx.find(&Node::new(OpCode::UDiv, w.bits(), x, y, 0)) {
-                    out.bits.push(Fact::exact(q, BitVec::ones(w), BitVec::zero(w)));
+                    out.bits
+                        .push(Fact::exact(q, BitVec::ones(w), BitVec::zero(w)));
                 }
                 if let Some(r) = cx.find(&Node::new(OpCode::URem, w.bits(), x, y, 0)) {
                     out.rels.push(RelFact::Full {
@@ -1522,6 +1523,8 @@ fn merge_known(map: &mut IdMap<u32, (BitVec, BitVec)>, id: u32, mask: BitVec, va
     }
 }
 
+type KnownUpdate = (Option<u32>, Option<(BitVec, BitVec)>);
+
 /// Propagates forward known bit-facts (and `nonzero` witnesses) through `id`, returning
 /// `(Some(folded_id), None)` when `id` collapses directly to a constant or simpler operand,
 /// or `(None, Some((mask, value)))` when `id` carries derived known bits for its parents.
@@ -1530,7 +1533,7 @@ fn fold_known_node(
     id: u32,
     known: &IdMap<u32, (BitVec, BitVec)>,
     nonzero: &[u32],
-) -> Result<(Option<u32>, Option<(BitVec, BitVec)>), Error> {
+) -> Result<KnownUpdate, Error> {
     if cx.is_const(id) {
         return Ok((None, None));
     }
@@ -1676,10 +1679,7 @@ fn fold_known_node(
                 let zero = BitVec::zero(w);
                 let (ma, va) = kb_of(cx, nd.a).unwrap_or((zero, zero));
                 let (mb, vb) = kb_of(cx, nd.b).unwrap_or((zero, zero));
-                let z0 = bv_or(
-                    &bv_and(&ma, &bv_not(&va)),
-                    &bv_and(&mb, &bv_not(&vb)),
-                );
+                let z0 = bv_or(&bv_and(&ma, &bv_not(&va)), &bv_and(&mb, &bv_not(&vb)));
                 let o1 = bv_and(&va, &vb);
                 let om = bv_or(&z0, &o1);
                 if om.is_ones() {
@@ -1713,10 +1713,7 @@ fn fold_known_node(
                 let (ma, va) = kb_of(cx, nd.a).unwrap_or((zero, zero));
                 let (mb, vb) = kb_of(cx, nd.b).unwrap_or((zero, zero));
                 let o1 = bv_or(&va, &vb);
-                let z0 = bv_and(
-                    &bv_and(&ma, &bv_not(&va)),
-                    &bv_and(&mb, &bv_not(&vb)),
-                );
+                let z0 = bv_and(&bv_and(&ma, &bv_not(&va)), &bv_and(&mb, &bv_not(&vb)));
                 let om = bv_or(&z0, &o1);
                 if om.is_ones() {
                     return Ok((Some(cx.mk_const(&o1)?), None));
@@ -1969,9 +1966,10 @@ fn put_in<E: From<Error>>(
                 _ => None,
             };
             if let Some((other_op, oa, ob, sym)) = flipped
-                && let Some(c) = cx
-                    .find(&Node::new(other_op, 1, oa, ob, 0))
-                    .or_else(|| sym.then(|| cx.find(&Node::new(other_op, 1, ob, oa, 0))).flatten())
+                && let Some(c) = cx.find(&Node::new(other_op, 1, oa, ob, 0)).or_else(|| {
+                    sym.then(|| cx.find(&Node::new(other_op, 1, ob, oa, 0)))
+                        .flatten()
+                })
                 && c != f.x
                 && !fact_ids
                     .as_ref()
@@ -2316,9 +2314,7 @@ pub(super) fn specialize_bool_bin(cx: &mut Context, n: u32) -> Result<Option<u32
     if all.is_empty() {
         return Ok(None);
     }
-    if merge_bit_facts(&all.bits)
-        .map_or(true, |m| has_nonzero_conflict(&m, &all.nonzero))
-    {
+    if merge_bit_facts(&all.bits).map_or(true, |m| has_nonzero_conflict(&m, &all.nonzero)) {
         return cx.mk_const_u64(1, u64::from(!want)).map(Some);
     }
     let op = if want { BinOp::And } else { BinOp::Or };
@@ -2455,9 +2451,7 @@ pub(crate) fn specialize_under_guards(
     if gf.is_empty() {
         return Ok(None);
     }
-    if merge_bit_facts(&gf.bits)
-        .map_or(true, |m| has_nonzero_conflict(&m, &gf.nonzero))
-    {
+    if merge_bit_facts(&gf.bits).map_or(true, |m| has_nonzero_conflict(&m, &gf.nonzero)) {
         return cx.mk_const_u64(1, 0).map(Some);
     }
     enum SpecErr {
@@ -3364,7 +3358,11 @@ mod budget_tests {
             let mut cx = Context::new();
             let e = cx.parse(src, &opt).unwrap();
             let out = engine
-                .run(&mut cx, &[e], Run::default().with_per_call(Budget::fuel(1 << 14)))
+                .run(
+                    &mut cx,
+                    &[e],
+                    Run::default().with_per_call(Budget::fuel(1 << 14)),
+                )
                 .unwrap();
             let got = cx.display(out.roots[0].expr).to_string();
             assert_eq!(got, expected, "input: {src}");
@@ -3385,13 +3383,23 @@ mod budget_tests {
         // Soundness check: `x <u 0x100000000` must NOT fold bit 31, and `x <s 1` (true arm)
         // includes `x == 0`, so `select(x == 0, 1, x)` must NOT drop the `x == 0` guard there.
         for (src, forbidden) in [
-            ("select(x <u 0x100000000, extract<31, 1>(x), y:1)", "select(x <u 0x100000000, 0, y)"),
-            ("select(x <s 1, select(x == 0, 1, x), 0)", "select(x <s 1, x, 0)"),
+            (
+                "select(x <u 0x100000000, extract<31, 1>(x), y:1)",
+                "select(x <u 0x100000000, 0, y)",
+            ),
+            (
+                "select(x <s 1, select(x == 0, 1, x), 0)",
+                "select(x <s 1, x, 0)",
+            ),
         ] {
             let mut cx = Context::new();
             let e = cx.parse(src, &opt).unwrap();
             let out = engine
-                .run(&mut cx, &[e], Run::default().with_per_call(Budget::fuel(1 << 14)))
+                .run(
+                    &mut cx,
+                    &[e],
+                    Run::default().with_per_call(Budget::fuel(1 << 14)),
+                )
                 .unwrap();
             let got = cx.display(out.roots[0].expr).to_string();
             assert_ne!(got, forbidden, "unsound fold on {src}: got {got}");

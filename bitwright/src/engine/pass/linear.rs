@@ -6217,8 +6217,7 @@ fn merge_sext_pairs(
             if matched_js.is_empty() {
                 continue;
             }
-            r.meter
-                .charge(Counter::PassWork, matched_js.len() as u64)?;
+            r.meter.charge(Counter::PassWork, matched_js.len() as u64)?;
             let neg_two_k = crate::facts::known::high_mask(w, u32::from(wb - k));
             let scaled = BitVec::bin_unchecked(BinOp::Mul, &c1, &neg_two_k);
             let want = if to_sext {
@@ -6419,7 +6418,11 @@ mod extra_tests {
             let mut cx = Context::new();
             let e = cx.parse(input, &o32).unwrap();
             let (out, deriv) = engine
-                .derive(&mut cx, e, Run::default().with_per_call(Budget::fuel(1 << 16)))
+                .derive(
+                    &mut cx,
+                    e,
+                    Run::default().with_per_call(Budget::fuel(1 << 16)),
+                )
                 .unwrap();
             let rendered = cx.display(out.expr).to_string();
             assert!(
@@ -6427,7 +6430,10 @@ mod extra_tests {
                 "expected `{forbidden}` eliminated for `{input}`, got: {rendered}"
             );
             let rep = deriv.check(&cfg).unwrap();
-            assert!(rep.certified() && rep.unproved.is_empty(), "{input}: {rep:?}");
+            assert!(
+                rep.certified() && rep.unproved.is_empty(),
+                "{input}: {rep:?}"
+            );
         }
 
         // Full 0x180133390 DJB2 hash expressions (`ace7771886991fea`, `648e83230a553809`):
@@ -6503,7 +6509,11 @@ mod extra_tests {
                 panic!("exact dag size expected");
             };
             let out = engine
-                .run(&mut cx, &[e], Run::default().with_per_call(Budget::fuel(200_000)))
+                .run(
+                    &mut cx,
+                    &[e],
+                    Run::default().with_per_call(Budget::fuel(200_000)),
+                )
                 .unwrap();
             let simplified = out.roots[0].expr;
             let crate::Bounded::Exact(after_nodes) = cx.dag_size(&[simplified], 10_000).unwrap()
@@ -6560,7 +6570,11 @@ mod extra_tests {
             let mut cx = Context::new();
             let e = cx.parse(src, &o64).unwrap();
             let (out, deriv) = engine
-                .derive(&mut cx, e, Run::default().with_per_call(Budget::fuel(1 << 14)))
+                .derive(
+                    &mut cx,
+                    e,
+                    Run::default().with_per_call(Budget::fuel(1 << 14)),
+                )
                 .unwrap();
             assert_eq!(cx.display(out.expr).to_string(), expected, "input: {src}");
             let rep = deriv.check(&cfg).unwrap();

@@ -184,9 +184,20 @@ pub(super) fn prove_pair(
     }
 
     // Tier 5: Non-destructive Z-floor (`words`) lens (`1..=128`).
-    if let Some(fin) = super::words::prove_equal(r, cx, a, b, cx.wid(a))? {
-        r.relations.record(a, b, all, fin);
-        return Ok(Some(fin));
+    let lens_cap = (r.meter.limit.pass_work / 16)
+        .saturating_sub(r.demanded.lens_work)
+        .min(super::words::LENS_WORK);
+    if lens_cap >= 1024 {
+        let before_pw = r.meter.spent.pass_work;
+        let res = super::words::prove_equal_within(r, cx, a, b, cx.wid(a), lens_cap)?;
+        r.demanded.lens_work = r
+            .demanded
+            .lens_work
+            .saturating_add(r.meter.spent.pass_work.saturating_sub(before_pw));
+        if let Some(fin) = res {
+            r.relations.record(a, b, all, fin);
+            return Ok(Some(fin));
+        }
     }
 
     // Tier 6: Bounded circuit equality (`1..=512`), reserved for mixed-width view expressions

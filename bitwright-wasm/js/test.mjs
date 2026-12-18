@@ -133,7 +133,7 @@ for (const trusted of [false, true]) {
   assert.equal(out.expr, "zext<32>(b)");
   assert.equal(out.stats.host.changed, 1);
 }
-// Every site accessor, at `urem(zext<32>(b), 7)`; the result (larger) is not committed.
+// Every site accessor, at `urem(zext<32>(b), 1000)`; the result (larger) is not committed.
 let seen = 0;
 const inspect = {
   name: "t.inspect",
@@ -149,9 +149,9 @@ const inspect = {
     assert.equal(site.kind(0n), null);
     assert.equal(site.width(e), 32);
     assert.equal(site.width(0n), null);
-    assert.equal(site.value(c), 7n);
+    assert.equal(site.value(c), 1000n);
     assert.equal(site.value(x), null);
-    assert.equal(site.print(e), "urem(zext<32>(b), 7)");
+    assert.equal(site.print(e), "urem(zext<32>(b), 1000)");
     const f = site.facts(x);
     assert.equal(f.umax, 255n);
     assert.equal(f.smin, 0n);
@@ -177,7 +177,7 @@ const inspect = {
     return site.select(made[2], x, one);
   },
 };
-assert.equal(bw.simplify("urem(zext<32>(b:8), 7)", 32, { engine: "compile", rewrites: [inspect] }), "urem(zext<32>(b), 7)");
+assert.equal(bw.simplify("urem(zext<32>(b:8), 1000)", 32, { engine: "compile", rewrites: [inspect] }), "urem(zext<32>(b), 1000)");
 assert.ok(seen > 0);
 // A wrong rewrite, sampled, is quarantined; an exception is rethrown after the call.
 const dropAddend = { name: "t.drop", rewrite: (s, e) => (s.op(e) === "add" ? s.children(e)[0] : null) };

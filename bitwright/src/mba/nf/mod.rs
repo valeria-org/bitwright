@@ -2076,9 +2076,7 @@ fn normalize(
     let lowered = lowered_expr;
     tally.lowered += u64::from(lowered.is_some());
     // Answers are measured against the question as asked.
-    let lowered_input_cost = low_prep
-        .as_ref()
-        .map(|_| canonical(input, &in_prep.0).1);
+    let lowered_input_cost = low_prep.as_ref().map(|_| canonical(input, &in_prep.0).1);
     let (p, (live, cst, mut consts, mut initial_classes)) = match (&lowered, low_prep) {
         (Some(l), Some(lp)) => (l, lp),
         _ => (input, in_prep),

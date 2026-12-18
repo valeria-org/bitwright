@@ -145,7 +145,7 @@ const FRONTIER_MAX_CONE: usize = 192;
 /// Work allowance per leg of a shallow frontier window.
 const FRONTIER_WORK: u64 = 1 << 14;
 /// Work allowance per lift inside the speculative [`prove_equal`] equality lens.
-const LENS_WORK: u64 = 1 << 15;
+pub(super) const LENS_WORK: u64 = 1 << 15;
 
 /// The pass's state for a call.
 #[derive(Default)]
@@ -195,6 +195,35 @@ pub(in crate::engine::pass) fn prove_equal(
     a: u32,
     b: u32,
     bits: u16,
+) -> Result<Option<Fin>, Stop> {
+    prove_equal_inner(r, cx, a, b, bits, LENS_WORK, false)
+}
+
+/// [`prove_equal`] capped at `max_work` algebra units per lift without overrunning the
+/// caller's remaining `pass_work` budget.
+#[cfg(feature = "prove")]
+pub(in crate::engine::pass) fn prove_equal_within(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    a: u32,
+    b: u32,
+    bits: u16,
+    max_work: u64,
+) -> Result<Option<Fin>, Stop> {
+    if max_work == 0 {
+        return Ok(None);
+    }
+    prove_equal_inner(r, cx, a, b, bits, max_work.min(LENS_WORK), true)
+}
+
+fn prove_equal_inner(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    a: u32,
+    b: u32,
+    bits: u16,
+    max_work: u64,
+    respect_caller: bool,
 ) -> Result<Option<Fin>, Stop> {
     let max_lens_nodes: usize = if r.words.turn { 192 } else { 64 };
     let wa = cx.wid(a);
@@ -285,7 +314,7 @@ pub(in crate::engine::pass) fn prove_equal(
                         cx: &mut Context,
                         mut lift: lift::Lift|
      -> Result<(Option<Fin>, bool, bool), Stop> {
-        let local = LENS_WORK.min(MAX_WORK.saturating_sub(r.words.work));
+        let local = max_work.min(MAX_WORK.saturating_sub(r.words.work));
         if local == 0 {
             limited = true;
             return Ok((None, false, false));
@@ -295,7 +324,16 @@ pub(in crate::engine::pass) fn prove_equal(
         }
         // This lens charges one pass unit per algebra unit, including its final comparison.
         let caller = r.meter.left_in(|m| m.pass_work);
-        lift.alg.allow_work(local.min(caller.saturating_add(1)));
+        let cap = if respect_caller {
+            local.min(caller)
+        } else {
+            local.min(caller.saturating_add(1))
+        };
+        if cap == 0 {
+            limited = true;
+            return Ok((None, false, false));
+        }
+        lift.alg.allow_work(cap);
         for &i in &nodes {
             lift.read(cx, i);
             if lift.alg.limited {
@@ -1415,7 +1453,8 @@ mod budget_tests {
             .strategy(Strategy::new("words", vec![Phase::Words]))
             .build()
             .unwrap();
-        let make = |budget| Runner::new(&eng.inner, Meter::new(budget, None), None, None, None, &[]);
+        let make =
+            |budget| Runner::new(&eng.inner, Meter::new(budget, None), None, None, None, &[]);
 
         let r_unlim = make(Budget::UNLIMITED);
         assert_eq!(call_work_cap(&r_unlim), MAX_WORK);
@@ -1466,7 +1505,11 @@ mod budget_tests {
         let e = cx.parse(&terms.join(" + "), &opts).unwrap();
 
         let out = eng
-            .run(&mut cx, &[e], Run::default().with_per_call(Budget::fuel(200_000)))
+            .run(
+                &mut cx,
+                &[e],
+                Run::default().with_per_call(Budget::fuel(200_000)),
+            )
             .unwrap();
         assert_ne!(
             out.roots[0].end,

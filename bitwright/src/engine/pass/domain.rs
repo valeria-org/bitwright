@@ -240,24 +240,38 @@ fn value(cx: &Context, i: u32, vals: &IdMap<u32, u128>) -> u128 {
     }
 }
 
+/// Context-independent topological order for the cut: higher DAG height first when popped
+/// from the back, breaking ties by canonical structural order rather than node ID.
+fn cut_cmp(cx: &Context, a: u32, b: u32) -> std::cmp::Ordering {
+    cx.meta[a as usize]
+        .height
+        .cmp(&cx.meta[b as usize].height)
+        .then_with(|| cx.order(a, b))
+}
+
 /// The opened cone and its cut, with what evaluating it needs.
 struct Cone {
-    /// The opened nodes, the highest-numbered first.
+    /// The opened nodes, in the order they were popped from the back of `cut` (highest DAG
+    /// height first, ties broken by canonical structural order).
     open: Vec<u32>,
-    /// The cut: each node and its demanded bits, kept sorted ascending by node id.
+    /// The cut: each node and its demanded bits, kept sorted ascending by [`cut_cmp`].
     cut: Vec<(u32, u128)>,
     /// Values of the constants, then of the cut and the opened nodes at a point.
     vals: IdMap<u32, u128>,
 }
 
 impl Cone {
-    fn cut_remove(&mut self, id: u32) -> u128 {
-        let idx = self.cut.partition_point(|&(c, _)| c < id);
+    fn cut_remove(&mut self, cx: &Context, id: u32) -> u128 {
+        let idx = self
+            .cut
+            .partition_point(|&(c, _)| cut_cmp(cx, c, id).is_lt());
         self.cut.remove(idx).1
     }
 
-    fn cut_or_insert(&mut self, id: u32, m: u128) {
-        let idx = self.cut.partition_point(|&(c, _)| c < id);
+    fn cut_or_insert(&mut self, cx: &Context, id: u32, m: u128) {
+        let idx = self
+            .cut
+            .partition_point(|&(c, _)| cut_cmp(cx, c, id).is_lt());
         if let Some(entry) = self.cut.get_mut(idx)
             && entry.0 == id
         {
@@ -463,7 +477,7 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         if cone.open.len() == MAX_OPEN {
             break;
         }
-        let d = cone.cut_remove(i);
+        let d = cone.cut_remove(cx, i);
         cone.open.push(i);
         for c in cx.node(i).children() {
             *reads.entry(c).or_insert(0) += 1;
@@ -490,7 +504,7 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                 r.meter.charge(Counter::PassWork, work / 64 + 1)?;
                 return Ok(Step::Normal(fin));
             } else {
-                cone.cut_or_insert(c, m);
+                cone.cut_or_insert(cx, c, m);
             }
         }
         if cone.cut.len() > MAX_CUT {

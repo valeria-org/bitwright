@@ -1951,8 +1951,7 @@ impl<'a> Render<'a> {
         {
             // Per atom set, the coefficient of its widest class becomes an unmasked term; the
             // other classes keep their differences.
-            let mut widest: crate::hash::IdMap<u64, (u32, BitVec)> =
-                crate::hash::IdMap::default();
+            let mut widest: crate::hash::IdMap<u64, (u32, BitVec)> = crate::hash::IdMap::default();
             let mut covered: crate::hash::IdMap<u64, u32> = crate::hash::IdMap::default();
             for (m, c) in p.terms() {
                 if let Some(&(s, _)) = m.first()
