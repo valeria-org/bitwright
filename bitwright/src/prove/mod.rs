@@ -2313,6 +2313,7 @@ impl Question {
                 goal_node,
                 assumptions,
                 (cfg.simplify_budget.node_visits / 4).clamp(1, opaque::LARGE),
+                cfg.affine_bits_max_bits != 0,
             )?
         {
             let goal = cx.handle(goal_node);
@@ -2327,24 +2328,51 @@ impl Question {
                 after: None,
                 ..env
             };
+            let at_needle = match check.common {
+                true => cx.un(crate::UnOp::Not, g)?,
+                false => g,
+            };
             let common = Question::build(cx, common_p, assumptions, &[], cfg, inner)?;
             // (A side that fails where the check has its common value fails the question; the
             // other side is then not asked.)
-            if let Some(Outcome::Refuted(model)) = common.outcome()
-                && let Some(o) = q.side_refuted(cx, model.clone())?
-            {
-                q.stats = Stats {
-                    opaque: true,
-                    ..common.stats
-                };
-                return decided(q, o);
+            match common.outcome() {
+                Some(Outcome::Refuted(model)) => {
+                    let o = q
+                        .side_refuted(cx, model.clone())?
+                        .unwrap_or(Outcome::Unknown(Unknown::Opaque));
+                    q.stats = Stats {
+                        opaque: true,
+                        ..common.stats
+                    };
+                    return decided(q, o);
+                }
+                Some(Outcome::Unknown(Unknown::Guarded { unless, why, .. })) => {
+                    let combined = cx.bin(crate::BinOp::Or, at_needle, *unless)?;
+                    q.stats = Stats {
+                        opaque: true,
+                        ..common.stats
+                    };
+                    return decided(
+                        q,
+                        Outcome::Unknown(Unknown::Guarded {
+                            unless: combined,
+                            exact: false,
+                            why: why.clone(),
+                        }),
+                    );
+                }
+                Some(Outcome::Unknown(u)) => {
+                    q.stats = Stats {
+                        opaque: true,
+                        ..common.stats
+                    };
+                    return decided(q, Outcome::Unknown(u.clone()));
+                }
+                Some(Outcome::Proved(_)) | None => {}
             }
             let needle = Question::build(cx, needle_p, assumptions, &[], cfg, inner)?;
             q.sides = Some(Box::new(Sides {
-                at_needle: match check.common {
-                    true => cx.un(crate::UnOp::Not, g)?,
-                    false => g,
-                },
+                at_needle,
                 needle_p,
                 common,
                 needle,
@@ -3349,7 +3377,7 @@ impl Question {
                     && !cfg.certificate
                     && env.opaque != 0
                     && matches!(out.end, crate::engine::End::BudgetTerminated(_))
-                    && opaque::find(cx, s, assumptions, 1)?.is_some();
+                    && opaque::find(cx, s, assumptions, 1, false)?.is_some();
                 if !proved
                     && !cons.is_empty()
                     && !skip_joint_opaque
@@ -3851,7 +3879,7 @@ impl Question {
             && cfg.simplify
             && !cfg.certificate
             && env.opaque != 0
-            && let Some(check) = opaque::find(cx, goal_node, eff_assumptions, 0)?
+            && let Some(check) = opaque::find(cx, goal_node, eff_assumptions, 0, false)?
         {
             let engine = (env.simplifiers).engine_of(cfg.strict, cfg.proved_words, env.escalated);
             let side_budget = split::half(&cfg.simplify_budget);

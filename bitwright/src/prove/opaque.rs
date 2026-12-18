@@ -62,6 +62,9 @@ const WORK: u64 = 1 << 23;
 /// one block is several thousand, and no budget undoes it.
 pub(super) const LARGE: u64 = 1 << 12;
 
+/// Minimum constant-arm `Select` nodes identifying an affine bit-table hash comparison.
+const BIT_TABLE_SELECTS: usize = 16;
+
 const fn bit(op: OpCode) -> u128 {
     1 << (op as u8)
 }
@@ -90,7 +93,39 @@ pub(super) struct Check {
     pub(super) common: bool,
 }
 
-/// The first comparison of at least `min_nodes` nodes, breadth first from `goal`, that is a
+fn has_bit_table(cx: &Context, root: u32, min_selects: usize) -> bool {
+    if cx.meta[root as usize].ops & bit(OpCode::Select) == 0 {
+        return false;
+    }
+    let mut seen: IdMap<u32, ()> = IdMap::default();
+    let mut stack = vec![root];
+    let mut count = 0usize;
+    while let Some(id) = stack.pop() {
+        if seen.contains_key(&id) || seen.len() >= WALK {
+            continue;
+        }
+        seen.insert(id, ());
+        let n = cx.node(id);
+        if n.op == OpCode::Select
+            && cx.node(n.b).op == OpCode::Const
+            && cx.node(n.c).op == OpCode::Const
+        {
+            count += 1;
+            if count >= min_selects {
+                return true;
+            }
+        }
+        for c in n.children() {
+            if !seen.contains_key(&c) && cx.meta[c as usize].ops & bit(OpCode::Select) != 0 {
+                stack.push(c);
+            }
+        }
+    }
+    false
+}
+
+/// The first comparison of at least `min_nodes` nodes (or an affine bit-table comparison
+/// when `allow_bit_table` is set), breadth first from `goal`, that is a
 /// check no search here decides: one no point read meets (or every one does), reading at
 /// least [`MIN_INPUTS`] bits of its inputs that `assumptions` leave open and at most
 /// [`SLACK`] more than it compares, all but a sixteenth of which move an eighth to seven
@@ -104,10 +139,13 @@ pub(super) fn find(
     goal: u32,
     assumptions: Option<&Assumptions>,
     min_nodes: u64,
+    allow_bit_table: bool,
 ) -> Result<Option<Check>, Error> {
     let upper = size_upper(cx, goal);
     let compares = |cx: &Context, i: u32| cx.meta[i as usize].ops & COMPARISONS != 0;
-    if upper < min_nodes
+    let goal_bit_table =
+        allow_bit_table && min_nodes > 0 && has_bit_table(cx, goal, BIT_TABLE_SELECTS);
+    if (!goal_bit_table && upper < min_nodes)
         || !compares(cx, goal)
         || cx.has_arrays(goal)
         || cx.meta[goal as usize].ops & bit(OpCode::Sym) == 0
@@ -116,7 +154,8 @@ pub(super) fn find(
     }
     // Shared arithmetic can have a huge unfolded tree and a tiny DAG. Reject the whole
     // goal with one bounded size lookup instead of measuring up to CANDIDATES subgraphs.
-    if min_nodes > u64::from(cx.meta[goal as usize].height) + 1
+    if !goal_bit_table
+        && min_nodes > u64::from(cx.meta[goal as usize].height) + 1
         && matches!(
             cx.dag_size(&[cx.handle(goal)], (min_nodes - 1) as u32)?,
             Bounded::Exact(_)
@@ -133,7 +172,13 @@ pub(super) fn find(
         if matches!(n.op, OpCode::Eq | OpCode::Ne) && cx.wid(n.a) >= MIN_WIDTH {
             tried += 1;
             // The preflight (or the goal's height) already established its minimum size.
-            let minimum = if i == goal { 0 } else { min_nodes };
+            let minimum = if i == goal
+                || (goal_bit_table && has_bit_table(cx, i, BIT_TABLE_SELECTS))
+            {
+                0
+            } else {
+                min_nodes
+            };
             if let Some(common) = opaque(cx, i, n.a, n.b, assumptions, minimum)? {
                 return Ok(Some(Check { node: i, common }));
             }
@@ -177,16 +222,61 @@ fn bit_len(v: &BitVec) -> u64 {
         })
 }
 
-/// The bits of the symbol `key` that `assumptions` leave open: the fewer of the bits they do
-/// not fix and the bits its range takes.
-fn open_bits(cx: &mut Context, key: &SymbolKey, a: &Assumptions) -> Result<u64, Error> {
+struct SymMask {
+    known_ones: BitVec,
+    unknown_mask: BitVec,
+    unknown_bits: u64,
+    open_bits: u64,
+}
+
+/// Known bits and open bit count of `key` under optional `assumptions`.
+/// Returns `None` if `assumptions` are infeasible.
+fn sym_mask(
+    cx: &mut Context,
+    key: &SymbolKey,
+    assumptions: Option<&Assumptions>,
+) -> Result<Option<SymMask>, Error> {
     let s = cx.find_symbol(key).expect("reachable symbol");
-    let Some((facts, _)) = cx.facts_under(s, a)? else {
-        return Ok(0);
+    let facts = if let Some(a) = assumptions {
+        let Some((f, _)) = cx.facts_under(s, a)? else {
+            return Ok(None);
+        };
+        f
+    } else {
+        cx.facts(s)?
     };
+    let known_ones = facts.known().known_one();
+    let unknown_mask = facts.known().unknown_mask();
+    let unknown_bits = ones(&unknown_mask);
     let range = facts.urange();
     let span = BitVec::bin_unchecked(BinOp::Sub, &range.hi(), &range.lo());
-    Ok(ones(&facts.known().unknown_mask()).min(bit_len(&span)))
+    let open_bits = unknown_bits.min(bit_len(&span));
+    Ok(Some(SymMask {
+        known_ones,
+        unknown_mask,
+        unknown_bits,
+        open_bits,
+    }))
+}
+
+fn nth_open_bit(masks: &[SymMask], mut idx: u64) -> (usize, usize) {
+    for (s, m) in masks.iter().enumerate() {
+        if idx < m.unknown_bits {
+            for (l, &limb) in m.unknown_mask.limbs().iter().enumerate() {
+                let c = u64::from(limb.count_ones());
+                if idx < c {
+                    let mut w = limb;
+                    for _ in 0..idx {
+                        w &= w - 1;
+                    }
+                    return (s, l * 64 + w.trailing_zeros() as usize);
+                }
+                idx -= c;
+            }
+        }
+        idx -= m.unknown_bits;
+    }
+    unreachable!("open bit index out of bounds")
 }
 
 const fn evaluations(flips: u64) -> u64 {
@@ -194,17 +284,20 @@ const fn evaluations(flips: u64) -> u64 {
 }
 
 // Fill once per base point, in the same sorted symbol and little-endian limb order as the
-// flips. A flipped evaluation only needs to change (and restore) one of these bindings.
-fn point(env: &mut [(SymbolKey, BitVec)], p: u64) {
-    for (s, (_, value)) in env.iter_mut().enumerate() {
+// flips, preserving bits fixed by `masks`. A flipped evaluation only needs to change (and
+// restore) one of these bindings.
+fn point(env: &mut [(SymbolKey, BitVec)], masks: &[SymMask], p: u64) {
+    for (s, ((_, value), mask)) in env.iter_mut().zip(masks).enumerate() {
         let w = value.width();
         let seed = (s as u64) << 8;
         *value = if w.bits() <= 64 {
-            BitVec::wrapping_from_u64(w, mix(p, seed))
+            let raw = (mix(p, seed) & mask.unknown_mask.raw()[0]) | mask.known_ones.raw()[0];
+            BitVec::wrapping_from_u64(w, raw)
         } else {
             let mut limbs: Limbs = [0; wide::MAX_LIMBS];
             for (l, limb) in limbs[..wide::nlimbs(w.bits())].iter_mut().enumerate() {
-                *limb = mix(p, seed | l as u64);
+                *limb = (mix(p, seed | l as u64) & mask.unknown_mask.raw()[l])
+                    | mask.known_ones.raw()[l];
             }
             wide::mask_top(&mut limbs, w.bits());
             BitVec::from_canonical(w, limbs)
@@ -267,16 +360,24 @@ fn opaque(
             (entry.key.clone(), BitVec::zero(entry.width))
         })
         .collect();
-    let total: u64 = env.iter().map(|(_, v)| u64::from(v.width().bits())).sum();
-    let flips = total.min(FLIPPED);
-    if total < MIN_INPUTS || evaluations(flips) * size > WORK {
+    let mut masks = Vec::with_capacity(env.len());
+    for (key, _) in &env {
+        let Some(mask) = sym_mask(cx, key, assumptions)? else {
+            return Ok(None);
+        };
+        masks.push(mask);
+    }
+    let total_unknown: u64 = masks.iter().map(|m| m.unknown_bits).sum();
+    let total_open: u64 = masks.iter().map(|m| m.open_bits).sum();
+    let flips = total_unknown.min(FLIPPED);
+    if total_open < MIN_INPUTS || total_unknown < MIN_INPUTS || evaluations(flips) * size > WORK {
         return Ok(None);
     }
     let roots = [a, b];
     let eq = cx.node(g).op == OpCode::Eq;
     let mut common = None;
     for p in 0..NEEDLE_POINTS {
-        point(&mut env, p);
+        point(&mut env, &masks, p);
         let vals = sides(cx, &roots, &env)?;
         let v = (vals[0] == vals[1]) == eq;
         if *common.get_or_insert(v) != v {
@@ -284,26 +385,21 @@ fn opaque(
         }
     }
     let width = cx.width_of(a);
-    // The bits of the difference each of `n` evenly spaced input bits moves, summed over
+    // The bits of the difference each of `n` evenly spaced open input bits moves, summed over
     // `points` points from `p0`, and the bits of the difference any of them moves.
     let mut spread =
         |n: u64, p0: u64, points: u64| -> Result<([u64; FLIPPED as usize], u64), Error> {
             let mut moved = [0u64; FLIPPED as usize];
             let mut any: Limbs = [0; wide::MAX_LIMBS];
             for p in p0..p0 + points {
-                point(&mut env, p);
+                point(&mut env, &masks, p);
                 let vals = sides(cx, &roots, &env)?;
                 let base = BitVec::bin_unchecked(BinOp::Xor, &vals[0], &vals[1]);
-                let (mut symbol, mut first) = (0, 0u64);
                 for (k, m) in moved[..n as usize].iter_mut().enumerate() {
-                    let flip = k as u64 * total / n;
-                    while first + u64::from(env[symbol].1.width().bits()) <= flip {
-                        first += u64::from(env[symbol].1.width().bits());
-                        symbol += 1;
-                    }
+                    let flip = k as u64 * total_unknown / n;
+                    let (symbol, local) = nth_open_bit(&masks, flip);
                     let original = env[symbol].1;
                     let mut limbs = *original.raw();
-                    let local = (flip - first) as usize;
                     limbs[local / 64] ^= 1 << (local % 64);
                     env[symbol].1 = BitVec::from_canonical(original.width(), limbs);
                     let vals = sides(cx, &roots, &env)?;
@@ -323,7 +419,7 @@ fn opaque(
         };
     // A few flips at one point first: an input bit read that moves under a sixteenth of the
     // bits compared is no hash's.
-    let (moved, _) = spread(SCREEN.min(total), NEEDLE_POINTS, 1)?;
+    let (moved, _) = spread(SCREEN.min(total_unknown), NEEDLE_POINTS, 1)?;
     if (moved.iter()).any(|&m| m != 0 && 16 * m < u64::from(width.bits())) {
         return Ok(None);
     }
@@ -340,18 +436,9 @@ fn opaque(
     if w < u64::from(MIN_WIDTH) || 16 * wide < 15 * read {
         return Ok(None);
     }
-    // The bits read, scaled from the ones flipped to all of them, and the part of them the
-    // assumptions leave open.
-    let open = if let Some(a) = assumptions {
-        let mut open = 0;
-        for (key, _) in &env {
-            open += open_bits(cx, key, a)?;
-        }
-        open
-    } else {
-        total
-    };
-    let inputs = (read * total / flips) * open / total;
+    // The bits read, scaled from the flipped open bits to all unknown bits, bounded by
+    // the bits the assumptions leave open.
+    let inputs = (read * total_unknown / flips).min(total_open);
     Ok((MIN_INPUTS..=w + SLACK)
         .contains(&inputs)
         .then_some(common.unwrap_or(false)))
@@ -367,7 +454,7 @@ mod tests {
         let mut cx = Context::new();
         let e = cx.parse(src, &ParseOptions::width(Width::W32)).unwrap();
         let g = cx.id(e).unwrap();
-        find(&mut cx, g, None, 0).unwrap().map(|c| c.common)
+        find(&mut cx, g, None, 0, false).unwrap().map(|c| c.common)
     }
 
     /// A 32-bit FNV-1a hash of `x`'s bytes taken 16 times over.
@@ -397,11 +484,13 @@ mod tests {
         let Bounded::Exact(size) = cx.dag_size(&[hash], u32::MAX).unwrap() else {
             unreachable!();
         };
-        let check = find(&mut cx, g, None, u64::from(size)).unwrap().unwrap();
+        let check = find(&mut cx, g, None, u64::from(size), false)
+            .unwrap()
+            .unwrap();
         assert_eq!(check.node, cx.id(hash).unwrap());
         assert!(!check.common);
         assert!(
-            find(&mut cx, g, None, u64::from(size) + 1)
+            find(&mut cx, g, None, u64::from(size) + 1, false)
                 .unwrap()
                 .is_none()
         );
@@ -414,8 +503,22 @@ mod tests {
             (SymbolKey::from("a"), BitVec::zero(Width::W8)),
             (SymbolKey::from("b"), BitVec::zero(w)),
         ];
+        let masks = [
+            SymMask {
+                known_ones: BitVec::zero(Width::W8),
+                unknown_mask: BitVec::ones(Width::W8),
+                unknown_bits: 8,
+                open_bits: 8,
+            },
+            SymMask {
+                known_ones: BitVec::zero(w),
+                unknown_mask: BitVec::ones(w),
+                unknown_bits: 137,
+                open_bits: 137,
+            },
+        ];
         for p in [0, NEEDLE_POINTS, NEEDLE_POINTS + FLIP_POINTS] {
-            point(&mut env, p);
+            point(&mut env, &masks, p);
             assert_eq!(env[0].1, BitVec::wrapping_from_u64(Width::W8, mix(p, 0)));
             assert_eq!(
                 env[1].1,
@@ -446,9 +549,98 @@ mod tests {
         let mut a = Assumptions::default();
         a.assume_true(&mut cx, bound).unwrap();
         let g = cx.id(e).unwrap();
-        assert!(find(&mut cx, g, Some(&a), 0).unwrap().is_none());
-        assert!(find(&mut cx, g, None, 0).unwrap().is_some());
+        assert!(find(&mut cx, g, Some(&a), 0, false).unwrap().is_none());
+        assert!(find(&mut cx, g, None, 0, false).unwrap().is_some());
         // A check smaller than the simplifier may read is the simplifier's to undo first.
-        assert!(find(&mut cx, g, None, 1 << 20).unwrap().is_none());
+        assert!(find(&mut cx, g, None, 1 << 20, false).unwrap().is_none());
+    }
+
+    fn wide_bit_table_hash() -> String {
+        let mut terms = Vec::new();
+        for bit_idx in 0..40u64 {
+            let mut w = bit_idx
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .wrapping_add(0x517c_c1b7_2722_0a95);
+            w = (w ^ (w >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            w ^= w >> 27;
+            w |= 1;
+            terms.push(format!(
+                "select(((x >>u {bit_idx}) & 1) != 0, {w:#x}:64, 0:64)"
+            ));
+        }
+        terms.join(" + ")
+    }
+
+    #[test]
+    fn wide_bit_table_guard_is_detected_when_allow_bit_table_is_set() {
+        let mut cx = Context::new();
+        let o = ParseOptions::width(Width::W64);
+        let hash_cmp = format!("({}) == 0x123456789abcdef1:64", wide_bit_table_hash());
+        let g_expr = cx.parse(&hash_cmp, &o).unwrap();
+        let g = cx.id(g_expr).unwrap();
+        assert!(find(&mut cx, g, None, u64::from(LARGE), false).unwrap().is_none());
+        let found = find(&mut cx, g, None, u64::from(LARGE), true)
+            .unwrap()
+            .expect("wide bit-table hash should bypass node threshold");
+        assert_eq!(found.node, g);
+        assert!(!found.common);
+    }
+
+    #[test]
+    fn wide_bit_table_sides_split_resolves_proved_and_guarded_opaque() {
+        let mut cx = Context::new();
+        let o = ParseOptions::width(Width::W64);
+        let hash_cmp = format!("({}) == 0x123456789abcdef1:64", wide_bit_table_hash());
+        let cfg = crate::prove::Config::default();
+
+        // Guarded opaque when the common arm and needle arm differ.
+        let guarded = cx
+            .parse(&format!("select({hash_cmp}, y, x) == x"), &o)
+            .unwrap();
+        let out = crate::prove::valid(&mut cx, guarded, &cfg).unwrap();
+        assert!(matches!(
+            out,
+            crate::prove::Outcome::Unknown(crate::prove::Unknown::Guarded { ref why, .. })
+                if why.reason() == &crate::prove::Unknown::Opaque
+        ));
+
+        // Proved when both arms yield the same expression.
+        let same = cx
+            .parse(&format!("select({hash_cmp}, x ^ 7, x ^ 7) == (x ^ 7)"), &o)
+            .unwrap();
+        let out_same = crate::prove::valid(&mut cx, same, &cfg).unwrap();
+        assert!(matches!(out_same, crate::prove::Outcome::Proved(_)));
+    }
+
+    #[test]
+    fn wide_bit_table_guard_under_selector_assumption_is_detected() {
+        let mut cx = Context::new();
+        let o = ParseOptions::width(Width::W64);
+        let hash_cmp = format!(
+            "(select(extract<31, 1>(flag:64), y:64 * 0x9e3779b97f4a7c15:64, 0:64) + {}) == 0x123456789abcdef1:64",
+            wide_bit_table_hash()
+        );
+        let guard_expr = cx.parse(&hash_cmp, &o).unwrap();
+        let assum_pred = cx.parse("~extract<31, 1>(flag:64)", &o).unwrap();
+        let mut a = Assumptions::default();
+        a.assume_true(&mut cx, assum_pred).unwrap();
+
+        let g = cx.id(guard_expr).unwrap();
+        let found = find(&mut cx, g, Some(&a), u64::from(LARGE), true)
+            .unwrap()
+            .expect("wide bit-table hash selected under assumption should be detected");
+        assert_eq!(found.node, g);
+        assert!(!found.common);
+
+        let cfg = crate::prove::Config::default();
+        let q_expr = cx
+            .parse(&format!("select({hash_cmp}, z:64, x ^ 1) == (x ^ 1)"), &o)
+            .unwrap();
+        let out = crate::prove::valid_under(&mut cx, q_expr, Some(&a), &cfg).unwrap();
+        assert!(matches!(
+            out,
+            crate::prove::Outcome::Unknown(crate::prove::Unknown::Guarded { ref why, .. })
+                if why.reason() == &crate::prove::Unknown::Opaque
+        ));
     }
 }
