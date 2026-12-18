@@ -2637,15 +2637,19 @@ impl Question {
                 }
                 if cfg.respell && !env.escalated && deduped.len() >= 2 && deduped.len() <= 16 {
                     let mut changed_units = false;
+                    let mut shared_proofs = respelled::MAX_PROOFS;
                     let mut extras = Vec::with_capacity(deduped.len().saturating_sub(1));
                     for idx in 0..deduped.len() {
+                        if shared_proofs == 0 {
+                            break;
+                        }
                         extras.clear();
                         for (j, &u) in deduped.iter().enumerate() {
                             if j != idx {
                                 extras.push((u, true));
                             }
                         }
-                        let next = respelled::before_simplification(
+                        let next = respelled::before_simplification_with_budget(
                             cx,
                             deduped[idx],
                             assumptions,
@@ -2654,6 +2658,7 @@ impl Question {
                             engine,
                             &mut allowance,
                             env.deadline,
+                            &mut shared_proofs,
                         )?;
                         if next != deduped[idx] {
                             deduped[idx] = next;
