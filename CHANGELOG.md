@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.37.8
+
+- Faster proving and refutation: bounded SAT-first refutation probes, `abstract_heavy` op abstraction, `udivrem` narrowing, wide bit-table poison guard detection respecting assumption masks, lazy needle construction, common non-constant multiplier cancellation with budget and stats accounting, skipping pure non-linear `Mul` ring equations in `try_prove_linear_goal`, and gating larger Site 1 and `mini_sat_probe` tiers to deep node budgets.
+- Faster simplification and batching: `views::DIV_REM` abstraction optimization, `context::specialize_bool_bin` cone/context filtering, `sort_chain` and `reads_below` fast paths, word-sample slice proofs, early MBA budget/refusal guards and `mba_step` completion caching, `mba::nf` `IdMap`/zero-clone fast paths, `linear_mba` memoization, skipping sparse 1-bit unconditional batch hubs, and capped hub recheck budgets.
+- Correctness and determinism fixes: context-independent `(height, cx.order)` cut ordering in `domain`, restored left-to-right `import_mapped` child order, bounded `words::prove_equal_within` lens work in `demanded` and `views`, adjusted `lanes::step` pass-work check order, and `Xor(Concat(hi, lo), K)` distribution in `xor`.
+
 ## 0.37.7
 
 - Fixed two wrong simplifications: in bit-position linear MBA, a carry the constants make out of a chunk on their own was taken off twice (`let %0 = 0x60 - (x & 31); (%0 & y) + (%0 | y) - (%0 & 0x3f)` gave `y + 128`, not `y + 64`); and in byte-lane linear MBA, a sum of two values that vary at one bit was read as carry-free above it (a signed remainder by 2 became `y & 1`).
