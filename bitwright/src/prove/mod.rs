@@ -2569,10 +2569,10 @@ impl Question {
                     roots_handles.push(cx.handle(c));
                 }
                 let (max_dag, max_nodes, max_conflicts, max_props) =
-                    if cfg.simplify_budget.node_visits >= 65_536 {
+                    if cfg.simplify_budget.node_visits >= 262_144 || !cons.is_empty() {
                         (1_536u32, 32_768usize, 512u64, 32_768u64)
                     } else {
-                        (1_024u32, 16_384usize, 256u64, 16_384u64)
+                        (1_024u32, 16_384usize, 256u64, 8_192u64)
                     };
                 if matches!(
                     cx.dag_size(&roots_handles, max_dag)?,

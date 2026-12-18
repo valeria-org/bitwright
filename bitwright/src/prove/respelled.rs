@@ -771,7 +771,22 @@ impl<'a> SubProver<'a> {
         if !self.expired() && allowance.remaining().pass_work > 0 {
             let init_words = dag_size_capped(cx, goal, SUB_SAT_MAX_WORD_NODES);
             if init_words <= SUB_SAT_MAX_WORD_NODES {
-                match mini_sat_probe(cx, goal, self.cfg, allowance, 32_768, 512, 16_384, 512)? {
+                let (max_nodes, max_vars, max_conflicts, max_props) =
+                    if self.cfg.simplify_budget.node_visits >= 262_144 {
+                        (32_768, 512, 16_384, 512)
+                    } else {
+                        (16_384, 256, 8_192, 512)
+                    };
+                match mini_sat_probe(
+                    cx,
+                    goal,
+                    self.cfg,
+                    allowance,
+                    max_nodes,
+                    max_vars,
+                    max_conflicts,
+                    max_props,
+                )? {
                     MiniSat::Proved => return Ok(true),
                     MiniSat::Disproved => return Ok(false),
                     MiniSat::Unknown => {}
