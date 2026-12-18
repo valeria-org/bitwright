@@ -2252,6 +2252,15 @@ impl Question {
             q.stats.rewritten = true;
             return decided(q, Outcome::Proved(None));
         }
+        if cfg.simplify
+            && !cfg.certificate
+            && !env.escalated
+            && !env.in_lane_proof
+            && try_prove_common_mul_factor(cx, goal_node, assumptions, cfg, env)?
+        {
+            q.stats.rewritten = true;
+            return decided(q, Outcome::Proved(None));
+        }
         // Reserve at least one ordinary circuit batch. Sample the *original implication*
         // so even constraints hidden inside the predicate participate in witness validation.
         // With external premises, reserve the second batch for the scoped
@@ -3767,6 +3776,15 @@ impl Question {
             && cons.is_empty()
             && !env.escalated
             && try_prove_linear_goal(cx, goal_node, cfg, &mut q.stats.simplification)?
+        {
+            q.stats.rewritten = true;
+            return decided(q, Outcome::Proved(None));
+        }
+        if cfg.simplify
+            && !cfg.certificate
+            && !env.escalated
+            && !env.in_lane_proof
+            && try_prove_common_mul_factor(cx, goal_node, assumptions, cfg, env)?
         {
             q.stats.rewritten = true;
             return decided(q, Outcome::Proved(None));
@@ -5680,4 +5698,84 @@ fn try_prove_linear_goal(
         stats.stopped = None;
     }
     Ok(proved)
+}
+
+/// Sufficient cancellation for `(k * a) == (k * b)` or `((k * a) ^ (k * b)) == 0`:
+/// if `a == b` is proved within a small bounded sub-query, the product equality holds.
+fn try_prove_common_mul_factor(
+    cx: &mut Context,
+    goal_node: u32,
+    assumptions: Option<&Assumptions>,
+    cfg: &Config,
+    env: Env<'_>,
+) -> Result<bool, Error> {
+    let gn = cx.node(goal_node);
+    if gn.op != OpCode::Eq {
+        return Ok(false);
+    }
+    let gw = cx.wid(gn.a);
+    let (lhs, rhs) = if (2..=64).contains(&gw) && gn.a != gn.b {
+        (gn.a, gn.b)
+    } else {
+        return Ok(false);
+    };
+    let (lhs, rhs) = match (cx.const_val(lhs), cx.const_val(rhs)) {
+        (None, Some(z)) | (Some(z), None) if z.is_zero() => {
+            let inner = if cx.const_val(lhs).is_some() { rhs } else { lhs };
+            let n = cx.node(inner);
+            if matches!(n.op, OpCode::Xor | OpCode::Sub) && n.a != n.b {
+                (n.a, n.b)
+            } else {
+                return Ok(false);
+            }
+        }
+        _ => (lhs, rhs),
+    };
+    let (ln, rn) = (cx.node(lhs), cx.node(rhs));
+    if ln.op != OpCode::Mul || rn.op != OpCode::Mul {
+        return Ok(false);
+    }
+    let non_const = |id: u32| cx.node(id).op != OpCode::Const;
+    let common = if ln.a == rn.a && non_const(ln.a) {
+        Some((ln.b, rn.b))
+    } else if ln.a == rn.b && non_const(ln.a) {
+        Some((ln.b, rn.a))
+    } else if ln.b == rn.a && non_const(ln.b) {
+        Some((ln.a, rn.b))
+    } else if ln.b == rn.b && non_const(ln.b) {
+        Some((ln.a, rn.a))
+    } else {
+        None
+    };
+    let Some((other_l, other_r)) = common else {
+        return Ok(false);
+    };
+    if other_l == other_r {
+        return Ok(true);
+    }
+    let eq_inner = cx.c_cmp(crate::CmpOp::Eq, other_l, other_r)?;
+    let eq_expr = cx.handle(eq_inner);
+    let sub_limits = Limits {
+        conflicts: cfg.max_conflicts.min(2_000),
+        propagations: cfg.max_propagations.min(20_000),
+    };
+    let sub_cfg = Config {
+        max_conflicts: sub_limits.conflicts,
+        max_propagations: sub_limits.propagations,
+        max_nodes: cfg.max_nodes.min(200_000),
+        simplify_budget: cfg.simplify_budget.min(&crate::engine::Budget::fuel(1 << 16)),
+        case_splits: cfg.case_splits.min(1),
+        escalation: false,
+        opaque_checks: false,
+        certificate: false,
+        ..*cfg
+    };
+    let sub_env = Env {
+        in_lane_proof: true,
+        after: None,
+        ..env
+    };
+    let mut sub_q = Question::build(cx, eq_expr, assumptions, &[], &sub_cfg, sub_env)?;
+    let out = sub_q.solve_until(cx, sub_limits, env.deadline)?;
+    Ok(matches!(out, Outcome::Proved(_)))
 }
