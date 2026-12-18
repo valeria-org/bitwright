@@ -2305,7 +2305,14 @@ impl Question {
             && !cfg.certificate
             && !env.escalated
             && !env.in_lane_proof
-            && try_prove_common_mul_factor(cx, goal_node, assumptions, cfg, env)?
+            && try_prove_common_mul_factor(
+                cx,
+                goal_node,
+                assumptions,
+                cfg,
+                env,
+                &mut q.stats.simplification,
+            )?
         {
             q.stats.rewritten = true;
             return decided(q, Outcome::Proved(None));
@@ -3883,7 +3890,14 @@ impl Question {
             && !cfg.certificate
             && !env.escalated
             && !env.in_lane_proof
-            && try_prove_common_mul_factor(cx, goal_node, assumptions, cfg, env)?
+            && try_prove_common_mul_factor(
+                cx,
+                goal_node,
+                assumptions,
+                cfg,
+                env,
+                &mut q.stats.simplification,
+            )?
         {
             q.stats.rewritten = true;
             return decided(q, Outcome::Proved(None));
@@ -5833,7 +5847,12 @@ fn try_prove_common_mul_factor(
     assumptions: Option<&Assumptions>,
     cfg: &Config,
     env: Env<'_>,
+    stats: &mut Simplification,
 ) -> Result<bool, Error> {
+    let remaining = cfg.simplify_budget.saturating_sub(&stats.spent);
+    if remaining.pass_work == 0 || remaining.node_visits == 0 {
+        return Ok(false);
+    }
     let gn = cx.node(goal_node);
     if gn.op != OpCode::Eq {
         return Ok(false);
@@ -5876,6 +5895,9 @@ fn try_prove_common_mul_factor(
         return Ok(false);
     };
     if other_l == other_r {
+        stats.ran = true;
+        stats.decided = true;
+        stats.stopped = None;
         return Ok(true);
     }
     let eq_inner = cx.c_cmp(crate::CmpOp::Eq, other_l, other_r)?;
@@ -5888,7 +5910,7 @@ fn try_prove_common_mul_factor(
         max_conflicts: sub_limits.conflicts,
         max_propagations: sub_limits.propagations,
         max_nodes: cfg.max_nodes.min(200_000),
-        simplify_budget: cfg.simplify_budget.min(&crate::engine::Budget::fuel(1 << 16)),
+        simplify_budget: remaining.min(&crate::engine::Budget::fuel(1 << 16)),
         case_splits: cfg.case_splits.min(1),
         escalation: false,
         opaque_checks: false,
@@ -5902,7 +5924,19 @@ fn try_prove_common_mul_factor(
     };
     let mut sub_q = Question::build(cx, eq_expr, assumptions, &[], &sub_cfg, sub_env)?;
     let out = sub_q.solve_until(cx, sub_limits, env.deadline)?;
-    Ok(matches!(out, Outcome::Proved(_)))
+    let sub_stats = sub_q.stats();
+    if sub_stats.simplification.ran {
+        stats.ran = true;
+        stats.spent = stats.spent.saturating_add(&sub_stats.simplification.spent);
+    }
+    if matches!(out, Outcome::Proved(_)) {
+        if sub_stats.simplification.decided {
+            stats.decided = true;
+            stats.stopped = None;
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 enum ProbeOutcome {

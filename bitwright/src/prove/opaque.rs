@@ -578,8 +578,8 @@ mod tests {
         let hash_cmp = format!("({}) == 0x123456789abcdef1:64", wide_bit_table_hash());
         let g_expr = cx.parse(&hash_cmp, &o).unwrap();
         let g = cx.id(g_expr).unwrap();
-        assert!(find(&mut cx, g, None, u64::from(LARGE), false).unwrap().is_none());
-        let found = find(&mut cx, g, None, u64::from(LARGE), true)
+        assert!(find(&mut cx, g, None, LARGE, false).unwrap().is_none());
+        let found = find(&mut cx, g, None, LARGE, true)
             .unwrap()
             .expect("wide bit-table hash should bypass node threshold");
         assert_eq!(found.node, g);
@@ -626,7 +626,7 @@ mod tests {
         a.assume_true(&mut cx, assum_pred).unwrap();
 
         let g = cx.id(guard_expr).unwrap();
-        let found = find(&mut cx, g, Some(&a), u64::from(LARGE), true)
+        let found = find(&mut cx, g, Some(&a), LARGE, true)
             .unwrap()
             .expect("wide bit-table hash selected under assumption should be detected");
         assert_eq!(found.node, g);
