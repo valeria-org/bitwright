@@ -507,6 +507,7 @@ fn asked(
         // (A candidate that only agrees at the few verification samples is refuted by these
         // before any search.)
         .with_samples(256)
+        .with_word_sampling(true)
         .with_max_nodes(MAX_AIG_NODES)
         .with_max_conflicts(u64::MAX)
         .with_max_propagations(propagations.min(ASKED_PROPAGATIONS))

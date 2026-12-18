@@ -629,8 +629,13 @@ pub(super) fn mba_step(
             return Ok(Step::Normal(Fin::PROVISIONAL));
         }
     }
+    if let Some(&fin) = r.mba.mba_step_done.get(&n) {
+        return Ok(Step::Normal(fin));
+    }
     r.stats.passes.entry("mba").or_default().calls += 1;
     r.meter.charge(Counter::PassWork, 1)?;
+    let not_smaller_before = r.stats.mba.not_smaller;
+    let sub_all_final = std::cell::Cell::new(true);
     // What each candidate declined contributes stays in the result (see the linear pass's
     // `step`).
     let mut declined = match mba::step(r, cx, cfg, n)? {
@@ -642,7 +647,12 @@ pub(super) fn mba_step(
         |r: &mut Runner<'_, '_>, cx: &mut Context, s: u32| -> Result<Option<u32>, Stop> {
             Ok(match mba::step(r, cx, cfg, s)? {
                 Step::To(e, _) => Some(e),
-                Step::Normal(_) => None,
+                Step::Normal(f) => {
+                    if !f.done || f.why.is_some() {
+                        sub_all_final.set(false);
+                    }
+                    None
+                }
             })
         };
     match linear::by_sums(r, cx, n, &mut part)? {
@@ -654,7 +664,12 @@ pub(super) fn mba_step(
         |r: &mut Runner<'_, '_>, cx: &mut Context, s: u32| -> Result<Option<u32>, Stop> {
             Ok(match mba::step_part(r, cx, cfg, s)? {
                 Step::To(e, _) => Some(e),
-                Step::Normal(_) => None,
+                Step::Normal(f) => {
+                    if !f.done || f.why.is_some() {
+                        sub_all_final.set(false);
+                    }
+                    None
+                }
             })
         };
     match linear::by_factor(r, cx, n, &mut small)? {
@@ -667,7 +682,12 @@ pub(super) fn mba_step(
         |r: &mut Runner<'_, '_>, cx: &mut Context, s: u32| -> Result<Option<u32>, Stop> {
             Ok(match mba::step_cofactor(r, cx, cfg, s)? {
                 Step::To(e, _) => Some(e),
-                Step::Normal(_) => None,
+                Step::Normal(f) => {
+                    if !f.done || f.why.is_some() {
+                        sub_all_final.set(false);
+                    }
+                    None
+                }
             })
         };
     match linear::by_multiplicand(r, cx, n, &mut cofactor)? {
@@ -679,7 +699,12 @@ pub(super) fn mba_step(
         |r: &mut Runner<'_, '_>, cx: &mut Context, s: u32| -> Result<Option<u32>, Stop> {
             Ok(match mba::step_side(r, cx, cfg, s)? {
                 Step::To(e, _) => Some(e),
-                Step::Normal(_) => None,
+                Step::Normal(f) => {
+                    if !f.done || f.why.is_some() {
+                        sub_all_final.set(false);
+                    }
+                    None
+                }
             })
         };
     match cases::by_cases(r, cx, n, &mut side)? {
@@ -687,11 +712,19 @@ pub(super) fn mba_step(
         Some(step) => return Ok(step),
         None => {}
     }
-    Ok(match linear::by_groups(r, cx, n, &mut part)? {
-        Some(Step::Normal(f)) => Step::Normal(declined.and(f)),
-        Some(step) => step,
-        None => Step::Normal(declined),
-    })
+    let fin = match linear::by_groups(r, cx, n, &mut part)? {
+        Some(Step::Normal(f)) => declined.and(f),
+        Some(step) => return Ok(step),
+        None => declined,
+    };
+    if sub_all_final.get()
+        && fin.done
+        && fin.why.is_none()
+        && r.stats.mba.not_smaller == not_smaller_before
+    {
+        r.mba.mba_step_done.insert(n, fin);
+    }
+    Ok(Step::Normal(fin))
 }
 
 /// The question at the top of a fragment (a node whose user in the walk is not asked, or a
