@@ -8,12 +8,14 @@ from pathlib import Path
 from word_predicates_report import TOOLS, exchange, read
 
 
-def report(directory, runs, timeout_ms, output, *, persistent=False, variants=False):
+def report(directory, runs, timeout_ms, output, *, persistent=False, variants=False, bridges=False):
     manifest = read(directory / "manifest.tsv", "case")
-    if variants:
+    if variants and bridges:
+        raise ValueError("choose one paired panel")
+    if variants or bridges:
         from word_variants import export
 
-        if (directory / "manifest.tsv").read_bytes() != export()["manifest.tsv"]:
+        if (directory / "manifest.tsv").read_bytes() != export(bridges=bridges)["manifest.tsv"]:
             raise ValueError("unexpected word variant manifest")
         groups = tuple(dict.fromkeys(r["group"] for r in manifest.values()))
     else:
@@ -45,7 +47,9 @@ def report(directory, runs, timeout_ms, output, *, persistent=False, variants=Fa
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="directory with manifest.tsv and the trial log")
-    parser.add_argument("--variants", action="store_true", help="report the 40 paired word variants")
+    panel = parser.add_mutually_exclusive_group()
+    panel.add_argument("--variants", action="store_true", help="report the 40 paired word variants")
+    panel.add_argument("--bridges", action="store_true", help="report the 32 paired bridge cases")
     parser.add_argument("--persistent", action="store_true", help="read persistent.tsv instead of cli.tsv")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--timeout-ms", type=int, default=1000)
@@ -54,4 +58,4 @@ if __name__ == "__main__":
     if args.runs < 1 or args.timeout_ms < 1:
         parser.error("positive repeat count and timeout required")
     report(args.directory, args.runs, args.timeout_ms, args.tsv,
-           persistent=args.persistent, variants=args.variants)
+           persistent=args.persistent, variants=args.variants, bridges=args.bridges)

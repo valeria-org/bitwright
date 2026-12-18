@@ -125,6 +125,65 @@ fn top_bit_changes_can_preserve_only_the_zero_set() -> Result<(), Error> {
 }
 
 #[test]
+fn two_high_bits_can_preserve_a_product_test() -> Result<(), Error> {
+    for bits in [4, 5, 16, 63, 64, 65, 66, 129, 257, 512] {
+        let w = Width::new(bits)?;
+        let mut cx = Context::new();
+        let opts = ParseOptions::width(w);
+        let h = bits - 2;
+        // x odd stays odd. At x = 2 mod 4, both values are 4 or 12
+        // mod 16. At x = 0 mod 4, the entire correction disappears.
+        let sum = "ctz(x-4*y)+ctz(x+4*y)";
+        let f = format!("3*(x*x-(4*y)*(4*y))-(x<<{h})");
+        for (lhs, rhs) in [
+            (format!("{f}==0"), format!("{sum}>=u{bits}")),
+            (
+                format!("{f}!=1<<{}", bits - 1),
+                format!("{sum}!={}", bits - 1),
+            ),
+            // After stripping a common factor both forms have m=2.
+            (
+                format!("((x*x+1)<<{h})==0"),
+                "ctz(2*x+1)+ctz(2*x+3)>=u2".into(),
+            ),
+        ] {
+            let a = cx.parse(&lhs, &opts)?;
+            let b = cx.parse(&rhs, &opts)?;
+            prove(&mut cx, a, b)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn residue_representatives_alone_cannot_exclude_roots() -> Result<(), Error> {
+    let w = Width::W8;
+    let mut cx = Context::new();
+    let opts = ParseOptions::width(w);
+    for (lhs, rhs, x, y) in [
+        // At (0,0) both are nonzero mod 16. The odd x derivative
+        // permits a root at (4,0), in the same class mod 4.
+        (
+            "(x-4)*(2*y+1)+((x*y+2)<<6)==0",
+            "ctz(x-4)+ctz(2*y+1)>=u8",
+            4,
+            0,
+        ),
+        // Only three bits remain. At x=2 the lifted representative of
+        // 3*x²+4*x+4 is 8 mod 16, hence zero at actual precision.
+        ("32*(3*x*x+6*x+4)==0", "ctz(3*x-6)+ctz(x-2)>=u3", 2, 0),
+        // A still lower change vanishes at the representative x=0
+        // but can destroy a root in that class.
+        ("x*x-16*y*y+(x<<5)==0", "ctz(x-4*y)+ctz(x+4*y)>=u8", 4, 1),
+    ] {
+        let a = cx.parse(lhs, &opts)?;
+        let b = cx.parse(rhs, &opts)?;
+        reject(&mut cx, a, b, w, x, y)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn preserve_zero_sentinels_precision_and_root_order() -> Result<(), Error> {
     for (bits, lhs, rhs, x, y) in [
         // The two zero sentinels wrap in the sum at W=2.

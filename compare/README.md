@@ -195,10 +195,48 @@ python3 compare/word_extensions_report.py "$out/extra" --persistent \
   --tsv "$out/extra/persistent-results.tsv"
 ```
 
+**Paired word cases.** The [generator](word_variants.py) exports the original
+40 variants by default. Use `--bridges` for the separate 32 questions on
+translated diagonals, linked variables, even powers and high-bit perturbations.
+Each family has one SAT and one UNSAT question at each of four widths.
+
+```bash
+out=target/words
+python3 compare/word_variants.py --bridges "$out/bridges"
+python3 compare/word_variants.py --bridges --check "$out/bridges"
+```
+
+The check compares each file and the manifest against the frozen digest
+without writing. Run the same drivers as above using that directory, then
+pass `--bridges` to [the reporter](word_extensions_report.py) for either mode.
+Use `--variants` on the reporter for the original 40 cases. Without either
+flag the reporter expects the 345-question inventory.
+
 For several independent sessions in parallel, use `--shard INDEX COUNT`.
 Each zero-based index selects a disjoint slice of the same seeded shuffle.
 Combine the logs with one header before scoring. Each shard starts new
 processes, so the session histories differ from the single-session run.
+
+**Strict word proofs.** The [holdout generator](word_holdouts.py) recreates
+475 fixed questions. The [label checker](word_holdout_labels.py) evaluates
+245 SAT witnesses and checks 230 UNSAT arguments by family-specific
+algebra. It does not consult the solver. Use Python 3.10 or later with
+assertions enabled.
+
+```bash
+out=$(mktemp -d)
+python3 -B -S compare/word_holdouts.py "$out/holdouts"
+python3 -B -S compare/word_holdouts.py --check --validate-labels "$out/holdouts"
+python3 -B -S compare/run_word_holdouts.py "$out/holdouts" target/release/bitwright "$out/results.tsv"
+```
+
+The [runner](run_word_holdouts.py) performs two fresh-process passes with
+`--strict --gates 1 --conflicts 1 --quick-conflicts 1`. There is no
+internal deadline. Each process has a 20-second external limit. The CLI
+receives the original query and three metadata requests. Expected labels
+and witnesses stay out of the input. A wrong answer fails the run.
+Use a new report path for each binary. These are development controls,
+including related spellings, and are separate from the timed comparisons.
 
 **Identities.** `versus-smt --facts` runs the fact sets of [`facts/`](facts) instead: 580
 bit-vector identities and 71 floating-point ones, written from textbook mathematics and IEEE

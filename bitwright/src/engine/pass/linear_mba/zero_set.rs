@@ -6,6 +6,8 @@ use super::{
     Context, Counter, Fin, OpCode, Region, Runner, Scratch, Stop, bit, bitwise, signature_wide,
     signature_words, walk,
 };
+use crate::facts::known::{bv_lshr, trailing_zeros};
+use crate::{BinOp, BitVec};
 
 const LIMIT: u64 = 4096;
 /// The quick region walk allows five atoms. Keep the same bound on their union.
@@ -14,8 +16,8 @@ const MAX_ROWS: usize = 1 << MAX_AXES;
 
 // Keep the narrow probe on borrowed u64 rows. A paired test at W65–128
 // needs both limbs through normalization and the determinant test.
-trait Word: Copy + Eq {
-    const ZERO: Self;
+trait Word: Copy {
+    fn is_zero(self) -> bool;
     fn odd(self) -> bool;
     fn trailing(self) -> u32;
     fn sub(self, other: Self) -> Self;
@@ -26,7 +28,9 @@ trait Word: Copy + Eq {
 macro_rules! word {
     ($ty:ty) => {
         impl Word for $ty {
-            const ZERO: Self = 0;
+            fn is_zero(self) -> bool {
+                self == 0
+            }
             fn odd(self) -> bool {
                 self & 1 != 0
             }
@@ -59,6 +63,33 @@ macro_rules! word {
 word!(u64);
 word!(u128);
 
+impl Word for BitVec {
+    fn odd(self) -> bool {
+        self.bit(0) == Some(true)
+    }
+    fn is_zero(self) -> bool {
+        BitVec::is_zero(&self)
+    }
+    fn trailing(self) -> u32 {
+        trailing_zeros(&self)
+    }
+    fn sub(self, other: Self) -> Self {
+        BitVec::bin_unchecked(BinOp::Sub, &self, &other)
+    }
+    fn mul(self, other: Self) -> Self {
+        BitVec::bin_unchecked(BinOp::Mul, &self, &other)
+    }
+    fn normalize(f: &mut [Self], width: u32) -> u32 {
+        let common = f.iter().map(trailing_zeros).min().unwrap_or(width);
+        if common != 0 && common < width {
+            for x in f {
+                *x = bv_lshr(x, common);
+            }
+        }
+        width - common
+    }
+}
+
 /// For a normalized corner table f the negative of the word is
 /// sum_j 2^j f[row_j] modulo 2^n. This includes constants since sum_j 2^j = -1.
 /// If m is the least valuation of an even row, no odd row can occur before
@@ -67,7 +98,7 @@ word!(u128);
 /// Exact agreement modulo 2^n on even rows makes m the same for g. Summing
 /// the weighted differences on a solution of either side proves the other,
 /// since both pivot values are odd units.
-/// Wrapping products retain all required low bits, including at W128.
+/// Wrapping products retain all required low bits, at every width.
 fn same_zero<T: Word>(f: &[T], g: &[T], n: u32) -> bool {
     if n == 0 {
         return true;
@@ -109,7 +140,7 @@ fn implies_zero<T: Word>(f: &[T], n: u32, g: &[T], m: u32) -> bool {
         return false;
     }
     if f.iter().all(|x| x.odd() || x.trailing() >= m) {
-        return f.iter().zip(g).all(|(&x, &y)| x.odd() || y == T::ZERO);
+        return f.iter().zip(g).all(|(&x, &y)| x.odd() || y.is_zero());
     }
     same_zero(f, g, m)
 }
@@ -204,6 +235,7 @@ fn compare<T: Word>(
     trial: &mut Trial,
     rows: [&mut [T]; 2],
     w: u32,
+    direct: bool,
 ) -> Option<Reduction> {
     let node = cx.node(id);
     let [f, g] = rows;
@@ -223,13 +255,58 @@ fn compare<T: Word>(
         } else {
             implies_zero(g, m, f, n)
         };
-        return holds.then_some(Reduction::Constant(disjunction));
+        return if holds {
+            Some(Reduction::Constant(disjunction))
+        } else if direct && n != 0 && m != 0 {
+            // The two-row argument gives a counterexample for independent
+            // symbols. An odd premise row everywhere gives the other truth
+            // value. This skips a redundant trial without publishing a model.
+            Some(Reduction::Variable)
+        } else {
+            None
+        };
     }
     if m != n || !same_zero(f, g, n) {
         return None;
     }
     let same = cx.node(node.a).op == cx.node(node.b).op;
     Some(Reduction::Constant(same == (node.op == OpCode::Eq)))
+}
+
+/// Keep the large row buffers and wide arithmetic out of native stack frames.
+/// The quick walk uses uniform, equally wide words. Every corner is evaluated
+/// at the original width, including constant shift counts.
+#[inline(never)]
+fn large_pair(
+    cx: &Context,
+    id: u32,
+    trial: &mut Trial,
+    regions: &[(u32, Region)],
+    atoms: &[u32],
+    direct: bool,
+) -> Option<Reduction> {
+    let width = cx.width_of(regions[0].0);
+    let limbs = usize::from(width.bits().div_ceil(64));
+    let count = 1 << atoms.len();
+    // Additional limb products beyond the two native limbs, twice per row
+    // for the determinant. The existing per-trial cap still applies.
+    trial.reserve((2 * count * (limbs * limbs - 4)) as u64)?;
+    let mut rows = vec![BitVec::zero(width); 2 * count];
+    visit_regions(trial, regions, atoms, |trial, i, word, reg, positions| {
+        let local = 1 << reg.atoms.len();
+        let nodes = reg.order.len() + reg.atoms.len();
+        let extra = (limbs - 2) * (nodes * local + count);
+        trial.reserve((limbs * (nodes + local) + extra) as u64)?;
+        let sig = signature_wide(cx, reg, word);
+        if sig.len() != local {
+            return None;
+        }
+        let start = (i / 2) * count;
+        align(&mut rows[start..start + count], &sig, positions, i % 2 == 0);
+        Some(())
+    })?;
+    let (a, b) = rows.split_at_mut(count);
+    compare(cx, id, trial, [a, b], width.bits().into(), direct)
 }
 
 /// Read each operand in its own region, then align its local coordinates by
@@ -256,7 +333,7 @@ fn analyze(
     let w = cx.wid(cx.node(predicates[0]).a);
     // A paired proof returns a Boolean constant. Standalone projection
     // still uses the one-word modular solver and gate builder.
-    if !(2..=128).contains(&w) || !pair && w > 64 {
+    if w < 2 || !pair && w > 64 {
         return None;
     }
     let mut regions = Vec::with_capacity(2 * predicates.len());
@@ -299,6 +376,9 @@ fn analyze(
         return None;
     }
     atoms.sort_by(|a, b| cx.order(*a, *b));
+    if w > 128 {
+        return large_pair(cx, id, trial, &regions, &atoms, direct);
+    }
     let count = 1 << atoms.len();
     if w > 64 {
         let mut rows = [[0u128; MAX_ROWS]; 2];
@@ -330,19 +410,7 @@ fn analyze(
         })?;
         let [f, g] = &mut rows;
         let (f, g) = (&mut f[..count], &mut g[..count]);
-        let result = compare(cx, id, trial, [f, g], w.into());
-        // A failed implication on independent symbols has a counterexample
-        // by the two-row argument. Using an odd premise row everywhere
-        // gives the other truth value. Neither observation publishes a model.
-        if direct
-            && result.is_none()
-            && !trial.short
-            && f.iter().any(|x| x & 1 != 0)
-            && g.iter().any(|x| x & 1 != 0)
-        {
-            return Some(Reduction::Variable);
-        }
-        return result;
+        return compare(cx, id, trial, [f, g], w.into(), direct);
     }
     let mut rows = [[0u64; MAX_ROWS]; 2];
     visit_regions(trial, &regions, &atoms, |_, i, word, reg, positions| {
@@ -353,7 +421,7 @@ fn analyze(
     let [a, b] = &mut rows;
     let f = &mut a[..count];
     if pair {
-        return compare(cx, id, trial, [f, &mut b[..count]], w.into());
+        return compare(cx, id, trial, [f, &mut b[..count]], w.into(), false);
     }
     let n = u64::normalize(f, w.into());
     if n == 0 || f.iter().all(|x| x & 1 != 0) {
@@ -385,7 +453,7 @@ pub(crate) fn directed_zero_pair(cx: &Context, id: u32) -> bool {
         return false;
     }
     let w = cx.wid(a.a);
-    if !(2..=128).contains(&w) || w != cx.wid(b.a) {
+    if w < 2 || w != cx.wid(b.a) {
         return false;
     }
     // Both sides contribute with opposite signs, even if the input has
@@ -578,7 +646,7 @@ mod tests {
             let id = parse(&mut cx, wide, &text);
             assert_eq!(check(&cx, id, full), Continue(()), "{text}");
         }
-        for width in [Width::W64, Width::new(129).unwrap()] {
+        for width in [Width::W32, Width::W64] {
             let mut other = Context::new();
             let id = parse(&mut other, width, src);
             assert_eq!(check(&other, id, full), Continue(()));
@@ -589,6 +657,47 @@ mod tests {
         cx.declare_known(x, crate::KnownBits::constant(&crate::BitVec::zero(wide)))
             .unwrap();
         assert_eq!(check(&cx, good, full), Continue(()));
+    }
+
+    #[cfg(feature = "prove")]
+    #[test]
+    fn large_pairs_use_every_limb_and_respect_the_existing_cap() {
+        use crate::engine::{Budget, budget::Meter};
+        use std::ops::ControlFlow::{Break, Continue};
+        let check = |cx: &Context, id| {
+            let mut meter = Meter::new(Budget::fuel(2048), None);
+            let result = try_wide_pair(cx, id, &mut meter);
+            assert!(meter.spent.pass_work <= LIMIT);
+            result
+        };
+        for bits in [129, 193, 257, 512] {
+            let mut cx = Context::new();
+            let opts = ParseOptions::width(Width::new(bits).unwrap());
+            // If d is nonzero its first set bit survives the perturbation.
+            let good = cx
+                .parse("let d=x^y; (5*d!=0) | (15*d+((d&a)<<1)==0)", &opts)
+                .unwrap();
+            assert_eq!(check(&cx, good.index()), Break(Some(true)));
+            // At x=y=0, a=1, only the top bit distinguishes these equations.
+            let bad = cx
+                .parse(
+                    &format!("let d=x^y; (5*d!=0) | (15*d+(a<<{})==0)", bits - 1),
+                    &opts,
+                )
+                .unwrap();
+            assert_eq!(check(&cx, bad.index()), Break(None));
+            // Truncating the shift count to two limbs would erase the distinction.
+            let shift = cx.parse("let d=x^y; (5*d!=0) | (15*d+(a<<340282366920938463463374607431768211457)==(a<<1))", &opts).unwrap();
+            assert_eq!(check(&cx, shift.index()), Break(None));
+        }
+        let mut cx = Context::new();
+        let dense = cx
+            .parse(
+                "let d=x^y^z^t; (5*d!=0) | (15*d+((d&a)<<1)==0)",
+                &ParseOptions::width(Width::W512),
+            )
+            .unwrap();
+        assert_eq!(check(&cx, dense.index()), Continue(()));
     }
 
     #[test]
