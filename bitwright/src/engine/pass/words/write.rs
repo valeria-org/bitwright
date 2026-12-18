@@ -1840,6 +1840,16 @@ impl<'a> Search<'a> {
             // At its width; and where only `d` low bits of it are read, those bits alone,
             // extended, or any value of its width that has them.
             let part = 0 < d && d < w;
+            if !part
+                && let Some(a) = self.forms[i].single()
+                && matches!(self.lift.alg.atom(a), super::form::Atom::Leaf(id) if id == n)
+                && self.atom_of.get(&a) == Some(&(i as u32))
+            {
+                let iv = self.lift.alg.interval(&self.forms[i]);
+                if iv.lo.is_none() || iv.lo != iv.hi {
+                    continue;
+                }
+            }
             let widths = [Some((w, w)), part.then_some((d, d)), part.then_some((d, w))];
             // What goes with the node when it is replaced, at most: what the root reaches only
             // through it. A candidate pays only if it adds fewer nodes than that.

@@ -222,18 +222,9 @@ fn cone(cx: &Context, n: u32) -> Cone {
     }
 }
 
-/// Whether a comparison is below `i`, among the nodes of `below` (a cone's).
-fn holds_compare(cx: &Context, i: u32, memo: &mut super::Lease) -> bool {
-    if let Some(v) = memo.get(i) {
-        return v != 0;
-    }
-    // (Marked first: the DAG has no cycles, and a node met again while open is below itself
-    // in no way.)
-    memo.insert(i, 0);
-    let node = cx.node(i);
-    let v = node.op == OpCode::Ult || node.children().any(|c| holds_compare(cx, c, memo));
-    memo.insert(i, u32::from(v));
-    v
+/// Whether an unsigned less-than comparison occurs at or below `i`.
+fn holds_compare(cx: &Context, i: u32) -> bool {
+    (cx.meta[i as usize].ops & crate::engine::dispatch::bit(OpCode::Ult)) != 0
 }
 
 /// The sums and comparisons of the cone that are not below the candidate (below `below`, its
@@ -884,7 +875,6 @@ fn made(
     // The sum read without its constants: the same over another constant is no other word
     // (and so a word made is never made again from its own slice).
     let base = terms(cx, s).0;
-    let mut memo = super::Lease::new(cx.len());
     let tree = |i: u32| cx.meta[i as usize].tree;
     // (size, the word, its offset)
     let mut found: Vec<(u32, Word, u16)> = Vec::new();
@@ -962,7 +952,7 @@ fn made(
             }
             // Over words only: an unfinished sum taken for a word keeps the limbs above it
             // from their own (and its proofs are the ones that run into the cap).
-            if w.operands().any(|i| holds_compare(cx, i, &mut memo)) {
+            if w.operands().any(|i| holds_compare(cx, i)) {
                 continue;
             }
             found.push((w.operands().map(tree).sum(), w, o));
@@ -1025,6 +1015,16 @@ pub(super) fn fitted(
     if !r.late && r.carries.waiting.contains_key(&n) {
         return Ok(Err(r.hold()));
     }
+    {
+        use crate::engine::dispatch::bit;
+        let ops = cx.meta[s as usize].ops;
+        let may_compare = ops & bit(OpCode::Ult) != 0
+            || (ops & bit(OpCode::Extract) != 0
+                && ops & (bit(OpCode::Add) | bit(OpCode::Sub)) != 0);
+        if !may_compare {
+            return Ok(Err(Fin::FINAL));
+        }
+    }
     let cone = cone(cx, s);
     r.meter.charge(Counter::PassWork, cone.nodes.len() as u64)?;
     if !cone.compares {
@@ -1054,7 +1054,6 @@ pub(super) fn fitted(
     offsets.sort_unstable();
     offsets.dedup();
     let mut fits: Vec<Fit> = Vec::new();
-    let mut memo = super::Lease::new(cx.len());
     for &b in &cone.nodes {
         let bw = cx.wid(b);
         if b == n || !word(cx.node(b).op) || bw > 64 {
@@ -1063,8 +1062,11 @@ pub(super) fn fitted(
         let Some(of) = r.samples.get(&b) else {
             continue;
         };
-        for &o in &offsets {
-            if (o == lo && direct.contains(&b)) || u32::from(o) + u32::from(len) > u32::from(bw) {
+        for &o in offsets
+            .iter()
+            .take_while(|&&o| u32::from(o) + u32::from(len) <= u32::from(bw))
+        {
+            if o == lo && direct.contains(&b) {
                 continue;
             }
             if of
@@ -1072,7 +1074,7 @@ pub(super) fn fitted(
                 .zip(&own)
                 .all(|(v, &x)| (low(v) >> o ^ x) & mask == 0)
             {
-                let compares = holds_compare(cx, b, &mut memo);
+                let compares = holds_compare(cx, b);
                 let tree = cx.meta[b as usize].tree;
                 fits.push(Fit {
                     compares,

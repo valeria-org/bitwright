@@ -96,6 +96,10 @@ pub(crate) struct State {
     /// fin.why.is_none() && !unshrunk`), avoiding redundant `sliced`/`Shallow`/`Cut` re-scans
     /// across later rounds and depth escalations.
     pub(crate) step_done: crate::hash::IdMap<(u32, bool), Fin>,
+    /// Nodes for which [`rebased`] produced zero candidates under `max_nodes`.
+    pub(crate) no_rebased: crate::hash::IdMap<(u32, u32), ()>,
+    /// Whether any `MbaAnswer::Simplified` entry has been inserted into `answers` in this call.
+    pub(crate) any_simplified: bool,
 }
 
 impl Drop for State {
@@ -4171,30 +4175,36 @@ fn step_with(
         }
         // Affine-shifted `(x << k) + c` (`tz(c) >= k`) and odd-affine `a·x + c` basis alignment
         // onto `y = x + (c >>u k)` / `u = a·x + c` via `Reading::CutWhole(y)`.
-        let rebases = r.build(cx, |cx| rebased(cx, n, cfg.limits.max_nodes))?;
-        for (reb_root, cut_y) in rebases {
-            if cx.is_const(reb_root) {
-                r.sample(cx, n)?;
-                r.sample(cx, reb_root)?;
-                if r.samples[&n] == r.samples[&reb_root] {
-                    let out = finish(r, cx, PassKind::Mba, n, reb_root, before, &[], Fin::FINAL)?;
-                    if matches!(out, Step::To(..)) {
-                        count(r).simplified += 1;
-                        return Ok(out);
+        if !r.mba.no_rebased.contains_key(&(n, cfg.limits.max_nodes)) {
+            let rebases = r.build(cx, |cx| rebased(cx, n, cfg.limits.max_nodes))?;
+            if rebases.is_empty() {
+                r.mba.no_rebased.insert((n, cfg.limits.max_nodes), ());
+            }
+            for (reb_root, cut_y) in rebases {
+                if cx.is_const(reb_root) {
+                    r.sample(cx, n)?;
+                    r.sample(cx, reb_root)?;
+                    if r.samples[&n] == r.samples[&reb_root] {
+                        let out =
+                            finish(r, cx, PassKind::Mba, n, reb_root, before, &[], Fin::FINAL)?;
+                        if matches!(out, Step::To(..)) {
+                            count(r).simplified += 1;
+                            return Ok(out);
+                        }
                     }
                 }
-            }
-            match ask(
-                r,
-                cx,
-                cfg,
-                n,
-                reb_root,
-                Some(Reading::CutWhole(cut_y)),
-                Cap::Steps(CUT_STEPS),
-            )? {
-                Step::Normal(f) => fin = kept(fin, f),
-                again => return Ok(again),
+                match ask(
+                    r,
+                    cx,
+                    cfg,
+                    n,
+                    reb_root,
+                    Some(Reading::CutWhole(cut_y)),
+                    Cap::Steps(CUT_STEPS),
+                )? {
+                    Step::Normal(f) => fin = kept(fin, f),
+                    again => return Ok(again),
+                }
             }
         }
         // And with a value several of its nodes read through casts too cut off, the casts
@@ -5296,6 +5306,25 @@ fn ask_with_answers(
         return Ok(Step::Normal(Fin::FINAL));
     }
     r.meter.charge(Counter::PassWork, u64::from(shape.nodes))?;
+    let calls_left = r.meter.left_in(|b| b.mba_calls);
+    let reserve = if cfg.opaque_sweep || cfg.noise_forms || cfg.known_atoms {
+        r.meter.limit.mba_steps / SWEEP_RESERVE
+    } else {
+        0
+    };
+    let steps_left = r.meter.left_in(|b| b.mba_steps).saturating_sub(reserve);
+    if (calls_left == 0 || steps_left == 0)
+        && !r.mba.any_simplified
+        && r.inner.mba.cache.maybe_empty()
+    {
+        count(r).exhausted += 1;
+        let reason = if calls_left == 0 {
+            Exhausted::MbaCalls
+        } else {
+            Exhausted::MbaSteps
+        };
+        return Ok(Step::Normal(Fin::capped(reason)));
+    }
     // (Not the reading over atoms where it is another question than the whole fragment's: it
     // is asked where that one is not, within the steps of a retried question, and what made
     // the fragment it holds costly is arithmetic this reading does not look into.)
@@ -5446,6 +5475,9 @@ fn ask_with_answers(
                     };
                     if let Some(hard) = kept {
                         r.mba.kept.insert(root, hard);
+                    }
+                    if matches!(a, MbaAnswer::Simplified { .. }) {
+                        r.mba.any_simplified = true;
                     }
                     slot.insert(CachedAnswer {
                         answer: a,

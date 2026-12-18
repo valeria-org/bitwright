@@ -1402,6 +1402,7 @@ pub struct Scratch {
     shuffle: IdMap<u32, pass::shuffle::Bits>,
     shuffle_full: IdMap<u32, pass::shuffle::Bits>,
     chains: IdMap<u32, pass::Chain>,
+    bool_spec_none: IdMap<u32, ()>,
     rewritten: IdMap<(u32, u32), ()>,
     rewritten_next: IdMap<u32, u32>,
     #[cfg(feature = "prove")]
@@ -1435,6 +1436,7 @@ impl Default for Scratch {
             shuffle: IdMap::default(),
             shuffle_full: IdMap::default(),
             chains: IdMap::default(),
+            bool_spec_none: IdMap::default(),
             rewritten: IdMap::default(),
             rewritten_next: IdMap::default(),
             #[cfg(feature = "prove")]
@@ -1490,6 +1492,7 @@ impl Scratch {
         self.shuffle.clear();
         self.shuffle_full.clear();
         self.chains.clear();
+        self.bool_spec_none.clear();
         self.rewritten.clear();
         self.rewritten_next.clear();
         #[cfg(feature = "prove")]
@@ -1609,6 +1612,7 @@ impl<'r, 'a> Runner<'r, 'a> {
             relations: pass::relations::Table::default(),
             wide_index: pass::casts::WideIndex::default(),
             chains: core::mem::take(&mut scratch.chains),
+            bool_spec_none: core::mem::take(&mut scratch.bool_spec_none),
             quarantined_passes: core::mem::take(&mut scratch.quarantined_passes),
             scratch: pass::Scratch::default(),
             linear_mba: Default::default(),
@@ -1662,6 +1666,7 @@ impl<'r, 'a> Runner<'r, 'a> {
         scratch.shuffle = core::mem::take(&mut self.shuffle);
         scratch.shuffle_full = core::mem::take(&mut self.shuffle_full);
         scratch.chains = core::mem::take(&mut self.chains);
+        scratch.bool_spec_none = core::mem::take(&mut self.bool_spec_none);
         scratch.rewritten = core::mem::take(&mut self.rewritten);
         scratch.rewritten_next = core::mem::take(&mut self.rewritten_next);
         #[cfg(feature = "prove")]
@@ -1829,6 +1834,8 @@ struct Runner<'r, 'a> {
     /// The chains of `·`, `&` or `|` found in order, or of more operands than are put in
     /// order (see `pass::sort_chain`).
     chains: IdMap<u32, pass::Chain>,
+    /// Nodes where `context::specialize_bool_bin` already found nothing in this call.
+    bool_spec_none: IdMap<u32, ()>,
     /// Passes quarantined for the call after a postcondition failure.
     quarantined_passes: Vec<pass::PassKind>,
     /// The passes' commit rule's scratch.

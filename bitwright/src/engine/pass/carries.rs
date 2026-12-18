@@ -790,13 +790,14 @@ fn fit_at(
 ) -> Result<Option<(u64, Vec<u64>)>, Stop> {
     let t = r.carries.atoms.len();
     let rows = (t + r.carries.order.len()) as u64;
-    // The fit and the first points, then the rest: almost every region that is not affine
-    // shows it among the first.
+    let first_check = (t + 2).min(QUICK);
+    // The fit `(0..=t)` and the very first filter lane `(t + 1)`: almost every non-affine
+    // region rejects on that first check before evaluating the remaining quick lanes.
     r.meter.charge(
         Counter::PassWork,
-        (rows * QUICK as u64).div_ceil(LANES_PER_UNIT),
+        (rows * first_check as u64).div_ceil(LANES_PER_UNIT),
     )?;
-    evaluate(cx, &mut r.carries, 0..QUICK);
+    evaluate(cx, &mut r.carries, 0..first_check);
     let s = &r.carries;
     let f = (t + s.order.len() - 1) * LANES;
     let konst = s.rows[f];
@@ -812,8 +813,18 @@ fn fit_at(
             v & mask == s.rows[f + k]
         })
     };
-    if !affine(s, t + 1..QUICK) {
+    if !affine(s, t + 1..first_check) {
         return Ok(None);
+    }
+    if first_check < QUICK {
+        r.meter.charge(
+            Counter::PassWork,
+            (rows * (QUICK - first_check) as u64).div_ceil(LANES_PER_UNIT),
+        )?;
+        evaluate(cx, &mut r.carries, first_check..QUICK);
+        if !affine(&r.carries, first_check..QUICK) {
+            return Ok(None);
+        }
     }
     r.meter.charge(
         Counter::PassWork,
@@ -867,6 +878,14 @@ fn fit_count(r: &mut Runner<'_, '_>, cx: &Context, bits: u16) -> Result<Option<U
 /// The carries pass at `n` for a region read as a bit count ([`Mode::Counts`]): replaced by
 /// `popcnt`, `ctz` or `clz` of its atom when the fit says so and the prover proves it.
 fn step_count(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
+    use crate::engine::dispatch::bit;
+    let ops = cx.meta[n as usize].ops;
+    let may_count = ops & bit(OpCode::Mul) != 0
+        || (ops & (bit(OpCode::LShr) | bit(OpCode::AShr)) != 0
+            && ops & (bit(OpCode::Add) | bit(OpCode::Sub)) != 0);
+    if !may_count {
+        return Ok(Step::Normal(Fin::FINAL));
+    }
     let bits = cx.wid(n);
     let (fits, _, reached) = walk(cx, n, &mut r.carries, Mode::Counts);
     r.meter.charge(Counter::PassWork, u64::from(reached))?;
@@ -1590,9 +1609,18 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         return Ok(Step::Normal(csa_declined));
     }
     let mask = u64::MAX >> (64 - bits);
+    let ops = cx.meta[n as usize].ops;
+    use crate::engine::dispatch::bit;
+    let may_slices = |is_concat: bool| {
+        let has_slice = ops & (bit(OpCode::Extract) | bit(OpCode::LShr)) != 0;
+        let has_add = ops & (bit(OpCode::Add) | bit(OpCode::Sub) | bit(OpCode::Ult)) != 0;
+        has_slice && has_add && (is_concat || ops & bit(OpCode::Ult) != 0)
+    };
     // The form, and whether it is exact by construction.
     let mut found = None;
-    if slices || interior(cx, n) {
+    if (slices && may_slices(true))
+        || (!slices && interior(cx, n) && (op == OpCode::Shl || ops & bit(OpCode::Shl) != 0))
+    {
         let mode = if slices { Mode::Slices } else { Mode::Bitwise };
         let (fits, chain, reached) = walk(cx, n, &mut r.carries, mode);
         r.meter.charge(Counter::PassWork, u64::from(reached))?;
@@ -1618,7 +1646,11 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             }
         }
     }
-    if found.is_none() && matches!(op, OpCode::Add | OpCode::Sub) {
+    if found.is_none()
+        && matches!(op, OpCode::Add | OpCode::Sub)
+        && ops & (bit(OpCode::And) | bit(OpCode::Or) | bit(OpCode::Xor) | bit(OpCode::Not)) != 0
+        && ops & (bit(OpCode::Shl) | bit(OpCode::Mul)) != 0
+    {
         let nd = cx.node(n);
         let may_carry = |id: u32| {
             matches!(
@@ -1643,7 +1675,7 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             }
         }
     }
-    if found.is_none() && joined {
+    if found.is_none() && joined && may_slices(false) {
         let (fits, _, reached) = walk(cx, n, &mut r.carries, Mode::Slices);
         r.meter.charge(Counter::PassWork, u64::from(reached))?;
         if fits {

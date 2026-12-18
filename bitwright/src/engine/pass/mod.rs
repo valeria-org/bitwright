@@ -1408,6 +1408,9 @@ pub(super) fn reads_below(
     cap: usize,
 ) -> (Option<u32>, usize) {
     let h = cx.meta[t as usize].height;
+    if !from.iter().any(|&p| cx.meta[p as usize].height > h) {
+        return (Some(0), 0);
+    }
     let mut seen = crate::hash::IdMap::<u32, ()>::default();
     let mut stack: Vec<u32> = from
         .iter()
@@ -2249,9 +2252,65 @@ pub(super) fn sort_chain(
     atoms.dedup();
     let before = cx.len() as u32;
     let w = cx.width_of(n);
-    let decided = op != OpCode::Mul
-        && (0..atoms.len())
-            .any(|i| (i + 1..atoms.len()).any(|j| cx.are_bitwise_complements(atoms[i], atoms[j])));
+    let decided = op != OpCode::Mul && any_bitwise_complement(cx, &atoms);
+    if !decided && op != OpCode::Mul && atoms.len() == operands.len() && atoms.len() >= 2 {
+        let mut links = Vec::with_capacity(atoms.len() - 1);
+        let mut cur = n;
+        let mut ok = true;
+        for &target in atoms[2..].iter().rev() {
+            let nd = cx.node(cur);
+            if nd.op != op || cx.is_const(nd.a) || cx.is_const(nd.b) {
+                ok = false;
+                break;
+            }
+            let prev = if nd.b == target {
+                nd.a
+            } else if nd.a == target {
+                nd.b
+            } else {
+                ok = false;
+                break;
+            };
+            let (exp_a, exp_b) = if cx.order(prev, target).is_gt() {
+                (target, prev)
+            } else {
+                (prev, target)
+            };
+            if nd.a != exp_a
+                || nd.b != exp_b
+                || (cx.node(prev).op == OpCode::Bswap && cx.node(target).op == OpCode::Bswap)
+            {
+                ok = false;
+                break;
+            }
+            links.push(cur);
+            cur = prev;
+        }
+        if ok {
+            let nd = cx.node(cur);
+            let (a0, a1) = (atoms[0], atoms[1]);
+            let (exp_a, exp_b) = if cx.order(a0, a1).is_gt() {
+                (a1, a0)
+            } else {
+                (a0, a1)
+            };
+            if nd.op == op
+                && nd.a == exp_a
+                && nd.b == exp_b
+                && !(cx.node(a0).op == OpCode::Bswap && cx.node(a1).op == OpCode::Bswap)
+                && !(w.bits() == 1
+                    && op == OpCode::And
+                    && cx.node(a0).op == OpCode::Xor
+                    && cx.node(a1).op == OpCode::Xor)
+            {
+                links.push(cur);
+                for l in links {
+                    r.chains.insert(l, Chain::Sorted);
+                }
+                return Ok(Step::Normal(Fin::FINAL));
+            }
+        }
+    }
     let mut links = Vec::new();
     let e = r.build(cx, |cx| {
         if decided {
@@ -2297,6 +2356,57 @@ pub(super) fn sort_chain(
         }
     }
     Ok(step)
+}
+
+fn any_bitwise_complement(cx: &Context, atoms: &[u32]) -> bool {
+    if atoms.len() <= 16 {
+        return (0..atoms.len())
+            .any(|i| (i + 1..atoms.len()).any(|j| cx.are_bitwise_complements(atoms[i], atoms[j])));
+    }
+    let set: crate::hash::IdSet<u32> = atoms.iter().copied().collect();
+    let mut xors: Vec<u32> = Vec::new();
+    let mut arith: Vec<u32> = Vec::new();
+    let (mut eqs, mut nes) = (Vec::new(), Vec::new());
+    let (mut ults, mut ules) = (Vec::new(), Vec::new());
+    let (mut slts, mut sles) = (Vec::new(), Vec::new());
+    for &id in atoms {
+        let nd = cx.node(id);
+        match nd.op {
+            OpCode::Not if set.contains(&nd.a) => return true,
+            OpCode::Xor if cx.is_const(nd.a) || cx.is_const(nd.b) => xors.push(id),
+            OpCode::Add if cx.is_const(nd.a) || cx.is_const(nd.b) => arith.push(id),
+            OpCode::Sub if cx.is_const(nd.a) || cx.is_const(nd.b) => arith.push(id),
+            OpCode::Eq if nd.width == 1 => eqs.push(id),
+            OpCode::Ne if nd.width == 1 => nes.push(id),
+            OpCode::Ult if nd.width == 1 => ults.push(id),
+            OpCode::Ule if nd.width == 1 => ules.push(id),
+            OpCode::Slt if nd.width == 1 => slts.push(id),
+            OpCode::Sle if nd.width == 1 => sles.push(id),
+            _ => {}
+        }
+    }
+    for list in [&xors, &arith] {
+        for i in 0..list.len() {
+            for j in i + 1..list.len() {
+                if cx.are_bitwise_complements(list[i], list[j]) {
+                    return true;
+                }
+            }
+        }
+    }
+    for (a, b) in [(&eqs, &nes), (&ults, &ules), (&slts, &sles)] {
+        if a.is_empty() || b.is_empty() {
+            continue;
+        }
+        for &x in a {
+            for &y in b {
+                if cx.are_bitwise_complements(x, y) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// What is live in a call: the use counts of the live DAG and how far they are counted, the

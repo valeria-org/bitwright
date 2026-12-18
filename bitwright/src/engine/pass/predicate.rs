@@ -172,11 +172,12 @@ impl Pred {
 /// Whether the cones of `roots` (within [`MAX_OPS`] nodes) have a product of two values that
 /// are not constants, which every search needs: a look that allocates nothing, before compiling.
 fn has_product(cx: &Context, roots: &[u32]) -> bool {
+    let mul_bit = crate::engine::dispatch::bit(OpCode::Mul);
     let mut seen = [0u32; MAX_OPS];
     let mut stack = [0u32; MAX_OPS];
     let (mut n, mut top) = (0, 0);
     for &r in roots {
-        if !seen[..n].contains(&r) {
+        if cx.meta[r as usize].ops & mul_bit != 0 && !seen[..n].contains(&r) {
             (seen[n], stack[top]) = (r, r);
             n += 1;
             top += 1;
@@ -196,7 +197,7 @@ fn has_product(cx: &Context, roots: &[u32]) -> bool {
             return true;
         }
         for c in node.children() {
-            if seen[..n].contains(&c) {
+            if cx.meta[c as usize].ops & mul_bit == 0 || seen[..n].contains(&c) {
                 continue;
             }
             if n == MAX_OPS {

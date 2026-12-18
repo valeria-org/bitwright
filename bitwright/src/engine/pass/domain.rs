@@ -41,7 +41,6 @@ use crate::expr::{Context, OpCode};
 use crate::hash::IdMap;
 use crate::ops::{BinOp, UnOp};
 use crate::value::narrow::{self, mask};
-use std::collections::BTreeMap;
 
 /// The most bits of the cut a table is taken over.
 const MAX_BITS: u32 = 8;
@@ -245,13 +244,29 @@ fn value(cx: &Context, i: u32, vals: &IdMap<u32, u128>) -> u128 {
 struct Cone {
     /// The opened nodes, the highest-numbered first.
     open: Vec<u32>,
-    /// The cut: each node and its demanded bits.
-    cut: BTreeMap<u32, u128>,
+    /// The cut: each node and its demanded bits, kept sorted ascending by node id.
+    cut: Vec<(u32, u128)>,
     /// Values of the constants, then of the cut and the opened nodes at a point.
     vals: IdMap<u32, u128>,
 }
 
 impl Cone {
+    fn cut_remove(&mut self, id: u32) -> u128 {
+        let idx = self.cut.partition_point(|&(c, _)| c < id);
+        self.cut.remove(idx).1
+    }
+
+    fn cut_or_insert(&mut self, id: u32, m: u128) {
+        let idx = self.cut.partition_point(|&(c, _)| c < id);
+        if let Some(entry) = self.cut.get_mut(idx)
+            && entry.0 == id
+        {
+            entry.1 |= m;
+        } else {
+            self.cut.insert(idx, (id, m));
+        }
+    }
+
     /// The node's value with the cut's nodes at `at`.
     fn eval(&mut self, cx: &Context, at: &[(u32, u128)]) -> u128 {
         for &(c, v) in at {
@@ -391,12 +406,13 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
     }
     let mut cone = Cone {
         open: Vec::new(),
-        cut: BTreeMap::from([(n, mask(w))]),
+        cut: vec![(n, mask(w))],
         vals: IdMap::default(),
     };
     let mut fin = Fin::FINAL;
     let mut work = 0u64;
     let mut ops = Vec::with_capacity(3);
+    let mut others = Vec::with_capacity(MAX_CUT + 1);
     let alone = super::alone(r);
     if !alone {
         super::refresh_uses(r, cx)?;
@@ -412,19 +428,21 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         // interpret that nothing outside the cone reads. Weighing sharing, a reader is one in
         // the live roots (and the decision provisional); ignoring it, one below `n`, which is
         // a node of the cut reaching it, every reader below `n` being open or below the cut.
-        let cut: Vec<u32> = cone.cut.keys().rev().copied().collect();
         let mut next = None;
-        for &i in &cut {
+        for &(i, d_i) in cone.cut.iter().rev() {
             if !super::predicate::interpreted(cx, i) {
                 continue;
             }
             let closed = i != n
                 && (alone
                     || r.life.live.uses(i).unwrap_or(0) > reads.get(&i).copied().unwrap_or(0))
-                && {
+                && if !alone && !fin.done {
+                    true
+                } else {
                     // Closed below `n`, or (weighing sharing) by sharing alone: not final then.
-                    let below = narrows(cx, i, cone.cut[&i]) || {
-                        let others: Vec<u32> = cut.iter().copied().filter(|&c| c != i).collect();
+                    let below = narrows(cx, i, d_i) || {
+                        others.clear();
+                        others.extend(cone.cut.iter().filter_map(|&(c, _)| (c != i).then_some(c)));
                         let (reads, walked) = super::reads_below(cx, &others, i, 0, MAX_WALK);
                         work += walked as u64;
                         reads != Some(0)
@@ -442,11 +460,10 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
         let Some(i) = next else {
             break;
         };
-        let d = cone.cut[&i];
         if cone.open.len() == MAX_OPEN {
             break;
         }
-        cone.cut.remove(&i);
+        let d = cone.cut_remove(i);
         cone.open.push(i);
         for c in cx.node(i).children() {
             *reads.entry(c).or_insert(0) += 1;
@@ -473,17 +490,34 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                 r.meter.charge(Counter::PassWork, work / 64 + 1)?;
                 return Ok(Step::Normal(fin));
             } else {
-                *cone.cut.entry(c).or_insert(0) |= m;
+                cone.cut_or_insert(c, m);
             }
         }
         if cone.cut.len() > MAX_CUT {
+            break;
+        }
+        // Any cut node that cannot open stays in the cut and its demanded bits only grow: once
+        // more than two such nodes exist or their run spans exceed `MAX_BITS`, no `(1..=2)`-node
+        // table of at most `MAX_BITS` bits can ever arise from further opening.
+        let mut stuck_count = 0usize;
+        let mut stuck_bits = 0u32;
+        for &(c, m) in &cone.cut {
+            if !super::predicate::interpreted(cx, c) {
+                stuck_count += 1;
+                stuck_bits = stuck_bits.saturating_add(run(m).1);
+                if stuck_count > 2 || stuck_bits > MAX_BITS {
+                    break;
+                }
+            }
+        }
+        if stuck_count > 2 || stuck_bits > MAX_BITS {
             break;
         }
         // An empty cut is a constant, left to the facts.
         if !join || !arith || cone.open.len() < MIN_OPEN || !(1..=2).contains(&cone.cut.len()) {
             continue;
         }
-        let atoms: Vec<(u32, u128)> = cone.cut.iter().map(|(&c, &m)| (c, m)).collect();
+        let atoms = cone.cut.clone();
         let runs: Vec<(u16, u32)> = atoms.iter().map(|&(_, m)| run(m)).collect();
         let total: u32 = runs.iter().map(|&(_, k)| k).sum();
         if total > MAX_BITS || (runs.len() == 2 && runs[0].1 != runs[1].1) {
