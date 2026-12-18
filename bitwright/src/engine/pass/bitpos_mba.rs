@@ -3521,13 +3521,11 @@ fn bases_equiv_on_mask(cx: &Context, a: u32, b: u32, mask: u64) -> bool {
     false
 }
 
+type AffineModFingerprint = (u64, [(u32, u64); 4], usize);
+
 /// Small exact affine-sum fingerprint modulo `2^mod_w` (`Add`/`Sub`/`Neg`/`Not`/`Extract(0)`/`Zext`),
 /// unifying e.g. `~trunc<32>(x52) + trunc<32>(x49) + 31` with `x49 - x52 + 30` mod `2^32`.
-fn affine_mod_fingerprint(
-    cx: &Context,
-    root: u32,
-    mod_w: u16,
-) -> Option<(u64, [(u32, u64); 4], usize)> {
+fn affine_mod_fingerprint(cx: &Context, root: u32, mod_w: u16) -> Option<AffineModFingerprint> {
     if mod_w == 0 || mod_w > 64 {
         return None;
     }
@@ -3645,9 +3643,7 @@ fn rot_xor_mod_bits(
             } else {
                 (target_w - r) % target_w
             };
-            if let Some((v, ri, ki)) =
-                rot_xor_mod_bits(cx, n.a, target_w, target_w, depth - 1)
-            {
+            if let Some((v, ri, ki)) = rot_xor_mod_bits(cx, n.a, target_w, target_w, depth - 1) {
                 Some((
                     v,
                     (ri + left_r) % target_w,
@@ -3735,8 +3731,7 @@ fn rot_xor_mod_bits(
                 }
                 return Some((an.a, (target_w - eff_s) % target_w, 0));
             }
-            if let Some((v, r, ki)) =
-                rot_xor_mod_bits(cx, n.a, target_w, s + need_bits, depth - 1)
+            if let Some((v, r, ki)) = rot_xor_mod_bits(cx, n.a, target_w, s + need_bits, depth - 1)
             {
                 Some((v, (r + target_w - s) % target_w, (ki >> s) & nm))
             } else {
@@ -3796,8 +3791,7 @@ fn rot_xor_mod_bits_shifted(
             rot_xor_mod_bits_shifted(cx, other, shift, target_w, need_bits, depth - 1)
         }
         _ => {
-            let (v, r, ki) =
-                rot_xor_mod_bits(cx, id, target_w, shift + need_bits, depth - 1)?;
+            let (v, r, ki) = rot_xor_mod_bits(cx, id, target_w, shift + need_bits, depth - 1)?;
             Some((
                 v,
                 (r + target_w - (shift % target_w)) % target_w,
@@ -3977,12 +3971,7 @@ fn const_low_prefix(cx: &Context, id: u32, w: u16, depth: u8) -> (u16, u64) {
 
 /// If `id` only depends on at most 4 bits of a single `w`-bit node `var` (each reached through
 /// `var & const_mask` or `var` under a bitwise constant mask), returns `Some((var, bit_mask))`.
-fn single_var_bit_support(
-    cx: &Context,
-    id: u32,
-    w: u16,
-    depth: u8,
-) -> Option<(Option<u32>, u64)> {
+fn single_var_bit_support(cx: &Context, id: u32, w: u16, depth: u8) -> Option<(Option<u32>, u64)> {
     let full = low_u64(w);
     if const_u64(cx, id).is_some() {
         return Some((None, 0));
@@ -4054,7 +4043,14 @@ fn single_var_bit_support(
 }
 
 /// Evaluates `id` at width `w` when the sole variable node `var` takes value `var_val`.
-fn eval_single_var_u64(cx: &Context, id: u32, var: u32, var_val: u64, w: u16, depth: u8) -> Option<u64> {
+fn eval_single_var_u64(
+    cx: &Context,
+    id: u32,
+    var: u32,
+    var_val: u64,
+    w: u16,
+    depth: u8,
+) -> Option<u64> {
     let full = low_u64(w);
     if id == var {
         return Some(var_val & full);
@@ -4068,11 +4064,9 @@ fn eval_single_var_u64(cx: &Context, id: u32, var: u32, var_val: u64, w: u16, de
     let n = cx.node(id);
     match n.op {
         OpCode::Not => Some((!eval_single_var_u64(cx, n.a, var, var_val, w, depth - 1)?) & full),
-        OpCode::Neg => Some(
-            eval_single_var_u64(cx, n.a, var, var_val, w, depth - 1)?
-                .wrapping_neg()
-                & full,
-        ),
+        OpCode::Neg => {
+            Some(eval_single_var_u64(cx, n.a, var, var_val, w, depth - 1)?.wrapping_neg() & full)
+        }
         OpCode::Add => {
             let a = eval_single_var_u64(cx, n.a, var, var_val, w, depth - 1)?;
             let b = eval_single_var_u64(cx, n.b, var, var_val, w, depth - 1)?;
@@ -4106,12 +4100,20 @@ fn eval_single_var_u64(cx: &Context, id: u32, var: u32, var_val: u64, w: u16, de
         OpCode::Shl => {
             let a = eval_single_var_u64(cx, n.a, var, var_val, w, depth - 1)?;
             let s = const_u64(cx, n.b)?;
-            Some(if s >= u64::from(w) { 0 } else { (a << s) & full })
+            Some(if s >= u64::from(w) {
+                0
+            } else {
+                (a << s) & full
+            })
         }
         OpCode::LShr => {
             let a = eval_single_var_u64(cx, n.a, var, var_val, w, depth - 1)?;
             let s = const_u64(cx, n.b)?;
-            Some(if s >= u64::from(w) { 0 } else { (a >> s) & full })
+            Some(if s >= u64::from(w) {
+                0
+            } else {
+                (a >> s) & full
+            })
         }
         _ => None,
     }
@@ -4947,8 +4949,7 @@ impl BpCtx<'_> {
                                 }
                                 t
                             } else {
-                                let Some(t) = self.bp_table(cx, w_id, avail, out_shift + s)?
-                                else {
+                                let Some(t) = self.bp_table(cx, w_id, avail, out_shift + s)? else {
                                     return Ok(None);
                                 };
                                 t
@@ -5149,7 +5150,9 @@ impl BpCtx<'_> {
                         t
                     }
                 } else if sh < u64::from(ew) {
-                    let Some(t) = self.bp_lshr_table(cx, e, node.a, ew, sh as u16, valid_bits, out_shift)? else {
+                    let Some(t) =
+                        self.bp_lshr_table(cx, e, node.a, ew, sh as u16, valid_bits, out_shift)?
+                    else {
                         return Ok(None);
                     };
                     t
@@ -5198,8 +5201,7 @@ impl BpCtx<'_> {
                     self.has_special = true;
                     acc
                 } else if ew == self.root_w
-                    && let Some(t) =
-                        self.try_match_rot_slot(cx, e, valid_bits, ew, out_shift)?
+                    && let Some(t) = self.try_match_rot_slot(cx, e, valid_bits, ew, out_shift)?
                 {
                     t
                 } else {
@@ -5387,8 +5389,9 @@ impl BpCtx<'_> {
                                 (Some(kh), None) => Some((inn.b, kh & ew_m)),
                                 _ => None,
                             },
-                            OpCode::Sub => const_u64(cx, inn.b)
-                                .map(|kh| (inn.a, kh.wrapping_neg() & ew_m)),
+                            OpCode::Sub => {
+                                const_u64(cx, inn.b).map(|kh| (inn.a, kh.wrapping_neg() & ew_m))
+                            }
                             _ => None,
                         };
                         if let Some((x, k_hi)) = add_hi
@@ -6015,7 +6018,8 @@ impl BpCtx<'_> {
                                         return Ok(None);
                                     };
                                     let top_vm = top_bit << out_shift;
-                                    for (dst, &src) in t.as_mut_slice().iter_mut().zip(tb.as_slice())
+                                    for (dst, &src) in
+                                        t.as_mut_slice().iter_mut().zip(tb.as_slice())
                                     {
                                         *dst ^= src & top_vm;
                                     }
@@ -6189,14 +6193,8 @@ impl BpCtx<'_> {
         let tz_k = km_v.trailing_zeros() as u16;
         if self.base_shift > 0
             && (km_s & low_u64(self.base_shift)) == 0
-            && let Some(t) = self.try_match_rot_slot_masked(
-                cx,
-                other,
-                eff_bits,
-                cx.wid(other),
-                out_shift,
-                km_s,
-            )?
+            && let Some(t) =
+                self.try_match_rot_slot_masked(cx, other, eff_bits, cx.wid(other), out_shift, km_s)?
         {
             return Ok(Some(t));
         }
@@ -6341,13 +6339,11 @@ impl BpCtx<'_> {
                         && (eff_vm & low_u64(sh as u16)) == 0
                     {
                         let sh = sh as u16;
-                        let (vw, rw, kw) =
-                            rot_xor_mod_bits(cx, wn.a, self.root_w, self.root_w, 4)?;
+                        let (vw, rw, kw) = rot_xor_mod_bits(cx, wn.a, self.root_w, self.root_w, 4)?;
                         return (vw == v && (rw + sh) % self.root_w == want_r)
                             .then_some((w_id, kw << sh));
                     }
-                    let (vw, rw, kw) =
-                        rot_xor_mod_bits(cx, w_id, self.root_w, self.root_w, 4)?;
+                    let (vw, rw, kw) = rot_xor_mod_bits(cx, w_id, self.root_w, self.root_w, 4)?;
                     (vw == v && rw == want_r).then_some((w_id, kw))
                 }
                 _ => None,
@@ -6361,15 +6357,13 @@ impl BpCtx<'_> {
                 peer = Some((v, 0));
             } else if want_r > 0 {
                 let rc = cx.mk_const_u64(self.root_w, u64::from(want_r))?;
-                if let Some(rot_id) =
-                    cx.find(&Node::new(OpCode::RotL, self.root_w, v, rc, 0))
+                if let Some(rot_id) = cx.find(&Node::new(OpCode::RotL, self.root_w, v, rc, 0))
                     && rot_id != e
                 {
                     peer = Some((rot_id, 0));
                 } else {
                     let rr = cx.mk_const_u64(self.root_w, u64::from(self.root_w - want_r))?;
-                    if let Some(rot_id) =
-                        cx.find(&Node::new(OpCode::RotR, self.root_w, v, rr, 0))
+                    if let Some(rot_id) = cx.find(&Node::new(OpCode::RotR, self.root_w, v, rr, 0))
                         && rot_id != e
                     {
                         peer = Some((rot_id, 0));
@@ -6421,8 +6415,7 @@ impl BpCtx<'_> {
         let an = cx.node(a);
         match an.op {
             OpCode::Not => {
-                let Some(mut t) =
-                    self.bp_lshr_table(cx, u32::MAX, an.a, ew, sh, eff, out_shift)?
+                let Some(mut t) = self.bp_lshr_table(cx, u32::MAX, an.a, ew, sh, eff, out_shift)?
                 else {
                     return Ok(None);
                 };
@@ -6532,9 +6525,7 @@ impl BpCtx<'_> {
             return Ok(Some(BpTable::zeros(self.cap_slots)));
         }
         let vm = low_u64(valid_bits) << out_shift;
-        if let Some((shifted, sh_non_zero)) =
-            sliced_at_width(cx, base, total_off, self.root_w)?
-        {
+        if let Some((shifted, sh_non_zero)) = sliced_at_width(cx, base, total_off, self.root_w)? {
             let eff_avail = sl_avail.min(sh_non_zero);
             let Some(mut t) = self.bp_leaf(cx, shifted, out_shift, vm)? else {
                 return Ok(None);
@@ -6787,7 +6778,8 @@ fn build_bool_wide(
     // (covers e.g. `a | (b ^ c)`, `~a & (b ^ c)`, `a ^ (b & c)`).
     if n == 3 {
         let t8 = tt[0] as u8;
-        let eval3 = |x0: usize, x1: usize, x2: usize| ((t8 >> (x0 | (x1 << 1) | (x2 << 2))) & 1) != 0;
+        let eval3 =
+            |x0: usize, x1: usize, x2: usize| ((t8 >> (x0 | (x1 << 1) | (x2 << 2))) & 1) != 0;
         for pivot in 0..3 {
             let others: [usize; 2] = match pivot {
                 0 => [1, 2],
@@ -7474,10 +7466,7 @@ fn run_bit_parallel_shifted(
             continue;
         }
         let tn = cx.node(t);
-        if tn.op == OpCode::Concat
-            && const_u64(cx, tn.b) == Some(0)
-            && cx.wid(tn.b) < valid_bits
-        {
+        if tn.op == OpCode::Concat && const_u64(cx, tn.b) == Some(0) && cx.wid(tn.b) < valid_bits {
             let lw = cx.wid(tn.b);
             let an = cx.node(tn.a);
             if an.op == OpCode::Extract
@@ -7566,9 +7555,9 @@ fn run_bit_parallel_shifted(
         {
             use crate::engine::dispatch::bit;
             let ops_t = cx.meta[t as usize].ops;
-            let has_arith_and_bw = (ops_t & (bit(OpCode::Mul) | bit(OpCode::Add) | bit(OpCode::Sub)))
-                != 0
-                && (ops_t & (bit(OpCode::Xor) | bit(OpCode::Or) | bit(OpCode::And))) != 0;
+            let has_arith_and_bw =
+                (ops_t & (bit(OpCode::Mul) | bit(OpCode::Add) | bit(OpCode::Sub))) != 0
+                    && (ops_t & (bit(OpCode::Xor) | bit(OpCode::Or) | bit(OpCode::And))) != 0;
             if has_arith_and_bw
                 && let Some((Some(var), supp)) = single_var_bit_support(cx, t, root_w, 8)
                 && supp != 0
@@ -7658,11 +7647,7 @@ fn run_bit_parallel_shifted(
         while i < norm_terms.len() {
             let (t1, c1) = norm_terms[i];
             let n1 = cx.node(t1);
-            if c1 != 0
-                && n1.op == OpCode::Add
-                && !cx.is_const(n1.a)
-                && !cx.is_const(n1.b)
-            {
+            if c1 != 0 && n1.op == OpCode::Add && !cx.is_const(n1.a) && !cx.is_const(n1.b) {
                 let tz1 = c1.trailing_zeros() as u16;
                 let need_bits = valid_bits.saturating_sub(tz1);
                 let want_c2 = c1.wrapping_shl(1).wrapping_neg() & m;
@@ -7797,10 +7782,9 @@ fn run_bit_parallel_shifted(
                             let need = valid_bits.saturating_sub(c_m.trailing_zeros() as u16);
                             let equiv = base == t
                                 || (need > 0
-                                    && rot_xor_mod_bits(cx, base, root_w, need, 6)
-                                        .is_some_and(|rb| {
-                                            rot_xor_mod_bits(cx, t, root_w, need, 6) == Some(rb)
-                                        }));
+                                    && rot_xor_mod_bits(cx, base, root_w, need, 6).is_some_and(
+                                        |rb| rot_xor_mod_bits(cx, t, root_w, need, 6) == Some(rb),
+                                    ));
                             if equiv {
                                 let mag = eff_c.min(eff_c.wrapping_neg() & m);
                                 return Some((mag, w_id, eff_c));
@@ -7865,14 +7849,10 @@ fn run_bit_parallel_shifted(
                             for _ in 0..6 {
                                 let cn = cx.node(cur);
                                 match cn.op {
-                                    OpCode::And | OpCode::Or | OpCode::Xor
-                                        if cx.is_const(cn.b) =>
-                                    {
+                                    OpCode::And | OpCode::Or | OpCode::Xor if cx.is_const(cn.b) => {
                                         cur = cn.a;
                                     }
-                                    OpCode::And | OpCode::Or | OpCode::Xor
-                                        if cx.is_const(cn.a) =>
-                                    {
+                                    OpCode::And | OpCode::Or | OpCode::Xor if cx.is_const(cn.a) => {
                                         cur = cn.b;
                                     }
                                     OpCode::Not | OpCode::Zext => cur = cn.a,
@@ -7893,19 +7873,18 @@ fn run_bit_parallel_shifted(
                                 // If this exact rotation `rotl(v, left_r)` is already registered in
                                 // `bctx.vars` (and unrotated `v` is not), keep it at `out_shift=0`
                                 // instead of unrotating to a fresh raw `v` slot.
-                                let has_same_rot = bctx
-                                    .vars
-                                    .iter()
-                                    .flat_map(|sl| sl.members.iter())
-                                    .any(|&(bv, _)| match bv {
-                                        BpVar::Word(w_id) if cx.wid(w_id) == root_w => {
-                                            rot_xor_mod_bits(cx, w_id, root_w, root_w, 4)
-                                                .is_some_and(|(vw, rw, _)| {
-                                                    vw == cn.a && rw == left_r
-                                                })
-                                        }
-                                        _ => false,
-                                    });
+                                let has_same_rot =
+                                    bctx.vars.iter().flat_map(|sl| sl.members.iter()).any(
+                                        |&(bv, _)| match bv {
+                                            BpVar::Word(w_id) if cx.wid(w_id) == root_w => {
+                                                rot_xor_mod_bits(cx, w_id, root_w, root_w, 4)
+                                                    .is_some_and(|(vw, rw, _)| {
+                                                        vw == cn.a && rw == left_r
+                                                    })
+                                            }
+                                            _ => false,
+                                        },
+                                    );
                                 let has_raw = bctx
                                     .vars
                                     .iter()
@@ -7914,22 +7893,21 @@ fn run_bit_parallel_shifted(
                                 if has_same_rot && !has_raw {
                                     return None;
                                 }
-                                if let Some(sh) = bctx
-                                    .vars
-                                    .iter()
-                                    .flat_map(|sl| sl.members.iter())
-                                    .find_map(|&(bv, _)| match bv {
-                                        BpVar::Word(w_id) if cx.wid(w_id) == root_w => {
-                                            let (vw, rw, _) =
-                                                rot_xor_mod_bits(cx, w_id, root_w, root_w, 4)?;
-                                            if vw != cn.a {
-                                                return None;
+                                if let Some(sh) =
+                                    bctx.vars.iter().flat_map(|sl| sl.members.iter()).find_map(
+                                        |&(bv, _)| match bv {
+                                            BpVar::Word(w_id) if cx.wid(w_id) == root_w => {
+                                                let (vw, rw, _) =
+                                                    rot_xor_mod_bits(cx, w_id, root_w, root_w, 4)?;
+                                                if vw != cn.a {
+                                                    return None;
+                                                }
+                                                let sh = (rw + root_w - left_r) % root_w;
+                                                (sh > 0 && u32::from(sh) <= tz).then_some(sh)
                                             }
-                                            let sh = (rw + root_w - left_r) % root_w;
-                                            (sh > 0 && u32::from(sh) <= tz).then_some(sh)
-                                        }
-                                        _ => None,
-                                    })
+                                            _ => None,
+                                        },
+                                    )
                                 {
                                     return Some(sh);
                                 }
@@ -7944,17 +7922,18 @@ fn run_bit_parallel_shifted(
                                 && sh < u64::from(root_w)
                             {
                                 let want_r = root_w - sh as u16;
-                                let has_rot = bctx.vars.iter().flat_map(|sl| sl.members.iter()).any(
-                                    |&(bv, _)| match bv {
-                                        BpVar::Word(w_id) if cx.wid(w_id) == root_w => {
-                                            rot_xor_mod_bits(cx, w_id, root_w, root_w, 4)
-                                                .is_some_and(|(vw, rw, _)| {
-                                                    vw == cn.a && rw == want_r
-                                                })
-                                        }
-                                        _ => false,
-                                    },
-                                );
+                                let has_rot =
+                                    bctx.vars.iter().flat_map(|sl| sl.members.iter()).any(
+                                        |&(bv, _)| match bv {
+                                            BpVar::Word(w_id) if cx.wid(w_id) == root_w => {
+                                                rot_xor_mod_bits(cx, w_id, root_w, root_w, 4)
+                                                    .is_some_and(|(vw, rw, _)| {
+                                                        vw == cn.a && rw == want_r
+                                                    })
+                                            }
+                                            _ => false,
+                                        },
+                                    );
                                 if has_rot {
                                     return None;
                                 }
@@ -9622,7 +9601,8 @@ mod tests {
         let orig = cx.parse(src, &o64).unwrap();
         let out = normalize_linear(&mut cx, orig, &cfg, &mut ws).unwrap();
         assert!(
-            cx.as_const(out.expr).unwrap() == Some(BitVec::wrapping_from_u64(Width::W64, 0xffff_ff1f)),
+            cx.as_const(out.expr).unwrap()
+                == Some(BitVec::wrapping_from_u64(Width::W64, 0xffff_ff1f)),
             "expected constant 0xffffff1f, got {}",
             cx.display(out.expr)
         );
@@ -9810,7 +9790,11 @@ mod tests {
             "expected shifted extract under And-const to cancel to trunc<32>(x), got {}",
             cx.display(out.expr)
         );
-        for (xv, yv) in [(0u64, 0u64), (0x123456789abcdef0, 0xdeadbeef), (u64::MAX, 0x55555555)] {
+        for (xv, yv) in [
+            (0u64, 0u64),
+            (0x123456789abcdef0, 0xdeadbeef),
+            (u64::MAX, 0x55555555),
+        ] {
             let env = crate::FnEnv(|k: &crate::SymbolKey, w| {
                 let v = match k {
                     crate::SymbolKey::Str(s) if s.as_ref() == "x" => xv,
@@ -9989,5 +9973,4 @@ mod tests {
             assert_eq!(vals[0], vals[1], "mismatch at v32={v32} v46={v46:#x}");
         }
     }
-
 }

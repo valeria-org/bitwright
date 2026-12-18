@@ -934,11 +934,17 @@ impl Context {
             let n = src.node(i);
             if !expanded {
                 stack.push((i, true));
-                stack.extend(
-                    n.children()
-                        .filter(|c| !map.contains_key(c))
-                        .map(|c| (c, false)),
-                );
+                let mut todo = [0u32; 3];
+                let mut nt = 0usize;
+                for c in n.children() {
+                    if !map.contains_key(&c) {
+                        todo[nt] = c;
+                        nt += 1;
+                    }
+                }
+                for &c in todo[..nt].iter().rev() {
+                    stack.push((c, false));
+                }
                 continue;
             }
             let mut kids = [0u32; 3];

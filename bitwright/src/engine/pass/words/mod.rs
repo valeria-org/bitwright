@@ -145,7 +145,7 @@ const FRONTIER_MAX_CONE: usize = 192;
 /// Work allowance per leg of a shallow frontier window.
 const FRONTIER_WORK: u64 = 1 << 14;
 /// Work allowance per lift inside the speculative [`prove_equal`] equality lens.
-const LENS_WORK: u64 = 1 << 15;
+pub(super) const LENS_WORK: u64 = 1 << 15;
 
 /// The pass's state for a call.
 #[derive(Default)]
@@ -195,6 +195,35 @@ pub(in crate::engine::pass) fn prove_equal(
     a: u32,
     b: u32,
     bits: u16,
+) -> Result<Option<Fin>, Stop> {
+    prove_equal_inner(r, cx, a, b, bits, LENS_WORK, false)
+}
+
+/// [`prove_equal`] capped at `max_work` algebra units per lift without overrunning the
+/// caller's remaining `pass_work` budget.
+#[cfg(feature = "prove")]
+pub(in crate::engine::pass) fn prove_equal_within(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    a: u32,
+    b: u32,
+    bits: u16,
+    max_work: u64,
+) -> Result<Option<Fin>, Stop> {
+    if max_work == 0 {
+        return Ok(None);
+    }
+    prove_equal_inner(r, cx, a, b, bits, max_work.min(LENS_WORK), true)
+}
+
+fn prove_equal_inner(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    a: u32,
+    b: u32,
+    bits: u16,
+    max_work: u64,
+    respect_caller: bool,
 ) -> Result<Option<Fin>, Stop> {
     let max_lens_nodes: usize = if r.words.turn { 192 } else { 64 };
     let wa = cx.wid(a);
@@ -256,64 +285,20 @@ pub(in crate::engine::pass) fn prove_equal(
         }
     }
     r.meter.charge(Counter::PassWork, nodes.len() as u64)?;
-    // Fast 2-point concrete counterexample filter when no external assumptions restrict inputs.
+    // Fast concrete counterexample filter when no external assumptions restrict inputs
+    // (`8` points for 1-bit words to suppress random collisions before lifting; `2` otherwise).
     if r.assumptions.is_none()
         && ((cx.meta[a as usize].ops | cx.meta[b as usize].ops)
             < crate::engine::dispatch::bit(OpCode::Ext1o0))
     {
         let w_ty = cx.width_of(a);
         let low = crate::facts::known::low_mask(w_ty, u32::from(bits));
-        let mut vals: IdMap<u32, [crate::BitVec; 2]> = IdMap::default();
-        let splitmix = |mut z: u64| -> u64 {
-            z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
+        let disproved = if w_ty.bits() == 1 {
+            fast_filter_disproves::<8>(cx, &nodes, a, b, &low)
+        } else {
+            fast_filter_disproves::<2>(cx, &nodes, a, b, &low)
         };
-        let mut ok_eval = true;
-        for &i in &nodes {
-            if cx.node(i).op.is_arr() {
-                ok_eval = false;
-                break;
-            }
-            let w_i = cx.width_of(i);
-            let seed = cx.meta[i as usize].shash;
-            let declared = cx.declared_at(i);
-            let mut out = [crate::BitVec::zero(w_i); 2];
-            for (k, slot) in out.iter_mut().enumerate() {
-                let at = |j: u32| {
-                    vals.get(&j)
-                        .map_or_else(|| crate::BitVec::zero(cx.width_of(j)), |arr| arr[k])
-                };
-                let sym = |_: &crate::SymbolKey, sw: crate::Width| {
-                    let s0 = splitmix(seed ^ (k as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
-                    let s1 = splitmix(s0);
-                    let mut limbs = [0u64; 8];
-                    limbs[0] = s0;
-                    limbs[1] = s1;
-                    let v = crate::BitVec::wrapping_from_limbs(sw, &limbs);
-                    Some(declared.map_or(v, |d| d.fit(&v)))
-                };
-                match cx.eval_node(i, at, sym) {
-                    Ok(v) => *slot = v,
-                    Err(_) => {
-                        ok_eval = false;
-                        break;
-                    }
-                }
-            }
-            if !ok_eval {
-                break;
-            }
-            vals.insert(i, out);
-        }
-        if ok_eval
-            && let (Some(va), Some(vb)) = (vals.get(&a), vals.get(&b))
-            && (0..2).any(|k| {
-                let diff = crate::BitVec::bin_unchecked(crate::BinOp::Xor, &va[k], &vb[k]);
-                !crate::facts::known::bv_and(&diff, &low).is_zero()
-            })
-        {
+        if disproved {
             r.words.proved.insert(key, None);
             return Ok(None);
         }
@@ -329,7 +314,7 @@ pub(in crate::engine::pass) fn prove_equal(
                         cx: &mut Context,
                         mut lift: lift::Lift|
      -> Result<(Option<Fin>, bool, bool), Stop> {
-        let local = LENS_WORK.min(MAX_WORK.saturating_sub(r.words.work));
+        let local = max_work.min(MAX_WORK.saturating_sub(r.words.work));
         if local == 0 {
             limited = true;
             return Ok((None, false, false));
@@ -339,7 +324,16 @@ pub(in crate::engine::pass) fn prove_equal(
         }
         // This lens charges one pass unit per algebra unit, including its final comparison.
         let caller = r.meter.left_in(|m| m.pass_work);
-        lift.alg.allow_work(local.min(caller.saturating_add(1)));
+        let cap = if respect_caller {
+            local.min(caller)
+        } else {
+            local.min(caller.saturating_add(1))
+        };
+        if cap == 0 {
+            limited = true;
+            return Ok((None, false, false));
+        }
+        lift.alg.allow_work(cap);
         for &i in &nodes {
             lift.read(cx, i);
             if lift.alg.limited {
@@ -386,6 +380,60 @@ pub(in crate::engine::pass) fn prove_equal(
         r.words.proved.insert(key, None);
     }
     Ok(None)
+}
+
+/// Evaluates `nodes` at `K` deterministic points to reject unequal `a == b` pairs in the low
+/// bits before lifting into [`lift::Lift`].
+fn fast_filter_disproves<const K: usize>(
+    cx: &Context,
+    nodes: &[u32],
+    a: u32,
+    b: u32,
+    low: &crate::BitVec,
+) -> bool {
+    let mut vals: IdMap<u32, [crate::BitVec; K]> = IdMap::default();
+    let splitmix = |mut z: u64| -> u64 {
+        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    for &i in nodes {
+        if cx.node(i).op.is_arr() {
+            return false;
+        }
+        let w_i = cx.width_of(i);
+        let seed = cx.meta[i as usize].shash;
+        let declared = cx.declared_at(i);
+        let mut out = [crate::BitVec::zero(w_i); K];
+        for (k, slot) in out.iter_mut().enumerate() {
+            let at = |j: u32| {
+                vals.get(&j)
+                    .map_or_else(|| crate::BitVec::zero(cx.width_of(j)), |arr| arr[k])
+            };
+            let sym = |_: &crate::SymbolKey, sw: crate::Width| {
+                let s0 = splitmix(seed ^ (k as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
+                let s1 = splitmix(s0);
+                let mut limbs = [0u64; 8];
+                limbs[0] = s0;
+                limbs[1] = s1;
+                let v = crate::BitVec::wrapping_from_limbs(sw, &limbs);
+                Some(declared.map_or(v, |d| d.fit(&v)))
+            };
+            match cx.eval_node(i, at, sym) {
+                Ok(v) => *slot = v,
+                Err(_) => return false,
+            }
+        }
+        vals.insert(i, out);
+    }
+    let (Some(va), Some(vb)) = (vals.get(&a), vals.get(&b)) else {
+        return false;
+    };
+    (0..K).any(|k| {
+        let diff = crate::BitVec::bin_unchecked(crate::BinOp::Xor, &va[k], &vb[k]);
+        !crate::facts::known::bv_and(&diff, low).is_zero()
+    })
 }
 
 /// What the questions at a root found (see `answers`).
@@ -1405,7 +1453,8 @@ mod budget_tests {
             .strategy(Strategy::new("words", vec![Phase::Words]))
             .build()
             .unwrap();
-        let make = |budget| Runner::new(&eng.inner, Meter::new(budget, None), None, None, None, &[]);
+        let make =
+            |budget| Runner::new(&eng.inner, Meter::new(budget, None), None, None, None, &[]);
 
         let r_unlim = make(Budget::UNLIMITED);
         assert_eq!(call_work_cap(&r_unlim), MAX_WORK);
@@ -1456,7 +1505,11 @@ mod budget_tests {
         let e = cx.parse(&terms.join(" + "), &opts).unwrap();
 
         let out = eng
-            .run(&mut cx, &[e], Run::default().with_per_call(Budget::fuel(200_000)))
+            .run(
+                &mut cx,
+                &[e],
+                Run::default().with_per_call(Budget::fuel(200_000)),
+            )
             .unwrap();
         assert_ne!(
             out.roots[0].end,

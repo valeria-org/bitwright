@@ -172,11 +172,12 @@ impl Pred {
 /// Whether the cones of `roots` (within [`MAX_OPS`] nodes) have a product of two values that
 /// are not constants, which every search needs: a look that allocates nothing, before compiling.
 fn has_product(cx: &Context, roots: &[u32]) -> bool {
+    let mul_bit = crate::engine::dispatch::bit(OpCode::Mul);
     let mut seen = [0u32; MAX_OPS];
     let mut stack = [0u32; MAX_OPS];
     let (mut n, mut top) = (0, 0);
     for &r in roots {
-        if !seen[..n].contains(&r) {
+        if cx.meta[r as usize].ops & mul_bit != 0 && !seen[..n].contains(&r) {
             (seen[n], stack[top]) = (r, r);
             n += 1;
             top += 1;
@@ -196,7 +197,7 @@ fn has_product(cx: &Context, roots: &[u32]) -> bool {
             return true;
         }
         for c in node.children() {
-            if seen[..n].contains(&c) {
+            if cx.meta[c as usize].ops & mul_bit == 0 || seen[..n].contains(&c) {
                 continue;
             }
             if n == MAX_OPS {
@@ -350,13 +351,7 @@ impl Prog {
             _ => None,
         };
         let (deps, closed, fixed, shift, nz_bits) = match op {
-            Op::Leaf(i) => (
-                1u8 << i,
-                true,
-                u32::from(self.leaves[i]),
-                0,
-                u32::from(w),
-            ),
+            Op::Leaf(i) => (1u8 << i, true, u32::from(self.leaves[i]), 0, u32::from(w)),
             Op::Const(c) => (0, true, 0, 0, bit_len(c)),
             Op::Un(u, a) => {
                 let low_ok = matches!(u, UnOp::Not | UnOp::Neg);
@@ -1430,9 +1425,7 @@ pub(super) fn low_bit_recover(cx: &Context, n: u32) -> (Option<LowBitRecovery>, 
             }
         }
         let width = hi - lo + 1;
-        let reduced: Vec<bool> = (0..(1usize << width))
-            .map(|idx| tbl[idx << lo])
-            .collect();
+        let reduced: Vec<bool> = (0..(1usize << width)).map(|idx| tbl[idx << lo]).collect();
         (lo as u16, width as u16, reduced)
     };
     let is_single_cmp = |w: u16, tbl: &[bool]| -> bool {
@@ -1473,6 +1466,7 @@ pub(super) fn low_bit_recover(cx: &Context, n: u32) -> (Option<LowBitRecovery>, 
         if !candidates.is_empty() {
             let mut u_vals: Vec<Vec<usize>> = vec![vec![0; size]; candidates.len()];
             let mut ok = vec![true; candidates.len()];
+            #[allow(clippy::needless_range_loop)]
             for r in 0..size {
                 let _ = eval_low(&p, k, &[r as u128], &mut vals);
                 for (ci, &u_idx) in candidates.iter().enumerate() {
@@ -1506,9 +1500,7 @@ pub(super) fn low_bit_recover(cx: &Context, n: u32) -> (Option<LowBitRecovery>, 
                     continue;
                 }
                 let (lo, w, red) = min_window(&u_table);
-                if is_single_cmp(w, &red)
-                    && (!is_single_cmp(best_w, &best_truth) || w < best_w)
-                {
+                if is_single_cmp(w, &red) && (!is_single_cmp(best_w, &best_truth) || w < best_w) {
                     best_leaf = p.node_ids[u_idx];
                     best_lo = lo;
                     best_w = w;

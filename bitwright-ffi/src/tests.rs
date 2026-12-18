@@ -1908,7 +1908,7 @@ mod compiler {
         assert_eq!(RELEASED.load(Ordering::SeqCst), released);
     }
 
-    /// Exercises every site accessor at `urem(x, 7)` nodes: `x` wider than 8 bits is left.
+    /// Exercises every site accessor at `urem(x, 1000)` nodes: `x` wider than 8 bits is left.
     unsafe extern "C" fn inspect(user: *mut c_void, s: *mut BwSite, e: u64) -> u64 {
         let seen = unsafe { &*(user as *const AtomicUsize) };
         unsafe {
@@ -1922,13 +1922,13 @@ mod compiler {
             assert_eq!(bw_site_width(s, e ^ (1 << 40)), 0);
             let mut v = val(1, 0);
             assert!(bw_site_const_value(s, c, &mut v));
-            assert_eq!((v.width, v.limbs[0]), (32, 7));
+            assert_eq!((v.width, v.limbs[0]), (32, 1000));
             assert!(!bw_site_const_value(s, x, &mut v));
             let mut u = 0;
             assert!(!bw_site_as_u64(s, x, &mut u));
             let p = bw_site_print(s, e, 0);
             assert!(!p.is_null());
-            assert_eq!(take(p), "urem(zext<32>(b), 7)");
+            assert_eq!(take(p), "urem(zext<32>(b), 1000)");
             assert!(bw_site_print(s, 0, 0).is_null());
             let mut n = blank_node();
             assert!(!bw_site_node(s, 0, &mut n));
@@ -1965,7 +1965,7 @@ mod compiler {
     fn the_site_accessors() {
         let cx = Cx::new();
         cx.sym("b", 8);
-        let e = cx.parse("urem(zext<32>(b), 7)", 32);
+        let e = cx.parse("urem(zext<32>(b), 1000)", 32);
         let seen = AtomicUsize::new(0);
         let name = cstr("acme.inspect");
         let mut rw = rewrite(&name, inspect);

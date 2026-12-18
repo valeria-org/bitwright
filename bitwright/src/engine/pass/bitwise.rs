@@ -7309,12 +7309,12 @@ pub(super) fn emit_swar_from_anchor(
                 }
                 _ => base_w,
             };
-            let uh_src =
-                if (pre0_all & mask_h) == 0 && (cond.is_none() || (pre1_all & mask_h) == 0) {
-                    base_w
-                } else {
-                    u
-                };
+            let uh_src = if (pre0_all & mask_h) == 0 && (cond.is_none() || (pre1_all & mask_h) == 0)
+            {
+                base_w
+            } else {
+                u
+            };
             (u, uh_src)
         };
         let ml = cx.mk_const_u64(w, mask_l)?;
@@ -7668,7 +7668,8 @@ mod tests {
                 let e = cx.parse(src, &ParseOptions::width(Width::W64)).unwrap();
                 let out = engine.simplify(&mut cx, e).unwrap();
                 assert_eq!(
-                    out.expr, e,
+                    out.expr,
+                    e,
                     "equal-size SWAR churn under {sharing:?}: {}",
                     cx.display(out.expr)
                 );
@@ -7678,7 +7679,9 @@ mod tests {
             // eliminating the outer XOR.
             let mut cx = Context::new();
             let shrink_src = "((v:64 ^ 0x8182838485868788) & 0x7f7f7f7f7f7f7f7f) + 0x1112131415161718 ^ v & 0x8080808080808080 ^ 0x8080808080808080";
-            let e = cx.parse(shrink_src, &ParseOptions::width(Width::W64)).unwrap();
+            let e = cx
+                .parse(shrink_src, &ParseOptions::width(Width::W64))
+                .unwrap();
             let before_nodes = size_of(&mut cx, e);
             let out = engine.simplify(&mut cx, e).unwrap();
             assert!(
@@ -7690,7 +7693,9 @@ mod tests {
             // Multi-lane split byte-add still collapses cleanly into a single SWAR adder.
             let mut cx = Context::new();
             let split_src = "concat(extract<24, 8>(x:32) + 0x11, concat(extract<16, 8>(x) + 0x22, concat(extract<8, 8>(x) + 0x33, trunc<8>(x) + 0x44)))";
-            let e = cx.parse(split_src, &ParseOptions::width(Width::W32)).unwrap();
+            let e = cx
+                .parse(split_src, &ParseOptions::width(Width::W32))
+                .unwrap();
             let before_nodes = size_of(&mut cx, e);
             let out = engine.simplify(&mut cx, e).unwrap();
             assert!(

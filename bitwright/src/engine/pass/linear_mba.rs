@@ -225,6 +225,15 @@ pub(crate) struct Scratch {
     /// Set once `solve_lane_linear_mba` collapses a sum in this call so its immediate bitwise
     /// parent can pack into one canonical SWAR adder before `Phase::Mba` runs.
     lane_solved: bool,
+    /// Immutable per-node cache for [`defers`]: `None` if `region` overflowed/failed,
+    /// `Some(fit)` if `region` succeeded and `fit` says whether the parent owns this mixed region.
+    defer_fit: IdMap<u32, Option<bool>>,
+    /// Immutable negative caches for additive sub-solvers (after passing `chain_parent`).
+    select_coeff_none: crate::hash::IdSet<u32>,
+    masked_none: crate::hash::IdSet<u32>,
+    lane_none: crate::hash::IdSet<u32>,
+    /// Nodes whose unbounded top-level `solve` returned `Fin::FINAL` with no `declined` entry.
+    step_none: crate::hash::IdSet<u32>,
     /// Reusable workspace for bit-position arbitrary-mask linear MBA proving & normalization.
     bitpos: super::bitpos_mba::LinearWorkspace,
 }
@@ -1346,10 +1355,17 @@ fn defers(r: &mut Runner<'_, '_>, cx: &Context, n: u32) -> Option<u32> {
     {
         return None;
     }
-    match region(cx, p, &mut r.linear_mba) {
-        Some(pr) => {
-            (pr.mixed && !pr.bounds.is_empty() && pr.bounds.len() <= MAX_ATOMS).then_some(p)
+    let cached = match r.linear_mba.defer_fit.get(&p) {
+        Some(&c) => c,
+        None => {
+            let computed = region(cx, p, &mut r.linear_mba)
+                .map(|pr| pr.mixed && !pr.bounds.is_empty() && pr.bounds.len() <= MAX_ATOMS);
+            r.linear_mba.defer_fit.insert(p, computed);
+            computed
         }
+    };
+    match cached {
+        Some(fit) => fit.then_some(p),
         // When the parent overflows `MAX_ATOMS`, still defer mixed chain links up to the top of
         // the chain so `solve_split_orthogonal` can solve the whole sum once instead of every
         // 7/8-atom interior prefix paying `2^t` signature work (if the top declines, `held_back`
@@ -3001,6 +3017,22 @@ fn solve_select_coeff_mba(
     {
         return Ok(None);
     }
+    if max_sig_work.is_none() && r.linear_mba.select_coeff_none.contains(&n) {
+        return Ok(None);
+    }
+    let out = solve_select_coeff_mba_inner(r, cx, n, max_sig_work)?;
+    if out.is_none() && max_sig_work.is_none() {
+        r.linear_mba.select_coeff_none.insert(n);
+    }
+    Ok(out)
+}
+
+fn solve_select_coeff_mba_inner(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+    max_sig_work: Option<u64>,
+) -> Result<Option<Step>, Stop> {
     let mut spine: Vec<u32> = Vec::new();
     let mut selects: Vec<u32> = Vec::new();
     let mut seen: IdMap<u32, ()> = IdMap::default();
@@ -3218,6 +3250,21 @@ fn solve_masked_linear_mba(
     {
         return Ok(None);
     }
+    if r.linear_mba.masked_none.contains(&n) {
+        return Ok(None);
+    }
+    let out = solve_masked_linear_mba_inner(r, cx, n)?;
+    if out.is_none() {
+        r.linear_mba.masked_none.insert(n);
+    }
+    Ok(out)
+}
+
+fn solve_masked_linear_mba_inner(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+) -> Result<Option<Step>, Stop> {
     let Some((const_part, mut affine_terms, masked_terms, stops, original, form_fin)) =
         masked_linear_form(r, cx, n, cx.wid(n))?
     else {
@@ -3256,11 +3303,6 @@ fn solve_lane_linear_mba(
     cx: &mut Context,
     n: u32,
 ) -> Result<Option<Step>, Stop> {
-    use super::bitwise::{
-        BitLane, LaneSig, complementary_conds, emit_swar_from_anchor, extract_mod_add_lane,
-        lane_sig_of,
-    };
-
     if !matches!(cx.node(n).op, OpCode::Add | OpCode::Sub) {
         return Ok(None);
     }
@@ -3274,6 +3316,26 @@ fn solve_lane_linear_mba(
     if !(8..=64).contains(&w) {
         return Ok(None);
     }
+    if r.linear_mba.lane_none.contains(&n) {
+        return Ok(None);
+    }
+    let out = solve_lane_linear_mba_inner(r, cx, n, w)?;
+    if out.is_none() {
+        r.linear_mba.lane_none.insert(n);
+    }
+    Ok(out)
+}
+
+fn solve_lane_linear_mba_inner(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+    w: u16,
+) -> Result<Option<Step>, Stop> {
+    use super::bitwise::{
+        BitLane, LaneSig, complementary_conds, emit_swar_from_anchor, extract_mod_add_lane,
+        lane_sig_of,
+    };
     let Some((bias_bv, mut terms)) = flatten_top_linear(cx, n) else {
         return Ok(None);
     };
@@ -5135,6 +5197,44 @@ fn solve(
 ) -> Result<(Step, Option<u32>), Stop> {
     let op = cx.node(n).op;
     if commit
+        && max_sig_work.is_none()
+        && matches!(
+            op,
+            OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Neg | OpCode::Shl
+        )
+        && !r.linear_mba.declined.contains_key(&n)
+        && r.linear_mba.step_none.contains(&n)
+    {
+        return Ok((Step::Normal(Fin::FINAL), None));
+    }
+    let out = solve_inner(r, cx, n, commit, max_sig_work)?;
+    if commit
+        && max_sig_work.is_none()
+        && matches!(
+            op,
+            OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Neg | OpCode::Shl
+        )
+        && matches!(&out, (Step::Normal(fin), None) if fin.done && fin.why.is_none())
+        && !r.linear_mba.declined.contains_key(&n)
+        && !r
+            .chain_parent
+            .get(&n)
+            .is_some_and(|&p| matches!(cx.node(p).op, OpCode::Add | OpCode::Sub | OpCode::Neg))
+    {
+        r.linear_mba.step_none.insert(n);
+    }
+    Ok(out)
+}
+
+fn solve_inner(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    n: u32,
+    commit: bool,
+    max_sig_work: Option<u64>,
+) -> Result<(Step, Option<u32>), Stop> {
+    let op = cx.node(n).op;
+    if commit
         && op == OpCode::Mul
         && let Some(step @ Step::To(..)) = solve_bitpos_mba(r, cx, n, max_sig_work, true)?
     {
@@ -5567,29 +5667,30 @@ pub(super) fn simplify_prefix(
         }
         return Ok(None);
     };
-    let try_bitpos_prefix = |r: &mut Runner<'_, '_>, cx: &mut Context| -> Result<Option<u32>, Stop> {
-        if !has_bitpos_candidate(cx, n) {
-            return Ok(None);
-        }
-        let cap = (r.meter.left_in(|b| b.pass_work) / 16).min(1 << 11);
-        if cap < 64 {
-            return Ok(None);
-        }
-        let bcfg = super::bitpos_mba::LinearConfig::default().with_max_work(cap);
-        let mut work = 0u64;
-        r.linear_mba.bitpos.proof_cut = false;
-        let res = super::bitpos_mba::normalize_linear_mod_engine(
-            cx,
-            n,
-            k,
-            &bcfg,
-            &mut r.linear_mba.bitpos,
-            &mut work,
-        )
-        .map_err(Stop::Error)?;
-        r.meter.charge(Counter::PassWork, work)?;
-        Ok(res.filter(|&e| e != n))
-    };
+    let try_bitpos_prefix =
+        |r: &mut Runner<'_, '_>, cx: &mut Context| -> Result<Option<u32>, Stop> {
+            if !has_bitpos_candidate(cx, n) {
+                return Ok(None);
+            }
+            let cap = (r.meter.left_in(|b| b.pass_work) / 16).min(1 << 11);
+            if cap < 64 {
+                return Ok(None);
+            }
+            let bcfg = super::bitpos_mba::LinearConfig::default().with_max_work(cap);
+            let mut work = 0u64;
+            r.linear_mba.bitpos.proof_cut = false;
+            let res = super::bitpos_mba::normalize_linear_mod_engine(
+                cx,
+                n,
+                k,
+                &bcfg,
+                &mut r.linear_mba.bitpos,
+                &mut work,
+            )
+            .map_err(Stop::Error)?;
+            r.meter.charge(Counter::PassWork, work)?;
+            Ok(res.filter(|&e| e != n))
+        };
     if !reg.mixed || !reg.lifts.is_empty() || reg.atoms.is_empty() || reg.order.len() < 3 {
         if let Some(e) = try_bitpos_prefix(r, cx)? {
             return Ok(Some(e));

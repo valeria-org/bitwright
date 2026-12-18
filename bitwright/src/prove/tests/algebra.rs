@@ -151,3 +151,22 @@ fn an_addition_is_left_to_the_search_within_the_allowance() {
     assert!(matches!(out, Outcome::Proved(_)), "{out:?}");
     assert_eq!(stats.algebra, Algebra::default());
 }
+
+#[test]
+fn common_multiplier_cancels_when_inner_factors_prove_equal() {
+    let mut cx = Context::new();
+    let o = ParseOptions::width(Width::W32);
+    let proved = cx
+        .parse(
+            "(m * (select(c, 0x99d0a12c:32, 0x99d0a129:32) >>u 5)) ^ (m * (0x99d0a120:32 >>u 5)) == 0",
+            &o,
+        )
+        .unwrap();
+    let out = valid(&mut cx, proved, &Config::default()).unwrap();
+    assert!(matches!(out, Outcome::Proved(_)), "{out:?}");
+
+    // Unequal inner factors with an even common multiplier must stay non-proved/refuted cleanly.
+    let eq_unequal = cx.parse("(x << 1) * y == (x << 1) * z", &o).unwrap();
+    let out_neq = valid(&mut cx, eq_unequal, &Config::default()).unwrap();
+    assert!(matches!(out_neq, Outcome::Refuted(_)), "{out_neq:?}");
+}

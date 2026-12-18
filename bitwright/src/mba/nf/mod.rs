@@ -607,7 +607,7 @@ struct Pass<'p> {
     /// `Def::Shift`).
     atom_nf: Vec<Option<Poly>>,
     /// Atoms by what identifies them.
-    atom_of: HashMap<AtomKey, u32>,
+    atom_of: crate::hash::IdMap<AtomKey, u32>,
     /// Normal forms of the operands of products: factors worth trying when rendering.
     factors: Vec<Poly>,
     /// Every node's values at the refutation sample (up to 64 bits), computed on first need,
@@ -2046,23 +2046,42 @@ fn normalize(
     let Some(w) = input.width() else {
         return Err(Decline::Unsupported("empty"));
     };
+    // Operators other than casts have operands of their own width, so nodes of another width
+    // are only below casts, whose atoms render them as they are.
+    if input.vars().len() > opts.max_atoms.min(64) as usize {
+        tally.declined_atoms += 1;
+        return Err(Decline::Unsupported("too many variables"));
+    }
     // Bitwise operations with constants that read only bits the facts know are read as
     // arithmetic first (as the certificates read them) where that leaves fewer bit classes:
     // `x·−100 | 1` is `x·−100 + 1`, a polynomial in `x`. (With as many classes, the question
     // stays as asked: its own spelling is often the better start.)
-    let classes_of = |m: &MbaExpr| {
+    let prep = |m: &MbaExpr| {
         let live = live(m);
-        let consts = class_constants(m, &live, &certify::constants(m.nodes()), w);
-        Classes::new(w, &consts, opts.max_classes as usize).map_or(usize::MAX, |c| c.len())
+        let cst = certify::constants(m.nodes());
+        let consts = class_constants(m, &live, &cst, w);
+        let classes = Classes::new(w, &consts, opts.max_classes as usize);
+        (live, cst, consts, classes)
     };
-    let lowered = certify::lower_known_bits(input).filter(|l| classes_of(l) < classes_of(input));
+    let in_prep = prep(input);
+    let in_len = in_prep.3.as_ref().map_or(usize::MAX, |c| c.len());
+    let mut lowered_expr = certify::lower_known_bits(input);
+    let low_prep = lowered_expr.as_ref().and_then(|l| {
+        let lp = prep(l);
+        (lp.3.as_ref().map_or(usize::MAX, |c| c.len()) < in_len).then_some(lp)
+    });
+    if low_prep.is_none() {
+        lowered_expr = None;
+    }
+    let lowered = lowered_expr;
     tally.lowered += u64::from(lowered.is_some());
-    let p = lowered.as_ref().unwrap_or(input);
+    // Answers are measured against the question as asked.
+    let lowered_input_cost = low_prep.as_ref().map(|_| canonical(input, &in_prep.0).1);
+    let (p, (live, cst, mut consts, mut initial_classes)) = match (&lowered, low_prep) {
+        (Some(l), Some(lp)) => (l, lp),
+        _ => (input, in_prep),
+    };
     let nodes = p.nodes();
-    let live = live(p);
-    let cst = certify::constants(nodes);
-    // Operators other than casts have operands of their own width, so nodes of another width
-    // are only below casts, whose atoms render them as they are.
     if p.vars().len() > opts.max_atoms.min(64) as usize {
         tally.declined_atoms += 1;
         return Err(Decline::Unsupported("too many variables"));
@@ -2083,7 +2102,6 @@ fn normalize(
         work.charge(nodes.len() as u64 + facts)
             .map_err(|()| Decline::Exhausted)?;
     }
-    let mut consts = class_constants(p, &live, &cst, w);
     let (canon, cost) = canonical(p, &live);
     let mut whole_bits = vec![false; nodes.len()];
     for (n, &used) in nodes.iter().zip(&live) {
@@ -2100,14 +2118,13 @@ fn normalize(
             }
         }
     }
-    // Answers are measured against the question as asked.
-    let input_cost = match lowered {
-        Some(_) => canonical(input, &self::live(input)).1,
-        None => cost,
-    };
+    let input_cost = lowered_input_cost.unwrap_or(cost);
     let mut refinements = 0usize;
     let (mut pass, mut nf) = loop {
-        let Some(classes) = Classes::new(w, &consts, opts.max_classes as usize) else {
+        let Some(classes) = initial_classes
+            .take()
+            .or_else(|| Classes::new(w, &consts, opts.max_classes as usize))
+        else {
             tally.declined_classes += 1;
             return Err(Decline::Unsupported("too many bit classes"));
         };
@@ -2126,7 +2143,7 @@ fn normalize(
             forms: vec![None; nodes.len()],
             atoms: (0..p.vars().len() as u32).map(Def::Var).collect(),
             atom_nf: vec![None; p.vars().len()],
-            atom_of: HashMap::new(),
+            atom_of: crate::hash::IdMap::default(),
             factors: Vec::new(),
             sample: None,
             discoveries: 0,

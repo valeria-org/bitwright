@@ -1131,7 +1131,9 @@ pub(crate) struct Blaster<'c> {
     expansions: IdMap<u32, u32>,
     lowered: IdMap<ExtCallKey, LoweredCall>,
     expanding: IdSet<u32>,
-    udivrem_cache: IdMap<(u32, u32), (Bits, Bits)>,
+    udivrem_bits_cache: IdMap<(Bits, Bits), (Bits, Bits)>,
+    abstract_heavy: bool,
+    abstract_ops: IdMap<(OpCode, Bits, Bits), Bits>,
     max_nodes: usize,
     /// Blasting stopped at `max_nodes`.
     too_large: bool,
@@ -1158,7 +1160,9 @@ impl<'c> Blaster<'c> {
             expansions: IdMap::default(),
             lowered: IdMap::default(),
             expanding: IdSet::default(),
-            udivrem_cache: IdMap::default(),
+            udivrem_bits_cache: IdMap::default(),
+            abstract_heavy: false,
+            abstract_ops: IdMap::default(),
             max_nodes,
             too_large: false,
         }
@@ -1564,6 +1568,38 @@ impl<'c> Blaster<'c> {
                         self.selectors.extend(unknown);
                     }
                 }
+                if self.abstract_heavy
+                    && matches!(
+                        op,
+                        OpCode::UDiv | OpCode::URem | OpCode::SDiv | OpCode::SRem
+                    )
+                    && n.width >= 16
+                    && !self.cx.is_const(n.b)
+                {
+                    let key = (op, a.clone(), b.clone());
+                    return Ok(self
+                        .abstract_ops
+                        .entry(key)
+                        .or_insert_with(|| (0..w).map(|_| g.input()).collect())
+                        .clone());
+                }
+                if self.abstract_heavy
+                    && matches!(op, OpCode::Mul | OpCode::UMulHi | OpCode::SMulHi)
+                    && n.width >= 32
+                    && !self.cx.is_const(n.a)
+                    && !self.cx.is_const(n.b)
+                {
+                    let key = if a <= b {
+                        (op, a.clone(), b.clone())
+                    } else {
+                        (op, b.clone(), a.clone())
+                    };
+                    return Ok(self
+                        .abstract_ops
+                        .entry(key)
+                        .or_insert_with(|| (0..w).map(|_| g.input()).collect())
+                        .clone());
+                }
                 match op {
                     OpCode::Add if self.compact_adders => add_compact(g, a, b),
                     OpCode::Add => add(g, a, b),
@@ -1579,20 +1615,33 @@ impl<'c> Blaster<'c> {
                     }
                     OpCode::SMulHi => mulhi(g, a, b, true),
                     OpCode::UDiv | OpCode::URem => {
-                        use std::collections::hash_map::Entry;
-                        let qr = match self.udivrem_cache.entry((n.a, n.b)) {
-                            Entry::Occupied(entry) => entry.into_mut(),
-                            Entry::Vacant(entry) => {
-                                let Some(qr) =
-                                    g.bounded_gates(self.max_nodes, |g| udivrem(g, a, b))
-                                else {
-                                    self.too_large = true;
-                                    return Err(Error::Unsupported(
-                                        "the circuit is too large".into(),
-                                    ));
-                                };
-                                entry.insert(qr)
-                            }
+                        let key = (a.clone(), b.clone());
+                        let qr = if let Some(entry) = self.udivrem_bits_cache.get(&key) {
+                            entry
+                        } else {
+                            let eff = (0..a.len())
+                                .rev()
+                                .find(|&k| a[k] != aig::FALSE || b[k] != aig::FALSE)
+                                .map_or(1, |k| k + 1);
+                            let Some(built) = g.bounded_gates(self.max_nodes, |g| {
+                                let (mut q, mut r) = udivrem(g, &a[..eff], &b[..eff]);
+                                if eff < a.len() {
+                                    // Exact zero-extension when leading bits are constant zero:
+                                    // SMT-LIB `udiv(a, 0) == all-ones` (`b_zero = 1`), `urem(a, 0) == a` (`0`).
+                                    let b_nonzero = b[..eff]
+                                        .iter()
+                                        .copied()
+                                        .fold(aig::FALSE, |acc, bit| g.or(acc, bit));
+                                    let b_zero = b_nonzero ^ 1;
+                                    q.resize(a.len(), b_zero);
+                                    r.resize(a.len(), aig::FALSE);
+                                }
+                                (q, r)
+                            }) else {
+                                self.too_large = true;
+                                return Err(Error::Unsupported("the circuit is too large".into()));
+                            };
+                            self.udivrem_bits_cache.entry(key).or_insert(built)
                         };
                         if op == OpCode::UDiv {
                             qr.0.clone()
@@ -2252,6 +2301,22 @@ impl Question {
             q.stats.rewritten = true;
             return decided(q, Outcome::Proved(None));
         }
+        if cfg.simplify
+            && !cfg.certificate
+            && !env.escalated
+            && !env.in_lane_proof
+            && try_prove_common_mul_factor(
+                cx,
+                goal_node,
+                assumptions,
+                cfg,
+                env,
+                &mut q.stats.simplification,
+            )?
+        {
+            q.stats.rewritten = true;
+            return decided(q, Outcome::Proved(None));
+        }
         // Reserve at least one ordinary circuit batch. Sample the *original implication*
         // so even constraints hidden inside the predicate participate in witness validation.
         // With external premises, reserve the second batch for the scoped
@@ -2313,6 +2378,7 @@ impl Question {
                 goal_node,
                 assumptions,
                 (cfg.simplify_budget.node_visits / 4).clamp(1, opaque::LARGE),
+                cfg.affine_bits_max_bits != 0,
             )?
         {
             let goal = cx.handle(goal_node);
@@ -2327,24 +2393,51 @@ impl Question {
                 after: None,
                 ..env
             };
+            let at_needle = match check.common {
+                true => cx.un(crate::UnOp::Not, g)?,
+                false => g,
+            };
             let common = Question::build(cx, common_p, assumptions, &[], cfg, inner)?;
             // (A side that fails where the check has its common value fails the question; the
             // other side is then not asked.)
-            if let Some(Outcome::Refuted(model)) = common.outcome()
-                && let Some(o) = q.side_refuted(cx, model.clone())?
-            {
-                q.stats = Stats {
-                    opaque: true,
-                    ..common.stats
-                };
-                return decided(q, o);
+            match common.outcome() {
+                Some(Outcome::Refuted(model)) => {
+                    let o = q
+                        .side_refuted(cx, model.clone())?
+                        .unwrap_or(Outcome::Unknown(Unknown::Opaque));
+                    q.stats = Stats {
+                        opaque: true,
+                        ..common.stats
+                    };
+                    return decided(q, o);
+                }
+                Some(Outcome::Unknown(Unknown::Guarded { unless, why, .. })) => {
+                    let combined = cx.bin(crate::BinOp::Or, at_needle, *unless)?;
+                    q.stats = Stats {
+                        opaque: true,
+                        ..common.stats
+                    };
+                    return decided(
+                        q,
+                        Outcome::Unknown(Unknown::Guarded {
+                            unless: combined,
+                            exact: false,
+                            why: why.clone(),
+                        }),
+                    );
+                }
+                Some(Outcome::Unknown(u)) => {
+                    q.stats = Stats {
+                        opaque: true,
+                        ..common.stats
+                    };
+                    return decided(q, Outcome::Unknown(u.clone()));
+                }
+                Some(Outcome::Proved(_)) | None => {}
             }
             let needle = Question::build(cx, needle_p, assumptions, &[], cfg, inner)?;
             q.sides = Some(Box::new(Sides {
-                at_needle: match check.common {
-                    true => cx.un(crate::UnOp::Not, g)?,
-                    false => g,
-                },
+                at_needle,
                 needle_p,
                 common,
                 needle,
@@ -2470,6 +2563,51 @@ impl Question {
                     complete_model(cx, q.root, &mut model)?;
                     let outcome = q.refuted(cx, model)?;
                     return decided(q, outcome);
+                }
+            }
+            if !env.escalated
+                && (cfg.simplify_budget.node_visits >= 65_536
+                    || (cfg.simplify_budget.node_visits >= 16_384
+                        && cx.node(goal_node).op == OpCode::Eq))
+            {
+                let mut roots_handles = Vec::with_capacity(1 + cons.len());
+                roots_handles.push(cx.handle(goal_node));
+                for &c in &cons {
+                    roots_handles.push(cx.handle(c));
+                }
+                let (max_dag, max_nodes, max_conflicts, max_props) =
+                    if cfg.simplify_budget.node_visits >= 262_144 || !cons.is_empty() {
+                        (1_536u32, 32_768usize, 512u64, 32_768u64)
+                    } else {
+                        (1_024u32, 16_384usize, 256u64, 8_192u64)
+                    };
+                if matches!(
+                    cx.dag_size(&roots_handles, max_dag)?,
+                    crate::expr::Bounded::Exact(n) if n >= 128 && n <= max_dag
+                ) {
+                    match try_bounded_sat_probe(
+                        cx,
+                        goal_node,
+                        &cons,
+                        cfg,
+                        env.deadline,
+                        true,
+                        cfg.max_nodes.min(max_nodes),
+                        cfg.max_conflicts.min(max_conflicts),
+                        cfg.max_propagations.min(max_props),
+                        true,
+                    )? {
+                        Some(ProbeOutcome::Proved) => {
+                            return decided(q, Outcome::Proved(None));
+                        }
+                        Some(ProbeOutcome::Refuted(mut model)) => {
+                            complete_model(cx, q.root, &mut model)?;
+                            if let Some(outcome) = q.try_refuted(cx, model)? {
+                                return decided(q, outcome);
+                            }
+                        }
+                        None => {}
+                    }
                 }
             }
             // A lone expensive word compared to a literal can normalize better before
@@ -2600,15 +2738,19 @@ impl Question {
                 }
                 if cfg.respell && !env.escalated && deduped.len() >= 2 && deduped.len() <= 16 {
                     let mut changed_units = false;
+                    let mut shared_proofs = respelled::MAX_PROOFS;
                     let mut extras = Vec::with_capacity(deduped.len().saturating_sub(1));
                     for idx in 0..deduped.len() {
+                        if shared_proofs == 0 {
+                            break;
+                        }
                         extras.clear();
                         for (j, &u) in deduped.iter().enumerate() {
                             if j != idx {
                                 extras.push((u, true));
                             }
                         }
-                        let next = respelled::before_simplification(
+                        let next = respelled::before_simplification_with_budget(
                             cx,
                             deduped[idx],
                             assumptions,
@@ -2617,6 +2759,7 @@ impl Question {
                             engine,
                             &mut allowance,
                             env.deadline,
+                            &mut shared_proofs,
                         )?;
                         if next != deduped[idx] {
                             deduped[idx] = next;
@@ -3349,7 +3492,7 @@ impl Question {
                     && !cfg.certificate
                     && env.opaque != 0
                     && matches!(out.end, crate::engine::End::BudgetTerminated(_))
-                    && opaque::find(cx, s, assumptions, 1)?.is_some();
+                    && opaque::find(cx, s, assumptions, 1, false)?.is_some();
                 if !proved
                     && !cons.is_empty()
                     && !skip_joint_opaque
@@ -3743,6 +3886,22 @@ impl Question {
             q.stats.rewritten = true;
             return decided(q, Outcome::Proved(None));
         }
+        if cfg.simplify
+            && !cfg.certificate
+            && !env.escalated
+            && !env.in_lane_proof
+            && try_prove_common_mul_factor(
+                cx,
+                goal_node,
+                assumptions,
+                cfg,
+                env,
+                &mut q.stats.simplification,
+            )?
+        {
+            q.stats.rewritten = true;
+            return decided(q, Outcome::Proved(None));
+        }
         let mut word_sampled = false;
         let explicit_word_sample = cfg.word_sampling || cfg.sample_mode == SampleMode::Words;
         // Simplification can expose a literal compared with a selected payload. Random
@@ -3851,7 +4010,7 @@ impl Question {
             && cfg.simplify
             && !cfg.certificate
             && env.opaque != 0
-            && let Some(check) = opaque::find(cx, goal_node, eff_assumptions, 0)?
+            && let Some(check) = opaque::find(cx, goal_node, eff_assumptions, 0, false)?
         {
             let engine = (env.simplifiers).engine_of(cfg.strict, cfg.proved_words, env.escalated);
             let side_budget = split::half(&cfg.simplify_budget);
@@ -3964,8 +4123,13 @@ impl Question {
             if let Some(jf) = joint_fallback {
                 sum_roots.push(jf);
             }
+            let share_cap = if cfg.escalation {
+                1usize << 19
+            } else {
+                cfg.max_nodes.saturating_mul(4).min(1 << 19)
+            };
             if let Some((factored, _)) =
-                crate::engine::pass::cse::share_sums(cx, &sum_roots, 1 << 19)?
+                crate::engine::pass::cse::share_sums(cx, &sum_roots, share_cap)?
             {
                 goal_node = factored[0];
                 let cons_end = 1 + cons.len();
@@ -4012,6 +4176,26 @@ impl Question {
             }
             let why = q.guarded(Unknown::TooLarge { nodes });
             return decided(q, Outcome::Unknown(why));
+        }
+        if !cfg.certificate
+            && has_heavy_div_or_mul(cx, goal_node, &cons)
+            && matches!(
+                try_bounded_sat_probe(
+                    cx,
+                    goal_node,
+                    &cons,
+                    cfg,
+                    env.deadline,
+                    true,
+                    cfg.max_nodes.min(32_768),
+                    cfg.max_conflicts.min(2_048),
+                    cfg.max_propagations.min(32_768),
+                    false,
+                )?,
+                Some(ProbeOutcome::Proved)
+            )
+        {
+            return decided(q, Outcome::Proved(None));
         }
         let mut use_cons = true;
         let mut tried_asked = false;
@@ -4061,6 +4245,7 @@ impl Question {
                 ref res
                     if !compact_retry
                         && !cfg.certificate
+                        && (cfg.escalation || cfg.max_nodes >= 16_384)
                         && (!cfg.shared_sums
                             || !cfg.carry_save_multiplication
                             || !cfg.join_factoring)
@@ -5612,6 +5797,21 @@ fn try_prove_linear_goal(
     if gw <= 1 || gw > 64 {
         return Ok(false);
     }
+    const fn bit(op: OpCode) -> u128 {
+        1u128 << (op as u8)
+    }
+    const RING_OPS: u128 = bit(OpCode::Sym)
+        | bit(OpCode::Const)
+        | bit(OpCode::Add)
+        | bit(OpCode::Sub)
+        | bit(OpCode::Neg)
+        | bit(OpCode::Mul)
+        | bit(OpCode::Eq)
+        | bit(OpCode::Ne);
+    let ops = cx.meta[goal_node as usize].ops;
+    if ops & !RING_OPS == 0 && ops & bit(OpCode::Mul) != 0 {
+        return Ok(false);
+    }
     let remaining = cfg
         .simplify_budget
         .pass_work
@@ -5652,4 +5852,227 @@ fn try_prove_linear_goal(
         stats.stopped = None;
     }
     Ok(proved)
+}
+
+/// Sufficient cancellation for `(k * a) == (k * b)` or `((k * a) ^ (k * b)) == 0`:
+/// if `a == b` is proved within a small bounded sub-query, the product equality holds.
+fn try_prove_common_mul_factor(
+    cx: &mut Context,
+    goal_node: u32,
+    assumptions: Option<&Assumptions>,
+    cfg: &Config,
+    env: Env<'_>,
+    stats: &mut Simplification,
+) -> Result<bool, Error> {
+    let remaining = cfg.simplify_budget.saturating_sub(&stats.spent);
+    if remaining.pass_work == 0 || remaining.node_visits == 0 {
+        return Ok(false);
+    }
+    let gn = cx.node(goal_node);
+    if gn.op != OpCode::Eq {
+        return Ok(false);
+    }
+    let gw = cx.wid(gn.a);
+    let (lhs, rhs) = if (2..=64).contains(&gw) && gn.a != gn.b {
+        (gn.a, gn.b)
+    } else {
+        return Ok(false);
+    };
+    let (lhs, rhs) = match (cx.const_val(lhs), cx.const_val(rhs)) {
+        (None, Some(z)) | (Some(z), None) if z.is_zero() => {
+            let inner = if cx.const_val(lhs).is_some() {
+                rhs
+            } else {
+                lhs
+            };
+            let n = cx.node(inner);
+            if matches!(n.op, OpCode::Xor | OpCode::Sub) && n.a != n.b {
+                (n.a, n.b)
+            } else {
+                return Ok(false);
+            }
+        }
+        _ => (lhs, rhs),
+    };
+    let (ln, rn) = (cx.node(lhs), cx.node(rhs));
+    if ln.op != OpCode::Mul || rn.op != OpCode::Mul {
+        return Ok(false);
+    }
+    let non_const = |id: u32| cx.node(id).op != OpCode::Const;
+    let common = if ln.a == rn.a && non_const(ln.a) {
+        Some((ln.b, rn.b))
+    } else if ln.a == rn.b && non_const(ln.a) {
+        Some((ln.b, rn.a))
+    } else if ln.b == rn.a && non_const(ln.b) {
+        Some((ln.a, rn.b))
+    } else if ln.b == rn.b && non_const(ln.b) {
+        Some((ln.a, rn.a))
+    } else {
+        None
+    };
+    let Some((other_l, other_r)) = common else {
+        return Ok(false);
+    };
+    if other_l == other_r {
+        stats.ran = true;
+        stats.decided = true;
+        stats.stopped = None;
+        return Ok(true);
+    }
+    let eq_inner = cx.c_cmp(crate::CmpOp::Eq, other_l, other_r)?;
+    let eq_expr = cx.handle(eq_inner);
+    let sub_limits = Limits {
+        conflicts: cfg.max_conflicts.min(2_000),
+        propagations: cfg.max_propagations.min(20_000),
+    };
+    let sub_cfg = Config {
+        max_conflicts: sub_limits.conflicts,
+        max_propagations: sub_limits.propagations,
+        max_nodes: cfg.max_nodes.min(200_000),
+        simplify_budget: remaining.min(&crate::engine::Budget::fuel(1 << 16)),
+        case_splits: cfg.case_splits.min(1),
+        escalation: false,
+        opaque_checks: false,
+        certificate: false,
+        ..*cfg
+    };
+    let sub_env = Env {
+        in_lane_proof: true,
+        after: None,
+        ..env
+    };
+    let mut sub_q = Question::build(cx, eq_expr, assumptions, &[], &sub_cfg, sub_env)?;
+    let out = sub_q.solve_until(cx, sub_limits, env.deadline)?;
+    let sub_stats = sub_q.stats();
+    if sub_stats.simplification.ran {
+        stats.ran = true;
+        stats.spent = stats.spent.saturating_add(&sub_stats.simplification.spent);
+    }
+    if matches!(out, Outcome::Proved(_)) {
+        if sub_stats.simplification.decided {
+            stats.decided = true;
+            stats.stopped = None;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+enum ProbeOutcome {
+    Proved,
+    Refuted(Model),
+}
+
+/// Returns true when `goal` or any constraint in `cons` contains a wide division/remainder
+/// with a non-constant divisor or a wide non-constant multiplication.
+fn has_heavy_div_or_mul(cx: &Context, goal: u32, cons: &[u32]) -> bool {
+    let mut seen: IdSet<u32> = IdSet::default();
+    let mut stack: Vec<u32> = Vec::with_capacity(1 + cons.len());
+    stack.push(goal);
+    stack.extend_from_slice(cons);
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let n = cx.node(id);
+        let heavy_div = matches!(
+            n.op,
+            OpCode::UDiv | OpCode::URem | OpCode::SDiv | OpCode::SRem
+        ) && n.width >= 16
+            && !cx.is_const(n.b);
+        let heavy_mul = matches!(n.op, OpCode::Mul | OpCode::UMulHi | OpCode::SMulHi)
+            && n.width >= 32
+            && !cx.is_const(n.a)
+            && !cx.is_const(n.b);
+        if heavy_div || heavy_mul {
+            return true;
+        }
+        for c in n.children() {
+            if !seen.contains(&c) {
+                stack.push(c);
+            }
+        }
+    }
+    false
+}
+
+/// Bounded AIG bit-blast + CDCL SAT probe, optionally abstracting wide non-constant
+/// divisions/multiplications as uninterpreted bit-vectors (sound for `Proved` on UNSAT;
+/// returns `Refuted` only when no abstraction or extension calls fired).
+#[allow(clippy::too_many_arguments)]
+fn try_bounded_sat_probe(
+    cx: &mut Context,
+    goal_node: u32,
+    cons: &[u32],
+    cfg: &Config,
+    deadline: Option<crate::engine::Deadline<'_>>,
+    abstract_heavy: bool,
+    max_nodes: usize,
+    max_conflicts: u64,
+    max_propagations: u64,
+    allow_refute: bool,
+) -> Result<Option<ProbeOutcome>, Error> {
+    if max_nodes <= 1
+        || max_conflicts == 0
+        || max_propagations == 0
+        || deadline.is_some_and(|d| d.clock.now_ticks() >= d.at)
+    {
+        return Ok(None);
+    }
+    let mut b = Blaster::new(cx, max_nodes);
+    b.abstract_heavy = abstract_heavy;
+    b.compact_adders = true;
+    b.g.limit_nodes(max_nodes);
+    let Ok(goal_bits) = b.blast(goal_node) else {
+        return Ok(None);
+    };
+    let goal = goal_bits[0];
+    let mut extra = Vec::with_capacity(cons.len() + b.ext_axioms.len());
+    for &c in cons {
+        let Ok(cb) = b.blast(c) else {
+            return Ok(None);
+        };
+        extra.push(cb[0]);
+    }
+    extra.extend_from_slice(&b.ext_axioms);
+    if b.too_large || !b.arrays.is_empty() || b.g.len() > max_nodes {
+        return Ok(None);
+    }
+    if goal == aig::TRUE {
+        return Ok(Some(ProbeOutcome::Proved));
+    }
+    let mut solver = Solver::new();
+    let mut roots = Vec::with_capacity(1 + extra.len());
+    roots.push(goal);
+    roots.extend_from_slice(&extra);
+    let mut cnf = Cnf::encode_with_xor3(&b.g, &roots, &mut solver, false, cfg.xor3_encoding);
+    for &e in &extra {
+        cnf.assert(e, &mut solver);
+    }
+    cnf.assert(goal ^ 1, &mut solver);
+    let limits = Limits {
+        conflicts: max_conflicts,
+        propagations: max_propagations,
+    };
+    match solver.solve_within(limits) {
+        Answer::Unsat => Ok(Some(ProbeOutcome::Proved)),
+        Answer::Sat(assign)
+            if allow_refute && b.abstract_ops.is_empty() && b.ext_calls.is_empty() =>
+        {
+            let mut syms = Vec::with_capacity(b.symbols.len());
+            for (s, bits) in &b.symbols {
+                let h = b.cx.handle(*s);
+                let Some(id) = b.cx.symbol_id(h)? else {
+                    return Ok(None);
+                };
+                let Some(key) = b.cx.symbol_key(id).cloned() else {
+                    return Ok(None);
+                };
+                syms.push((key, b.cx.width_of(*s), bits.clone()));
+            }
+            let model = Question::counterexample(&syms, |l| cnf.value(l, &assign));
+            Ok(Some(ProbeOutcome::Refuted(model)))
+        }
+        _ => Ok(None),
+    }
 }

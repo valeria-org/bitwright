@@ -136,6 +136,10 @@ pub trait MbaCacheStore: Send + Sync {
     fn get(&self, k: &CacheKey) -> Option<CacheEntry>;
     /// Stores an entry.
     fn put(&self, k: &CacheKey, e: &CacheEntry);
+    /// Whether this store is known to contain zero entries.
+    fn maybe_empty(&self) -> bool {
+        false
+    }
 }
 
 /// A cache that keeps nothing.
@@ -147,6 +151,9 @@ impl MbaCacheStore for NoCache {
         None
     }
     fn put(&self, _: &CacheKey, _: &CacheEntry) {}
+    fn maybe_empty(&self) -> bool {
+        true
+    }
 }
 
 /// A bounded in-memory cache (oldest entries evicted first).

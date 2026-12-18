@@ -337,11 +337,6 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<O
         r.bitwise.lanes_tried.remove(&n);
         return Ok(Some(Step::Normal(Fin::PROVISIONAL)));
     }
-    // A word cut as lanes are, which the proof below may not have the pass work for.
-    if r.meter.left_in(|b| b.pass_work) < 4 * MAX_PROPAGATIONS {
-        r.bitwise.lanes_tried.remove(&n);
-        return Ok(Some(Step::Normal(Fin::capped(Exhausted::PassWork))));
-    }
     let stops: Vec<u32> = core::iter::once(base).chain(cond).collect();
     // The adder: three masks and their two ands, the add and its constant, the xor of the
     // halves, the output key and its xor, and the key (with a select of two for a bit).
@@ -366,6 +361,11 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<O
     // Lanes of xors alone are a xor of the base: the xor passes' reading.
     if adder.adds == 0 {
         return Ok(None);
+    }
+    // Only cap on remaining pass work once a lane adder actually matched.
+    if r.meter.left_in(|b| b.pass_work) < 4 * MAX_PROPAGATIONS {
+        r.bitwise.lanes_tried.remove(&n);
+        return Ok(Some(Step::Normal(Fin::capped(Exhausted::PassWork))));
     }
     let width = cx.width_of(n);
     let bits = u32::from(w);

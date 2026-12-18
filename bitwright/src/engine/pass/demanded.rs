@@ -1402,13 +1402,34 @@ fn simplify_in(
             }
         }
         OpCode::Select => {
-            let c = simplify(r, cx, st, node.a, &BitVec::one(Width::W1))?;
-            let t = simplify(r, cx, st, node.b, m)?;
-            let f = simplify(r, cx, st, node.c, m)?;
-            if t == f {
-                t
+            if let (Some(kt), Some(kf)) = (konst(cx, node.b), konst(cx, node.c)) {
+                let mt = bv_and(&kt, m);
+                if mt == bv_and(&kf, m) {
+                    r.build(cx, |cx| cx.mk_const(&mt))?
+                } else {
+                    let c = simplify(r, cx, st, node.a, &BitVec::one(Width::W1))?;
+                    let t = simplify(r, cx, st, node.b, m)?;
+                    let f = simplify(r, cx, st, node.c, m)?;
+                    if t == f {
+                        t
+                    } else {
+                        r.build(cx, |cx| cx.c_select(c, t, f))?
+                    }
+                }
             } else {
-                r.build(cx, |cx| cx.c_select(c, t, f))?
+                let c = simplify(r, cx, st, node.a, &BitVec::one(Width::W1))?;
+                let t = simplify(r, cx, st, node.b, m)?;
+                let f = simplify(r, cx, st, node.c, m)?;
+                if t == f {
+                    t
+                } else if let (Some(kt), Some(kf)) = (konst(cx, t), konst(cx, f))
+                    && bv_and(&kt, m) == bv_and(&kf, m)
+                {
+                    let mt = bv_and(&kt, m);
+                    r.build(cx, |cx| cx.mk_const(&mt))?
+                } else {
+                    r.build(cx, |cx| cx.c_select(c, t, f))?
+                }
             }
         }
         OpCode::Zext => {
@@ -3854,8 +3875,19 @@ fn prove_fresh(
             if super::poly::equal_mod(r, cx, a, b, bits)? {
                 return Ok(Some(Fin::FINAL));
             }
-            if let Some(wfin) = super::words::prove_equal(r, cx, a, b, bits)? {
-                return Ok(Some(wfin));
+            let lens_cap = (r.meter.limit.pass_work / 16)
+                .saturating_sub(r.demanded.lens_work)
+                .min(super::words::LENS_WORK);
+            if lens_cap >= 1024 {
+                let before_pw = r.meter.spent.pass_work;
+                let res = super::words::prove_equal_within(r, cx, a, b, bits, lens_cap)?;
+                r.demanded.lens_work = r
+                    .demanded
+                    .lens_work
+                    .saturating_add(r.meter.spent.pass_work.saturating_sub(before_pw));
+                if let Some(wfin) = res {
+                    return Ok(Some(wfin));
+                }
             }
         }
     }
@@ -4323,6 +4355,9 @@ pub(crate) struct State {
     /// Gates and propagations spent on speculative view equalities in this call.
     #[cfg(feature = "prove")]
     pub(crate) view_work: u64,
+    /// Pass work spent on speculative `words::prove_equal` lens checks in this call.
+    #[cfg(feature = "prove")]
+    pub(crate) lens_work: u64,
     /// Pass work spent by the semantic classes phase in this call (see `classes::merge`).
     #[cfg(feature = "prove")]
     pub(crate) classes_work: u64,
@@ -4408,7 +4443,11 @@ mod tests {
         for &(av, bv, cv) in &[
             (0u64, 0u64, 0u64),
             (u64::MAX, u64::MAX, u64::MAX),
-            (0x1234_5678_8000_0000, 0xffff_ffff_ffff_ffff, 0xdead_beef_cafe_babe),
+            (
+                0x1234_5678_8000_0000,
+                0xffff_ffff_ffff_ffff,
+                0xdead_beef_cafe_babe,
+            ),
             (0x8000_0000_0000_0000, 0x7fff_ffff_ffff_ffff, 1),
         ] {
             let env = FnEnv(|k: &SymbolKey, w: Width| {
@@ -4525,12 +4564,38 @@ mod tests {
     }
 
     #[test]
+    fn select_constant_arms_agreeing_on_demanded_bits_collapse() {
+        let src = "select(c, 0x99d0a12c:32, 0x99d0a129:32) >>u 5";
+        let (mut cx, orig, simp) = simplify_demanded(src, Width::W32);
+        let text = cx.display(simp).to_string();
+        assert!(
+            !text.contains("select"),
+            "expected select with identical high bits to collapse, got: {text}"
+        );
+        for c in [0u64, 1u64] {
+            let env = FnEnv(|k: &SymbolKey, w: Width| {
+                (k.to_string() == "c").then(|| BitVec::wrapping_from_u64(w, c))
+            });
+            assert_eq!(
+                cx.eval(&[orig], &env).unwrap(),
+                cx.eval(&[simp], &env).unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn sub_lhs_trailing_zeros_does_not_relax_subtrahend() {
         // `a`'s trailing zeros do NOT prevent `b` from borrowing into higher bits.
         let src = "((a << 8) - (b | 0x100)) >>u 8";
         let (mut cx, orig, simp) = simplify_demanded(src, Width::W64);
         let text = cx.display(simp).to_string();
-        for &(av, bv) in &[(1u64, 0u64), (1, 1), (0, 1), (0x1234, 0xff), (u64::MAX, 0xff)] {
+        for &(av, bv) in &[
+            (1u64, 0u64),
+            (1, 1),
+            (0, 1),
+            (0x1234, 0xff),
+            (u64::MAX, 0xff),
+        ] {
             let env = FnEnv(|k: &SymbolKey, w: Width| {
                 let v = match k.to_string().as_str() {
                     "a" => av,

@@ -1291,8 +1291,7 @@ fn selected_sext(cx: &Context, n: u32) -> Option<SelectedSext> {
         }
     };
     let (word, bit, negative) = crate::expr::field::bit_literal(cx, cond);
-    let matches_sign =
-        (word == sign_word && bit == sign_bit) || (word == zext_id && bit == k - 1);
+    let matches_sign = (word == sign_word && bit == sign_bit) || (word == zext_id && bit == k - 1);
     if !matches_sign {
         return None;
     }
@@ -1318,6 +1317,7 @@ fn selected_sext(cx: &Context, n: u32) -> Option<SelectedSext> {
 /// - `(x << c) >>s c` (`k = W − c`)
 /// - `(t ^ 2^(k−1)) − 2^(k−1)` (builder's `+ −2^(k−1)` or `− 2^(k−1)`)
 /// - `(t − 2^(k−1)) ^ (−2^(k−1))`
+///
 /// where `t` is `x & (2^k − 1)` or `zext<W>(y:k)`.
 fn sext_idiom(cx: &Context, n: u32) -> Option<(u16, u32)> {
     let node = cx.node(n);
@@ -1355,7 +1355,7 @@ fn sext_idiom(cx: &Context, n: u32) -> Option<(u16, u32)> {
                 && cx.const_val(inner.b).and_then(|v| v.to_u64()) == Some(c)
                 && c >= 1
                 && c < u64::from(w))
-                .then_some((w - c as u16, inner.a))
+            .then_some((w - c as u16, inner.a))
         }
         OpCode::Add | OpCode::Sub => {
             // With `h = 2^(k−1)`:
@@ -1399,11 +1399,13 @@ fn sext_idiom(cx: &Context, n: u32) -> Option<(u16, u32)> {
                 };
                 let inner = cx.node(inner_id);
                 let (src, c_bv) = match inner.op {
-                    OpCode::Add | OpCode::Xor => match (cx.const_val(inner.a), cx.const_val(inner.b)) {
-                        (None, Some(c)) => (inner.a, c),
-                        (Some(c), None) => (inner.b, c),
-                        _ => return None,
-                    },
+                    OpCode::Add | OpCode::Xor => {
+                        match (cx.const_val(inner.a), cx.const_val(inner.b)) {
+                            (None, Some(c)) => (inner.a, c),
+                            (Some(c), None) => (inner.b, c),
+                            _ => return None,
+                        }
+                    }
                     OpCode::Sub => (inner.a, cx.const_val(inner.b)?),
                     _ => return None,
                 };
@@ -3048,11 +3050,7 @@ enum ExtLeaf {
 enum ExtOperand {
     Direct(u32),
     Const(BitVec),
-    Select {
-        cond: u32,
-        t: ExtLeaf,
-        f: ExtLeaf,
-    },
+    Select { cond: u32, t: ExtLeaf, f: ExtLeaf },
 }
 
 fn fit_ext_const(v: &BitVec, kind: OpCode, nw: crate::Width) -> Option<BitVec> {
@@ -4692,7 +4690,8 @@ fn concat_sign_extend(
     if let Some((src, bit, inv, sel)) = bit_fill_of(cx, node.a, 8) {
         let direct = sign_bit_matches_inv(cx, src, bit, inv, lo);
         let ln = cx.node(lo);
-        let split = !direct && ln.op == OpCode::Concat && sign_bit_matches_inv(cx, src, bit, inv, ln.a);
+        let split =
+            !direct && ln.op == OpCode::Concat && sign_bit_matches_inv(cx, src, bit, inv, ln.a);
         if direct || split {
             // If the fill comes from a `Select` that is shared with other consumers, rewriting this
             // `concat` cannot eliminate the select and may break downstream sharing.
@@ -4996,14 +4995,8 @@ mod extra_tests {
                 "zext<32>(v:8) ^ select(v <u -128, 0:32, -256)",
                 "sext<32>(v)",
             ),
-            (
-                "(zext<32>(v:8) - 128 & 255) - 128",
-                "sext<32>(v)",
-            ),
-            (
-                "zext<32>(v:8) - 128 ^ -128",
-                "sext<32>(v)",
-            ),
+            ("(zext<32>(v:8) - 128 & 255) - 128", "sext<32>(v)"),
+            ("zext<32>(v:8) - 128 ^ -128", "sext<32>(v)"),
             (
                 "(zext<32>(v:8) ^ 213) + select(-128 <=u v, 0x40612fd5:32, 0xbf9ed0d5) + 0x7fffff2b ^ 0x3f9ed0d5",
                 "sext<32>(v)",
@@ -5016,10 +5009,7 @@ mod extra_tests {
                 "concat(trunc<24>(select(-128 <=u v:8, 0x95e2361:32, 0x95e2362)), v) + 0xa1dc9e00",
                 "sext<32>(v)",
             ),
-            (
-                "zext<32>(v:8) | (sext<32>(-128 <=u v) << 8)",
-                "sext<32>(v)",
-            ),
+            ("zext<32>(v:8) | (sext<32>(-128 <=u v) << 8)", "sext<32>(v)"),
             (
                 "zext<32>(v:8) | select(-128 <=u v, 0x7fffff00:32, 0x80000000)",
                 "sext<32>(v) ^ 0x80000000",
@@ -5028,12 +5018,19 @@ mod extra_tests {
             let mut cx = Context::new();
             let e = cx.parse(input, &o32).unwrap();
             let (out, deriv) = engine
-                .derive(&mut cx, e, Run::default().with_per_call(Budget::fuel(1 << 14)))
+                .derive(
+                    &mut cx,
+                    e,
+                    Run::default().with_per_call(Budget::fuel(1 << 14)),
+                )
                 .unwrap();
             let rendered = cx.display(out.expr).to_string();
             assert_eq!(rendered, expected, "input: {input}");
             let rep = deriv.check(&cfg).unwrap();
-            assert!(rep.certified() && rep.unproved.is_empty(), "{input}: {rep:?}");
+            assert!(
+                rep.certified() && rep.unproved.is_empty(),
+                "{input}: {rep:?}"
+            );
         }
 
         // Width edge cases: k=1 -> W=8, k=7 -> W=8, k=64 -> W=128, k=127 -> W=128.
@@ -5063,7 +5060,11 @@ mod extra_tests {
             let mut cx = Context::new();
             let e = cx.parse(input, &opt).unwrap();
             let (out, _) = engine
-                .derive(&mut cx, e, Run::default().with_per_call(Budget::fuel(1 << 14)))
+                .derive(
+                    &mut cx,
+                    e,
+                    Run::default().with_per_call(Budget::fuel(1 << 14)),
+                )
                 .unwrap();
             let eq = cx.eq(e, out.expr).unwrap();
             assert!(
@@ -5117,7 +5118,11 @@ mod extra_tests {
             )
             .unwrap();
         let out1 = engine
-            .run(&mut cx, &[e1], Run::default().with_per_call(Budget::fuel(1 << 14)))
+            .run(
+                &mut cx,
+                &[e1],
+                Run::default().with_per_call(Budget::fuel(1 << 14)),
+            )
             .unwrap()
             .roots[0]
             .expr;
@@ -5141,7 +5146,11 @@ mod extra_tests {
             )
             .unwrap();
         let out2 = engine
-            .run(&mut cx, &[e2], Run::default().with_per_call(Budget::fuel(1 << 14)))
+            .run(
+                &mut cx,
+                &[e2],
+                Run::default().with_per_call(Budget::fuel(1 << 14)),
+            )
             .unwrap()
             .roots[0]
             .expr;
@@ -5165,7 +5174,11 @@ mod extra_tests {
             )
             .unwrap();
         let out3 = engine
-            .run(&mut cx, &[e3], Run::default().with_per_call(Budget::fuel(1 << 14)))
+            .run(
+                &mut cx,
+                &[e3],
+                Run::default().with_per_call(Budget::fuel(1 << 14)),
+            )
             .unwrap()
             .roots[0]
             .expr;
@@ -5190,7 +5203,11 @@ mod extra_tests {
             )
             .unwrap();
         let out4 = engine
-            .run(&mut cx, &[e4], Run::default().with_per_call(Budget::fuel(1 << 14)))
+            .run(
+                &mut cx,
+                &[e4],
+                Run::default().with_per_call(Budget::fuel(1 << 14)),
+            )
             .unwrap()
             .roots[0]
             .expr;
@@ -5236,7 +5253,14 @@ mod extra_tests {
                  let %1 = %0 <u 0x100000000;\n\
                  let %2 = extract<32, 8>(%0);\n\
                  select(%1, (zext<64>(~(%2 >>u 7 ^ extract<37, 8>(%0) ^ extract<33, 8>(%0) ^ extract<34, 8>(%0) ^ extract<35, 8>(%0) ^ %2 ^ extract<36, 8>(%0) ^ %2 >>u 6)) << 2 & 4 | (v19:64 & 0x3c7300 | %0 >>u 31 & 1 | zext<64>(%1) << 6)) + 0xcd700ca610029ae1, (v381:64 + 0x3100000000000000 ^ 0x4b9482f583ad92d8 | 0xa28012000624c604) & 0xf7ef9ece6f3ff79e) + 0x328ff359effd6521",
-                &["extract<32", "extract<33", "extract<34", "extract<35", "extract<36", "extract<37"][..],
+                &[
+                    "extract<32",
+                    "extract<33",
+                    "extract<34",
+                    "extract<35",
+                    "extract<36",
+                    "extract<37",
+                ][..],
             ),
             (
                 "374f711797",
@@ -5253,7 +5277,11 @@ mod extra_tests {
             let mut cx = Context::new();
             let e = cx.parse(input, &o64).unwrap();
             let out = engine
-                .run(&mut cx, &[e], Run::default().with_per_call(Budget::fuel(1 << 16)))
+                .run(
+                    &mut cx,
+                    &[e],
+                    Run::default().with_per_call(Budget::fuel(1 << 16)),
+                )
                 .unwrap()
                 .roots[0]
                 .expr;

@@ -685,7 +685,8 @@ fn fixes_at<E>(
                 // x <u y implies y != 0, quotient zero and remainder x. Probe the
                 // intern table so an unrelated guard does not trigger an arm walk.
                 if let Some(q) = cx.find(&Node::new(OpCode::UDiv, w.bits(), x, y, 0)) {
-                    out.bits.push(Fact::exact(q, BitVec::ones(w), BitVec::zero(w)));
+                    out.bits
+                        .push(Fact::exact(q, BitVec::ones(w), BitVec::zero(w)));
                 }
                 if let Some(r) = cx.find(&Node::new(OpCode::URem, w.bits(), x, y, 0)) {
                     out.rels.push(RelFact::Full {
@@ -1522,6 +1523,8 @@ fn merge_known(map: &mut IdMap<u32, (BitVec, BitVec)>, id: u32, mask: BitVec, va
     }
 }
 
+type KnownUpdate = (Option<u32>, Option<(BitVec, BitVec)>);
+
 /// Propagates forward known bit-facts (and `nonzero` witnesses) through `id`, returning
 /// `(Some(folded_id), None)` when `id` collapses directly to a constant or simpler operand,
 /// or `(None, Some((mask, value)))` when `id` carries derived known bits for its parents.
@@ -1530,7 +1533,7 @@ fn fold_known_node(
     id: u32,
     known: &IdMap<u32, (BitVec, BitVec)>,
     nonzero: &[u32],
-) -> Result<(Option<u32>, Option<(BitVec, BitVec)>), Error> {
+) -> Result<KnownUpdate, Error> {
     if cx.is_const(id) {
         return Ok((None, None));
     }
@@ -1676,10 +1679,7 @@ fn fold_known_node(
                 let zero = BitVec::zero(w);
                 let (ma, va) = kb_of(cx, nd.a).unwrap_or((zero, zero));
                 let (mb, vb) = kb_of(cx, nd.b).unwrap_or((zero, zero));
-                let z0 = bv_or(
-                    &bv_and(&ma, &bv_not(&va)),
-                    &bv_and(&mb, &bv_not(&vb)),
-                );
+                let z0 = bv_or(&bv_and(&ma, &bv_not(&va)), &bv_and(&mb, &bv_not(&vb)));
                 let o1 = bv_and(&va, &vb);
                 let om = bv_or(&z0, &o1);
                 if om.is_ones() {
@@ -1713,10 +1713,7 @@ fn fold_known_node(
                 let (ma, va) = kb_of(cx, nd.a).unwrap_or((zero, zero));
                 let (mb, vb) = kb_of(cx, nd.b).unwrap_or((zero, zero));
                 let o1 = bv_or(&va, &vb);
-                let z0 = bv_and(
-                    &bv_and(&ma, &bv_not(&va)),
-                    &bv_and(&mb, &bv_not(&vb)),
-                );
+                let z0 = bv_and(&bv_and(&ma, &bv_not(&va)), &bv_and(&mb, &bv_not(&vb)));
                 let om = bv_or(&z0, &o1);
                 if om.is_ones() {
                     return Ok((Some(cx.mk_const(&o1)?), None));
@@ -1898,6 +1895,53 @@ fn put_in<E: From<Error>>(
     if gf.conflict || gf.is_empty() {
         return Ok(e);
     }
+    // When `e` is small (`tree <= 64`), walk its cone first if `gf` is large so unrelated
+    // outer conjuncts don't sort hundreds of facts or hash-probe `Context`.
+    if gf.bits.len() > 8 && cache.is_none() && cx.meta[e as usize].tree <= 64 {
+        use crate::engine::dispatch::bit;
+        const CMP_BITS: u128 = bit(OpCode::Eq)
+            | bit(OpCode::Ne)
+            | bit(OpCode::Ult)
+            | bit(OpCode::Ule)
+            | bit(OpCode::Slt)
+            | bit(OpCode::Sle);
+        let order = cx.try_simplification_order(&[e], visit)?;
+        let mut members = IdMap::default();
+        for &id in &order {
+            visit()?;
+            members.insert(id, ());
+        }
+        let has_cmp = cx.meta[e as usize].ops & CMP_BITS != 0;
+        let touches = gf.bits.iter().any(|f| {
+            members.contains_key(&f.x)
+                || (has_cmp && {
+                    let n = cx.node(f.x);
+                    n.width == 1
+                        && matches!(
+                            n.op,
+                            OpCode::Eq
+                                | OpCode::Ne
+                                | OpCode::Ult
+                                | OpCode::Ule
+                                | OpCode::Slt
+                                | OpCode::Sle
+                        )
+                        && members.contains_key(&n.a)
+                        && members.contains_key(&n.b)
+                })
+        }) || gf.nonzero.iter().any(|x| members.contains_key(x))
+            || gf.rels.iter().any(|rel| match rel {
+                RelFact::Disjoint { a, b } => members.contains_key(a) || members.contains_key(b),
+                RelFact::Contained { subset, superset } => {
+                    members.contains_key(subset) || members.contains_key(superset)
+                }
+                RelFact::Full { hi, .. } | RelFact::Slice { hi, .. } => members.contains_key(hi),
+            });
+        if !touches {
+            return Ok(e);
+        }
+        *cache = Some(Cone { order, members });
+    }
     let Ok(mut merged) = merge_bit_facts(&gf.bits) else {
         // Contradictory guard: unreachable branch, leave `e` unchanged.
         return Ok(e);
@@ -1913,25 +1957,27 @@ fn put_in<E: From<Error>>(
         let n = cx.node(f.x);
         if n.width == 1 && f.mask.is_ones() {
             let flipped = match n.op {
-                OpCode::Eq => Some((CmpOp::Ne, n.a, n.b)),
-                OpCode::Ne => Some((CmpOp::Eq, n.a, n.b)),
-                OpCode::Ult => Some((CmpOp::Ule, n.b, n.a)),
-                OpCode::Ule => Some((CmpOp::Ult, n.b, n.a)),
-                OpCode::Slt => Some((CmpOp::Sle, n.b, n.a)),
-                OpCode::Sle => Some((CmpOp::Slt, n.b, n.a)),
+                OpCode::Eq => Some((OpCode::Ne, n.a, n.b, true)),
+                OpCode::Ne => Some((OpCode::Eq, n.a, n.b, true)),
+                OpCode::Ult => Some((OpCode::Ule, n.b, n.a, false)),
+                OpCode::Ule => Some((OpCode::Ult, n.b, n.a, false)),
+                OpCode::Slt => Some((OpCode::Sle, n.b, n.a, false)),
+                OpCode::Sle => Some((OpCode::Slt, n.b, n.a, false)),
                 _ => None,
             };
-            if let Some((other, oa, ob)) = flipped {
-                let c = cx.c_cmp(other, oa, ob)?;
-                if c != f.x
-                    && !fact_ids
-                        .as_ref()
-                        .map_or_else(|| merged.iter().any(|m| m.x == c), |ids| ids.contains(&c))
-                    && cx.wid(c) == 1
-                    && !cx.is_const(c)
-                {
-                    more.push(Fact::bit(c, f.value.is_zero()));
-                }
+            if let Some((other_op, oa, ob, sym)) = flipped
+                && let Some(c) = cx.find(&Node::new(other_op, 1, oa, ob, 0)).or_else(|| {
+                    sym.then(|| cx.find(&Node::new(other_op, 1, ob, oa, 0)))
+                        .flatten()
+                })
+                && c != f.x
+                && !fact_ids
+                    .as_ref()
+                    .map_or_else(|| merged.iter().any(|m| m.x == c), |ids| ids.contains(&c))
+                && cx.wid(c) == 1
+                && !cx.is_const(c)
+            {
+                more.push(Fact::bit(c, f.value.is_zero()));
             }
         }
     }
@@ -2268,9 +2314,7 @@ pub(super) fn specialize_bool_bin(cx: &mut Context, n: u32) -> Result<Option<u32
     if all.is_empty() {
         return Ok(None);
     }
-    if merge_bit_facts(&all.bits)
-        .map_or(true, |m| has_nonzero_conflict(&m, &all.nonzero))
-    {
+    if merge_bit_facts(&all.bits).map_or(true, |m| has_nonzero_conflict(&m, &all.nonzero)) {
         return cx.mk_const_u64(1, u64::from(!want)).map(Some);
     }
     let op = if want { BinOp::And } else { BinOp::Or };
@@ -2278,7 +2322,67 @@ pub(super) fn specialize_bool_bin(cx: &mut Context, n: u32) -> Result<Option<u32
     let mut order: Vec<usize> = (0..terms.len()).collect();
     order.sort_by_key(|&idx| core::cmp::Reverse(cx.meta[terms[idx] as usize].tree));
     let mut changed = false;
+    let mut small_cones: Vec<Option<IdMap<u32, ()>>> = vec![None; terms.len()];
+    let mut small_cmps: Vec<bool> = vec![false; terms.len()];
+    if terms.len() > 8 {
+        for (idx, &t) in terms.iter().enumerate() {
+            if cx.meta[t as usize].tree <= 64 {
+                use crate::engine::dispatch::bit;
+                const CMP_BITS: u128 = bit(OpCode::Eq)
+                    | bit(OpCode::Ne)
+                    | bit(OpCode::Ult)
+                    | bit(OpCode::Ule)
+                    | bit(OpCode::Slt)
+                    | bit(OpCode::Sle);
+                let mut members = IdMap::default();
+                let mut stack = vec![t];
+                while let Some(id) = stack.pop() {
+                    if members.insert(id, ()).is_some() {
+                        continue;
+                    }
+                    stack.extend(cx.node(id).children());
+                }
+                small_cmps[idx] = cx.meta[t as usize].ops & CMP_BITS != 0;
+                small_cones[idx] = Some(members);
+            }
+        }
+    }
+    let gf_touches = |cx: &Context, gf: &GuardFacts, members: &IdMap<u32, ()>, has_cmp: bool| {
+        gf.bits.iter().any(|f| {
+            members.contains_key(&f.x)
+                || (has_cmp && {
+                    let n = cx.node(f.x);
+                    n.width == 1
+                        && matches!(
+                            n.op,
+                            OpCode::Eq
+                                | OpCode::Ne
+                                | OpCode::Ult
+                                | OpCode::Ule
+                                | OpCode::Slt
+                                | OpCode::Sle
+                        )
+                        && members.contains_key(&n.a)
+                        && members.contains_key(&n.b)
+                })
+        }) || gf.nonzero.iter().any(|x| members.contains_key(x))
+            || gf.rels.iter().any(|rel| match rel {
+                RelFact::Disjoint { a, b } => members.contains_key(a) || members.contains_key(b),
+                RelFact::Contained { subset, superset } => {
+                    members.contains_key(subset) || members.contains_key(superset)
+                }
+                RelFact::Full { hi, .. } | RelFact::Slice { hi, .. } => members.contains_key(hi),
+            })
+    };
     for &idx in &order {
+        if let Some(members) = &small_cones[idx]
+            && !per_term
+                .iter()
+                .enumerate()
+                .any(|(j, gf)| j != idx && gf_touches(cx, gf, members, small_cmps[idx]))
+        {
+            continue;
+        }
         let mut others = GuardFacts::default();
         for (j, gf) in per_term.iter().enumerate() {
             if j != idx {
@@ -2297,6 +2401,7 @@ pub(super) fn specialize_bool_bin(cx: &mut Context, n: u32) -> Result<Option<u32
                 return cx.mk_const_u64(1, u64::from(!want)).map(Some);
             }
             per_term[idx] = updated;
+            small_cones[idx] = None;
             changed = true;
         }
     }
@@ -2346,9 +2451,7 @@ pub(crate) fn specialize_under_guards(
     if gf.is_empty() {
         return Ok(None);
     }
-    if merge_bit_facts(&gf.bits)
-        .map_or(true, |m| has_nonzero_conflict(&m, &gf.nonzero))
-    {
+    if merge_bit_facts(&gf.bits).map_or(true, |m| has_nonzero_conflict(&m, &gf.nonzero)) {
         return cx.mk_const_u64(1, 0).map(Some);
     }
     enum SpecErr {
@@ -3255,7 +3358,11 @@ mod budget_tests {
             let mut cx = Context::new();
             let e = cx.parse(src, &opt).unwrap();
             let out = engine
-                .run(&mut cx, &[e], Run::default().with_per_call(Budget::fuel(1 << 14)))
+                .run(
+                    &mut cx,
+                    &[e],
+                    Run::default().with_per_call(Budget::fuel(1 << 14)),
+                )
                 .unwrap();
             let got = cx.display(out.roots[0].expr).to_string();
             assert_eq!(got, expected, "input: {src}");
@@ -3276,13 +3383,23 @@ mod budget_tests {
         // Soundness check: `x <u 0x100000000` must NOT fold bit 31, and `x <s 1` (true arm)
         // includes `x == 0`, so `select(x == 0, 1, x)` must NOT drop the `x == 0` guard there.
         for (src, forbidden) in [
-            ("select(x <u 0x100000000, extract<31, 1>(x), y:1)", "select(x <u 0x100000000, 0, y)"),
-            ("select(x <s 1, select(x == 0, 1, x), 0)", "select(x <s 1, x, 0)"),
+            (
+                "select(x <u 0x100000000, extract<31, 1>(x), y:1)",
+                "select(x <u 0x100000000, 0, y)",
+            ),
+            (
+                "select(x <s 1, select(x == 0, 1, x), 0)",
+                "select(x <s 1, x, 0)",
+            ),
         ] {
             let mut cx = Context::new();
             let e = cx.parse(src, &opt).unwrap();
             let out = engine
-                .run(&mut cx, &[e], Run::default().with_per_call(Budget::fuel(1 << 14)))
+                .run(
+                    &mut cx,
+                    &[e],
+                    Run::default().with_per_call(Budget::fuel(1 << 14)),
+                )
                 .unwrap();
             let got = cx.display(out.roots[0].expr).to_string();
             assert_ne!(got, forbidden, "unsound fold on {src}: got {got}");

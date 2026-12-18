@@ -40,7 +40,7 @@ const MAX_FACTS: usize = 64;
 /// Maximum distinct 1-bit guards collected inside `goal` for Passes B & C.
 const MAX_GUARDS: usize = 64;
 /// Maximum unconditional sub-proof calls per [`apply`] invocation.
-const MAX_PROOFS: usize = 16;
+pub(super) const MAX_PROOFS: usize = 16;
 /// Maximum distinct equivalence representatives kept per canonical signature bucket in Pass C.
 const MAX_REPS_PER_BUCKET: usize = 4;
 /// Maximum fuel for one unconditional sub-proof's `Engine::run`.
@@ -307,9 +307,52 @@ impl Fingerprints {
         ba == 0 || bb == 0 || (ba & bb) != 0
     }
 
+    /// For sparse all-0 or all-1 8-point boolean signatures (e.g. random 32/64-bit constant
+    /// equalities that are false on every sample), require identical symbol sets unless either
+    /// expression has constants only (`bloom == 0`).
+    fn same_sparse_bloom(&self, a: u32, b: u32) -> bool {
+        let ba = self.bloom.get(&a).copied().unwrap_or(u64::MAX);
+        let bb = self.bloom.get(&b).copied().unwrap_or(u64::MAX);
+        ba == 0 || bb == 0 || ba == bb
+    }
+
     fn dag_size(&self, id: u32) -> u32 {
         self.size.get(&id).copied().unwrap_or(u32::MAX)
     }
+}
+
+/// Fast-reject pairs of equalities `x == C1` vs `x == C2` (`C1 != C2`) over the same bare symbol
+/// of width `>= 2` when `!differs`: they cannot be identically equal.
+fn disjoint_symbol_eqs(cx: &Context, a: u32, b: u32, differs: bool) -> bool {
+    if differs {
+        return false;
+    }
+    let eq_sym_const = |id: u32| -> Option<(u32, u32)> {
+        let n = cx.node(id);
+        if n.op != OpCode::Eq {
+            return None;
+        }
+        let na = cx.node(n.a);
+        let nb = cx.node(n.b);
+        if na.op == OpCode::Sym && nb.op == OpCode::Const {
+            Some((n.a, n.b))
+        } else if nb.op == OpCode::Sym && na.op == OpCode::Const {
+            Some((n.b, n.a))
+        } else {
+            None
+        }
+    };
+    let Some((sa, ca)) = eq_sym_const(a) else {
+        return false;
+    };
+    let Some((sb, cb)) = eq_sym_const(b) else {
+        return false;
+    };
+    sa == sb
+        && ca != cb
+        && cx.wid(sa) >= 2
+        && cx.declared_at(sa).is_none()
+        && cx.const_val(ca) != cx.const_val(cb)
 }
 
 fn eval_un(op: UnOp, a: u64, w: u16) -> u64 {
@@ -575,13 +618,18 @@ fn quarter(b: Budget) -> Budget {
 }
 
 impl<'a> SubProver<'a> {
-    fn new(engine: &'a Engine, cfg: &'a Config, deadline: Option<Deadline<'a>>) -> Self {
+    fn new(
+        engine: &'a Engine,
+        cfg: &'a Config,
+        deadline: Option<Deadline<'a>>,
+        proofs_left: usize,
+    ) -> Self {
         Self {
             engine,
             cfg,
             per_call: Budget::fuel(SUB_ENGINE_FUEL).min(&quarter(cfg.simplify_budget)),
             deadline,
-            proofs_left: MAX_PROOFS,
+            proofs_left,
             bitpos_ws: crate::engine::pass::bitpos_mba::LinearWorkspace::new(),
             eq_cache: BTreeMap::new(),
             xor_cache: BTreeMap::new(),
@@ -707,8 +755,10 @@ impl<'a> SubProver<'a> {
         self.prove_goal_uncond(cx, goal, allowance)
     }
 
-    /// Proves a 1-bit `goal` unconditionally via bounded `Engine::run` followed by small
-    /// bit-blast + ANF + mini-SAT. Never re-enters `Question::build`.
+    /// Proves a 1-bit `goal` unconditionally: tries a fast bounded SAT refutation/proof probe
+    /// first so unequal pairs bail out in microseconds instead of invoking the full MBA engine,
+    /// then falls back to bounded `Engine::run` + demanded enumeration + full mini-SAT.
+    /// Never re-enters `Question::build`.
     fn prove_goal_uncond(
         &mut self,
         cx: &mut Context,
@@ -717,6 +767,34 @@ impl<'a> SubProver<'a> {
     ) -> Result<bool, Error> {
         if let Some(cv) = cx.const_val(goal) {
             return Ok(!cv.is_zero());
+        }
+        if !self.expired() && allowance.remaining().pass_work > 0 {
+            let init_words = dag_size_capped(cx, goal, SUB_SAT_MAX_WORD_NODES);
+            if init_words <= SUB_SAT_MAX_WORD_NODES {
+                let (max_nodes, max_vars, max_conflicts, max_props) =
+                    if self.cfg.simplify_budget.node_visits >= 262_144 {
+                        (32_768, 512, 16_384, 512)
+                    } else {
+                        (16_384, 256, 8_192, 512)
+                    };
+                match mini_sat_probe(
+                    cx,
+                    goal,
+                    self.cfg,
+                    allowance,
+                    max_nodes,
+                    max_vars,
+                    max_conflicts,
+                    max_props,
+                )? {
+                    MiniSat::Proved => return Ok(true),
+                    MiniSat::Disproved => return Ok(false),
+                    MiniSat::Unknown => {}
+                }
+            }
+        }
+        if self.expired() || allowance.remaining().pass_work == 0 {
+            return Ok(false);
         }
         // Bounded unconditional simplification.
         let mut run = Run::default()
@@ -778,58 +856,75 @@ fn charge_work(allowance: &mut Allowance, units: u64) -> bool {
     units <= available
 }
 
-/// Non-reentrant bit-blast + ANF + mini-SAT validity check on a small unconditional 1-bit goal.
-fn mini_sat_valid(
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum MiniSat {
+    Proved,
+    Disproved,
+    Unknown,
+}
+
+/// Non-reentrant bit-blast + ANF + mini-SAT validity probe on a small unconditional 1-bit goal.
+#[allow(clippy::too_many_arguments)]
+fn mini_sat_probe(
     cx: &mut Context,
     goal: u32,
     cfg: &Config,
     allowance: &mut Allowance,
-) -> Result<bool, Error> {
-    let max_nodes = SUB_SAT_MAX_AIG_NODES
+    max_aig: usize,
+    max_conflicts: u64,
+    max_propagations: u64,
+    max_algebra: u64,
+) -> Result<MiniSat, Error> {
+    let max_nodes = max_aig
         .min(cfg.max_nodes)
         .min(allowance.remaining().pass_work.min(usize::MAX as u64) as usize);
     if max_nodes <= 1 {
-        return Ok(false);
+        return Ok(MiniSat::Unknown);
     }
     let mut b = Blaster::new(cx, max_nodes);
+    b.abstract_heavy = true;
     b.g.limit_nodes(max_nodes);
     b.compact_adders = true;
     let result = b.blast(goal);
     let within_budget = charge_work(allowance, b.g.len() as u64);
     let lit = match result {
         Ok(bits) if within_budget && b.g.len() <= max_nodes => bits[0],
-        _ => return Ok(false),
+        _ => return Ok(MiniSat::Unknown),
     };
     if !b.ext_calls.is_empty() || !b.arrays.is_empty() {
-        return Ok(false);
+        return Ok(MiniSat::Unknown);
     }
     if lit == aig::TRUE {
-        return Ok(true);
+        return Ok(MiniSat::Proved);
     }
     if lit == aig::FALSE {
-        return Ok(false);
+        return Ok(if b.abstract_ops.is_empty() {
+            MiniSat::Disproved
+        } else {
+            MiniSat::Unknown
+        });
     }
     let algebra_work = allowance
         .remaining()
         .pass_work
         .min(cfg.algebra_work)
-        .min(4096);
+        .min(max_algebra);
     if algebra_work != 0 {
         let (verdict, stats) = anf::decide(&b.g, lit, &b.ext_axioms, algebra_work);
         if !charge_work(allowance, stats.products) {
-            return Ok(false);
+            return Ok(MiniSat::Unknown);
         }
         match verdict {
-            anf::Verdict::Valid => return Ok(true),
-            anf::Verdict::Fails(_) => return Ok(false),
-            anf::Verdict::Unknown => {}
+            anf::Verdict::Valid => return Ok(MiniSat::Proved),
+            anf::Verdict::Fails(_) if b.abstract_ops.is_empty() => return Ok(MiniSat::Disproved),
+            anf::Verdict::Fails(_) | anf::Verdict::Unknown => {}
         }
     }
     if cfg.max_conflicts == 0
         || cfg.max_propagations == 0
         || !charge_work(allowance, b.g.len() as u64)
     {
-        return Ok(false);
+        return Ok(MiniSat::Unknown);
     }
     let mut solver = Solver::new();
     let mut roots = Vec::with_capacity(1 + b.ext_axioms.len());
@@ -842,17 +937,40 @@ fn mini_sat_valid(
     cnf.assert(lit ^ 1, &mut solver);
     let remaining = allowance.remaining().pass_work;
     let limits = Limits {
-        conflicts: cfg.max_conflicts.min(SUB_SAT_MAX_CONFLICTS).min(remaining),
-        propagations: cfg
-            .max_propagations
-            .min(SUB_SAT_MAX_PROPAGATIONS)
-            .min(remaining),
+        conflicts: cfg.max_conflicts.min(max_conflicts).min(remaining),
+        propagations: cfg.max_propagations.min(max_propagations).min(remaining),
     };
     let answer = solver.solve_within(limits);
-    Ok(
-        charge_work(allowance, solver.propagations.max(solver.conflicts))
-            && matches!(answer, Answer::Unsat),
-    )
+    if !charge_work(allowance, solver.propagations.max(solver.conflicts)) {
+        return Ok(MiniSat::Unknown);
+    }
+    Ok(match answer {
+        Answer::Unsat => MiniSat::Proved,
+        Answer::Sat(_) if b.abstract_ops.is_empty() => MiniSat::Disproved,
+        Answer::Sat(_) | Answer::Unknown => MiniSat::Unknown,
+    })
+}
+
+/// Non-reentrant bit-blast + ANF + mini-SAT validity check on a small unconditional 1-bit goal.
+fn mini_sat_valid(
+    cx: &mut Context,
+    goal: u32,
+    cfg: &Config,
+    allowance: &mut Allowance,
+) -> Result<bool, Error> {
+    Ok(matches!(
+        mini_sat_probe(
+            cx,
+            goal,
+            cfg,
+            allowance,
+            SUB_SAT_MAX_AIG_NODES,
+            SUB_SAT_MAX_CONFLICTS,
+            SUB_SAT_MAX_PROPAGATIONS,
+            4096,
+        )?,
+        MiniSat::Proved
+    ))
 }
 
 /// This optional prepass precedes the question's ordinary simplification. Leave three
@@ -869,10 +987,36 @@ pub(super) fn before_simplification(
     shared: &mut Allowance,
     deadline: Option<Deadline<'_>>,
 ) -> Result<u32, Error> {
+    let mut proofs_left = MAX_PROOFS;
+    before_simplification_with_budget(
+        cx,
+        goal,
+        assumptions,
+        extra_facts,
+        cfg,
+        engine,
+        shared,
+        deadline,
+        &mut proofs_left,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn before_simplification_with_budget(
+    cx: &mut Context,
+    goal: u32,
+    assumptions: Option<&Assumptions>,
+    extra_facts: &[(u32, bool)],
+    cfg: &Config,
+    engine: &Engine,
+    shared: &mut Allowance,
+    deadline: Option<Deadline<'_>>,
+    proofs_left: &mut usize,
+) -> Result<u32, Error> {
     let initial = cfg.simplify_budget;
     let reserved = initial.saturating_sub(&quarter(initial));
     let mut allowance = Allowance::new(shared.remaining().saturating_sub(&reserved));
-    let result = apply(
+    let result = apply_with_budget(
         cx,
         goal,
         assumptions,
@@ -881,6 +1025,7 @@ pub(super) fn before_simplification(
         engine,
         &mut allowance,
         deadline,
+        proofs_left,
     );
     shared.spend(&allowance.spent());
     result
@@ -902,7 +1047,33 @@ pub(super) fn apply(
     allowance: &mut Allowance,
     deadline: Option<Deadline<'_>>,
 ) -> Result<u32, Error> {
-    if deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
+    let mut proofs_left = MAX_PROOFS;
+    apply_with_budget(
+        cx,
+        goal,
+        assumptions,
+        extra_facts,
+        cfg,
+        engine,
+        allowance,
+        deadline,
+        &mut proofs_left,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_with_budget(
+    cx: &mut Context,
+    goal: u32,
+    assumptions: Option<&Assumptions>,
+    extra_facts: &[(u32, bool)],
+    cfg: &Config,
+    engine: &Engine,
+    allowance: &mut Allowance,
+    deadline: Option<Deadline<'_>>,
+    proofs_left: &mut usize,
+) -> Result<u32, Error> {
+    if *proofs_left == 0 || deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
         return Ok(goal);
     }
     let current = assumptions.map(|a| a.refreshed(cx)).transpose()?;
@@ -1024,7 +1195,7 @@ pub(super) fn apply(
     };
     charge_work(allowance, fp.vals.len() as u64 * SAMPLES as u64);
 
-    let mut prover = SubProver::new(engine, cfg, deadline);
+    let mut prover = SubProver::new(engine, cfg, deadline, *proofs_left);
     let mut repl: IdMap<u32, u32> = IdMap::default();
     let mut const_true: Option<u32> = None;
     let mut const_false: Option<u32> = None;
@@ -1117,6 +1288,12 @@ pub(super) fn apply(
                 }
                 let polarities: [Option<bool>; 2] = match (c_sig, fp.bool_sig(f)) {
                     (Some(sc), Some(sf)) => {
+                        if (sc == 0 || sc == 0xff)
+                            && (sf == 0 || sf == 0xff)
+                            && !fp.same_sparse_bloom(c, f)
+                        {
+                            continue;
+                        }
                         if sc == sf {
                             [Some(false), None]
                         } else if sc == !sf {
@@ -1128,6 +1305,9 @@ pub(super) fn apply(
                     _ => [Some(false), Some(true)],
                 };
                 for differs in polarities.into_iter().flatten() {
+                    if disjoint_symbol_eqs(cx, c, f, differs) {
+                        continue;
+                    }
                     if prover.prove_bool_equiv(cx, c, f, differs, &fp, allowance)? {
                         let k = get_bool(cx, val ^ differs)?;
                         repl.insert(c, k);
@@ -1172,7 +1352,16 @@ pub(super) fn apply(
                 if sz < 6 && fp.dag_size(rep) < 6 {
                     continue;
                 }
+                if (sig == 0 || sig == 0xff)
+                    && (rep_sig == 0 || rep_sig == 0xff)
+                    && !fp.same_sparse_bloom(rep, g)
+                {
+                    continue;
+                }
                 let differs = sig != rep_sig;
+                if disjoint_symbol_eqs(cx, rep, g, differs) {
+                    continue;
+                }
                 if prover.prove_bool_equiv(cx, rep, g, differs, &fp, allowance)? {
                     matched = Some((rep, differs));
                     break;
@@ -1193,6 +1382,7 @@ pub(super) fn apply(
         }
     }
 
+    *proofs_left = prover.proofs_left;
     if repl.is_empty() {
         return Ok(goal);
     }
@@ -1239,5 +1429,35 @@ mod tests {
         let before = fresh.spent();
         assert!(!mini_sat_valid(&mut cx, true_id, &cfg.with_max_nodes(1), &mut fresh).unwrap());
         assert_eq!(fresh.spent(), before);
+    }
+
+    #[test]
+    fn mini_sat_probe_abstracts_heavy_ops_without_false_disproof() -> Result<(), Error> {
+        let mut cx = Context::new();
+        let x = cx.symbol("x", Width::W64)?;
+        let y = cx.symbol("y", Width::W64)?;
+        let z = cx.symbol("z", Width::W64)?;
+        let d = cx.udiv(x, y)?;
+        let one = cx.constant_u128(Width::W64, 1)?;
+        let lhs = cx.bin(BinOp::Xor, d, z)?;
+        let rhs = cx.bin(BinOp::Xor, z, d)?;
+        let valid_id = cx.eq(lhs, rhs)?.index();
+        let cfg = Config::default();
+        let mut a1 = Allowance::new(Budget::fuel(65_536));
+        assert_eq!(
+            mini_sat_probe(&mut cx, valid_id, &cfg, &mut a1, 32_768, 512, 16_384, 512)?,
+            MiniSat::Proved
+        );
+        // `udiv(x, x | 1) <=u 1` holds for all `x`, so abstracting `udiv` makes the
+        // uninterpreted relaxation SAT; `mini_sat_probe` must return Unknown, never Disproved.
+        let denom = cx.bin(BinOp::Or, x, one)?;
+        let q_bounded = cx.udiv(x, denom)?;
+        let prop = cx.cmp(CmpOp::Ule, q_bounded, one)?.index();
+        let mut a2 = Allowance::new(Budget::fuel(65_536));
+        assert_eq!(
+            mini_sat_probe(&mut cx, prop, &cfg, &mut a2, 32_768, 512, 16_384, 512)?,
+            MiniSat::Unknown
+        );
+        Ok(())
     }
 }

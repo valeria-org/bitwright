@@ -696,7 +696,7 @@ pub(crate) struct Render<'a> {
     /// [`poly`](Self::poly)'s renderings by form and depth, and the factors they were rendered
     /// with. A reuse costs the lookup: products render their factors for every quotient, and
     /// charging each reuse the rendering's work spent most of a budget on nothing.
-    memo: HashMap<(Poly, u32), Vec<u32>>,
+    memo: [crate::hash::IdMap<Poly, Vec<u32>>; 3],
     memo_factors: Vec<Poly>,
     /// What synthesis did.
     pub(crate) synth: SynthTally,
@@ -845,7 +845,11 @@ impl<'a> Render<'a> {
                 reserved: 0,
                 exhausted: false,
             },
-            memo: HashMap::new(),
+            memo: [
+                crate::hash::IdMap::default(),
+                crate::hash::IdMap::default(),
+                crate::hash::IdMap::default(),
+            ],
             memo_factors: Vec::new(),
             synth: SynthTally::default(),
             peeling: 0,
@@ -1913,7 +1917,15 @@ impl<'a> Render<'a> {
             return out;
         }
         // The form over masked symbols alone: for this test, and for the decompositions below.
-        let expanded = p.expand_full(self.classes);
+        let expanded: std::borrow::Cow<'_, Poly> = if p
+            .terms()
+            .keys()
+            .any(|m| m.iter().any(|(s, _)| s.class == FULL))
+        {
+            std::borrow::Cow::Owned(p.expand_full(self.classes))
+        } else {
+            std::borrow::Cow::Borrowed(p)
+        };
         let plain = Bits::from_linear(&expanded, self.classes);
         if let Some(f) = &plain {
             for n in self.bits(f) {
@@ -1939,8 +1951,8 @@ impl<'a> Render<'a> {
         {
             // Per atom set, the coefficient of its widest class becomes an unmasked term; the
             // other classes keep their differences.
-            let mut widest: BTreeMap<u64, (u32, BitVec)> = BTreeMap::new();
-            let mut covered: BTreeMap<u64, u32> = BTreeMap::new();
+            let mut widest: crate::hash::IdMap<u64, (u32, BitVec)> = crate::hash::IdMap::default();
+            let mut covered: crate::hash::IdMap<u64, u32> = crate::hash::IdMap::default();
             for (m, c) in p.terms() {
                 if let Some(&(s, _)) = m.first()
                     && s.class != FULL
@@ -4038,19 +4050,22 @@ impl<'a> Render<'a> {
             return Vec::new();
         }
         if depth == 0 && self.memo_factors.as_slice() != factors {
-            self.memo.clear();
+            for m in &mut self.memo {
+                m.clear();
+            }
             self.memo_factors = factors.to_vec();
         }
-        let key = (p.clone(), depth);
-        if let Some(out) = self.memo.get(&key) {
+        if let Some(out) = self.memo.get(depth as usize).and_then(|m| m.get(p)) {
             if !self.budget.spend(p.len() as u64 + out.len() as u64) {
                 return Vec::new();
             }
             return out.clone();
         }
         let out = self.render_poly(p, factors, depth);
-        if !self.exhausted() {
-            self.memo.insert(key, out.clone());
+        if !self.exhausted()
+            && let Some(m) = self.memo.get_mut(depth as usize)
+        {
+            m.insert(p.clone(), out.clone());
         }
         out
     }

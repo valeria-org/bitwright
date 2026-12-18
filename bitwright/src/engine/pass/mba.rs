@@ -32,6 +32,26 @@ struct CachedAnswer {
     sample: Option<(MbaExpr, bool)>,
 }
 
+/// Lowering/solver refusal classification for immutable `reading.is_none()` arena nodes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WholeKept {
+    TooManyVars,
+    TooLarge,
+    TooWide,
+    Hard,
+}
+
+impl WholeKept {
+    fn from_refusal(why: &Refusal) -> Option<Self> {
+        match why {
+            Refusal::TooManyVars => Some(Self::TooManyVars),
+            Refusal::TooLarge => Some(Self::TooLarge),
+            Refusal::TooWide => Some(Self::TooWide),
+            _ => None,
+        }
+    }
+}
+
 /// The MBA phase's state for a call: what it asked, and how deep it goes.
 #[derive(Default)]
 pub(crate) struct State {
@@ -96,6 +116,38 @@ pub(crate) struct State {
     /// fin.why.is_none() && !unshrunk`), avoiding redundant `sliced`/`Shallow`/`Cut` re-scans
     /// across later rounds and depth escalations.
     pub(crate) step_done: crate::hash::IdMap<(u32, bool), Fin>,
+    /// Immutable arena nodes whose full `mba_step` (including sum/factor/cofactor/cases/group
+    /// decompositions) finished completely (`done && why.is_none()` with no `not_smaller`
+    /// rejection), skipping redundant decomposition scans across rounds.
+    pub(crate) mba_step_done: crate::hash::IdMap<u32, Fin>,
+    /// Immutable arena nodes whose whole-fragment (`reading.is_none()`) MBA query was
+    /// definitively refused or hard-kept in this call, avoiding redundant `lower_id` scans.
+    pub(crate) whole_kept: crate::hash::IdMap<u32, WholeKept>,
+    /// Nodes for which [`rebased`] produced zero candidates under `max_nodes`.
+    pub(crate) no_rebased: crate::hash::IdMap<(u32, u32), ()>,
+    /// Bitmask of widths `< 128` where any `MbaAnswer::Simplified` entry was inserted into
+    /// `answers` in this call.
+    pub(crate) simplified_widths: u128,
+    /// Whether any width `>= 128` had an `MbaAnswer::Simplified` entry inserted in this call.
+    pub(crate) any_simplified_wide: bool,
+}
+
+impl State {
+    pub(crate) fn record_simplified_width(&mut self, w: u16) {
+        if w < 128 {
+            self.simplified_widths |= 1u128 << w;
+        } else {
+            self.any_simplified_wide = true;
+        }
+    }
+
+    pub(crate) fn has_simplified_width(&self, w: u16) -> bool {
+        if w < 128 {
+            (self.simplified_widths & (1u128 << w)) != 0
+        } else {
+            self.any_simplified_wide
+        }
+    }
 }
 
 impl Drop for State {
@@ -285,11 +337,9 @@ pub(super) fn asks(
             Err(why) => {
                 let visits = crate::mba::take_scan_visits();
                 r.meter.charge(Counter::PassWork, visits)?;
-                if matches!(
-                    why,
-                    Refusal::TooManyVars | Refusal::TooLarge | Refusal::TooWide
-                ) {
+                if let Some(wk) = WholeKept::from_refusal(&why) {
                     r.mba.kept.insert(n, true);
+                    r.mba.whole_kept.insert(n, wk);
                 }
                 false
             }
@@ -4171,30 +4221,36 @@ fn step_with(
         }
         // Affine-shifted `(x << k) + c` (`tz(c) >= k`) and odd-affine `a·x + c` basis alignment
         // onto `y = x + (c >>u k)` / `u = a·x + c` via `Reading::CutWhole(y)`.
-        let rebases = r.build(cx, |cx| rebased(cx, n, cfg.limits.max_nodes))?;
-        for (reb_root, cut_y) in rebases {
-            if cx.is_const(reb_root) {
-                r.sample(cx, n)?;
-                r.sample(cx, reb_root)?;
-                if r.samples[&n] == r.samples[&reb_root] {
-                    let out = finish(r, cx, PassKind::Mba, n, reb_root, before, &[], Fin::FINAL)?;
-                    if matches!(out, Step::To(..)) {
-                        count(r).simplified += 1;
-                        return Ok(out);
+        if !r.mba.no_rebased.contains_key(&(n, cfg.limits.max_nodes)) {
+            let rebases = r.build(cx, |cx| rebased(cx, n, cfg.limits.max_nodes))?;
+            if rebases.is_empty() {
+                r.mba.no_rebased.insert((n, cfg.limits.max_nodes), ());
+            }
+            for (reb_root, cut_y) in rebases {
+                if cx.is_const(reb_root) {
+                    r.sample(cx, n)?;
+                    r.sample(cx, reb_root)?;
+                    if r.samples[&n] == r.samples[&reb_root] {
+                        let out =
+                            finish(r, cx, PassKind::Mba, n, reb_root, before, &[], Fin::FINAL)?;
+                        if matches!(out, Step::To(..)) {
+                            count(r).simplified += 1;
+                            return Ok(out);
+                        }
                     }
                 }
-            }
-            match ask(
-                r,
-                cx,
-                cfg,
-                n,
-                reb_root,
-                Some(Reading::CutWhole(cut_y)),
-                Cap::Steps(CUT_STEPS),
-            )? {
-                Step::Normal(f) => fin = kept(fin, f),
-                again => return Ok(again),
+                match ask(
+                    r,
+                    cx,
+                    cfg,
+                    n,
+                    reb_root,
+                    Some(Reading::CutWhole(cut_y)),
+                    Cap::Steps(CUT_STEPS),
+                )? {
+                    Step::Normal(f) => fin = kept(fin, f),
+                    again => return Ok(again),
+                }
             }
         }
         // And with a value several of its nodes read through casts too cut off, the casts
@@ -5240,6 +5296,37 @@ fn ask_with_answers(
 ) -> Result<Step, Stop> {
     use std::collections::hash_map::Entry;
 
+    let calls_left = r.meter.left_in(|b| b.mba_calls);
+    let reserve = if cfg.opaque_sweep || cfg.noise_forms || cfg.known_atoms {
+        r.meter.limit.mba_steps / SWEEP_RESERVE
+    } else {
+        0
+    };
+    let steps_left = r.meter.left_in(|b| b.mba_steps).saturating_sub(reserve);
+    if (calls_left == 0 || steps_left == 0)
+        && !r.mba.has_simplified_width(cx.wid(root))
+        && r.inner.mba.cache.maybe_empty()
+    {
+        count(r).exhausted += 1;
+        let reason = if calls_left == 0 {
+            Exhausted::MbaCalls
+        } else {
+            Exhausted::MbaSteps
+        };
+        return Ok(Step::Normal(Fin::capped(reason)));
+    }
+    if reading.is_none()
+        && let Some(&wk) = r.mba.whole_kept.get(&root)
+    {
+        match wk {
+            WholeKept::TooManyVars => count(r).refused(&Refusal::TooManyVars),
+            WholeKept::TooLarge => count(r).refused(&Refusal::TooLarge),
+            WholeKept::TooWide => count(r).refused(&Refusal::TooWide),
+            WholeKept::Hard => count(r).unsupported += 1,
+        }
+        return Ok(Step::Normal(Fin::FINAL));
+    }
+
     let poly = r.inner.mba.solver.polynomial_fragments();
     // The whole fragment, or a narrower reading of it: semi-linear with a node cut off as
     // an atom (and an operand that is the atom less a constant written over it, see
@@ -5264,12 +5351,10 @@ fn ask_with_answers(
             let visits = crate::mba::take_scan_visits();
             r.meter.charge(Counter::PassWork, visits)?;
             if reading.is_none()
-                && matches!(
-                    why,
-                    Refusal::TooManyVars | Refusal::TooLarge | Refusal::TooWide
-                )
+                && let Some(wk) = WholeKept::from_refusal(&why)
             {
                 r.mba.kept.insert(root, true);
+                r.mba.whole_kept.insert(root, wk);
             }
             count(r).refused(&why);
             return Ok(Step::Normal(Fin::FINAL));
@@ -5430,6 +5515,9 @@ fn ask_with_answers(
                         }
                         // A fragment that holds this one is no smaller a question.
                         r.mba.kept.insert(root, true);
+                        if reading.is_none() {
+                            r.mba.whole_kept.insert(root, WholeKept::Hard);
+                        }
                         let reason = if limit < cfg.budget.steps {
                             Exhausted::MbaSteps
                         } else {
@@ -5446,6 +5534,12 @@ fn ask_with_answers(
                     };
                     if let Some(hard) = kept {
                         r.mba.kept.insert(root, hard);
+                        if hard && reading.is_none() {
+                            r.mba.whole_kept.insert(root, WholeKept::Hard);
+                        }
+                    }
+                    if matches!(a, MbaAnswer::Simplified { .. }) {
+                        r.mba.record_simplified_width(cx.wid(root));
                     }
                     slot.insert(CachedAnswer {
                         answer: a,

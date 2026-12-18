@@ -106,3 +106,59 @@ fn failed_copy_leaves_no_mapping_for_the_next_transfer() -> Result<(), Error> {
     assert_eq!(fresh.handle(copied), fresh.import(&src, &[root])?[0]);
     Ok(())
 }
+
+#[test]
+fn hub_constant_check_decides_truth_and_falsity_with_capped_recheck() -> Result<(), Error> {
+    let mut cx = Context::new();
+    let o = ParseOptions::width(Width::W64);
+    // An expression containing an unresolved non-constant outer sum over a constant hub
+    // `((x ^ y) + 2 * (x & y) - x - y)` = 0, plus a non-constant term `z`, so the hub is
+    // asked as `What::Hub` and settled even with the capped second `simplify_budget`.
+    let e_const_plus_var = cx.parse("((x ^ y) + 2 * (x & y) - x - y) + z", &o)?;
+    let e_true_const = cx.parse("0x42 + ((x ^ y) + 2 * (x & y) - x - y) * z", &o)?;
+    let hub_cfg = prove::Config::default()
+        .with_simplify_fuel(1 << 14)
+        .with_escalation(false);
+    let session = Session::new(
+        Config::default()
+            .with_threads(1)
+            .with_prove(prove::Config::default().with_simplify_fuel(1 << 14))
+            .with_hub(hub_cfg)
+            .with_split(Split::shared()),
+    );
+    let replies = session.run(
+        &mut cx,
+        &[Ask::constant(e_const_plus_var), Ask::constant(e_true_const)],
+    )?;
+    assert!(matches!(replies[0].answer, Answer::Varies(_)));
+    assert_eq!(
+        replies[1].answer,
+        Answer::Constant(BitVec::wrapping_from_u64(Width::W64, 0x42))
+    );
+    Ok(())
+}
+
+#[test]
+fn sparse_unconditional_bool_hubs_are_skipped_while_nested_mba_hubs_are_kept() -> Result<(), Error>
+{
+    let mut cx = Context::new();
+    let o = ParseOptions::width(Width::W64);
+    let mk_session = || {
+        Session::new(
+            Config::default()
+                .with_threads(1)
+                .with_split(Split::shared().with_equivalences(false).with_cases(0)),
+        )
+    };
+    let s1 = mk_session();
+    let sparse_cmp = cx.parse("((x + 1) == 0x12345678) & ((y ^ 3) != 0)", &o)?;
+    let _ = s1.run(&mut cx, &[Ask::simplify(sparse_cmp)])?;
+    assert_eq!(s1.stats().hubs, 0);
+
+    let s2 = mk_session();
+    let nested_mba = cx.parse("(((x ^ y) + 2 * (x & y) - x - y) + z) == 0x12345678", &o)?;
+    let _ = s2.run(&mut cx, &[Ask::simplify(nested_mba)])?;
+    let st = s2.stats();
+    assert!(st.hubs >= 1 && st.hubs_proved >= 1);
+    Ok(())
+}

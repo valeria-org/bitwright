@@ -23,6 +23,7 @@ use crate::ops::{CmpOp, UnOp};
 
 const VIEWS: u128 =
     bit(OpCode::Extract) | bit(OpCode::Zext) | bit(OpCode::Sext) | bit(OpCode::Concat);
+const DIV_REM: u128 = bit(OpCode::UDiv) | bit(OpCode::URem) | bit(OpCode::SDiv) | bit(OpCode::SRem);
 const MIN_CAP: u64 = 256;
 pub(super) const LANES: usize = 8;
 
@@ -183,9 +184,20 @@ pub(super) fn prove_pair(
     }
 
     // Tier 5: Non-destructive Z-floor (`words`) lens (`1..=128`).
-    if let Some(fin) = super::words::prove_equal(r, cx, a, b, cx.wid(a))? {
-        r.relations.record(a, b, all, fin);
-        return Ok(Some(fin));
+    let lens_cap = (r.meter.limit.pass_work / 16)
+        .saturating_sub(r.demanded.lens_work)
+        .min(super::words::LENS_WORK);
+    if lens_cap >= 1024 {
+        let before_pw = r.meter.spent.pass_work;
+        let res = super::words::prove_equal_within(r, cx, a, b, cx.wid(a), lens_cap)?;
+        r.demanded.lens_work = r
+            .demanded
+            .lens_work
+            .saturating_add(r.meter.spent.pass_work.saturating_sub(before_pw));
+        if let Some(fin) = res {
+            r.relations.record(a, b, all, fin);
+            return Ok(Some(fin));
+        }
     }
 
     // Tier 6: Bounded circuit equality (`1..=512`), reserved for mixed-width view expressions
@@ -202,9 +214,42 @@ pub(super) fn prove_pair(
     *remaining -= 1;
     r.meter.deadline_now()?;
     let mut scratch = Context::new();
-    let terms = scratch
-        .import(cx, &[cx.handle(a), cx.handle(b)])
-        .map_err(Stop::Error)?;
+    let terms = if ops & DIV_REM != 0 {
+        let mut pre: Vec<(u32, u32)> = Vec::new();
+        let mut seen: crate::hash::IdMap<u32, ()> = crate::hash::IdMap::default();
+        let mut stack = vec![a, b];
+        let mut tag = 0u32;
+        while let Some(i) = stack.pop() {
+            if seen.insert(i, ()).is_some() {
+                continue;
+            }
+            let node = cx.node(i);
+            if matches!(
+                node.op,
+                OpCode::UDiv | OpCode::URem | OpCode::SDiv | OpCode::SRem
+            ) && node.width > 8
+            {
+                let mut key = crate::SymbolKey::from(format!("__bw_view_{tag}"));
+                while cx.find_symbol(&key).is_some() {
+                    tag += 1;
+                    key = crate::SymbolKey::from(format!("__bw_view_{tag}"));
+                }
+                tag += 1;
+                let sym = scratch.symbol(key, cx.width_of(i)).map_err(Stop::Error)?;
+                let sym_id = scratch.id(sym).map_err(Stop::Error)?;
+                pre.push((i, sym_id));
+                continue;
+            }
+            stack.extend(node.children());
+        }
+        scratch
+            .import_mapped(cx, &[cx.handle(a), cx.handle(b)], &pre)
+            .map_err(Stop::Error)?
+    } else {
+        scratch
+            .import(cx, &[cx.handle(a), cx.handle(b)])
+            .map_err(Stop::Error)?
+    };
     let caps = EqualityCaps {
         samples: 0,
         max_nodes: cap as usize,

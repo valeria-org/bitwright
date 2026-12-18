@@ -3365,8 +3365,7 @@ fn sdiv_sext_overflow(
         }
         None
     };
-    let Some((a, b, w, wa)) =
-        match_pair(node.a, node.b).or_else(|| match_pair(node.b, node.a))
+    let Some((a, b, w, wa)) = match_pair(node.a, node.b).or_else(|| match_pair(node.b, node.a))
     else {
         return Ok(None);
     };
@@ -4556,10 +4555,12 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
             let mut spec_fin = cut_fin;
             if matches!(node.op, OpCode::And | OpCode::Or)
                 && cx.wid(n) == 1
-                && matches!(
-                    cx.dag_size(&[cx.handle(n)], 256).map_err(Stop::Error)?,
-                    crate::expr::Bounded::Exact(_)
-                )
+                && !r.bool_spec_none.contains_key(&n)
+                && (cx.meta[n as usize].tree <= 256
+                    || matches!(
+                        cx.dag_size(&[cx.handle(n)], 256).map_err(Stop::Error)?,
+                        crate::expr::Bounded::Exact(_)
+                    ))
                 && r.hooks.is_none_or(|h| h.fold_known(cx, cx.handle(n)))
             {
                 let before = cx.len() as u32;
@@ -4585,6 +4586,7 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
                         step => return Ok(step),
                     }
                 } else {
+                    r.bool_spec_none.insert(n, ());
                     super::discard(r, cx, before);
                 }
             }
@@ -4844,27 +4846,31 @@ fn bool_cone_reduce(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<
     }
     r.meter.charge(Counter::PassWork, order.len() as u64)?;
     order.sort_by_key(|&u| cx.meta[u as usize].height);
-    #[derive(Clone)]
+    #[derive(Clone, Copy)]
     enum Dep {
         Open,
-        Cond(u32, bool),
-        Of(Vec<u32>),
+        Cond(u8, bool),
+        Of(u128),
     }
-    let mut vars: Vec<u32> = Vec::new();
-    let mut register_cond = |cx: &Context, u: u32| -> (u32, bool) {
-        for &v in &vars {
+    let mut vars: Vec<u32> = Vec::with_capacity(16);
+    let mut register_cond = |cx: &Context, u: u32| -> Option<(u8, bool)> {
+        for (idx, &v) in vars.iter().enumerate() {
             if let Some(flip) = cond_rel_cmp(cx, u, v) {
-                return (v, flip);
+                return Some((idx as u8, flip));
             }
         }
+        if vars.len() >= 128 {
+            return None;
+        }
+        let idx = vars.len() as u8;
         vars.push(u);
-        (u, false)
+        Some((idx, false))
     };
     let mut dep: IdMap<u32, Dep> = IdMap::default();
     for &u in &order {
         let nd = cx.node(u);
         if cx.is_const(u) {
-            dep.insert(u, Dep::Of(Vec::new()));
+            dep.insert(u, Dep::Of(0));
             continue;
         }
         let pure_expanded = expanded.contains_key(&u)
@@ -4873,48 +4879,48 @@ fn bool_cone_reduce(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<
                 OpCode::UDiv | OpCode::URem | OpCode::SDiv | OpCode::SRem
             );
         if !pure_expanded {
-            if nd.width == 1 {
-                let (v, flip) = register_cond(cx, u);
-                dep.insert(u, Dep::Cond(v, flip));
+            let d = if nd.width == 1
+                && let Some((idx, flip)) = register_cond(cx, u)
+            {
+                Dep::Cond(idx, flip)
             } else {
-                dep.insert(u, Dep::Open);
-            }
+                Dep::Open
+            };
+            dep.insert(u, d);
             continue;
         }
-        let mut union: Option<Vec<u32>> = Some(Vec::new());
+        let mut mask = Some(0u128);
         for c in nd.children() {
-            match (&mut union, dep.get(&c)) {
-                (Some(acc), Some(Dep::Cond(v, _))) => {
-                    if !acc.contains(v) {
-                        acc.push(*v);
-                    }
-                }
-                (Some(acc), Some(Dep::Of(vs))) => {
-                    for &v in vs {
-                        if !acc.contains(&v) {
-                            acc.push(v);
-                        }
-                    }
-                }
-                _ => union = None,
+            match (&mut mask, dep.get(&c)) {
+                (Some(acc), Some(&Dep::Cond(idx, _))) => *acc |= 1u128 << idx,
+                (Some(acc), Some(&Dep::Of(m))) => *acc |= m,
+                _ => mask = None,
             }
-            if union.as_ref().is_some_and(|acc| acc.len() > MAX_VARS) {
-                union = None;
+            if mask.is_some_and(|m| m.count_ones() as usize > MAX_VARS) {
+                mask = None;
             }
         }
-        let d = match union {
-            Some(vs) => Dep::Of(vs),
-            None if nd.width == 1 => {
-                let (v, flip) = register_cond(cx, u);
-                Dep::Cond(v, flip)
-            }
+        let d = match mask {
+            Some(m) => Dep::Of(m),
+            None if nd.width == 1 => match register_cond(cx, u) {
+                Some((idx, flip)) => Dep::Cond(idx, flip),
+                None => Dep::Open,
+            },
             None => Dep::Open,
         };
         dep.insert(u, d);
     }
-    let Some(Dep::Of(root_vars)) = dep.get(&n) else {
+    let Some(&Dep::Of(root_mask)) = dep.get(&n) else {
         return Ok(Step::Normal(Fin::FINAL));
     };
+    let mut root_vars: Vec<u32> = Vec::with_capacity(MAX_VARS);
+    let mut pos_of = [u8::MAX; 128];
+    for (idx, &v) in vars.iter().enumerate() {
+        if (root_mask >> idx) & 1 != 0 {
+            pos_of[idx] = root_vars.len() as u8;
+            root_vars.push(v);
+        }
+    }
     if root_vars.len() > MAX_VARS {
         return Ok(Step::Normal(Fin::FINAL));
     }
@@ -4952,10 +4958,11 @@ fn bool_cone_reduce(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<
         vals.clear();
         for &u in &eval_order {
             let v = match dep.get(&u) {
-                Some(&Dep::Cond(canon, flip)) => {
-                    let Some(pos) = root_vars.iter().position(|&v| v == canon) else {
+                Some(&Dep::Cond(idx, flip)) => {
+                    let pos = pos_of[idx as usize];
+                    if pos == u8::MAX {
                         return Ok(Step::Normal(Fin::FINAL));
-                    };
+                    }
                     let bit = ((assign >> pos) & 1 != 0) ^ flip;
                     BitVec::from_bool(bit)
                 }
@@ -4994,7 +5001,7 @@ fn bool_cone_reduce(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<
     } else if tt == 0xff {
         bool_const(r, cx, true)?
     } else {
-        super::bitwise::emit(r, cx, tt, root_vars)?
+        super::bitwise::emit(r, cx, tt, &root_vars)?
     };
     if e == n {
         super::discard(r, cx, before);
@@ -7747,9 +7754,17 @@ mod low_bit_and_sdiv_tests {
             for lo in 0u64..128 {
                 let v = hi | lo;
                 let env = FnEnv(|_: &SymbolKey, w| Some(BitVec::wrapping_from_u64(w, v)));
-                let got = cx.eval(&[p_319b_const, s_319b_const, w_319b], &env).unwrap();
-                assert_eq!(got[0], got[1], "319b_const orig vs simp mismatch at v={v:#x}");
-                assert_eq!(got[1], got[2], "319b_const simp vs want mismatch at v={v:#x}");
+                let got = cx
+                    .eval(&[p_319b_const, s_319b_const, w_319b], &env)
+                    .unwrap();
+                assert_eq!(
+                    got[0], got[1],
+                    "319b_const orig vs simp mismatch at v={v:#x}"
+                );
+                assert_eq!(
+                    got[1], got[2],
+                    "319b_const simp vs want mismatch at v={v:#x}"
+                );
             }
         }
 
@@ -7797,7 +7812,8 @@ mod low_bit_and_sdiv_tests {
             let got = cx.eval(&[p_319b_exact, s_319b_exact], &env).unwrap();
             assert_eq!(got[0], got[1], "319b_exact mismatch at v={v:#x}");
         }
-        let ce_env = FnEnv(|_: &SymbolKey, w| Some(BitVec::wrapping_from_u64(w, 0x5b8dc00226829e05)));
+        let ce_env =
+            FnEnv(|_: &SymbolKey, w| Some(BitVec::wrapping_from_u64(w, 0x5b8dc00226829e05)));
         let ce = cx.eval(&[p_319b_exact, s_319b_exact], &ce_env).unwrap();
         assert_eq!(ce[0], BitVec::zero(Width::W1));
         assert_eq!(ce[1], BitVec::zero(Width::W1));
@@ -7947,8 +7963,14 @@ mod low_bit_and_sdiv_tests {
                         Width::W1,
                         u64::from(if is_eq { !overflow } else { overflow }),
                     );
-                    assert_eq!(got[0], expect, "orig mismatch at a={av}, b={bv} for `{src}`");
-                    assert_eq!(got[1], expect, "simp mismatch at a={av}, b={bv} for `{src}`");
+                    assert_eq!(
+                        got[0], expect,
+                        "orig mismatch at a={av}, b={bv} for `{src}`"
+                    );
+                    assert_eq!(
+                        got[1], expect,
+                        "simp mismatch at a={av}, b={bv} for `{src}`"
+                    );
                 }
             }
         }
@@ -8013,7 +8035,8 @@ mod low_bit_and_sdiv_tests {
                     });
                     let got = cx.eval(&[orig, simp], &env).unwrap();
                     assert_eq!(
-                        got[0], got[1],
+                        got[0],
+                        got[1],
                         "W=1 soundness violation at a={av}, b={bv} for `{src}` -> `{}`",
                         cx.display(simp)
                     );
@@ -8063,8 +8086,14 @@ mod low_bit_and_sdiv_tests {
                     Width::W1,
                     u64::from(if is_eq { !overflow } else { overflow }),
                 );
-                assert_eq!(got[0], expect, "64->128 orig mismatch at a={av:#x}, b={bv:#x}");
-                assert_eq!(got[1], expect, "64->128 simp mismatch at a={av:#x}, b={bv:#x}");
+                assert_eq!(
+                    got[0], expect,
+                    "64->128 orig mismatch at a={av:#x}, b={bv:#x}"
+                );
+                assert_eq!(
+                    got[1], expect,
+                    "64->128 simp mismatch at a={av:#x}, b={bv:#x}"
+                );
             }
         }
     }

@@ -33,6 +33,10 @@ fn recognizes_sign_predicate_polarities_at_the_source_width() {
             "((x:128 & 0xffffffffffffffff) ^ 0x8000000000000000) - 0x8000000000000000",
             "sext<128>(trunc<64>(x:128))",
         ),
+        (
+            "zext<8>(x:4) | select(x <s 0, 0:8, 0xf0)",
+            "sext<8>(x:4) ^ -16",
+        ),
     ] {
         let mut cx = Context::new();
         let opts = ParseOptions::width(Width::W64);
@@ -50,7 +54,7 @@ fn rejects_nearby_conditions_and_masks() {
         "select(9 <=u x, 0xf0:8, 0)",
         "select(8 <u x, 0xf0:8, 0)",
         "select(8 <=u y:4, 0xf0:8, 0)",
-        "select(x <s 0, 0:8, 0xf0)",
+        "select(x <s 1, 0:8, 0xf0)",
         "select(extract<2, 1>(x), 0xf0:8, 0)",
         "select(8 <=u x, 0xe0:8, 0)",
         "select(8 <=u x, 0xf1:8, 0)",

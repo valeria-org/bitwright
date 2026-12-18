@@ -1914,3 +1914,151 @@ fn sample_and_complete_values_certify_exact_value_set() {
         "expected Refuted when missing 0x30, got {out_missing:?}"
     );
 }
+
+#[test]
+fn udiv_urem_leading_zero_narrowing_matches_smtlib_total_semantics() {
+    let mut cx = Context::new();
+    let opts = ParseOptions::width(Width::W64);
+    let q = cx
+        .parse("udiv(x & 0xffffffff, y & 0xffffffff)", &opts)
+        .unwrap();
+    let r = cx
+        .parse("urem(x & 0xffffffff, y & 0xffffffff)", &opts)
+        .unwrap();
+    let q_id = cx.id(q).unwrap();
+    let r_id = cx.id(r).unwrap();
+
+    let mut b = Blaster::new(&mut cx, 200_000);
+    let q_bits = b.blast(q_id).unwrap();
+    let r_bits = b.blast(r_id).unwrap();
+    let symbols = b.symbols.clone();
+    let aig = core::mem::take(&mut b.g);
+    drop(b);
+
+    let keys: Vec<SymbolKey> = symbols
+        .iter()
+        .map(|&(s, _)| {
+            let h = cx.handle(s);
+            let id = cx.symbol_id(h).unwrap().unwrap();
+            cx.symbol_key(id).unwrap().clone()
+        })
+        .collect();
+
+    let cases: &[(u64, u64)] = &[
+        (0, 0),
+        (0x1234_5678_9abc_def0, 0),
+        (0xffff_ffff, 0),
+        (0, 1),
+        (0xdead_beef, 1),
+        (0xdead_beef_cafe_babe, 0x1234_5678_0000_0007),
+        (0xffff_ffff, 0xffff_ffff),
+    ];
+
+    for &(xv, yv) in cases {
+        let x_bv = BitVec::from_u64(Width::W64, xv).unwrap();
+        let y_bv = BitVec::from_u64(Width::W64, yv).unwrap();
+        let vals_all = aig.eval_all(|inp_idx| {
+            let mut off = 0usize;
+            for (k_idx, (_, bs)) in symbols.iter().enumerate() {
+                if inp_idx < (off + bs.len()) as u32 {
+                    let bit_i = inp_idx as usize - off;
+                    let val = if keys[k_idx].to_string() == "x" {
+                        xv
+                    } else {
+                        yv
+                    };
+                    return ((val >> bit_i) & 1) == 1;
+                }
+                off += bs.len();
+            }
+            false
+        });
+        let read_word = |bits: &[L]| -> u64 {
+            let mut out = 0u64;
+            for (i, &l) in bits.iter().enumerate() {
+                if Aig::value(&vals_all, l) {
+                    out |= 1u64 << i;
+                }
+            }
+            out
+        };
+        let env = crate::FnEnv(|key: &SymbolKey, _| match key.to_string().as_str() {
+            "x" => Some(x_bv),
+            "y" => Some(y_bv),
+            _ => None,
+        });
+        let expected = cx.eval(&[q, r], &env).unwrap();
+        let expected_q = expected[0].to_u64().unwrap();
+        let expected_r = expected[1].to_u64().unwrap();
+        assert_eq!(
+            read_word(&q_bits),
+            expected_q,
+            "udiv mismatch for ({xv:#x}, {yv:#x})"
+        );
+        assert_eq!(
+            read_word(&r_bits),
+            expected_r,
+            "urem mismatch for ({xv:#x}, {yv:#x})"
+        );
+    }
+}
+
+#[test]
+fn abstract_heavy_urem_proves_equivalent_spellings_and_never_falsely_refutes() {
+    let mut cx = Context::new();
+    let opts = ParseOptions::width(Width::W64);
+    let eq_guard = cx
+        .parse("urem(zext<64>(trunc<32>(x)), y) == z", &opts)
+        .unwrap();
+    let goal = cx.parse("urem(x & 0xffffffff, y) == z", &opts).unwrap();
+    let goal_id = cx.id(goal).unwrap();
+    let eq_guard_id = cx.id(eq_guard).unwrap();
+
+    let cfg = Config::default().with_simplify(false).with_max_nodes(5_000);
+    // With concrete blasting, 64-bit urem exceeds max_nodes=5000, whereas
+    // abstract_heavy proves eq_guard => goal cleanly without blowing max_nodes.
+    let probe = super::try_bounded_sat_probe(
+        &mut cx,
+        goal_id,
+        &[eq_guard_id],
+        &cfg,
+        None,
+        true,
+        5_000,
+        2_048,
+        32_768,
+        false,
+    )
+    .unwrap();
+    assert!(matches!(probe, Some(super::ProbeOutcome::Proved)));
+
+    // A formula that holds only by concrete `urem` bound (`(x % y) <u y` for `y != 0`)
+    // must never emit `Refuted` from the abstract probe, letting concrete SAT prove it.
+    let b_nz = cx.parse("y != 0", &opts).unwrap();
+    let lt_cond = cx.parse("urem(x, y) <u y", &opts).unwrap();
+    let lt_id = cx.id(lt_cond).unwrap();
+    let b_nz_id = cx.id(b_nz).unwrap();
+    let spurious_check = super::try_bounded_sat_probe(
+        &mut cx,
+        lt_id,
+        &[b_nz_id],
+        &cfg,
+        None,
+        true,
+        5_000,
+        2_048,
+        32_768,
+        true,
+    )
+    .unwrap();
+    assert!(
+        spurious_check.is_none(),
+        "abstract probe must never emit Refuted on abstract ops"
+    );
+
+    let concr_cfg = Config::default();
+    let mut a_nz = crate::Assumptions::new();
+    a_nz.assume_true(&mut cx, b_nz).unwrap();
+    let concrete_out = valid_under(&mut cx, lt_cond, Some(&a_nz), &concr_cfg).unwrap();
+    assert!(matches!(concrete_out, Outcome::Proved(_)));
+}
