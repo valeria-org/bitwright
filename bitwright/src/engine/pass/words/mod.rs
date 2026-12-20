@@ -92,6 +92,7 @@ use crate::engine::budget::Counter;
 use crate::engine::{Fin, Runner, Step, Stop};
 use crate::expr::{Context, OpCode};
 use crate::hash::IdMap;
+use std::sync::{Arc, Mutex};
 
 /// The most nodes under a root that is asked.
 const MAX_CONE: usize = 1024;
@@ -482,7 +483,7 @@ impl Answers {
 struct Leg {
     build: write::Build,
     found: Option<(u32, u32)>,
-    kept_ref: Option<std::sync::Arc<Kept>>,
+    kept_ref: Option<Arc<Kept>>,
     work: u64,
     fin: Fin,
     forked: bool,
@@ -499,15 +500,67 @@ struct Leg {
 /// just that, so the call goes on as it would have: the same answers, budgets and context.
 #[derive(Default)]
 pub(crate) struct Quiet {
-    kept: std::sync::Mutex<IdMap<Box<[u64]>, std::sync::Arc<Kept>>>,
+    kept: Mutex<IdMap<Box<[u64]>, Arc<Kept>>>,
+    /// Just the last whole cone that used its entire scaled allowance without
+    /// finding an answer. Replaying that work still leaves the leg provisional.
+    exhausted: Mutex<Option<ExhaustedLeg>>,
     /// The scratch nodes of the answers in `kept` ([`QUIET_NODES`]).
     nodes: std::sync::atomic::AtomicUsize,
-    /// The questions answered from `kept` (tests).
+    /// The questions answered by replay (tests).
     #[cfg(test)]
     hits: std::sync::atomic::AtomicU64,
     /// ... of them, those answered with what they found (tests).
     #[cfg(test)]
     found_hits: std::sync::atomic::AtomicU64,
+}
+
+struct ExhaustedLeg {
+    key: Box<[u64]>,
+    replay: Arc<Kept>,
+}
+
+impl Quiet {
+    fn get(&self, key: &[u64], scaled: bool) -> Option<Arc<Kept>> {
+        let kept = self
+            .kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned();
+        if kept.is_some() || !scaled {
+            return kept;
+        }
+        self.exhausted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|leg| leg.key.as_ref() == key)
+            .map(|leg| leg.replay.clone())
+    }
+
+    fn insert(&self, key: Box<[u64]>, replay: Arc<Kept>, exhausted: bool) {
+        if exhausted {
+            debug_assert!(replay.found.is_none());
+            *self
+                .exhausted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(ExhaustedLeg { key, replay });
+            return;
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut g = self
+            .kept
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let size = replay.found.as_ref().map_or(0, |(kb, _)| kb.len());
+        if g.len() >= QUIET_KEPT || self.nodes.load(Relaxed) + size > QUIET_NODES {
+            g.clear();
+            self.nodes.store(0, Relaxed);
+        }
+        self.nodes.fetch_add(size, Relaxed);
+        g.insert(key, replay);
+    }
 }
 
 impl core::fmt::Debug for Quiet {
@@ -525,9 +578,9 @@ struct Kept {
     wordy: bool,
     /// Cached `words_proved` verdict (`0` = unasked, `1` = proved, `2` = unproved).
     verdict: std::sync::atomic::AtomicU8,
-    /// The answer it found, the size of its DAG, and the finality the search left; `None`
-    /// where it found nothing.
-    found: Option<(write::KeptBuild, u32, Fin)>,
+    /// The answer and the size of its DAG. The facts' finality and the IDs
+    /// of constraints they rely on belong to the current call.
+    found: Option<(write::KeptBuild, u32)>,
 }
 
 /// The questions an engine keeps; past it the store starts afresh.
@@ -539,9 +592,16 @@ const QUIET_NODES: usize = 1 << 21;
 
 /// The key of a question over `nodes` with `lift`'s forms and facts (see [`Quiet`]), or
 /// `None` where a node is not read whole by it.
-fn quiet_key(cx: &Context, lift: &lift::Lift, nodes: &[u32], limit: u64) -> Option<Box<[u64]>> {
+fn quiet_key(
+    cx: &Context,
+    lift: &lift::Lift,
+    nodes: &[u32],
+    requested: u64,
+    limit: u64,
+) -> Option<Box<[u64]>> {
     let mut out: Vec<u64> = Vec::with_capacity(nodes.len() * 6 + 4);
     out.push(u64::from(lift.alg.plain) | u64::from(lift.alg.values) << 1);
+    out.push(requested);
     out.push(limit);
     out.push(nodes.len() as u64);
     let place: IdMap<u32, u32> = nodes
@@ -648,21 +708,20 @@ fn leg_capped(
     for &n in &nodes {
         lift.learn(r, cx, n)?;
     }
-    // A shortened question or a frontier window is not kept in the cross-call store.
-    let key = if frontier.is_empty() && limit == requested {
-        quiet_key(cx, &lift, &nodes, limit)
+    // Both limits matter. Spending the requested amount can finish a leg,
+    // while spending the same amount under a smaller fuel cap cannot.
+    // Skip one-off call remainders, frontier windows and deadline runs
+    // where combining charges would change when the clock is read.
+    let scaled = limit < requested;
+    let key = if frontier.is_empty() && (!scaled || limit == leg_cap) && r.meter.bulk_pass_work(0) {
+        quiet_key(cx, &lift, &nodes, requested, limit)
     } else {
         None
     };
-    let kept = key.as_ref().and_then(|k| {
-        let g = r
-            .inner
-            .words_quiet
-            .kept
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.get(k).cloned()
-    });
+    let kept = key
+        .as_ref()
+        .and_then(|k| r.inner.words_quiet.get(k, scaled));
+    let mut fin = lift.fin.unwrap_or(Fin::FINAL);
     // (Where the call's budget could not cover what the question did, the question is asked,
     // and stops where it would have.)
     if let Some(q) = kept
@@ -689,13 +748,16 @@ fn leg_capped(
                 .found_hits
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let (found, fin, kept_ref) = match &q.found {
-            Some((kept, size, fin)) => {
+        let (found, kept_ref) = match &q.found {
+            Some((kept, size)) => {
                 let root = build.restore(cx, &nodes, kept).map_err(Stop::Error)?;
-                (Some((root, *size)), *fin, Some(q.clone()))
+                (Some((root, *size)), Some(q.clone()))
             }
-            None => (None, lift.fin.unwrap_or(Fin::FINAL), None),
+            None => (None, None),
         };
+        if scaled && q.work >= limit {
+            fin = fin.and(Fin::PROVISIONAL);
+        }
         return Ok(Leg {
             build,
             found,
@@ -718,8 +780,8 @@ fn leg_capped(
     let (paid, consts) = search.charged();
     r.words.work += work;
     let found = found?;
-    let mut fin = lift.fin.unwrap_or(Fin::FINAL);
-    if limit < requested && (work >= limit || lift.alg.limited) {
+    let truncated = scaled && (work >= limit || lift.alg.limited);
+    if truncated {
         fin = fin.and(Fin::PROVISIONAL);
     }
     // What a found answer is over: nothing where it names a node it cannot be built again
@@ -728,28 +790,15 @@ fn leg_capped(
         (None, _) => Some(None),
         (Some((root, size)), Some(cone)) => build
             .keep(cx, cone, root, &consts)
-            .map(|kb| Some((kb, size, fin))),
+            .map(|kb| Some((kb, size))),
         (Some(_), None) => None,
     };
     let mut kept_ref = None;
     if let Some(kept_found) = kept_found
         && let Some(key) = key
+        && (!truncated || (work >= limit && found.is_none()))
     {
-        let mut g = r
-            .inner
-            .words_quiet
-            .kept
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        use std::sync::atomic::Ordering::Relaxed;
-        let held = &r.inner.words_quiet.nodes;
-        let size = kept_found.as_ref().map_or(0, |(kb, _, _)| kb.len());
-        if g.len() >= QUIET_KEPT || held.load(Relaxed) + size > QUIET_NODES {
-            g.clear();
-            held.store(0, Relaxed);
-        }
-        held.fetch_add(size, Relaxed);
-        let arc_kept = std::sync::Arc::new(Kept {
+        let arc_kept = Arc::new(Kept {
             paid,
             consts: consts.into_boxed_slice(),
             work,
@@ -761,7 +810,7 @@ fn leg_capped(
         if arc_kept.found.is_some() {
             kept_ref = Some(arc_kept.clone());
         }
-        g.insert(key, arc_kept);
+        r.inner.words_quiet.insert(key, arc_kept, truncated);
     }
     Ok(Leg {
         build,
@@ -1267,7 +1316,7 @@ fn committed(
     before: u32,
     atoms: &[u32],
     fin: Fin,
-    kept_ref: Option<&std::sync::Arc<Kept>>,
+    kept_ref: Option<&Arc<Kept>>,
 ) -> Result<(Step, bool), Stop> {
     if r.inner.strategy.words_proved && e != n {
         if let Err(more) = super::shrinks(r, cx, n, e, atoms)? {
@@ -1526,7 +1575,9 @@ mod budget_tests {
     }
 
     #[test]
-    fn budget_capped_leg_marks_provisional_and_skips_quiet_cache() {
+    fn exhausted_leg_replays_only_at_the_same_caps_and_stays_provisional() {
+        use std::sync::atomic::Ordering::Relaxed;
+
         let eng = Engine::builder()
             .builtin()
             .strategy(Strategy::new("words", vec![Phase::Words]))
@@ -1545,23 +1596,85 @@ mod budget_tests {
         let nodes = cone(&mut r, &cx, a).ok().unwrap().unwrap();
         let call_cap = call_work_cap(&r);
         let leg_cap = leg_work_cap(&r);
-        let l = leg_capped(
-            &mut r,
-            &mut cx,
-            lift::Lift::default(),
-            write::Build::default(),
-            nodes,
-            &[],
-            None,
-            call_cap,
-            leg_cap,
-        )
-        .ok()
-        .unwrap();
-        assert!(!l.fin.done, "budget-truncated leg must be PROVISIONAL");
-        assert!(
-            eng.inner.words_quiet.kept.lock().unwrap().is_empty(),
-            "budget-truncated leg must not be cached in words_quiet"
-        );
+        let quiet = &eng.inner.words_quiet;
+        let mut ask = |pass_work, request, cap| {
+            let meter = Meter::new(
+                Budget {
+                    pass_work,
+                    ..budget
+                },
+                None,
+            );
+            let mut r = Runner::new(&eng.inner, meter, None, None, None, &[a]);
+            let l = leg_capped(
+                &mut r,
+                &mut cx,
+                lift::Lift::default(),
+                write::Build::default(),
+                nodes.clone(),
+                &[],
+                request,
+                call_cap,
+                cap,
+            )?;
+            assert!(l.found.is_none());
+            assert_eq!(r.words.work, l.work);
+            Ok::<_, Stop>((l.fin, l.work, r.meter.spent.pass_work, l.forked, l.wordy))
+        };
+        let cold = ask(budget.pass_work, None, leg_cap).ok().unwrap();
+        assert_eq!(cold.0, Fin::PROVISIONAL);
+        assert!(cold.1 >= leg_cap);
+        assert!(quiet.kept.lock().unwrap().is_empty());
+        assert_eq!(ask(cold.2, None, leg_cap).ok().unwrap(), cold);
+        assert_eq!(quiet.hits.load(Relaxed), 1);
+        assert!(matches!(
+            ask(cold.2 - 1, None, leg_cap),
+            Err(Stop::Exhausted(Exhausted::PassWork))
+        ));
+        let requested = ask(budget.pass_work, Some(leg_cap), leg_cap).ok().unwrap();
+        assert_eq!(requested.0, Fin::FINAL);
+        let more = ask(budget.pass_work, None, leg_cap + 1).ok().unwrap();
+        assert!(more.1 > leg_cap);
+        assert_eq!(quiet.hits.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn kept_answer_relies_on_the_current_constraints() {
+        use crate::facts::{Assumptions, Facts, Reliance};
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let eng = Engine::builder().builtin().build().unwrap();
+        let mut cx = Context::new();
+        let a = cx
+            .parse("x >>u 1", &ParseOptions::width(Width::W16))
+            .unwrap()
+            .index();
+        let x = cx.symbol("x", Width::W16).unwrap();
+        let other = cx.symbol("other", Width::W16).unwrap();
+        let zero = Facts::constant(&crate::BitVec::zero(Width::W16));
+        for shifted in [false, true] {
+            let mut facts = Assumptions::new();
+            if shifted {
+                facts.assume(&mut cx, other, zero).unwrap();
+            }
+            let id = facts.assume(&mut cx, x, zero).unwrap();
+            let meter = Meter::new(Budget::UNLIMITED, None);
+            let mut r = Runner::new(&eng.inner, meter, None, None, Some(&facts), &[a]);
+            let nodes = cone(&mut r, &cx, a).ok().unwrap().unwrap();
+            let l = leg(
+                &mut r,
+                &mut cx,
+                lift::Lift::default(),
+                write::Build::default(),
+                nodes,
+                &[],
+                None,
+            )
+            .ok()
+            .unwrap();
+            assert!(l.found.is_some());
+            assert_eq!(l.fin, Fin::relying(Reliance::of(id)));
+        }
+        assert_eq!(eng.inner.words_quiet.found_hits.load(Relaxed), 1);
     }
 }

@@ -260,3 +260,122 @@ fn stopping_at_the_cap_on_reruns_is_counted() {
     assert_eq!(texts[0], "p0 + q + (r0 - q)");
     assert_eq!(changed_again, 1);
 }
+
+#[test]
+fn idempotence_requires_a_standalone_fixed_point() {
+    let mut cx = Context::new();
+    let engine = Engine::builder()
+        .strategy(Strategy::new("linear", vec![Phase::Linear]))
+        .build()
+        .unwrap();
+    let root = cx
+        .parse("(x + 1) + 2", &ParseOptions::width(Width::W8))
+        .unwrap();
+    let stopped = engine
+        .run(&mut cx, &[root], Run::default().with_per_call(Budget::ZERO))
+        .unwrap();
+    assert!(!stopped.roots[0].idempotent);
+    let first = engine.simplify(&mut cx, root).unwrap();
+    assert!(first.changed && first.idempotent);
+    assert!(!engine.simplify(&mut cx, first.expr).unwrap().changed);
+    let batch = engine
+        .run(&mut cx, &[root, first.expr], Run::default())
+        .unwrap();
+    assert!(batch.roots.iter().all(|r| !r.idempotent));
+}
+
+#[cfg(feature = "mba")]
+fn sweeping() -> Engine {
+    Engine::builder()
+        .builtin()
+        .strategy(
+            Strategy::deobfuscate()
+                .with_mba(bitwright::mba::MbaConfig::default().with_opaque_sweep(true))
+                .with_kept_steps(4096)
+                .with_basis_sums(false),
+        )
+        .build()
+        .unwrap()
+}
+
+#[cfg(feature = "mba")]
+#[test]
+fn the_sweep_leaves_mirrored_choices_and_offsets_stable() {
+    let engine = sweeping();
+    for (input, expected) in [
+        ("(5 - x) & (12 - x)", "(5 - x) & (12 - x)"),
+        (
+            "select(x:1, 7:8, 14) + select(x, 14:8, 7) - select(x, 14:8, 7)",
+            "select(x:1, 7:8, 14)",
+        ),
+    ] {
+        let mut cx = Context::new();
+        let opts = ParseOptions::width(Width::W8);
+        let root = cx.parse(input, &opts).unwrap();
+        let first = engine.simplify(&mut cx, root).unwrap();
+        assert_eq!(first.expr, cx.parse(expected, &opts).unwrap());
+        assert!(!engine.simplify(&mut cx, first.expr).unwrap().changed);
+    }
+}
+
+#[cfg(feature = "mba")]
+#[test]
+fn a_clean_round_can_still_need_a_fresh_strategy() {
+    use bitwright::engine::Allowance;
+
+    // The sweep spells the first choice as an offset of the second.
+    // Once the other choices cancel, the inverse fold would close a cycle
+    // within this attempt. With a fresh guard it can go through.
+    let engine = sweeping();
+    let mut cx = Context::new();
+    let opts = ParseOptions::width(Width::W8);
+    let root = cx
+        .parse(
+            "select(x:1, 7:8, 14) + select(x, 15:8, 8) - select(x, 15:8, 8)",
+            &opts,
+        )
+        .unwrap();
+    let step = Budget::fuel(1 << 19);
+    let run = || Run::default().with_per_call(step);
+    let first = engine.run(&mut cx, &[root], run()).unwrap();
+    assert_eq!(first.roots[0].end, End::Completed);
+    assert_eq!((first.stats.rounds_capped, first.stats.degraded), (0, 0));
+    assert!(!first.roots[0].idempotent);
+    let second = engine.run(&mut cx, &[first.roots[0].expr], run()).unwrap();
+    assert!(second.roots[0].changed);
+    let expected = second.roots[0].expr;
+    assert_eq!(expected, cx.parse("select(x:1, 7:8, 14)", &opts).unwrap());
+
+    cx.forget_results();
+    let mut account = Allowance::new(step);
+    let one = engine
+        .run(
+            &mut cx,
+            &[root],
+            Run::default()
+                .with_fixpoint_budget(step)
+                .with_allowance(&mut account),
+        )
+        .unwrap();
+    assert_eq!(one.roots[0], first.roots[0]);
+    assert_eq!(account.spent().pass_work, one.stats.pass_work);
+
+    cx.forget_results();
+    let mut account = Allowance::new(Budget::fuel(4 << 19));
+    let out = engine
+        .run(
+            &mut cx,
+            &[root],
+            Run::default()
+                .with_fixpoint_budget(step)
+                .with_allowance(&mut account),
+        )
+        .unwrap();
+    let result = out.roots[0];
+    assert!(result.idempotent && result.changed);
+    assert_eq!(result.expr, expected);
+    assert_eq!(out.stats.completed, [0, 1]);
+    assert_eq!(account.spent().pass_work, out.stats.pass_work);
+    assert!(out.stats.pass_work > one.stats.pass_work);
+    assert!(!engine.run(&mut cx, &[result.expr], run()).unwrap().roots[0].changed);
+}

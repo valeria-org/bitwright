@@ -73,7 +73,7 @@ use crate::rules::{Ledger, Rule, RuleKind};
 ///   "root":…,"spent":{"node_visits":16,…}}` (the nonzero work only; with
 ///   `"stopped":"node_visits"` when a limit stopped it);
 /// - each root's result: `{"result":0,"input":20,"expr":31,"changed":true,"end":"completed",
-///   "relies_on":[]}` (`end` is also `budget_terminated`, with `stopped`, or `declined`, with
+///   "idempotent":false,"relies_on":[]}` (`end` is also `budget_terminated`, with `stopped`, or `declined`, with
 ///   `cap`);
 /// - the run's counters: `{"stats":{…}}`, every field of [`Stats`] by name.
 ///
@@ -615,6 +615,11 @@ impl Trace {
                     );
                 }
             }
+            out.push_str(if r.idempotent {
+                ",\"idempotent\":true"
+            } else {
+                ",\"idempotent\":false"
+            });
             out.push_str(",\"relies_on\":");
             reliance(&mut out, r.relies_on, "relies_on_later");
             out.push_str("}\n");

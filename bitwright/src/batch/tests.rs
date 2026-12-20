@@ -2,6 +2,119 @@ use super::*;
 use crate::{KnownBits, ParseOptions};
 
 #[test]
+fn hub_case_depth_does_not_limit_the_same_predicate_as_a_question() -> Result<(), Error> {
+    let mut cx = Context::new();
+    let opts = ParseOptions::width(Width::W64);
+    // Two levels prove the product identity. At the first level one half
+    // remains unresolved, and that half is also needed by the primary proof.
+    let lhs = "select(a <u 5, select(z <u 5, x * y, y + z), w) * select(a <u 5, select(z <u 5, y + z, x * y), v)";
+    let rhs = "select(a <u 5, (y + z) * (x * y), w * v)";
+    let valid = cx.parse(&format!("{lhs} == {rhs}"), &opts)?;
+    let expr = cx.parse(&format!("(q == 0) ^ ({lhs} == {rhs})"), &opts)?;
+    let prove = prove::Config::default()
+        .with_simplify(false)
+        .with_sweeping(false)
+        .with_max_conflicts(100);
+    let shared = Split::shared().with_equivalences(false);
+    for (split, cases) in [
+        (shared.with_hub_cases(0), 0),
+        (shared, 1),
+        (shared.with_hub_cases(u8::MAX), 2),
+    ] {
+        let cfg = Config::default().with_prove(prove).with_split(split);
+        let session = Session::new(cfg);
+        session.run(&mut cx, &[Ask::simplify(expr)])?;
+        assert_eq!(session.stats().case_splits, cases);
+        assert_eq!(session.stats().hubs_proved, u64::from(cases == 2));
+        let primary = [Ask::valid(valid)];
+        let reply = session.run(&mut cx, &primary)?;
+        assert_eq!(reply[0].answer, Answer::Proved);
+        assert_eq!(reply, Session::new(cfg).run(&mut cx, &primary)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn one_question_uses_workers_for_independent_equivalences() -> Result<(), Error> {
+    let mut cx = Context::new();
+    // Both equivalences are discovered only when advancing the single ask.
+    let root = cx.parse(
+        "((x | y) + (x & y)) * (x + y) ^ ((u | v) + (u & v)) * (u + v)",
+        &ParseOptions::width(Width::W64),
+    )?;
+    let cfg = Config::default().with_split(Split::shared());
+    let asks = [Ask::simplify(root)];
+    let serial = Session::new(cfg.with_threads(1));
+    let parallel = Session::new(cfg.with_threads(2));
+    let expected = serial.run(&mut cx, &asks)?;
+    assert_eq!(parallel.run(&mut cx, &asks)?, expected);
+    assert!(parallel.stats().hubs_proved >= 2);
+    assert_eq!(serial.lock().workers, 1);
+    assert_eq!(parallel.lock().workers, 2);
+    Ok(())
+}
+
+#[test]
+fn stopped_whole_asks_do_not_start_extra_workers() -> Result<(), Error> {
+    let mut cx = Context::new();
+    let x = cx.symbol("x", Width::W64)?;
+    let y = cx.symbol("y", Width::W64)?;
+    let stop = Cancel::new();
+    stop.cancel();
+    let asks = [Ask::simplify(x), Ask::simplify(y).cancellable(&stop)];
+    for refinement in [0, 1] {
+        let session = Session::new(
+            Config::default()
+                .with_threads(2)
+                .with_refinement(refinement),
+        );
+        let replies = session.run(&mut cx, &asks)?;
+        assert!(matches!(replies[0].answer, Answer::Simplified { .. }));
+        assert_eq!(replies[1].answer, Answer::Cancelled);
+        assert_eq!(session.lock().workers, 1);
+        let again = session.run(&mut cx, &asks)?;
+        assert_eq!(again[0].source, Source::Stored);
+        assert_eq!(again[1], replies[1]);
+        assert_eq!(session.lock().workers, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn cancelled_fillers_do_not_plan_hubs_or_sample_constants() -> Result<(), Error> {
+    let mut cx = Context::new();
+    let root = cx.parse(
+        "((x ^ y) + 2 * (x & y) - x - y) + z",
+        &ParseOptions::width(Width::W64),
+    )?;
+    let session = Session::new(Config::default().with_split(Split::shared()));
+    let stop = Cancel::new();
+    stop.cancel();
+    let stopped = Ask::simplify(root).cancellable(&stop);
+    let asks = [stopped.clone(), Ask::constant(root).cancellable(&stop)];
+    let replies = session.run(&mut cx, &asks)?;
+    for r in replies {
+        assert_eq!((r.answer, r.cost), (Answer::Cancelled, Cost::default()));
+    }
+    assert_eq!(session.stats().hubs, 0);
+    assert_eq!(session.stats().store_answers, 0);
+    assert!(
+        session
+            .run(&mut cx, &[Ask::valid(root).cancellable(&stop)])
+            .is_err()
+    );
+    // A live duplicate still plans the hub and both receive its answer.
+    let replies = session.run(&mut cx, &[stopped.clone(), Ask::simplify(root)])?;
+    assert!(matches!(replies[0].answer, Answer::Simplified { .. }));
+    assert_eq!(replies[0], replies[1]);
+    assert!(session.stats().hubs_proved > 0);
+    let hit = session.run(&mut cx, &[stopped])?;
+    assert_eq!(hit[0].source, Source::Stored);
+    assert_eq!(hit[0].answer, replies[0].answer);
+    Ok(())
+}
+
+#[test]
 fn matching_hashes_never_substitute_for_dag_equality() -> Result<(), Error> {
     let mut cx = Context::new();
     let w = Width::W128;

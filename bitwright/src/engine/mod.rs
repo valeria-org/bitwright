@@ -1129,6 +1129,13 @@ pub struct Run<'a> {
     pub allowance: Option<&'a mut Allowance>,
     /// Caps on this call (applied inside the allowance).
     pub per_call: Budget,
+    /// On a single root, run the strategy afresh on a changed result with
+    /// this budget per attempt. The total is still bounded by [`per_call`](Self::per_call)
+    /// and the allowance. Stop on an unchanged or repeated expression, a
+    /// certified fixed point, a stop or refusal, or after
+    /// [`Strategy::max_rounds`] attempts (at least one). A retry needs a
+    /// full attempt's budget left. Multi-root calls ignore this option.
+    pub fixpoint_budget: Option<Budget>,
     /// Per-root caps, checked before any work.
     pub admission: Admission,
     /// Receives per-rule events.
@@ -1146,6 +1153,7 @@ pub struct Run<'a> {
 setters!(Run<'a> {
     with_allowance: allowance ? &'a mut Allowance,
     with_per_call: per_call: Budget,
+    with_fixpoint_budget: fixpoint_budget ? Budget,
     with_admission: admission: Admission,
     with_observer: observer ? &'a mut dyn Observer,
     with_hooks: hooks ? &'a dyn Hooks,
@@ -1169,6 +1177,7 @@ impl fmt::Debug for Run<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Run")
             .field("per_call", &self.per_call)
+            .field("fixpoint_budget", &self.fixpoint_budget)
             .field("admission", &self.admission)
             .finish_non_exhaustive()
     }
@@ -1212,7 +1221,8 @@ impl fmt::Debug for Each<'_> {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum End {
-    /// The strategy ran to its end.
+    /// The strategy ran to its end. Another call may still change the result.
+    /// See [`RootOutcome::idempotent`].
     Completed,
     /// A budget or deadline stopped it; the result is as valid as a completed one (see
     /// [`RootOutcome::relies_on`]) but not final.
@@ -1238,6 +1248,14 @@ pub struct RootOutcome {
     pub expr: Expr,
     /// Whether it differs from the input.
     pub changed: bool,
+    /// Whether an immediate [`Engine::run`] on `expr` alone in the same context
+    /// with the same engine, assumptions, solver answers and effective
+    /// limits will leave it unchanged. With [`Run::fixpoint_budget`] this
+    /// refers to one attempt with that budget.
+    /// False means unknown. In particular a settled round need not be a fixed
+    /// point of the whole strategy. Entry stages and per-call decisions can
+    /// change on the next call even when no work or round limit was reached.
+    pub idempotent: bool,
     /// How processing ended.
     pub end: End,
     /// The constraints of the run's [assumptions](Run::assumptions) the result relies on (none
@@ -1623,6 +1641,7 @@ impl<'r, 'a> Runner<'r, 'a> {
             #[cfg(feature = "mba")]
             mba: Default::default(),
             learned_alias: false,
+            wrote_memo: false,
             active: 0,
             rewritten: core::mem::take(&mut scratch.rewritten),
             rewritten_next: core::mem::take(&mut scratch.rewritten_next),
@@ -1855,6 +1874,9 @@ struct Runner<'r, 'a> {
     active: usize,
     /// An alias learned from a sibling can change what an earlier root frees.
     learned_alias: bool,
+    /// Even a new identity can make a later attempt cheaper and leave
+    /// more of its budget available for other passes.
+    wrote_memo: bool,
     /// The rewrites passes made in this call, from and to: in a pass's phase a node is not
     /// rebuilt, over its operands' results, into one a pass rewrote it from (see `local`).
     rewritten: IdMap<(u32, u32), ()>,
@@ -2018,6 +2040,7 @@ impl Runner<'_, '_> {
                 self.learned_alias = true;
                 self.life.live.memo_changed(n);
             }
+            self.wrote_memo = true;
             cx.memo.phases[phase].insert(n, r, fin.rel);
         } else {
             self.partial[phase].insert(n, (r, fin));
@@ -3207,6 +3230,8 @@ impl Engine {
             let (small, mut out, stats) = done?;
             out.expr = cx.import(&small, &[out.expr])?[0];
             out.changed = out.expr != root;
+            // The phase memo stays in the worker's context.
+            out.idempotent = false;
             outcome.stats.absorb(&stats);
             answers.push(out);
         }
@@ -3254,8 +3279,9 @@ impl Engine {
         Ok((small, root_out, out.stats))
     }
 
-    /// Simplifies `roots` under `run`. Each distinct root is processed once; `roots[i]` of the
-    /// outcome answers `roots[i]` of the input.
+    /// Simplifies `roots` under `run`. Duplicate roots share one result, and
+    /// `roots[i]` of the outcome answers `roots[i]` of the input. For a single
+    /// root see [`Run::fixpoint_budget`] and [`RootOutcome::idempotent`].
     pub fn run(&self, cx: &mut Context, roots: &[Expr], run: Run<'_>) -> Result<Outcome, Error> {
         self.simplify_with_scratch(cx, roots, run, &mut Scratch::new())
     }
@@ -3281,6 +3307,92 @@ impl Engine {
         run: Run<'_>,
         scratch: &mut Scratch,
     ) -> Result<Outcome, Error> {
+        if let ([root], Some(step)) = (roots, run.fixpoint_budget) {
+            return self.converge(cx, *root, run, step, scratch);
+        }
+        self.run_once(cx, roots, run, scratch, false)
+    }
+
+    /// Keep a fresh runner for each attempt, including the entry stages,
+    /// cycle guard and provisional decisions. Share only the usual context
+    /// memo and scratch allocations. The outer account pays for every attempt.
+    fn converge(
+        &self,
+        cx: &mut Context,
+        root: Expr,
+        mut run: Run<'_>,
+        step: Budget,
+        scratch: &mut Scratch,
+    ) -> Result<Outcome, Error> {
+        let total = run
+            .allowance
+            .as_ref()
+            .map_or(run.per_call, |a| run.per_call.min(&a.remaining()));
+        let mut account = Allowance::new(total);
+        let mut input = root;
+        let mut seen = Vec::new();
+        let mut stats = Stats::default();
+        let mut relies_on = Reliance::NONE;
+        let result = loop {
+            let attempt = Run {
+                per_call: step,
+                fixpoint_budget: None,
+                allowance: Some(&mut account),
+                observer: run.observer.as_mut().map(|o| &mut **o as &mut dyn Observer),
+                mba_rejections: run.mba_rejections.as_mut().map(|(c, p)| (*c, &mut **p)),
+                hooks: run.hooks,
+                assumptions: run.assumptions,
+                admission: run.admission,
+                deadline: run.deadline,
+            };
+            let mut out = match self.run_once(cx, &[input], attempt, scratch, !seen.is_empty()) {
+                Ok(out) => out,
+                Err(e) => break Err(e),
+            };
+            let r = &mut out.roots[0];
+            // The first attempt may have run with less than the requested
+            // budget. Nothing it observed establishes a full-budget result.
+            r.idempotent &= total.min(&step) == step;
+            relies_on |= r.relies_on;
+            stats.absorb(&out.stats);
+            seen.push(input);
+            if r.end != End::Completed
+                || r.idempotent
+                || seen.contains(&r.expr)
+                || seen.len() >= usize::from(self.strategy().max_rounds)
+                || account.remaining().min(&step) != step
+                || admit(cx, r.expr.index(), &run.admission).is_some()
+            {
+                r.changed = r.expr != root;
+                r.relies_on = if r.changed { relies_on } else { Reliance::NONE };
+                // Report one distinct root, including the case where a
+                // later attempt ended unchanged after earlier progress.
+                stats.completed = [0; 2];
+                stats.budget_terminated = [0; 2];
+                match r.end {
+                    End::Completed => stats.completed[usize::from(r.changed)] = 1,
+                    End::BudgetTerminated(_) => stats.budget_terminated[usize::from(r.changed)] = 1,
+                    End::Declined(_) => {}
+                }
+                out.stats = stats;
+                break Ok(out);
+            }
+            input = r.expr;
+        };
+        if let Some(a) = run.allowance {
+            a.spend(&account.spent());
+        }
+        result
+    }
+
+    fn run_once(
+        &self,
+        cx: &mut Context,
+        roots: &[Expr],
+        run: Run<'_>,
+        scratch: &mut Scratch,
+        again: bool,
+    ) -> Result<Outcome, Error> {
         scratch.clear();
         let mut ids = core::mem::take(&mut scratch.ids);
         ids.clear();
@@ -3298,6 +3410,7 @@ impl Engine {
         let inner = &*self.inner;
         let reuse_batch = batch::eligible(inner, cx, &ids, &run);
         let Run {
+            fixpoint_budget: _,
             allowance,
             per_call,
             admission,
@@ -3400,7 +3513,7 @@ impl Engine {
                         runner.emit(Event::Root {
                             index,
                             root: cx.handle(root),
-                            again: false,
+                            again,
                         });
                     }
                     let (r, end, rel) = match runner.strategy(cx, root) {
@@ -3519,6 +3632,7 @@ impl Engine {
             a.spend(&spent);
         }
         let mut stats = core::mem::take(&mut runner.stats);
+        let wrote_memo = runner.wrote_memo;
         let can_remember = reuse_batch && !runner.learned_alias && !provisional.is_empty();
         runner.reclaim_into(scratch);
         provisional.clear();
@@ -3546,6 +3660,11 @@ impl Engine {
                 RootOutcome {
                     expr: cx.handle(r),
                     changed: r != i,
+                    idempotent: ids.len() == 1
+                        && end == End::Completed
+                        && hooks.is_none()
+                        && deadline.is_none()
+                        && inner.fixed_point(cx, r, &stats, i == r && !wrote_memo),
                     end,
                     relies_on: if r == i { Reliance::NONE } else { rel },
                 }
@@ -3561,6 +3680,48 @@ impl Engine {
         Ok(Outcome {
             roots: roots_out,
             stats,
+        })
+    }
+}
+
+impl Inner {
+    /// Sufficient tests only. A complete unchanged attempt can be repeated
+    /// exactly if it left all persistent inputs to the next attempt alone.
+    /// Otherwise require every walk to hit an identity and exclude work
+    /// outside those walks, such as the sweep and demanded-bits root step.
+    fn fixed_point(&self, cx: &Context, root: u32, stats: &Stats, unchanged: bool) -> bool {
+        if stats.rounds_capped != 0
+            || stats.degraded != 0
+            || stats.quarantined != 0
+            || stats.cycles_cut != 0
+            || stats.rejected != 0
+            || !self.host.is_empty()
+            || cx.registry().is_some()
+        {
+            return false;
+        }
+        if unchanged && stats.rewrites == 0 && stats.new_nodes == 0 && stats.fact_work == 0 {
+            return true;
+        }
+        let leaf = matches!(cx.node(root).op, OpCode::Const | OpCode::Sym);
+        if !leaf && self.strategy.context_push && pass::context::may_push(cx, root) {
+            return false;
+        }
+        self.phases.iter().enumerate().all(|(i, phase)| {
+            if cx.memo.phases[i].result.get(root) != Some(root) {
+                return false;
+            }
+            if leaf {
+                return true;
+            }
+            match phase {
+                PhaseImpl::Pass(pass::PassKind::LinearMba) => !self.strategy.whole_first,
+                #[cfg(feature = "prove")]
+                PhaseImpl::Pass(pass::PassKind::Classes | pass::PassKind::Demanded) => false,
+                #[cfg(feature = "mba")]
+                PhaseImpl::Mba(c) => !c.noise_forms && !c.opaque_sweep && !c.known_atoms,
+                _ => true,
+            }
         })
     }
 }

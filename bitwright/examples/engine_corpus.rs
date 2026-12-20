@@ -8,6 +8,8 @@
 //! under `engine/`). Supply width-annotated symbols for mixed-width inputs. The default
 //! is the host's inline profile (no basis sums, kept steps 2^12); `DIR --default-strategy`
 //! uses the ordinary deobfuscation profile. Neither reconstructs omitted assumptions.
+//! Add `--fixpoint` to run bounded fresh attempts, report idempotence and time
+//! a separate verification call. The verification checks every positive flag.
 use std::sync::Arc;
 
 use bitwright::engine::{Budget, Engine, Run, Strategy};
@@ -24,12 +26,19 @@ fn forms() -> MbaConfig {
 
 fn main() {
     let mut args = std::env::args_os().skip(1);
-    let dir = args.next().expect("directory [--default-strategy]");
-    let default_strategy = match args.next() {
-        None => false,
-        Some(arg) if arg == "--default-strategy" && args.next().is_none() => true,
-        _ => panic!("usage: engine_corpus DIR [--default-strategy]"),
-    };
+    let dir = args
+        .next()
+        .expect("directory [--default-strategy] [--fixpoint]");
+    let (mut default_strategy, mut fixpoint) = (false, false);
+    for arg in args {
+        if arg == "--default-strategy" {
+            default_strategy = true;
+        } else if arg == "--fixpoint" {
+            fixpoint = true;
+        } else {
+            panic!("usage: engine_corpus DIR [--default-strategy] [--fixpoint]");
+        }
+    }
     let mut files: Vec<_> = std::fs::read_dir(&dir)
         .expect("read dir")
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -87,12 +96,16 @@ fn main() {
         } else {
             &stock_engine
         };
+        let step = Budget::fuel(fuel);
+        let run = if fixpoint {
+            Run::default()
+                .with_per_call(Budget::fuel(fuel.saturating_mul(4)))
+                .with_fixpoint_budget(step)
+        } else {
+            Run::default().with_per_call(step)
+        };
         let t = std::time::Instant::now();
-        let out = engine.run(
-            &mut cx,
-            &[e],
-            Run::default().with_per_call(Budget::fuel(fuel)),
-        );
+        let out = engine.run(&mut cx, &[e], run);
         let ms = t.elapsed().as_secs_f64() * 1e3;
         let name = f.file_name().unwrap().to_string_lossy();
         let o = match out {
@@ -106,10 +119,23 @@ fn main() {
         let Bounded::Exact(nodes) = cx.dag_size(&[r], u32::MAX).expect("a result") else {
             unreachable!("the arena's node indices fit in u32")
         };
-        match cx.view(r).expect("a result") {
-            View::Const(v) => println!("{name} {what} {ms:.2} nodes={nodes} constant={v}"),
-            _ => println!("{name} {what} {ms:.2} nodes={nodes} constant=-"),
+        let constant = match cx.view(r).expect("a result") {
+            View::Const(v) => v.to_string(),
+            _ => "-".into(),
+        };
+        print!("{name} {what} {ms:.2} nodes={nodes} constant={constant}");
+        if fixpoint {
+            let idempotent = o.roots[0].idempotent;
+            let t = std::time::Instant::now();
+            let check = engine
+                .run(&mut cx, &[r], Run::default().with_per_call(step))
+                .unwrap();
+            let retry_ms = t.elapsed().as_secs_f64() * 1e3;
+            let changed = check.roots[0].changed;
+            assert!(!idempotent || !changed, "incorrect fixed point for {name}");
+            print!(" idempotent={idempotent} retry_ms={retry_ms:.2} retry_changed={changed}");
         }
+        println!();
     }
     if missing_assumptions > 0 {
         eprintln!("{missing_assumptions} inputs marked as assumed were replayed unconstrained");

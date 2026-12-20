@@ -190,6 +190,7 @@ impl Engine {
             mba_rejections: run.mba_rejections,
             allowance: run.allowance,
             per_call: run.per_call,
+            fixpoint_budget: run.fixpoint_budget,
             admission: run.admission,
             hooks: run.hooks,
             deadline: run.deadline,
@@ -197,7 +198,9 @@ impl Engine {
         let kept = core::mem::take(&mut cx.memo);
         let out = self.run(cx, &[e], run);
         cx.memo = kept;
-        let out = out?.roots[0];
+        let mut out = out?.roots[0];
+        // The memo that witnessed this result has been set aside.
+        out.idempotent = false;
         let mut steps = Vec::with_capacity(seen.steps.len());
         for (by, before, after) in seen.steps {
             steps.push(Rewritten {
