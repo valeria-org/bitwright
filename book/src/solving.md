@@ -214,6 +214,17 @@ subexpressions. For questions with many common subexpressions, try
 `Split::with_equivalences` uses simulation to propose equivalent or complementary
 words. The solver certifies the relations before substituting them.
 
+A single question can use multiple workers as its independent proofs become
+ready. There is no need to pad the batch with cancelled questions. Cancelled
+questions still undergo validation and can share stored or duplicate answers.
+When every request for a fresh question has already been cancelled, the
+scheduler skips sampling and planning it.
+
+`Split::shared()` lets an intermediate hub split once and leaves the primary
+proof's depth unchanged. Deeper splits can prove more hubs at the cost of
+additional searches. Use `.with_hub_cases(u8::MAX)` for the full depth set
+by `with_cases`, or `.with_hub_cases(0)` to disable splits on hubs.
+
 Keep the session across batches to reuse answers. Matching requires the
 same expression and ordered constraints. Symbol widths and declared bits,
 context configuration and extension registry identity must agree. Changing

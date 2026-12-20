@@ -811,6 +811,25 @@ fn region_ext(
     None
 }
 
+/// Corner at which all zero-extended atoms are zero. When an atom was
+/// merged as the complement of a retained one, its representative must
+/// be all ones here. These choices cannot conflict: zero extensions have
+/// a zero top bit and cannot be complements of each other.
+fn zext_corner(cx: &Context, reg: &Region) -> usize {
+    if reg.lifts.is_empty() || reg.complements.is_empty() {
+        return 0;
+    }
+    let mut corner = 0;
+    for (j, &atom) in reg.atoms.iter().enumerate() {
+        if reg.complements.iter().any(|&(alias, base, inverted)| {
+            base == atom && inverted && cx.node(alias).op == OpCode::Zext
+        }) {
+            corner |= 1 << j;
+        }
+    }
+    corner
+}
+
 /// The values of the root at the 2^t corners (corner `p`: atom `j` is all-ones when bit `j` of
 /// `p` is set).
 fn signature(cx: &Context, reg: &Region, root: u32, s: &mut Scratch) -> Vec<BitVec> {
@@ -834,6 +853,7 @@ fn signature_words<'a>(
     if bits > 64 {
         return None;
     }
+    let zero = zext_corner(cx, reg);
     // Every region node has the root's width: a row of words per node, masked to it.
     let mask = u64::MAX >> (64 - bits);
     let t = reg.atoms.len();
@@ -907,7 +927,7 @@ fn signature_words<'a>(
             // The function of the lifted atoms, plus `2^W` where it is all ones at 0 (above
             // the operand's width, where the lifted atoms are 0).
             OpCode::Zext => {
-                let above = if a[0] == mask {
+                let above = if a[zero] == mask {
                     1u64 << cx.width_of(n.a).bits()
                 } else {
                     0
@@ -1104,6 +1124,7 @@ fn one_word_keeps_mixed_corners_in_its_proof() {
 
 /// [`signature`] in `BitVec`s, for any width.
 fn signature_wide(cx: &Context, reg: &Region, root: u32) -> Vec<BitVec> {
+    let zero = zext_corner(cx, reg);
     let w = cx.width_of(root);
     let t = reg.atoms.len();
     let corners = 1usize << t;
@@ -1163,7 +1184,7 @@ fn signature_wide(cx: &Context, reg: &Region, root: u32) -> Vec<BitVec> {
             };
             vec![c; corners]
         } else {
-            let above = (n.op == OpCode::Zext && vals[&n.a][0].is_ones()).then(|| {
+            let above = (n.op == OpCode::Zext && vals[&n.a][zero].is_ones()).then(|| {
                 crate::facts::known::bv_shl(&BitVec::one(w), u32::from(cx.width_of(n.a).bits()))
             });
             (0..corners)
@@ -5946,6 +5967,46 @@ pub(super) fn simplify_prefix(
 mod extra_tests {
     use crate::engine::{Budget, Engine, Run, Strategy};
     use crate::{Context, ParseOptions, View, Width};
+
+    #[cfg(feature = "prove")]
+    #[test]
+    fn zero_extensions_of_complemented_atoms_use_the_original_zero_corner() {
+        use crate::engine::Phase;
+
+        let strategy = Strategy::new("linear", vec![Phase::LinearMba])
+            .with_whole_first(true)
+            .with_max_rounds(1)
+            .with_basis_sums(true);
+        let engine = Engine::builder()
+            .builtin()
+            .strategy(strategy)
+            .build()
+            .unwrap();
+        let cfg = crate::prove::Config::default().with_simplify(false);
+        for width in [Width::W32, Width::W128] {
+            // The lifted low byte is the complement of `~a | -256`. Reading
+            // the wrong corner adds or drops 256 depending on the outer NOT.
+            for narrow in ["%0 & b:8 ^ %0", "~(%0 & b:8 ^ %0)"] {
+                let w = width.bits();
+                let text = format!(
+                    "let %0 = trunc<8>(a:{w}); zext<{w}>({narrow}) + 870 + (~a | -256) + c:{w}"
+                );
+                let mut cx = Context::new();
+                let e = cx.parse(&text, &ParseOptions::width(width)).unwrap();
+                let out = engine.simplify(&mut cx, e).unwrap().expr;
+                assert_ne!(e, out);
+                let eq = cx.eq(e, out).unwrap();
+                assert!(
+                    matches!(
+                        crate::prove::valid(&mut cx, eq, &cfg).unwrap(),
+                        crate::prove::Outcome::Proved(_)
+                    ),
+                    "{text} => {}",
+                    cx.display(out)
+                );
+            }
+        }
+    }
 
     #[test]
     fn masked_coefficient_only_counts_free_bits() {

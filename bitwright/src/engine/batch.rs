@@ -77,6 +77,7 @@ impl Batch {
                 .map(|&(input, output)| RootOutcome {
                     expr: cx.handle(output),
                     changed: input != output,
+                    idempotent: false,
                     end: End::Completed,
                     relies_on: Reliance::NONE,
                 })

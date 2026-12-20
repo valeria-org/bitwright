@@ -101,6 +101,11 @@ pub struct Split {
     /// case is found and proved as under any assumption. 2 (the default) means up to four
     /// cases; 0: never.
     pub cases: u8,
+    /// Limit the remaining levels of case splitting for an intermediate hub
+    /// and all its descendants. The question itself still gets [`cases`](Self::cases)
+    /// levels. By default there is no additional cap. [`shared`](Self::shared)
+    /// sets this to one. Zero disables case splitting for hubs.
+    pub hub_cases: u8,
     /// Ask the lowest hubs first, and each hub above with those proved below it written as
     /// constants: every block of noise is then proved once, however many hubs and
     /// questions lie above it, and a hub above is small when it is asked. The hubs are then
@@ -137,6 +142,7 @@ impl Default for Split {
             nested: true,
             terms: true,
             cases: 2,
+            hub_cases: u8::MAX,
             bottom_up: false,
             whole_first: true,
             assumed: true,
@@ -162,9 +168,11 @@ impl Split {
     /// [`bottom_up`](Self::bottom_up)). A block of noise is proved once for every hub and
     /// question above it. On a deobfuscator's walk of 714 such questions, 97% of whose
     /// nodes an earlier question had, it took a third of the work of asking each hub as
-    /// written.
+    /// written. Each unresolved hub can split once to limit the cost of
+    /// proving intermediate results. Use `.with_hub_cases(u8::MAX)` to allow
+    /// the full [`cases`](Self::cases) depth for hubs as well.
     pub fn shared() -> Split {
-        Split::eager().with_bottom_up(true)
+        Split::eager().with_bottom_up(true).with_hub_cases(1)
     }
 
     /// No cut: every question is asked whole, as [`prove::valid_under`] or
@@ -176,6 +184,7 @@ impl Split {
             nested: false,
             terms: false,
             cases: 0,
+            hub_cases: u8::MAX,
             bottom_up: false,
             whole_first: false,
             assumed: false,
@@ -191,6 +200,7 @@ setters!(Split {
     with_nested: nested: bool,
     with_terms: terms: bool,
     with_cases: cases: u8,
+    with_hub_cases: hub_cases: u8,
     with_bottom_up: bottom_up: bool,
     with_whole_first: whole_first: bool,
     with_assumed: assumed: bool,
@@ -227,6 +237,7 @@ pub struct Config {
     /// How to prove an intermediate hub constant or two hubs equal. By default it uses
     /// [`prove`](Self::prove) without escalation: a missed optimization need not consume
     /// a second search on every intermediate node. Explicit hub settings take precedence.
+    /// [`Split::hub_cases`] separately limits the batch's case splits for hubs.
     pub hub: Option<prove::Config>,
     /// Where questions are cut.
     pub split: Split,
@@ -551,7 +562,8 @@ enum What {
     LeafEq,
     /// ...or a question's.
     LeafConstant,
-    /// The root is a hub: is it its constant? With the case splits already made above it.
+    /// The root is a hub: is it its constant? With the case levels used or
+    /// excluded by the hub cap.
     Hub(u8),
     /// The questions as asked: planned, split.
     AskSimplify,
@@ -564,7 +576,7 @@ enum What {
 type Assumed = Arc<[(u32, Facts)]>;
 
 impl What {
-    /// The case splits made above the task.
+    /// The case levels already used or excluded above the task.
     fn depth(self) -> u8 {
         match self {
             What::Hub(d) | What::AskValid(d) => d,
@@ -765,6 +777,9 @@ struct Graph {
 struct Stores {
     slots: Vec<Store>,
     ready: VecDeque<usize>,
+    /// Workers started for this call, including the caller. Only those in
+    /// `running` are outside the scheduler solving a leaf.
+    workers: usize,
     running: usize,
     error: Option<Error>,
     prior: Stats,
@@ -2214,7 +2229,8 @@ impl Session {
 
     /// Answers `asks`, questions about expressions of `cx`: `replies[i]` answers `asks[i]`.
     /// The calling thread and up to [`Config::threads`]` - 1` others, started here and gone
-    /// when this returns, decide them; results that are expressions are built in `cx`.
+    /// when this returns, decide them. Independent hubs of a single question can also
+    /// use those threads. Results that are expressions are built in `cx`.
     ///
     /// An error is of the questions as posed (an expression of another context, widths
     /// that do not fit) or a broken invariant; a question not decided is an
@@ -2293,6 +2309,17 @@ impl Session {
             let mut pending = 0;
             for (slot, jobs) in fresh.iter().enumerate() {
                 let st = &mut stores.slots[slot];
+                // All groups have been validated and duplicate asks have joined
+                // their cancel flags. Only live asks should enter the worker
+                // queue or be sampled and cut. Stored replies are not in `fresh`.
+                for &j in jobs {
+                    let job = &st.graph.jobs[j];
+                    if job.wanted.stopped() {
+                        self.cancel(st, j, Cost::default());
+                    } else if matches!(job.plan, Plan::Leaf | Plan::Refine(_)) {
+                        self.ready_if(st, j);
+                    }
+                }
                 self.plan_asks(st, jobs)?;
                 pending += st.graph.open;
                 stores.enqueue(slot);
@@ -2306,21 +2333,14 @@ impl Session {
                 return Err(e);
             }
         };
+        stores.workers = usize::from(pending > 0);
         if pending > 0 {
             drop(stores);
             let threads = match self.config.threads {
                 0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
                 n => n,
             };
-            let work = || self.work();
-            std::thread::scope(|s| {
-                for _ in 1..threads.min(pending) {
-                    if crate::threads::builder().spawn_scoped(s, work).is_err() {
-                        break;
-                    }
-                }
-                work();
-            });
+            std::thread::scope(|scope| self.work(scope, threads));
             stores = self.lock();
         }
         let replies = if let Some(e) = stores.error.take() {
@@ -2412,11 +2432,7 @@ impl Session {
             }
             let j = self.job(st, key, &wanted);
             if !had && !known {
-                if matches!(st.graph.jobs[j].plan, Plan::Leaf | Plan::Refine(_)) {
-                    self.ready_if(st, j);
-                } else {
-                    fresh.push(j);
-                }
+                fresh.push(j);
             }
             if st.graph.tops.insert(j) && !matches!(st.graph.jobs[j].state, State::Done(_)) {
                 st.graph.open += 1;
@@ -2967,7 +2983,14 @@ impl Session {
             // Under the parent's assumptions, where they do not hold everywhere: a hub
             // there is asked under them, unless it is one everywhere.
             let assume = st.graph.jobs[parent].key.assume.clone();
-            let depth = st.graph.jobs[parent].key.what.depth();
+            // Charge the levels excluded by the hub cap up front. Descendants
+            // inherit the remaining depth through the usual task key, so a
+            // case shared with a primary proof cannot reuse a shallower search.
+            let depth = st.graph.jobs[parent]
+                .key
+                .what
+                .depth()
+                .max(split.cases.saturating_sub(split.hub_cases));
             self.sample_under(st, &assume, &from, &[])?;
             let under = split.assumed && st.views.get(&assume).is_some_and(View::tells);
             let found = match under {
@@ -4082,7 +4105,7 @@ impl Session {
     }
 
     /// A worker: takes ready tasks until every ask is answered.
-    fn work(&self) {
+    fn work<'s>(&'s self, scope: &'s std::thread::Scope<'s, '_>, threads: usize) {
         // A worker processes one task at a time. Reuse the runner storage,
         // never proofs, fact values or node ids from a previous arena.
         let mut scratch = crate::engine::Scratch::new();
@@ -4128,6 +4151,20 @@ impl Session {
             };
             stores.slots[slot].graph.jobs[j].state = State::Running;
             stores.running += 1;
+            // A single root can expose independent proofs even late in a
+            // call (e.g. equivalences after constant hubs). Hand the queue
+            // to another worker whenever this one leaves to solve a leaf.
+            if !stores.ready.is_empty() {
+                if stores.running < stores.workers {
+                    self.wake.notify_one();
+                } else if stores.workers < threads
+                    && crate::threads::builder()
+                        .spawn_scoped(scope, move || self.work(scope, threads))
+                        .is_ok()
+                {
+                    stores.workers += 1;
+                }
+            }
             drop(stores);
             let solved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.solve(*spec, &mut scratch)

@@ -1500,6 +1500,21 @@ fn same_trivial_offset(cx: &Context, cur: u32, rep: u32, relation: Relation) -> 
         }
     };
     match relation {
+        // A pair of constant offsets of the same negated symbol can
+        // alternate between two spellings on successive sweeps. For a
+        // compound subtrahend, keep looking for cancellations inside it.
+        Relation::Sum if nc.op == OpCode::Sub && nr.op == OpCode::Sub => {
+            nc.b == nr.b
+                && cx.is_const(nc.a)
+                && cx.is_const(nr.a)
+                && cx.node(nc.b).op == OpCode::Sym
+        }
+        // Exchanging two literal arms saves no nodes. Rewriting one choice
+        // in terms of its mirror can block the inverse fold as a cycle when
+        // cancellation leaves just that choice at the root.
+        _ if nc.op == OpCode::Select && nr.op == OpCode::Select => {
+            nc.a == nr.a && nc.b == nr.c && nc.c == nr.b && cx.is_const(nc.b) && cx.is_const(nc.c)
+        }
         Relation::Sum if nc.op == OpCode::Add && nr.op == OpCode::Add => {
             matches!((const_partner(nc), const_partner(nr)), (Some(a), Some(b)) if a == b)
         }

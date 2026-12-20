@@ -85,6 +85,45 @@ operands stay alive for other users.
 (`Sharing::Ignored`, see [Inside a compiler](#inside-a-compiler)), and `Strategy::max_region`
 bounds how many nodes a pass examines to decide.
 
+## Checking for a fixed point
+
+`End::Completed` means the strategy finished. A settled round can still leave a
+rewrite for a second call. For example, the entry sweep may have expressed two
+choices in terms of one another. Once one choice disappears, folding the other
+back can look like a cycle for the rest of that call.
+
+Check `out.roots[0].idempotent` to skip a verification call on a single result.
+The guarantee applies to an immediate retry in the same context with the same
+engine, assumptions, effective budget and solver behavior. A false flag means
+the engine could not establish this. In particular, a new memo entry can
+leave more work for other passes on a retry.
+
+To replace a loop of up to four calls, give each attempt its usual budget
+and the entire run a total budget. With the default four rounds, the driver
+makes at most four attempts. It starts another only on a changed, uncertified
+result, with enough budget for a full attempt, and stops on a repeated
+expression. Each attempt starts with fresh cycle and pass state. The result
+counts one root and includes the work and required assumptions of all attempts.
+
+```rust
+use bitwright::engine::{Budget, Engine, Run};
+use bitwright::{Context, ParseOptions, Width};
+
+let engine = Engine::deobfuscate();
+let mut cx = Context::new();
+let e = cx.parse("(x | y) + (x & y)", &ParseOptions::width(Width::W64))?;
+let step = Budget::fuel(1 << 19);
+let run = Run::default()
+    .with_per_call(Budget::fuel(4 << 19))
+    .with_fixpoint_budget(step);
+let out = engine.run(&mut cx, &[e], run)?;
+assert_eq!(cx.display(out.roots[0].expr).to_string(), "x + y");
+# Ok::<(), bitwright::Error>(())
+```
+
+By default a single root gets one attempt. Multi-root runs keep their own
+sharing policy and ignore `fixpoint_budget`.
+
 ## Budgets, allowances and deadlines
 
 Every run is bounded. A `Budget` caps node visits, rule candidates, matcher steps, rewrites, new

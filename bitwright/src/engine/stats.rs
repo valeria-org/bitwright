@@ -622,8 +622,9 @@ pub enum Event<'a> {
         index: usize,
         /// The root as the work begins: the input, or with `again`, the result so far.
         root: Expr,
-        /// Whether the root is worked on again once every root is done, because a rewrite that
-        /// sharing with other roots held back may now go through (see [`Sharing::Roots`]).
+        /// Whether work resumes on the result so far, either in another
+        /// [`fixpoint attempt`](super::Run::fixpoint_budget) or after the
+        /// other roots changed what they share (see [`Sharing::Roots`]).
         ///
         /// [`Sharing::Roots`]: super::Sharing::Roots
         again: bool,
