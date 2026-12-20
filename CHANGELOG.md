@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.37.9
+
+- Fixed an unsound simplification in `linear_mba`. Merging complementary atoms under zero extension could introduce a spurious constant offset, such as 256 for an 8-bit input.
+- Added `RootOutcome::idempotent` so callers can skip a redundant retry when the engine certifies a fixed point. `Run::with_fixpoint_budget` enables bounded retries for a single root. The default remains one attempt.
+- Avoided repeated work in the `words` pass. The optional opaque MBA sweep now leaves mirrored literal choices and constant offsets of the same negated symbol alone, which can change their simplified form.
+- Let a single batch question use multiple workers for independent proofs and skipped planning for fresh questions whose requests were all cancelled.
+- Limited intermediate hubs in `Split::shared()` to one level of case splits. The primary proof keeps its configured depth. Use `.with_hub_cases(u8::MAX)` to restore the previous hub depth.
+
 ## 0.37.8
 
 - Faster proving and refutation: bounded SAT-first refutation probes, `abstract_heavy` op abstraction, `udivrem` narrowing, wide bit-table poison guard detection respecting assumption masks, lazy needle construction, common non-constant multiplier cancellation with budget and stats accounting, skipping pure non-linear `Mul` ring equations in `try_prove_linear_goal`, and gating larger Site 1 and `mini_sat_probe` tiers to deep node budgets.
