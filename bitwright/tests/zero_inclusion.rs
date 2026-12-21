@@ -182,6 +182,14 @@ fn high_bits_of_constants_and_shift_counts_change_the_answer() -> Result<(), Err
     let coefficient = (9u128 << 65) + (1u128 << 126);
     let src = format!("let d=x^y; (5*d+(3*z<<65)!=0) | ((15*d+{coefficient}*z)<<1==0)");
     check_counterexample(&e, Width::W128, &src, [3 << 65, 0, 0u128.wrapping_sub(5)])?;
+    // At W129, 5*d + (3*z << 65) vanishes for this input, but
+    // shifting the masked d by 62 then 1 leaves bit 128 set.
+    check_counterexample(
+        &e,
+        Width::new(129)?,
+        &format!("let a=x; {DELAYED_WIDE}"),
+        [3 << 65, 0, (1 << 64) - 5],
+    )?;
     // The first shift saturates. Truncating its count would turn it into
     // the same shift used on the other side.
     check_counterexample(
@@ -301,7 +309,13 @@ fn a_host_can_veto_a_previously_memoized_fold() -> Result<(), Error> {
         }
     }
     let e = compares();
-    for (w, src) in [(Width::W64, DELAYED), (Width::W128, DELAYED_WIDE)] {
+    // With one more observed bit the perturbation must start one bit later.
+    let delayed_129 = DELAYED_WIDE.replace("<<62", "<<63");
+    for (w, src) in [
+        (Width::W64, DELAYED),
+        (Width::W128, DELAYED_WIDE),
+        (Width::new(129)?, delayed_129.as_str()),
+    ] {
         let mut cx = Context::new();
         let input = cx.parse(src, &ParseOptions::width(w))?;
         let expected = cx.bool(true)?;

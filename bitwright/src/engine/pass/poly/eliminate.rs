@@ -17,6 +17,8 @@ use crate::facts::known::{bv_shl, trailing_zeros};
 // the number of row pairs small, on the caller's existing allowance.
 const TERMS: usize = 8;
 const CLAUSES: usize = u16::BITS as usize; // One bit per original assertion.
+// A product-only trial can keep its single target outside the premise mask.
+pub(crate) const MAX_PRODUCT_ASSERTIONS: usize = CLAUSES + 1;
 const MAX_EQUATIONS: u32 = 8;
 const DEPTH: u8 = 8;
 const MAX_WORK: u64 = 512;
@@ -114,6 +116,17 @@ impl Trial {
     }
 
     fn derives(&mut self, g: &Poly, h: &Poly, target: &Poly) -> Option<bool> {
+        self.derives_if(g, h, |_, left, right| {
+            Some(add(left, right, true) == *target || add(right, left, true) == *target)
+        })
+    }
+
+    fn derives_if(
+        &mut self,
+        g: &Poly,
+        h: &Poly,
+        accepts: impl Fn(&mut Self, &Poly, &Poly) -> Option<bool>,
+    ) -> Option<bool> {
         for (m, a) in g {
             for (n, b) in h {
                 self.charge(1)?;
@@ -137,7 +150,7 @@ impl Trial {
                 self.charge(3 * (g.len() + h.len()))?;
                 let left = mul(g, &vec![(y, scaled(b))])?;
                 let right = mul(h, &vec![(x, scaled(a))])?;
-                if add(&left, &right, true) == *target || add(&right, &left, true) == *target {
+                if accepts(self, &left, &right)? {
                     return Some(true);
                 }
             }
@@ -521,12 +534,12 @@ pub(crate) fn conflict(
     allowance: &mut Allowance,
 ) -> Option<Vec<usize>> {
     let count = units.len() + external.len();
-    if !(3..=CLAUSES).contains(&count) {
+    if !(3..=MAX_PRODUCT_ASSERTIONS).contains(&count) {
         return None;
     }
-    let mut ids = [0; CLAUSES];
+    let mut ids = [0; MAX_PRODUCT_ASSERTIONS];
     let mut equations = 0;
-    let mut goals = 0u16;
+    let mut goals = 0u32;
     let mut ops = 0;
     for (i, &id) in units.iter().chain(external).enumerate() {
         ids[i] = id;
@@ -540,18 +553,27 @@ pub(crate) fn conflict(
     if equations < 2 || goals == 0 || ops & bit(OpCode::Mul) == 0 {
         return None;
     }
+    let separate = count == MAX_PRODUCT_ASSERTIONS;
+    if separate && equations != CLAUSES {
+        return None;
+    }
     let limit = (allowance.remaining().pass_work / 8).min(MAX_WORK);
     let mut trial = Trial {
         leaves: LeafTables::default(),
         left: limit,
         exhausted: false,
-        goals,
+        // The ordinary search still indexes at most CLAUSES inputs.
+        goals: if separate { 0 } else { goals as u16 },
         can_power: false,
     };
     let ids = &ids[..count];
-    let result = trial
-        .search_with_products(cx, ids, ops)
-        .or_else(|| trial.powered_pair(cx, ids));
+    let result = if separate {
+        trial.full_products(cx, ids, goals.trailing_zeros() as usize, ops)
+    } else {
+        trial
+            .search_with_products(cx, ids, ops)
+            .or_else(|| trial.powered_pair(cx, ids))
+    };
     allowance.spend(&Budget::ZERO.with_pass_work(limit - trial.left));
     result
 }
@@ -685,6 +707,49 @@ mod tests {
             ids.push(ids[0]);
             assert!(conflict(&cx, &ids, &[], &mut allowance).is_none());
             assert_eq!(allowance.spent(), spent);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_product_mask_keeps_the_goal_outside_the_premises() -> Result<(), Error> {
+        let mut cx = Context::new();
+        let opts = ParseOptions::width(Width::new(67)?);
+        for links in [CLAUSES - 1, CLAUSES] {
+            let mut parse = |s: &str| cx.parse(s, &opts).map(|p| p.index());
+            let mut rows = Vec::new();
+            let mut left = "v0".to_string();
+            let mut right = format!("v{links}");
+            for i in 0..links {
+                let sign = if i == 5 { "-" } else { "" };
+                rows.push(parse(&format!("{sign}(a{i}*v{i})==b{i}*v{}", i + 1))?);
+                left.push_str(&format!("*a{i}"));
+                right.push_str(&format!("*b{i}"));
+            }
+            let extra = parse("p*q==r*s")?;
+            if links < CLAUSES {
+                rows.insert(7, extra);
+            }
+            let goal = parse(&format!("{left}!=-({right})"))?;
+            // With a_i=b_i=1, v_i flips from 1 to -1 at the signed link.
+            let wrong_sign = parse(&format!("{left}!={right}"))?;
+            for pos in [0, 8, CLAUSES] {
+                let mut ids = rows.clone();
+                ids.insert(pos, goal);
+                let expected = (0..ids.len()).filter(|&i| ids[i] != extra).collect();
+                let run = |ids: &[u32], units| {
+                    let mut a = Allowance::new(Budget::ZERO.with_pass_work(units * 8));
+                    let core = conflict(&cx, &ids[..8], &ids[8..], &mut a);
+                    (core, a.spent().pass_work)
+                };
+                let (core, used) = run(&ids, MAX_WORK);
+                assert_eq!(core, Some(expected));
+                assert!((1..=MAX_WORK).contains(&used));
+                assert!(run(&ids, used - 1).0.is_none());
+                assert_eq!(run(&ids, used).0, core);
+                ids[pos] = wrong_sign;
+                assert!(run(&ids, MAX_WORK).0.is_none());
+            }
         }
         Ok(())
     }

@@ -1,5 +1,7 @@
 # More word-level proofs and model proposals
 
+The [post-0.37.0 comparison](word-followup.md) revisits the open cases and measurements below.
+
 This comparison uses [the previous #59 implementation](https://github.com/valeria-org/bitwright/commit/39cf099d39f1569ddeb7bcae8ac078e89a86d6d6) as its baseline. Its solver is the final candidate in the [57-query follow-up](word-residuals.md). The [new solver](https://github.com/valeria-org/bitwright/commit/19b8a90d5011bf3c6081782190c403e43e637741) keeps the same search limits. Both binaries print 0.36.0. The published 0.36.0 crate predates both builds.
 
 ## Decision results

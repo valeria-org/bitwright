@@ -120,6 +120,13 @@ fn odd(x: BitVec) -> bool {
     x.bit(0) == Some(true)
 }
 
+/// After dividing out the common power of two, x² = x and y² = y
+/// modulo two. A constant one on the four parity pairs rules out zero
+/// even if the atoms are correlated. Covered by the fixed factor charge.
+fn always_odd(p: &Form) -> bool {
+    odd(p[5]) && !odd(p[1]) && odd(p[0]) == odd(p[3]) && odd(p[2]) == odd(p[4])
+}
+
 fn evaluate(a: BitVec, b: BitVec, c: BitVec, x: BitVec) -> BitVec {
     add(mul(add(mul(a, x), b), x), c)
 }
@@ -231,11 +238,21 @@ fn even_valuation(
     (trailing_zeros(&sub(bv_lshr(&target, k), a)) < precision.min(3)).then_some(Factor::Empty)
 }
 
+/// For a odd and d even, 2*a*v = d. Keep the representative with
+/// the top bit clear so proof and model construction agree.
+fn square_shift(a: BitVec, d: BitVec) -> Option<(BitVec, BitVec)> {
+    let inv = if a == BitVec::one(a.width()) || a.is_ones() {
+        a
+    } else {
+        mul_inverse(&a)?
+    };
+    Some((inv, bv_lshr(&mul(inv, d), 1)))
+}
+
 /// Choose an odd leading coefficient, permuting leaves and coefficients
 /// together. Return the two shifts and the residual constant. For odd b
 /// the translated variables are (x+u, y+v), otherwise (x+u*y+v, y).
 fn translate(p: &mut Form, leaves: &mut [u32]) -> Option<(BitVec, BitVec, BitVec)> {
-    let w = p[0].width();
     if p[0].bit(0) != Some(true) {
         if p[2].bit(0) != Some(true) || leaves.len() != 2 {
             return None;
@@ -265,13 +282,8 @@ fn translate(p: &mut Form, leaves: &mut [u32]) -> Option<(BitVec, BitVec, BitVec
     }
     // Complete a*(x+u*y+v)^2. The two halves are determined modulo
     // 2^(bits-1), which suffices since the lifted square is invariant.
-    let inv = if a == BitVec::one(w) || a.is_ones() {
-        a
-    } else {
-        mul_inverse(&a)?
-    };
+    let (inv, v) = square_shift(a, d)?;
     let u = bv_lshr(&mul(inv, b), 1);
-    let v = bv_lshr(&mul(inv, d), 1);
     Some((u, v, sub(f, mul(a, mul(v, v)))))
 }
 
@@ -528,7 +540,9 @@ pub(super) fn reduce(
         return Ok(None);
     };
     let lifted = !odd(p[1]) && (odd(p[3]) || odd(p[4]));
-    let (test, other) = if lifted {
+    let (test, other) = if always_odd(&p) {
+        (Factor::Empty, None)
+    } else if lifted {
         let steps = p[0].width().bits().next_power_of_two().ilog2();
         // At most nine Newton steps. Allow two bounded inversions for
         // constructing the roots and one per possible reversal.

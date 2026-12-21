@@ -1394,26 +1394,37 @@ sharing and host checks.
   zero counts gives the count for a product. Correcting a translated
   comparison requires the wrap flags for both operands.
 - **Zero sets and guards.** Paired linear MBA signatures can prove zero-set
-  equality or inclusion through 128 bits, including comparisons whose word
-  values differ. For a directed inclusion at 65–128 bits, the prover can
-  compare signatures directly when all cut atoms are unconstrained symbols.
-  A nonconstant result can skip a redundant round but supplies no model.
+  equality or inclusion at a common width of 2–512 bits with at most
+  five distinct atoms across both predicates.
+  At 65–512 bits the prover can check a directed implication directly when
+  the atoms are unconstrained symbols. A nonconstant result can skip a
+  redundant round but supplies no model. Larger tables cost more work and
+  may exceed the same 4,096-unit limit. Single-predicate projection stays
+  limited to 64 bits.
 - **Quadratic identities.** A proposed zero set can use affine roots or the sum
   of two full-width trailing-zero counts. The prover checks the proposal at
   the observed precision. For a difference confined to the top bit, it
-  checks the four input parities where a zero is possible. Standalone
-  polynomial comparisons against literals can also be rejected by the
-  valuation and odd-part tests for translated squares.
+  checks the four input parities where a zero is possible. For the two
+  highest bits, it checks 16 residue pairs modulo four and uses the
+  partial derivatives to bound how many low bits stay fixed. A constant
+  odd residue or an impossible translated square rules out a zero.
 - **Modular conflicts.** The polynomial trial can combine two equations
   or reduce a difference by multiples of up to eight premises. The product
   trial can substitute equal signed factor pairs from longer chains. It
   preserves multiplicity, never divides a premise by a shared factor and
-  records original assertion and assumption indices. The scheduler accounts
+  records original assertion and assumption indices. Products with opaque
+  factors retain separate counts on the two sides. Substitution is greedy,
+  using each row at most once. The scheduler accounts
   for atoms in mandatory rows. After a miss, a two-term goal of the form
   `t*(M^k - N^k)` can follow from `t*(M - N) = 0` with the original scale t.
-  These searches share the polynomial conflict allowance. See the
+  If the derived row is `c*(M-N) = 0` with c nonzero, the low W−ctz(c)
+  bits agree. A power k guarantees another ctz(k) matching bits, plus
+  one when only parity agreed and k is even and at least four. The
+  precision must reach W−ctz(t). These searches share the polynomial
+  conflict allowance. See the
   [derivations](word-predicate-research.md), [word proof examples](word-residuals.md)
-  and [additional cases](word-variants.md).
+  and [additional cases](word-variants.md). The [follow-up](word-followup.md)
+  documents proof bounds, model checks and remaining limits.
 
 With simplification enabled, `prove::Question` can try one round of `Linear`,
 `Shuffle` and `Compares` on selected small predicates. It skips this round
@@ -1424,11 +1435,19 @@ The round proves validity only on a completed rewrite to true without reliance.
 Refutations require a model checked against the original question. For small
 comparisons of two equalities, the solver can try a coordinate root during
 model repair. An even slope fixes only a prefix of low bits when the
-intercept has enough trailing zeros. For a quadratic equality against a
-literal, repair can reuse the translation from the proof pass and try the
-translated origin or a power-of-two step along one axis. Both methods
-only propose assignments. The solver checks each declared bit and each
-original assertion in the slice before accepting a model. Separate
+intercept has enough trailing zeros. For quadratic equalities, repair can
+try the translated origin, an axis or a diagonal, including when a mask
+or extract observes only a contiguous field above one or two hidden bits.
+For a direct link `y = ±x + t`, the solver can substitute the link into
+the quadratic, normalize a second time and reconstruct the dependent
+variable at the original width. This second proposal requires enough
+remaining work for both the ordinary point and the extra replay.
+For lowered trailing-zero counts, three samples can suggest two affine
+words. The solver can invert the sampled system to place a word near
+the count boundary or set both words to zero when the count sum can wrap.
+These model searches cannot prove a contradiction. The solver fits
+declared bits and replays every original assertion and active assumption
+in the slice before accepting any proposal. Separate
 quotient/remainder and polynomial conflict checks can use scoped premises.
 Each gets at most one eighth of the remaining pass work, capped at 512 units.
 Certificate requests bypass both shortcuts and retain the original circuit.
@@ -1437,7 +1456,11 @@ have no clauses.
 
 Before incremental search, `solve::Solver` can reject one unconditionally
 false assertion or find a conflict in a slice of 3–16 assertions, including
-check-time assumptions. This requires simplification in the deciding prover,
+check-time assumptions. A product goal (`≠`, `<u` or `<s`) can also
+be stored separately from 16 same-width equalities between signed
+symbol pairs. The two sides of each equality must have disjoint symbols.
+Mixed and powered trials still accept at most 16 assertions in total.
+The early check requires simplification in the deciding prover,
 no certificate in either configuration, and a configured quick attempt with
 positive node, conflict and propagation limits. Arrays, a host simplifier or
 an external backend bypass this early check. Disabling quick or incremental

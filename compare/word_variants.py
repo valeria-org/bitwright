@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export or check the 40 paired QF_BV questions used for the word-rule comparison."""
+"""Export or check a paired QF_BV word-rule panel."""
 import argparse
 from hashlib import sha256
 from pathlib import Path
@@ -7,6 +7,8 @@ from random import Random
 
 # SHA-256 of the manifest and ordered input digests, each as lowercase hex plus LF.
 DIGEST = "be67950863bcc6aca5ca77fdfc8513f5b21d09921b7476f9d6ff8a3964204bc2"
+BRIDGE_DIGEST = "079294b42fed104bd78ce6d975f50019761108fd2eaf50bab2d9111f198fb9a7"
+BRIDGE_SCALES = (0, 3, 7, 9)
 
 
 class Query:
@@ -186,21 +188,112 @@ def powered(q, i, sat):
     q.goals.append(f"(bvult {left} {right})" if i == 2 else f"(not {q.eq(left, right)})")
 
 
-def export():
+def translated(q, i, a, b, c, u, v, target):
+    # Q(x+u,y+v) times a common power of two.
+    coeff = (a, b, c, 2*a*u+b*v, b*u+2*c*v, a*u*u+b*u*v+c*v*v)
+    value = q.polynomial(k << BRIDGE_SCALES[i] for k in coeff)
+    return q.eq(value, target << BRIDGE_SCALES[i])
+
+
+def diagonal(q, i, sat):
+    # For 5X²+7XY+11Y², (h, ±h) gives (16±7)h². Neither single
+    # axis has that unit modulo eight. Doubling gives odd valuation.
+    u, v = 17 + 2*i, -29 - 4*i
+    sign = (1, -1, 1, -1)[i]
+    h = 1 << ((q.w - BRIDGE_SCALES[i] - 4) // 2)
+    target = (16 + sign*7) * h*h
+    q.goals.append(translated(q, i, 5, 7, 11, u, v, target if sat else 2*target))
+
+
+def linked(q, i, sat):
+    # Substitute Y=sign*X or Y=sign*X+offset. In the latter case the
+    # polynomial is always odd after removing its common power of two.
+    u, v = 13 - i, -11 - 2*i
+    sign = (1, -1, -1, 1)[i]
+    h = 1 << ((q.w - BRIDGE_SCALES[i] - 4) // 2)
+    if i in (0, 2):
+        a, b, c = 7, -5, 9
+        target = (a + sign*b + c) * h*h
+        offset = 1
+    else:
+        s = 1 if i == 1 else 6
+        slope = sign * ((1 << (s+1)) - 1)
+        a, b, c = 3, 6*slope, 3*slope*slope
+        target = 3*h*h
+        offset = 1 << s
+    eq = translated(q, i, a, b, c, u, v, target)
+    shift = sign*u - v + (0 if sat else offset)
+    rhs = q.add("x", shift) if sign == 1 else q.op("bvsub", shift, "x")
+    q.goals.extend([q.eq("y", rhs), eq])
+
+
+def doubled(q, i, sat):
+    a, b, x, p, r = (q.var(name) for name in "abxpr")
+    t = (1, 2, 6, 1 << 31)[i]
+    k = (2, 4, 6, 2)[i]
+    premise = 4*t if sat and i in (0, 2) else 2*t
+    weight = t//2 if sat and i == 3 else t
+    if sat and i == 1:
+        k -= 1
+    # 2t*(a*r-b*p)=0 makes a*r and b*p agree in parity. For even k
+    # the geometric sum supplies the extra factor of two.
+    q.goals.append(q.eq(q.mul(a, x), p))
+    q.goals.append(q.eq(q.mul(premise, b, x), q.mul(premise, r)))
+    left = q.mul(weight, q.balanced([a, r] * k))
+    right = q.mul(weight, q.balanced([b, p] * k))
+    if i == 1:
+        q.goals.append(f"(bvult {right} {left})")
+    elif i == 2:
+        q.goals.append(f"(bvslt {left} {right})")
+    else:
+        q.goals.append(f"(not {q.eq(left, right)})")
+
+
+def twohigh(q, i, sat):
+    # L=x-3y-5, V=y+2. The count test observes (L-dV)(L+dV).
+    g = BRIDGE_SCALES[i]
+    e = (0, 1, 7, 3)[i]
+    m, k = q.w - g, q.w - g + e
+    top = i in (1, 3)
+    target = 1 << (m-1) if top else 0
+    d = 2 if sat else 4
+    base = (1, -6, 9-d*d, -10, 30-4*d*d, 25-4*d*d-target)
+    # D is L or L*(1+2y). Both vanish modulo four when L does.
+    # Otherwise L² is nonzero modulo eight, as is L²-16V².
+    delta = (0, 2, -6, 1, -13, -5) if i >= 2 else (0, 0, 0, 1, -3, -5)
+    high = (-1 if i == 2 else 1) << (m-2)
+    f = q.polynomial(((-11*a + high*b) << g for a, b in zip(base, delta)))
+    first = q.bit(q.eq(f))
+    a = q.add("x", q.mul(-3-d, "y"), -5-2*d)
+    b = q.add("x", q.mul(-3+d, "y"), -5+2*d)
+    total = q.add(q.ctz(q.mul(1 << e, a) if e else a), q.ctz(b))
+    count = q.eq(total, k-1) if top else f"(bvule {q.lit(k)} {total})"
+    q.disagree(first, q.bit(count))
+
+
+def export(*, bridges=False):
+    if bridges:
+        families = (diagonal, linked, doubled, twohigh)
+        widths = (8, 23, 48, 113)
+        prefix, digest = "bridge", BRIDGE_DIGEST
+    else:
+        families = (parity, valuation, slopes, owner, powered)
+        widths = (7, 19, 37, 97)
+        prefix, digest = "fresh", DIGEST
     manifest = ["case\tgroup\texpected"]
     files = {}
-    for family in (parity, valuation, slopes, owner, powered):
-        for i, width in enumerate((7, 19, 37, 97)):
+    for family in families:
+        for i, width in enumerate(widths):
             for status in ("unsat", "sat"):
                 q = Query(width)
                 family(q, i, status == "sat")
-                name = f"fresh-{family.__name__}-{width}-{status}"
+                name = f"{prefix}-{family.__name__}-{width}-{status}"
                 manifest.append(f"{name}\t{family.__name__}\t{status}")
                 q.lines.extend(f"(assert {pred})" for pred in q.goals)
                 files[f"inputs/{name}.smt2"] = ("\n".join(q.lines) + "\n(check-sat)\n").encode("ascii")
     files = {"manifest.tsv": ("\n".join(manifest) + "\n").encode("ascii"), **files}
     hashes = "".join(sha256(data).hexdigest() + "\n" for data in files.values())
-    if sha256(hashes.encode("ascii")).hexdigest() != DIGEST:
+    if sha256(hashes.encode("ascii")).hexdigest() != digest:
         raise ValueError("the generated queries differ from the measured panel")
     return files
 
@@ -208,9 +301,10 @@ def export():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--bridges", action="store_true", help="use the 32 bridge cases (default: 40 variants)")
     parser.add_argument("--check", action="store_true", help="compare an existing export without writing")
     args = parser.parse_args()
-    files = export()
+    files = export(bridges=args.bridges)
     inputs = args.directory / "inputs"
     for path in inputs.glob("*.smt2"):
         if f"inputs/{path.name}" not in files:
@@ -223,7 +317,8 @@ def main():
             path.write_bytes(data)
         if not path.is_file() or path.read_bytes() != data:
             parser.error(f"missing or changed file {path}")
-    print(f"40 queries verified, SHA-256 {DIGEST}")
+    digest = BRIDGE_DIGEST if args.bridges else DIGEST
+    print(f"{len(files) - 1} queries verified, SHA-256 {digest}")
 
 
 if __name__ == "__main__":

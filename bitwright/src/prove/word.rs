@@ -181,7 +181,7 @@ pub(crate) fn early_core(
     allowance: &mut crate::engine::Allowance,
     deadline: Option<crate::engine::Deadline<'_>>,
 ) -> Result<Option<Vec<usize>>, Error> {
-    const MAX_CLAUSES: usize = 16;
+    use crate::engine::pass::{MAX_PRODUCT_ASSERTIONS, polynomial_conflict};
     if cfg.certificate || !cfg.simplify {
         return Ok(None);
     }
@@ -189,14 +189,19 @@ pub(crate) fn early_core(
         let value = constant(cx, e.index(), cfg, allowance, deadline)?;
         return Ok((value == Some(false)).then(|| vec![0]));
     }
-    if !(3..=MAX_CLAUSES).contains(&assertions.len()) {
+    if !(3..=MAX_PRODUCT_ASSERTIONS).contains(&assertions.len()) {
         return Ok(None);
     }
-    let mut ids = [0; MAX_CLAUSES];
+    let mut ids = [0; MAX_PRODUCT_ASSERTIONS];
     let mut ops = 0;
     for (i, &e) in assertions.iter().enumerate() {
         ids[i] = e.index();
         ops |= cx.meta[ids[i] as usize].ops;
+    }
+    // The extra slot is reserved for a product goal. Keep every other
+    // early trial, including division and remainder, at its old bound.
+    if assertions.len() == MAX_PRODUCT_ASSERTIONS {
+        return Ok(polynomial_conflict(cx, &ids, &[], allowance));
     }
     Ok(conflict(cx, ops, &ids[..assertions.len()], &[], allowance))
 }
