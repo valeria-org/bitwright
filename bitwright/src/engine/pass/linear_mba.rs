@@ -31,7 +31,7 @@ use super::{
     Counts, Fin, Marks, PassKind, Runner, Step, Stop, bitwise, finish_with, linear, worth_building,
 };
 use crate::BitVec;
-use crate::engine::budget::Counter;
+use crate::engine::budget::{Counter, Exhausted};
 use crate::engine::dispatch::bit;
 use crate::expr::{Context, OpCode};
 use crate::hash::IdMap;
@@ -130,8 +130,9 @@ fn interior_ext(
     let unforced_const =
         |c: u32| cx.const_val(c).is_some() && !forced.is_some_and(|f| f.contains(c));
     match n.op {
-        OpCode::Sext => true,
-        OpCode::Zext => mode == Mode::Linear || !at_zero(cx, n.a),
+        // The zero-extension test needs the actual atom boundary. It runs in
+        // post-order once the walk has seen all readings of each node.
+        OpCode::Sext | OpCode::Zext => true,
         OpCode::Extract if n.b == 0 => {
             (is_bitwise(cx.node(n.a).op) || is_linear(cx.node(n.a).op))
                 && interior_ext(cx, n.a, mode, forced, false)
@@ -151,28 +152,6 @@ fn interior_ext(
     }
 }
 
-/// Whether the bitwise function at `i` (over 0/all-ones constants and atoms) is all ones when
-/// every atom is 0: its value above the operand's width once zero-extended.
-fn at_zero(cx: &Context, i: u32) -> bool {
-    fn go(cx: &Context, i: u32, depth: u32) -> bool {
-        let n = cx.node(i);
-        if let Some(v) = cx.const_val(i) {
-            return v.is_ones();
-        }
-        if depth > 64 {
-            return false;
-        }
-        match n.op {
-            OpCode::Not => !go(cx, n.a, depth + 1),
-            OpCode::And => go(cx, n.a, depth + 1) && go(cx, n.b, depth + 1),
-            OpCode::Or => go(cx, n.a, depth + 1) || go(cx, n.b, depth + 1),
-            OpCode::Xor => go(cx, n.a, depth + 1) ^ go(cx, n.b, depth + 1),
-            _ => false,
-        }
-    }
-    go(cx, i, 0)
-}
-
 /// The mode in which node `i`'s operands are read, when `i` is read in `mode`.
 fn operand_mode(cx: &Context, i: u32, mode: Mode) -> Mode {
     match cx.node(i).op {
@@ -188,6 +167,7 @@ enum Walk {
     /// A node is interior in one reading and an atom in another: it must be an atom.
     Conflict(u32),
     Over,
+    Exhausted(Exhausted),
 }
 
 /// A walk's stack entry: the node, its mode, whether its operands are listed, and the cast it
@@ -198,7 +178,7 @@ type Frame = (u32, Mode, bool, Option<(OpCode, u32)>);
 #[derive(Default)]
 pub(crate) struct Scratch {
     /// In a walk, per node reached: bit 0 whether it is interior, bit 1 + mode the readings
-    /// seen, bit 3 whether it is in the post-order. In a signature, per region node: its row
+    /// seen, bit 3 the value above a zero-extended word. In a signature, per region node: its row
     /// of corner values in `words`.
     seen: Counts,
     /// Nodes that must be atoms.
@@ -245,14 +225,53 @@ impl Scratch {
     }
 }
 
-/// The `seen` bit of a node in the post-order.
-const LISTED: u32 = 8;
+/// Check zero extensions read inside bitwise functions. A narrow atom is
+/// zero above its width, even if its own syntax (e.g. `~x | 7`) would give
+/// a different value. Evaluate only the selected interior, once per node.
+/// If an extension needs the arithmetic correction, retry with it opaque.
+fn check_extensions(
+    cx: &Context,
+    order: &[u32],
+    s: &mut Scratch,
+    mut charge: impl FnMut() -> Result<(), Exhausted>,
+) -> Result<(), Walk> {
+    const ABOVE: u32 = 8;
+    for &i in order {
+        let n = cx.node(i);
+        let above = |j| {
+            s.seen
+                .get(j)
+                .map(|state| state & ABOVE != 0)
+                .ok_or(Walk::Over)
+        };
+        if n.op == OpCode::Zext {
+            let state = s.seen.get(i).ok_or(Walk::Over)?;
+            if state & (2 << Mode::Bitwise as u32) != 0 && above(n.a)? {
+                return Err(Walk::Conflict(i));
+            }
+        } else if let Some(&(OpCode::Zext, _)) = s.under.get(&i) {
+            charge().map_err(Walk::Exhausted)?;
+            let bit = match n.op {
+                OpCode::Const => cx.const_val(i).is_some_and(|v| v.is_ones()),
+                OpCode::Not => !above(n.a)?,
+                OpCode::And => above(n.a)? && above(n.b)?,
+                OpCode::Or => above(n.a)? || above(n.b)?,
+                OpCode::Xor => above(n.a)? ^ above(n.b)?,
+                _ => return Err(Walk::Over),
+            };
+            if bit {
+                s.seen.set(i, s.seen.get(i).ok_or(Walk::Over)? | ABOVE);
+            }
+        }
+    }
+    Ok(())
+}
 
 fn walk<const QUICK: bool>(
     cx: &Context,
     root: u32,
     s: &mut Scratch,
-    visits: &mut usize,
+    mut charge: impl FnMut() -> Result<(), Exhausted>,
     allow_slice_rot: bool,
     allow_const_atoms: bool,
 ) -> Result<Region, Walk> {
@@ -324,7 +343,7 @@ fn walk<const QUICK: bool>(
                 s.seen.set(i, u32::from(inner) | read);
                 reached += 1;
                 if QUICK {
-                    *visits += 1;
+                    charge().map_err(Walk::Exhausted)?;
                 }
                 if reached > if QUICK { 160 } else { MAX_REGION } {
                     return Err(Walk::Over);
@@ -356,12 +375,11 @@ fn walk<const QUICK: bool>(
             s.stack.push((c, m, false, under));
         }
     }
-    // Keep each interior node once, operands first (a node read in both modes was pushed twice).
-    order.retain(|&i| {
-        let state = s.seen.get(i).unwrap_or(0);
-        s.seen.set(i, state | LISTED);
-        state & LISTED == 0
-    });
+    // Only the first visit schedules an expanded frame. Later readings
+    // update the mode bits, so a shared cast used in both modes is checked.
+    if !s.under.is_empty() {
+        check_extensions(cx, &order, s, charge)?;
+    }
     // The canonical order of the atoms, independent of node indices.
     atoms.sort_by(|a, b| cx.order(*a, *b));
     let mut reg = Region {
@@ -783,32 +801,31 @@ fn lift(r: &mut Runner<'_, '_>, cx: &mut Context, reg: &mut Region, w: u16) -> R
     Ok(())
 }
 
-fn region(cx: &Context, root: u32, s: &mut Scratch) -> Option<Region> {
-    region_with(cx, root, s, false)
-}
-
-fn region_with(cx: &Context, root: u32, s: &mut Scratch, allow_slice_rot: bool) -> Option<Region> {
-    region_ext(cx, root, s, allow_slice_rot, false)
+fn region(r: &mut Runner<'_, '_>, cx: &Context, root: u32) -> Result<Option<Region>, Stop> {
+    region_ext(r, cx, root, false, false)
 }
 
 fn region_ext(
+    r: &mut Runner<'_, '_>,
     cx: &Context,
     root: u32,
-    s: &mut Scratch,
     allow_slice_rot: bool,
     allow_const_atoms: bool,
-) -> Option<Region> {
+) -> Result<Option<Region>, Stop> {
+    let s = &mut r.linear_mba;
     s.forced.begin(cx.len());
     for _ in 0..32 {
-        match walk::<false>(cx, root, s, &mut 0, allow_slice_rot, allow_const_atoms) {
-            Ok(r) => return Some(r),
+        let charge = || r.meter.charge(Counter::PassWork, 1);
+        match walk::<false>(cx, root, s, charge, allow_slice_rot, allow_const_atoms) {
+            Ok(reg) => return Ok(Some(reg)),
+            Err(Walk::Exhausted(reason)) => return Err(reason.into()),
             Err(Walk::Conflict(i)) if i != root => {
                 s.forced.insert(i);
             }
-            Err(_) => return None,
+            Err(_) => return Ok(None),
         }
     }
-    None
+    Ok(None)
 }
 
 /// Corner at which all zero-extended atoms are zero. When an atom was
@@ -1051,10 +1068,11 @@ pub(super) fn one_word(
         if *left < 161 {
             break;
         }
-        let mut visits = 0;
-        let region = walk::<true>(cx, root, s, &mut visits, false, false);
-        *left -= visits as u64;
-        let reg = match region {
+        let charge = || {
+            *left -= 1;
+            Ok(())
+        };
+        let reg = match walk::<true>(cx, root, s, charge, false, false) {
             Ok(reg) => reg,
             Err(Walk::Conflict(i)) if i != root => {
                 s.forced.insert(i);
@@ -1096,6 +1114,44 @@ pub(super) fn one_word(
     Ok(None)
 }
 
+#[test]
+fn a_shared_extension_checks_each_narrow_node_once() {
+    use crate::Width;
+    let mut cx = Context::new();
+    let mut a = cx.symbol("a", Width::W8).unwrap();
+    let mut b = cx.symbol("b", Width::W8).unwrap();
+    for _ in 0..96 {
+        (a, b) = (b, cx.bin(BinOp::Xor, a, b).unwrap());
+    }
+    let ext = cx.zext(b, Width::W32).unwrap();
+    let mask = cx.symbol("mask", Width::W32).unwrap();
+    let masked = cx.bin(BinOp::And, ext, mask).unwrap();
+    let root = cx.bin(BinOp::Add, ext, masked).unwrap();
+    let mut s = Scratch::default();
+    s.forced.begin(cx.len());
+    let mut visits = 0;
+    let charge = || {
+        visits += 1;
+        Ok(())
+    };
+    assert!(walk::<false>(&cx, root.index(), &mut s, charge, false, false).is_ok());
+    assert_eq!(visits, 96);
+
+    // Both readings of a shared cast count, even when the arithmetic
+    // reading was visited first. The complement needs a carry correction.
+    let neg = cx.un(UnOp::Not, b).unwrap();
+    let ext = cx.zext(neg, Width::W32).unwrap();
+    let masked = cx.bin(BinOp::And, ext, mask).unwrap();
+    for (x, y) in [(ext, masked), (masked, ext)] {
+        let root = cx.bin(BinOp::Sub, x, y).unwrap();
+        s.forced.begin(cx.len());
+        assert!(matches!(
+            walk::<false>(&cx, root.index(), &mut s, || Ok(()), false, false),
+            Err(Walk::Conflict(i)) if i == ext.index()
+        ));
+    }
+}
+
 #[cfg(all(test, feature = "mba"))]
 #[test]
 fn one_word_keeps_mixed_corners_in_its_proof() {
@@ -1108,7 +1164,7 @@ fn one_word_keeps_mixed_corners_in_its_proof() {
     ] {
         let root = cx.parse(text, &opts).unwrap().index();
         s.forced.begin(cx.len());
-        let reg = walk::<true>(&cx, root, &mut s, &mut 0, false, false)
+        let reg = walk::<true>(&cx, root, &mut s, || Ok(()), false, false)
             .ok()
             .unwrap();
         let row = signature_words(&cx, &reg, root, &mut s).unwrap();
@@ -1353,7 +1409,7 @@ fn count<'x>(r: &'x mut Runner<'_, '_>) -> &'x mut crate::engine::PassCounts {
 /// and the walk does not come back to the link: the user then solves the links it held back
 /// (see [`held_back`]).
 pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<Step, Stop> {
-    if let Some(p) = defers(r, cx, n) {
+    if let Some(p) = defers(r, cx, n)? {
         r.linear_mba.deferred.insert(n, p);
         return Ok(Step::Normal(Fin::PROVISIONAL));
     }
@@ -1365,27 +1421,29 @@ pub(super) fn step(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<S
 }
 
 /// The user in the chain that the link `n` leaves its solve to, if any (see [`step`]).
-fn defers(r: &mut Runner<'_, '_>, cx: &Context, n: u32) -> Option<u32> {
+fn defers(r: &mut Runner<'_, '_>, cx: &Context, n: u32) -> Result<Option<u32>, Stop> {
     let node = cx.node(n);
     if !matches!(node.op, OpCode::Add | OpCode::Sub) {
-        return None;
+        return Ok(None);
     }
-    let p = *r.chain_parent.get(&n)?;
+    let Some(&p) = r.chain_parent.get(&n) else {
+        return Ok(None);
+    };
     if !matches!(cx.node(p).op, OpCode::Add | OpCode::Sub | OpCode::Neg)
         || !interior(cx, p, Mode::Linear)
     {
-        return None;
+        return Ok(None);
     }
     let cached = match r.linear_mba.defer_fit.get(&p) {
         Some(&c) => c,
         None => {
-            let computed = region(cx, p, &mut r.linear_mba)
+            let computed = region(r, cx, p)?
                 .map(|pr| pr.mixed && !pr.bounds.is_empty() && pr.bounds.len() <= MAX_ATOMS);
             r.linear_mba.defer_fit.insert(p, computed);
             computed
         }
     };
-    match cached {
+    Ok(match cached {
         Some(fit) => fit.then_some(p),
         // When the parent overflows `MAX_ATOMS`, still defer mixed chain links up to the top of
         // the chain so `solve_split_orthogonal` can solve the whole sum once instead of every
@@ -1396,7 +1454,7 @@ fn defers(r: &mut Runner<'_, '_>, cx: &Context, n: u32) -> Option<u32> {
             || is_bitwise(cx.node(node.a).op)
             || is_bitwise(cx.node(node.b).op))
         .then_some(p),
-    }
+    })
 }
 
 /// Once `n`'s own solve declined (with `fin`): the links of its chain that left their solve to
@@ -2107,7 +2165,7 @@ fn difference_is_zero_split(
     }
     let w = cx.width_of(n);
     let m_only = linear::emit(r, cx, &linear::Form::of(BitVec::zero(w), &mixed))?;
-    let Some(reg) = region_with(cx, m_only, &mut r.linear_mba, true) else {
+    let Some(reg) = region_ext(r, cx, m_only, true, false)? else {
         return Ok(false);
     };
     if !reg.mixed
@@ -2173,7 +2231,7 @@ fn difference_is_zero_split(
     }
     mixed.extend(coupled);
     let m_full = linear::emit(r, cx, &linear::Form::of(bias, &mixed))?;
-    let Some(reg) = region_with(cx, m_full, &mut r.linear_mba, true) else {
+    let Some(reg) = region_ext(r, cx, m_full, true, false)? else {
         return Ok(false);
     };
     let t = reg.atoms.len();
@@ -2223,7 +2281,7 @@ fn difference_is_zero_const_atoms(
     if w.bits() > 64 {
         return Ok(false);
     }
-    let Some(reg) = region_ext(cx, n, &mut r.linear_mba, true, true) else {
+    let Some(reg) = region_ext(r, cx, n, true, true)? else {
         return Ok(false);
     };
     let t = reg.atoms.len();
@@ -2295,7 +2353,7 @@ fn difference_is_zero(
     if !(is_linear(op) || is_bitwise(op)) || !interior(cx, n, Mode::Linear) {
         return Ok(false);
     }
-    let Some(mut reg) = region_with(cx, n, &mut r.linear_mba, true) else {
+    let Some(mut reg) = region_ext(r, cx, n, true, false)? else {
         if difference_is_zero_split(r, cx, n, max_atoms)? {
             return Ok(true);
         }
@@ -2497,7 +2555,7 @@ fn best_candidate_plain(
     if !(is_linear(op) || is_bitwise(op)) || !interior(cx, n, Mode::Linear) {
         return Ok(None);
     }
-    let Some(reg) = region(cx, n, &mut r.linear_mba) else {
+    let Some(reg) = region(r, cx, n)? else {
         return Ok(None);
     };
     if !reg.mixed || reg.bounds.is_empty() || !reg.lifts.is_empty() || reg.atoms.len() > MAX_ATOMS {
@@ -2623,9 +2681,9 @@ fn solve_split_orthogonal(
     let w = cx.width_of(n);
     let before_probe = cx.len() as u32;
     let m_only = linear::emit(r, cx, &linear::Form::of(BitVec::zero(w), &mixed))?;
-    let probe = region(cx, m_only, &mut r.linear_mba);
+    let probe = region(r, cx, m_only);
     super::discard(r, cx, before_probe);
-    let Some(reg) = probe else {
+    let Some(reg) = probe? else {
         return Ok(None);
     };
     if !reg.mixed
@@ -5299,7 +5357,7 @@ fn solve_inner(
         r.linear_mba.lane_solved = true;
         return Ok((step, None));
     }
-    let Some(mut reg) = region(cx, n, &mut r.linear_mba) else {
+    let Some(mut reg) = region(r, cx, n)? else {
         if commit {
             if let Some(step @ Step::To(..)) =
                 solve_split_orthogonal(r, cx, n, max_sig_work, MAX_ATOMS)?
@@ -5648,7 +5706,7 @@ pub(super) fn simplify_prefix(
     {
         return Ok(None);
     }
-    let Some(mut reg) = region(cx, n, &mut r.linear_mba) else {
+    let Some(mut reg) = region(r, cx, n)? else {
         if let Some((konst, mut terms, masked, _, original, form_fin)) =
             masked_linear_form(r, cx, n, k)?
             && form_fin.rel.is_none()

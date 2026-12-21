@@ -576,8 +576,10 @@ struct Kept {
     work: u64,
     forked: bool,
     wordy: bool,
-    /// Cached `words_proved` verdict (`0` = unasked, `1` = proved, `2` = unproved).
-    verdict: std::sync::atomic::AtomicU8,
+    /// Keep the verdict and the full cost together. The available pass work
+    /// can differ between calls, even for the same search leg.
+    #[cfg(feature = "prove")]
+    proof: std::sync::OnceLock<crate::engine::oracle::EqualityAnswer>,
     /// The answer and the size of its DAG. The facts' finality and the IDs
     /// of constraints they rely on belong to the current call.
     found: Option<(write::KeptBuild, u32)>,
@@ -804,7 +806,8 @@ fn leg_capped(
             work,
             forked: lift.alg.forked(),
             wordy: lift.alg.wordy(),
-            verdict: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(feature = "prove")]
+            proof: std::sync::OnceLock::new(),
             found: kept_found,
         });
         if arc_kept.found.is_some() {
@@ -1316,7 +1319,7 @@ fn committed(
     before: u32,
     atoms: &[u32],
     fin: Fin,
-    kept_ref: Option<&Arc<Kept>>,
+    kept_ref: Option<&Kept>,
 ) -> Result<(Step, bool), Stop> {
     if r.inner.strategy.words_proved && e != n {
         if let Err(more) = super::shrinks(r, cx, n, e, atoms)? {
@@ -1329,20 +1332,7 @@ fn committed(
             super::discard(r, cx, before);
             return Ok((Step::Normal(fin.and(more)), true));
         }
-        use std::sync::atomic::Ordering::Relaxed;
-        let cached = kept_ref.map_or(0, |k| k.verdict.load(Relaxed));
-        let is_proved = match cached {
-            1 => true,
-            2 => false,
-            _ => {
-                let ok = proved(r, cx, n, e)?;
-                if let Some(k) = kept_ref {
-                    k.verdict.store(if ok { 1 } else { 2 }, Relaxed);
-                }
-                ok
-            }
-        };
-        if !is_proved {
+        if !proved(r, cx, n, e, kept_ref)? {
             r.stats
                 .passes
                 .entry(PassKind::Words.name())
@@ -1416,7 +1406,7 @@ fn ask(
             Some((l, root, _)) => {
                 let e = l.build.write(r, cx, root)?;
                 let (step, found) =
-                    committed(r, cx, n, e, before, frontier, fin, l.kept_ref.as_ref())?;
+                    committed(r, cx, n, e, before, frontier, fin, l.kept_ref.as_deref())?;
                 if let Step::To(e, _) = step
                     && a.of_sums(l)
                 {
@@ -1449,22 +1439,36 @@ const PROOF_PROPAGATIONS: u64 = 1 << 18;
 /// Whether what the pass made of `n` is proved equal to it, by a prover that knows nothing
 /// of the pass: a circuit of both and a search, over a scratch copy.
 #[cfg(feature = "prove")]
-fn proved(r: &mut Runner<'_, '_>, cx: &Context, n: u32, e: u32) -> Result<bool, Stop> {
+fn proved(
+    r: &mut Runner<'_, '_>,
+    cx: &Context,
+    n: u32,
+    e: u32,
+    kept: Option<&Kept>,
+) -> Result<bool, Stop> {
     use crate::engine::oracle::{EqualityCaps, EqualityVerdict};
-    let mut scx = Context::new();
-    let both = match scx.import(cx, &[cx.handle(n), cx.handle(e)]) {
-        Ok(both) => both,
-        // (An extension operation: a scratch context has no registry.)
-        Err(crate::Error::Unsupported(_)) => return Ok(false),
-        Err(e) => return Err(Stop::Error(e)),
+    let out = if let Some(&answer) = kept.and_then(|k| k.proof.get()) {
+        answer
+    } else {
+        let mut scx = Context::new();
+        let both = match scx.import(cx, &[cx.handle(n), cx.handle(e)]) {
+            Ok(both) => both,
+            // (An extension operation: a scratch context has no registry.)
+            Err(crate::Error::Unsupported(_)) => return Ok(false),
+            Err(e) => return Err(Stop::Error(e)),
+        };
+        let caps = EqualityCaps {
+            samples: 64,
+            max_nodes: PROOF_NODES,
+            max_propagations: PROOF_PROPAGATIONS,
+        };
+        let answer =
+            (crate::circuit_equality())(&mut scx, both[0], both[1], &caps).map_err(Stop::Error)?;
+        if let Some(k) = kept {
+            let _ = k.proof.set(answer);
+        }
+        answer
     };
-    let caps = EqualityCaps {
-        samples: 64,
-        max_nodes: PROOF_NODES,
-        max_propagations: PROOF_PROPAGATIONS,
-    };
-    let out =
-        (crate::circuit_equality())(&mut scx, both[0], both[1], &caps).map_err(Stop::Error)?;
     let left = r.meter.left_in(|b| b.pass_work);
     let cost = (out.nodes as u64).saturating_add(out.propagations / 4);
     r.meter.charge(Counter::PassWork, cost.min(left))?;
@@ -1473,7 +1477,13 @@ fn proved(r: &mut Runner<'_, '_>, cx: &Context, n: u32, e: u32) -> Result<bool, 
 
 /// Without a prover nothing is proved.
 #[cfg(not(feature = "prove"))]
-fn proved(_: &mut Runner<'_, '_>, _: &Context, _: u32, _: u32) -> Result<bool, Stop> {
+fn proved(
+    _: &mut Runner<'_, '_>,
+    _: &Context,
+    _: u32,
+    _: u32,
+    _: Option<&Kept>,
+) -> Result<bool, Stop> {
     Ok(false)
 }
 

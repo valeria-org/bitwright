@@ -182,7 +182,7 @@ pub enum Exhausted {
     Deadline,
     /// The context's node capacity ([`ContextConfig::max_nodes`](crate::ContextConfig)).
     ArenaCapacity,
-    /// [`Budget::mba_steps`].
+    /// The solver step limit for a question or the total [`Budget::mba_steps`].
     MbaSteps,
 }
 

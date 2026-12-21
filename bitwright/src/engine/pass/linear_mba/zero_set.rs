@@ -271,9 +271,13 @@ fn analyze(
             // The quick walk stops at its 161st distinct node.
             trial.reserve(161)?;
             s.forced.begin(cx.len());
-            let mut visits = 0;
-            let reg = walk::<true>(cx, word, s, &mut visits, false, false);
-            trial.left += 161 - visits as u64;
+            let mut unused = 161;
+            let charge = || {
+                unused -= 1;
+                Ok(())
+            };
+            let reg = walk::<true>(cx, word, s, charge, false, false);
+            trial.left += unused;
             let reg = reg.ok()?;
             for &a in &reg.atoms {
                 if !atoms.contains(&a) {

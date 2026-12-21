@@ -4257,7 +4257,11 @@ mod mba_service {
             .parse(NONLINEAR, &ParseOptions::width(Width::W64))
             .unwrap();
         let out = eng.run(&mut cx, &[e], Run::default()).unwrap();
-        assert!(matches!(out.roots[0].end, End::BudgetTerminated(_)));
+        assert!(out.stats.mba.calls < Budget::default().mba_calls);
+        assert_eq!(
+            out.roots[0].end,
+            End::BudgetTerminated(crate::engine::Exhausted::MbaSteps)
+        );
         let again = eng.run(&mut cx, &[e], Run::default()).unwrap();
         assert!(
             again.stats.mba.calls > 0,

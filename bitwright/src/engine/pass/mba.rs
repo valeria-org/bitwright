@@ -5533,12 +5533,9 @@ fn ask_with_answers(
                         if reading.is_none() {
                             r.mba.whole_kept.insert(root, WholeKept::Hard);
                         }
-                        let reason = if limit < cfg.budget.steps {
-                            Exhausted::MbaSteps
-                        } else {
-                            Exhausted::MbaCalls
-                        };
-                        return Ok(Step::Normal(Fin::capped(reason)));
+                        // This solver invocation ran out of steps. Only a
+                        // refused invocation above exhausts the call count.
+                        return Ok(Step::Normal(Fin::capped(Exhausted::MbaSteps)));
                     }
                     let kept = match &a {
                         MbaAnswer::Unsupported(why) => why.starts_with("too many").then_some(true),

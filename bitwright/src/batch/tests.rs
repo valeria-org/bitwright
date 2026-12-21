@@ -2,6 +2,37 @@ use super::*;
 use crate::{KnownBits, ParseOptions};
 
 #[test]
+fn replayed_word_proofs_preserve_work_and_stopping_state() -> Result<(), Error> {
+    let mut cx = Context::new();
+    let root = cx.parse(
+        "trunc<16>((x:32 >>u 16) + (extract<32, 32>(s:64) >>u 16) \
+         + zext<32>((x + extract<32, 32>(s) & 0xffff) <u (x & 0xffff)))",
+        &ParseOptions::width(Width::W16),
+    )?;
+    let asks = [Ask::simplify(root)];
+    // At 1,650 units the proof exhausts the remaining pass work. Skipping
+    // its debit on replay used to change both the end and the expression.
+    for budget in [Budget::default(), Budget::default().with_pass_work(1650)] {
+        let prove = prove::Config::default()
+            .with_proved_words(true)
+            .with_simplify_budget(budget);
+        let cfg = Config::default()
+            .with_split(Split::shared())
+            .with_prove(prove);
+        for threads in [1, 8] {
+            let session = Session::new(cfg.with_threads(threads));
+            let first = session.run(&mut cx, &asks)?;
+            // Drop the session reply but keep the engine's proof cache.
+            session.forget();
+            let again = session.run(&mut cx, &asks)?;
+            assert_eq!(again[0].source, Source::Solved);
+            assert_eq!(first, again);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn hub_case_depth_does_not_limit_the_same_predicate_as_a_question() -> Result<(), Error> {
     let mut cx = Context::new();
     let opts = ParseOptions::width(Width::W64);

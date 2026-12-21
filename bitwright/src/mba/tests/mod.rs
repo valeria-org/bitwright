@@ -64,6 +64,20 @@ fn mba_expr_checks_widths_and_evaluates() {
 }
 
 #[test]
+fn degree_saturates_on_repeated_squaring() {
+    let mut m = MbaExpr::new(vec![Width::W64]);
+    let mut power = m.push(MOp::Var(0), &[]).unwrap();
+    for _ in 0..31 {
+        power = m.push(MOp::Mul, &[power, power]).unwrap();
+    }
+    assert_eq!(m.shape().degree, 1 << 31);
+    for _ in 0..2 {
+        power = m.push(MOp::Mul, &[power, power]).unwrap();
+        assert_eq!(m.shape().degree, u32::MAX);
+    }
+}
+
+#[test]
 fn lowering_and_lifting_round_trip() {
     let mut g = Gen {
         rng: Rng(0x10e7),

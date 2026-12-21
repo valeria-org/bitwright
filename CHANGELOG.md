@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.37.10
+
+- Fixed a wrong simplification and false proofs involving zero-extended complements of masked expressions. Linear MBA now checks the actual operands of each bitwise function and charges for each shared node once per walk.
+- Replaying a cached Words proof now consumes the same pass work as the original proof. Repeating a batch after `Session::forget()` could previously change the result at a tight work limit.
+- Saturated the structural degree in `MbaExpr::shape` at `u32::MAX` to prevent overflow on repeated squaring.
+- Report `Exhausted::MbaSteps` when an MBA solver exhausts its per-question step budget. `Exhausted::MbaCalls` indicates that the call limit prevented a solver invocation.
+
 ## 0.37.9
 
 - Fixed an unsound simplification in `linear_mba`. Merging complementary atoms under zero extension could introduce a spurious constant offset, such as 256 for an 8-bit input.

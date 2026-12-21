@@ -219,7 +219,8 @@ pub struct Shape {
     pub height: u32,
     /// Both arithmetic and bitwise operators occur.
     pub mixed: bool,
-    /// The largest number of variables multiplied together in one product (1 for linear).
+    /// The largest number of variable factors in one product (1 for linear),
+    /// saturating at [`u32::MAX`].
     pub degree: u32,
 }
 
@@ -426,7 +427,7 @@ impl MbaExpr {
                     }
                     1
                 }
-                MOp::Mul => degree[n.args[0] as usize] + degree[n.args[1] as usize],
+                MOp::Mul => degree[n.args[0] as usize].saturating_add(degree[n.args[1] as usize]),
                 _ => kids.iter().map(|&k| degree[k as usize]).max().unwrap_or(0),
             };
         }
