@@ -710,6 +710,55 @@ def numeric_sessions():
         yield Session(f"memory-function-{width}", "QF_AUFBV", body, "u")
 
 
+def string_sessions():
+    """Word equations, regular languages, edits, conversions and code points."""
+    x = "(declare-const x String)"
+    y = "(declare-const y String)"
+    for n in (2, 10, 36, 100):
+        a = "a" * n
+        yield Session(f"string-runs-{n}", "QF_S", [
+            x, y,
+            f'(assert (= (str.++ x "{a}") (str.++ "{a}" x)))',
+            f'(assert (= (str.++ y "b" y y) (str.++ x "b" "{a}")))',
+            "(check-sat)", "(push 1)", '(assert (str.contains y "b"))',
+            "(check-sat)", "(pop 1)", "(check-sat)",
+        ], "sus")
+    for n in (1, 4, 12, 24):
+        prefix = "a" * n
+        yield Session(f"string-intersection-{n}", "QF_S", [
+            x,
+            f'(assert (str.in_re x (re.++ (str.to_re "{prefix}") re.all)))',
+            '(assert (str.in_re x (re.++ re.all (str.to_re "b"))))',
+            "(check-sat)", "(push 1)",
+            '(assert (str.in_re x (re.* (re.range "a" "a"))))',
+            "(check-sat)", "(pop 1)", "(check-sat)",
+        ], "sus")
+    for n in (3, 16, 65, 256):
+        word = "a" * n + "b"
+        yield Session(f"string-edits-{n}", "QF_SLIA", [
+            x, y, f'(assert (= x "{word}"))',
+            '(assert (= y (str.replace_all x "aa" "c")))',
+            f'(assert (= (str.indexof y "b" 0) {(n+1)//2}))',
+            "(check-sat)", "(push 1)",
+            '(assert (= (str.substr y 0 1) "b"))',
+            "(check-sat)", "(pop 1)", "(check-sat)",
+        ], "sus")
+    for n in (0, 34, 955, 128578):
+        yield Session(f"string-code-{n}", "QF_SLIA", [
+            x, f"(assert (= (str.to_code x) {n}))", "(check-sat)",
+            "(push 1)", "(assert (distinct (str.len x) 1))",
+            "(check-sat)", "(pop 1)",
+            f"(assert (= x (str.from_code {n})))", "(check-sat)",
+        ], "sus")
+    for n in (7, 37, 251, 1009):
+        yield Session(f"string-length-{n}", "QF_SLIA", [
+            x, y, f"(assert (= (str.len x) {n}))",
+            '(assert (= y (str.++ x "-" x)))', "(check-sat)", "(push 1)",
+            f"(assert (<= (str.len y) {2*n}))",
+            "(check-sat)", "(pop 1)", "(check-sat)",
+        ], "sus")
+
+
 def datatype_sessions():
     """Finite choices, acyclic constructor terms and total selectors."""
     for size in (8, 32, 128, 512):
@@ -1024,7 +1073,7 @@ def main():
     parser.add_argument("--z3", help="Optional reference executable")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=5)
-    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "scheduling", "discrete", "closure", "memory", "real-products", "numeric", "quadratic", "datatypes", "all"], default="default")
+    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "scheduling", "discrete", "closure", "memory", "real-products", "numeric", "quadratic", "datatypes", "strings", "all"], default="default")
     parser.add_argument("--cpu", action="store_true", help="Use child process CPU seconds on Linux")
     parser.add_argument("--jsonl", type=Path)
     args = parser.parse_args()
@@ -1065,6 +1114,8 @@ def main():
         cases.extend(quadratic_sessions())
     if args.suite in ("datatypes", "all"):
         cases.extend(datatype_sessions())
+    if args.suite in ("strings", "all"):
+        cases.extend(string_sessions())
     commands = {"candidate": [args.candidate, "solve"]}
     if args.baseline:
         commands["baseline"] = [args.baseline, "solve"]

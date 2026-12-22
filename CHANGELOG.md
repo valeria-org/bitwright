@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.52.0
+
+- Solve [string constraints](book/src/smtlib.md#string-sessions) in `QF_S` and `QF_SLIA` sessions. Work with SMT-LIB code points, regular languages, string operations and integer lengths. Query values after a satisfying check.
+- Propagate character codes and length bounds through equalities. Detect inconsistent word equations by cancellation, letter counts, aligned positions and regular-language checks. Replay every proposed assignment against the original assertions and assumptions.
+- Add a [comparison suite](compare/README.md#smt-lib-session-comparison) for word equations, regular languages, edits, conversions and lengths.
+
 ## 0.51.0
 
 - Support [free datatypes](book/src/smtlib.md#free-datatypes) in SMT-LIB sessions that select `QF_DT`. Declare enumerations and mutually recursive types, match on constructors and query concrete terms. Check each proposed model against the original assertions and assumptions.

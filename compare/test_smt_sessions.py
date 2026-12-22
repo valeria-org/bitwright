@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from smt_sessions import (
     Session, arithmetic_sessions, array_sessions, capacity_sessions, closure_sessions, datatype_sessions,
+    string_sessions,
     discrete_sessions, division_sessions,
     function_sessions, measure, memory_sessions, mixed_sessions, nonlinear_sessions,
     numeric_sessions, quadratic_sessions, real_product_sessions, scheduling_sessions, sessions, trial,
@@ -50,6 +51,19 @@ class SmtSessions(unittest.TestCase):
         for case in cases:
             self.assertEqual(case.text().count("(check-sat"), len(case.expected()))
             self.assertLessEqual(set(case.answers), {"s", "u"})
+
+    def test_string_sessions_exercise_text_and_length_constraints(self):
+        new = list(string_sessions())
+        self.assertEqual(len(new), 20)
+        self.assertEqual(len({case.name for case in new}), len(new))
+        self.assertEqual({case.logic for case in new}, {"QF_S", "QF_SLIA"})
+        for case in new:
+            text = case.text()
+            self.assertTrue(case.name.startswith("string-"))
+            self.assertEqual(case.expected(), ["sat", "unsat", "sat"])
+            self.assertEqual(text.count("(check-sat"), 3)
+            self.assertEqual(text.count("(push 1)"), text.count("(pop 1)"))
+
 
     def test_datatype_workloads_cover_recursion_selectors_and_cardinality(self):
         new = list(datatype_sessions())

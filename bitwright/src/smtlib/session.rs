@@ -3,6 +3,7 @@
 
 #[path = "datatype.rs"]
 mod datatype;
+mod strings;
 
 use core::fmt::{self, Write};
 
@@ -141,6 +142,7 @@ pub fn run_within(
 pub struct Session<'a> {
     cx: &'a mut Context,
     env: Env,
+    strings: Option<Box<strings::Theory>>,
     datatypes: Option<Box<datatype::Theory>>,
     solver: Solver,
     /// Each assertion's `:named` name and its text as written, by its index in the solver
@@ -210,6 +212,7 @@ impl<'a> Session<'a> {
         Session {
             cx,
             env: Env::new(true),
+            strings: None,
             datatypes: None,
             solver: Solver::new(cfg.clone()),
             names: Vec::new(),
@@ -357,7 +360,7 @@ impl<'a> Session<'a> {
     fn forms(&mut self, text: &str, out: &mut dyn Write) -> Result<(), Error> {
         let mut sx = Sx::default();
         let mut pos = 0;
-        while let Some(top) = sx.read(text, &mut pos)? {
+        while let Some(top) = sx.read_form(text, &mut pos, self.strings.is_some())? {
             let env_mark = self.env.mark();
             let issued = self.env.arithmetic.as_ref().map_or(0, |t| t.issued_names());
             let said = self.command(&sx, top);
@@ -424,6 +427,11 @@ impl<'a> Session<'a> {
                 Err(sx.err(id, "wrong number of arguments"))
             }
         };
+        if self.datatypes.is_none()
+            && let Some(result) = self.string_command(sx, id, sx.sym(head), args)
+        {
+            return result;
+        }
         if let Some(answer) = self.datatype_command(sx, id, head, args) {
             return answer;
         }

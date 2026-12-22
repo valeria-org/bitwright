@@ -230,7 +230,7 @@ pub(super) fn check(src: &str) -> Result<HashSet<&str>, Error> {
         match lexeme {
             Lex::Open => {
                 let depth = match open.last() {
-                    Some(&(_, d, items, head)) => d + list_depth(items, head, src, i)?,
+                    Some(&(_, d, items, head)) => d + list_depth(items, head, src, i, true)?,
                     None => 0,
                 };
                 if depth >= MAX_DEPTH {
@@ -275,8 +275,23 @@ pub(super) fn check(src: &str) -> Result<HashSet<&str>, Error> {
 /// bodies and chains of a single associative operator are iterative too.
 /// Charge depth when crossing between these groups, where the reader
 /// can still make a recursive call.
-fn list_depth(items: usize, head: Option<&str>, src: &str, mut pos: usize) -> Result<usize, Error> {
+fn list_depth(
+    items: usize,
+    head: Option<&str>,
+    src: &str,
+    mut pos: usize,
+    strings: bool,
+) -> Result<usize, Error> {
     match head {
+        Some("str.++")
+            if strings
+                && matches!(
+                    lex(src, &mut pos)?,
+                    Some((Lex::Atom(Tok::Sym("str.++")), ..))
+                ) =>
+        {
+            Ok(0)
+        }
         Some("let") if items == 2 => Ok(0),
         Some("store" | "ite")
             if matches!(
@@ -357,6 +372,18 @@ impl<'s> Sx<'s> {
     /// Reads the form at or after `*pos`, replacing the previous one: its root, or `None` at the
     /// end of the script.
     pub(super) fn read(&mut self, src: &'s str, pos: &mut usize) -> Result<Option<u32>, Error> {
+        self.read_form(src, pos, false)
+    }
+
+    /// During the syntax prepass a run of concatenations can be one
+    /// level. Only string sessions consume it iteratively. Check the
+    /// usual depth here for any other use of the same symbol.
+    pub(super) fn read_form(
+        &mut self,
+        src: &'s str,
+        pos: &mut usize,
+        strings: bool,
+    ) -> Result<Option<u32>, Error> {
         self.src = src;
         self.nodes.to_mut().clear();
         self.kids.to_mut().clear();
@@ -368,7 +395,7 @@ impl<'s> Sx<'s> {
                     let depth = match self.open.last() {
                         Some(&(_, base, d)) => {
                             let head = self.stack.get(base).and_then(|&id| self.sym(id));
-                            d + list_depth(self.stack.len() - base, head, src, *pos)?
+                            d + list_depth(self.stack.len() - base, head, src, *pos, strings)?
                         }
                         None => 0,
                     };
@@ -442,7 +469,7 @@ impl<'s> Sx<'s> {
 
     /// Collect an associative expression in source order without
     /// recursively evaluating its spine. Preserve each inner arity check.
-    fn operands<'a>(
+    pub(super) fn operands<'a>(
         &self,
         op: &str,
         args: &'a [u32],

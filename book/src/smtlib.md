@@ -169,6 +169,63 @@ read of a compared array) is tied to the others before it is answered.
 A command outside the supported language produces an `(error "…")` response.
 The session continues with the next command.
 
+### String sessions
+
+Choose `QF_S` or `QF_SLIA` before declaring variables, starting scopes or
+adding assertions. For example, a single code point can take several bytes
+when encoded as UTF-8. Its string length is still one.
+
+```smt2
+(set-logic QF_SLIA)
+(declare-const x String)
+(assert (= (str.to_code x) 955))
+(check-sat)
+(get-value ((str.len x) (str.++ "[" x "]")))
+(push 1)
+(assert (str.in_re x (re.* (re.range "0" "9"))))
+(check-sat)
+(pop 1)
+(check-sat)
+```
+
+The three checks return `sat`, `unsat` and `sat`. The value query gives
+`1` and `"[\u{3bb}]"`. The string contains a Greek lambda. The extra
+assertion asks for a string of decimal digits, which excludes lambda.
+
+Use doubled quotation marks inside a literal. For code points outside
+printable ASCII, use `\uXXXX` or `\u{...}`. The maximum code point is
+`\u{2ffff}`. Length, indexing and substring operations count code
+points. Positions start at zero.
+
+- Build words with `str.++`. Test equality, order, containment, prefixes
+  and suffixes. Use `str.len`, `str.at`, `str.substr`, `str.indexof`,
+  `str.replace` and `str.replace_all` for indexing and editing.
+- Use `str.to_code` and `str.from_code` to convert a single character.
+  Decimal conversion uses `str.to_int` and `str.from_int`. The result of
+  `str.to_int` is `(- 1)` on an empty or nondecimal string.
+- Use `str.in_re` for membership. Build languages with `str.to_re`,
+  `re.range`, `re.++`, `re.union`, `re.inter`, `re.diff`, `re.comp`, `re.*`,
+  `re.+`, `re.opt`, `re.allchar`, `re.none` and `re.all`.
+  Use `((_ re.^ 3) pattern)` for exactly three repetitions, or
+  `((_ re.loop 2 4) pattern)` for two through four repetitions.
+  `str.replace_re` replaces the earliest shortest match, including
+  an empty match. `str.replace_re_all` replaces successive nonempty
+  matches and leaves intervening characters untouched.
+- Use `let` and nullary `define-fun` for local abbreviations and named
+  constants. Declare variables of sort `String`, `Int` or `Bool`.
+  Regular-language variables, positive-arity function declarations and
+  combinations with other theories are unsupported. Use `reset` to
+  leave the string session.
+
+String search is incomplete. Bitwright propagates length intervals,
+compares word boundaries and counts, and uses regular-language derivatives.
+It checks proposed models against the original assertions and assumptions.
+Failure to find a model within a search bound leaves a check `unknown`
+unless the solver has an independent contradiction. Integer computation
+uses checked signed 128-bit arithmetic. Large expressions, lengths and
+automata can exceed resource limits. A string session can return
+nonminimal cores and unsatisfiable assumptions. It does not emit proofs.
+
 ### Free datatypes
 
 Select `QF_DT` before declarations, assertions or scopes. A datatype
