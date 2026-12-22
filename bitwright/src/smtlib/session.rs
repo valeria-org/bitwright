@@ -3,6 +3,7 @@
 
 use core::fmt::{self, Write};
 
+use super::import::arithmetic::Work;
 use super::import::{
     AppFunction, ArraySort, CellSort, Env, EnvMark, Sort, State, Sx, Tok, Val, check,
 };
@@ -41,7 +42,8 @@ pub struct Summary {
 ///
 /// An explicit `set-logic` before declarations selects integer or real difference
 /// constraints (`QF_IDL`, `QF_RDL`) or linear arithmetic (`QF_LIA`, `QF_LRA`).
-/// These sessions allow Boolean combinations of numeric constraints, scoped
+/// Add uninterpreted functions and sorts with `QF_UFIDL`, `QF_UFLIA` or
+/// `QF_UFLRA`. These sessions allow Boolean combinations of constraints, scoped
 /// assertions, assumptions, models and cores. Numbers use checked 128-bit
 /// rational arithmetic. Scaled difference bounds must fit signed 89-bit
 /// integers. Numeric optimization and Lean proofs in these logics are unsupported.
@@ -407,7 +409,15 @@ impl<'a> Session<'a> {
                 if args.len() == 1
                     && matches!(
                         sx.sym(args[0]),
-                        Some("QF_IDL" | "QF_RDL" | "QF_LIA" | "QF_LRA")
+                        Some(
+                            "QF_IDL"
+                                | "QF_RDL"
+                                | "QF_LIA"
+                                | "QF_LRA"
+                                | "QF_UFIDL"
+                                | "QF_UFLIA"
+                                | "QF_UFLRA"
+                        )
                     ) =>
             {
                 if !self.env.journal.is_empty()
@@ -420,10 +430,16 @@ impl<'a> Session<'a> {
                         "select arithmetic logic before declarations, scopes and assertions",
                     ));
                 }
-                let real = matches!(sx.sym(args[0]), Some("QF_RDL" | "QF_LRA"));
-                let linear = matches!(sx.sym(args[0]), Some("QF_LIA" | "QF_LRA"));
+                let real = matches!(sx.sym(args[0]), Some("QF_RDL" | "QF_LRA" | "QF_UFLRA"));
+                let linear = matches!(
+                    sx.sym(args[0]),
+                    Some("QF_LIA" | "QF_LRA" | "QF_UFLIA" | "QF_UFLRA")
+                );
                 self.env.arithmetic = Some(Box::new(super::import::arithmetic::Theory::new(
-                    real, linear,
+                    real,
+                    linear,
+                    sx.sym(args[0])
+                        .is_some_and(|name| name.starts_with("QF_UF")),
                 )));
                 Ok(None)
             }
@@ -564,7 +580,15 @@ impl<'a> Session<'a> {
                 if let Some(theory) = &self.env.arithmetic {
                     let sort = if theory.real { "Real" } else { "Int" };
                     for (name, value) in theory.model() {
-                        let _ = write!(text, "\n  (define-fun {} () {sort} {value})", Symbol(name));
+                        if let Val::Abstract(i, id) = self.env.globals[name].0 {
+                            let s = SortText(Sort::Free(id), &self.env.sort_journal);
+                            let value = theory.domain_value(i, id, &self.env.sort_journal)?;
+                            let _ =
+                                write!(text, "\n  (define-fun {} () {s} {value})", Symbol(name));
+                        } else {
+                            let _ =
+                                write!(text, "\n  (define-fun {} () {sort} {value})", Symbol(name));
+                        }
                     }
                 }
                 for (name, at) in self.env.wide_symbols.clone() {
@@ -616,7 +640,10 @@ impl<'a> Session<'a> {
                         vals.push((t, val, zero));
                         continue;
                     }
-                    if matches!(val, Val::ArrNode(..) | Val::Arithmetic(_)) {
+                    if matches!(
+                        val,
+                        Val::ArrNode(..) | Val::Arithmetic(_) | Val::Abstract(..)
+                    ) {
                         let zero = self.cx.bool(false)?;
                         vals.push((t, val, zero));
                         continue;
@@ -644,6 +671,16 @@ impl<'a> Session<'a> {
                 }
                 let mut parts = Vec::with_capacity(terms.len());
                 for (k, (t, val, e)) in vals.into_iter().enumerate() {
+                    if let Val::Abstract(i, sort) = val {
+                        let value = self
+                            .env
+                            .arithmetic
+                            .as_ref()
+                            .expect("arithmetic")
+                            .domain_value(i, sort, &self.env.sort_journal)?;
+                        parts.push(format!("({} {value})", sx.text(t)));
+                        continue;
+                    }
                     if let Val::Arithmetic(i) = val {
                         let value = self
                             .env
@@ -886,7 +923,12 @@ impl<'a> Session<'a> {
             .map(|(clock, ticks)| Deadline::new(clock, clock.now_ticks().saturating_add(ticks)));
         if self.objectives.is_empty() {
             let status = if let Some(theory) = &mut self.env.arithmetic {
-                theory.check(self.cx, &mut self.solver, assumptions, deadline)?
+                let mut work = Work::new(self.solver.config().prove.max_propagations, deadline);
+                if theory.applications() == 0 {
+                    theory.check(self.cx, &mut self.solver, assumptions, &mut work)?
+                } else {
+                    self.check_functions(assumptions, &mut work)
+                }
             } else {
                 self.solver.check_within(self.cx, assumptions, deadline)?
             };
@@ -922,6 +964,44 @@ impl<'a> Session<'a> {
         Ok(Status::Sat)
     }
 
+    /// Each failing interpretation yields valid congruence lemmas which
+    /// share the current scope with the terms used to construct them.
+    fn check_functions(&mut self, assumptions: &[Expr], work: &mut Work<'_>) -> Status {
+        use crate::prove::Unknown;
+        let max_conflicts = self.solver.config().prove.max_conflicts;
+        let mut run = || -> Result<Status, Error> {
+            loop {
+                let t = self.env.arithmetic.as_mut().expect("arithmetic");
+                let status = t.check(self.cx, &mut self.solver, assumptions, work)?;
+                if status != Status::Sat {
+                    return Ok(status);
+                }
+                let mut state = State::new(self.cx, &mut self.env);
+                let lemmas = match state.congruence(&self.solver, work, max_conflicts) {
+                    Ok(lemmas) => lemmas,
+                    Err(why) => return Ok(self.solver.arithmetic_unknown(why)),
+                };
+                if work.expired() {
+                    return Ok(self.solver.arithmetic_unknown(Unknown::Deadline));
+                }
+                if lemmas.is_empty() {
+                    return Ok(Status::Sat);
+                }
+                for lemma in lemmas {
+                    self.assert_side(lemma)?;
+                }
+            }
+        };
+        match run() {
+            Ok(status) => status,
+            // A candidate or a difference of two arguments might not fit
+            // the numeric representation. Never expose the partial model.
+            Err(e) => self
+                .solver
+                .arithmetic_unknown(Unknown::Unsupported(e.to_string())),
+        }
+    }
+
     fn answer(&mut self, status: &Status) -> String {
         match status {
             Status::Sat => {
@@ -942,7 +1022,9 @@ impl<'a> Session<'a> {
 
     /// An error unless the last check answered `want`.
     fn need(&self, want: Status, message: &str) -> Result<(), Error> {
-        if self.solver.status() == Some(&want) {
+        if self.solver.status() == Some(&want)
+            && (want != Status::Sat || self.env.arithmetic.as_ref().is_none_or(|t| t.interpreted()))
+        {
             Ok(())
         } else {
             Err(Error::Unsupported(message.into()))
@@ -1005,6 +1087,13 @@ impl<'a> Session<'a> {
         }
         let ret_str = sort_text(uf.result);
 
+        if let Some(theory) = &self.env.arithmetic {
+            let body = theory.function_body(name, &uf, names);
+            return Ok(Some(format!(
+                "(define-fun {} ({params_str}) {ret_str} {body})",
+                Symbol(name)
+            )));
+        }
         if let Some(table) = uf.table {
             let Some(model) = self.solver.array_value(self.cx, table)? else {
                 return Ok(None);
@@ -1128,7 +1217,7 @@ fn named<'s>(sx: &Sx<'s>, id: u32) -> Option<&'s str> {
 }
 
 /// A symbol as SMT-LIB spells it: in bars unless it is a simple symbol.
-struct Symbol<'n>(&'n str);
+pub(super) struct Symbol<'n>(pub(super) &'n str);
 
 impl fmt::Display for Symbol<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

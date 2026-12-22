@@ -1,7 +1,7 @@
 //! Specialized graph algorithms when every atom is a difference.
 use super::{
-    Atom, BinOp, Context, Deadline, DecidedBy, Error, Expr, Number, Solver, Status, Theory,
-    Unknown, Work, boolean, large, number::gcd,
+    Atom, BinOp, Context, DecidedBy, Error, Expr, Number, Solver, Status, Theory, Unknown, Work,
+    boolean, large, number::gcd,
 };
 #[path = "idl/choices.rs"]
 mod choices;
@@ -104,15 +104,10 @@ impl Theory {
         assumptions: &[Expr],
         active: &[(Edge, Expr)],
         scale: i128,
-        deadline: Option<Deadline<'_>>,
+        work: &mut Work<'_>,
     ) -> Result<Status, Error> {
         let cfg = solver.config().prove;
-        let mut work = graph::Work {
-            conflicts: 0,
-            propagations: 0,
-            limit: cfg.max_propagations,
-            deadline,
-        };
+        let deadline = work.deadline;
         if solver.config().backend.is_none()
             && !cfg.certificate
             && let Some(result) = choices::trial(
@@ -120,7 +115,7 @@ impl Theory {
                 ps,
                 active,
                 self.variables.len() + 1,
-                &mut work,
+                work,
                 cfg.max_nodes,
                 cfg.max_conflicts,
             )
@@ -174,7 +169,7 @@ impl Theory {
                 let v = solver.value(cx, var)?.expect("Boolean model");
                 edges.push(if v.is_zero() { edge.opposite() } else { edge });
             }
-            let result = graph::check(self.variables.len() + 1, &edges, &mut work);
+            let result = graph::check(self.variables.len() + 1, &edges, work);
             if deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
                 break Status::Unknown(Unknown::Deadline);
             }

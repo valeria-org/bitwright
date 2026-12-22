@@ -807,6 +807,7 @@ fn subset(a: &BitVec, b: &BitVec) -> bool {
 }
 
 /// A node equal to `x` on the bits of `m`.
+#[inline]
 fn simplify(
     r: &mut Runner<'_, '_>,
     cx: &mut Context,
@@ -834,16 +835,97 @@ fn simplify_in(
         }
         _ => m,
     };
+    let stops0 = st.stops.len() as u32;
+    if let Some(v) = simplify_leaf(r, cx, st, x, m)? {
+        return Ok(v);
+    }
+    let node = cx.node(x);
+    let stop = |cx: &Context, st: &mut Demand| -> Result<u32, Stop> {
+        stop_at(cx, st, x);
+        Ok(x)
+    };
+    let mut skip_same_cache = false;
+    let v = match node.op {
+        OpCode::And => simplify_and(r, cx, st, x, m, &mut skip_same_cache)?,
+        OpCode::Or => simplify_or(r, cx, st, x, m, &mut skip_same_cache)?,
+        OpCode::Xor => simplify_xor(r, cx, st, x, m, &mut skip_same_cache)?,
+        OpCode::Not => {
+            let a = simplify_in(r, cx, st, node.a, m, in_add_sub)?;
+            r.build(cx, |cx| cx.c_un(UnOp::Not, a))?
+        }
+        OpCode::Add | OpCode::Sub | OpCode::Mul => {
+            simplify_arithmetic(r, cx, st, x, m, in_add_sub)?
+        }
+        OpCode::Neg => {
+            let a = simplify_in(r, cx, st, node.a, &low_prefix(m), in_add_sub)?;
+            r.build(cx, |cx| cx.c_un(UnOp::Neg, a))?
+        }
+        OpCode::Shl | OpCode::LShr | OpCode::AShr | OpCode::RotL | OpCode::RotR => {
+            let Some(v) = simplify_shift(r, cx, st, x, m)? else {
+                return stop(cx, st);
+            };
+            v
+        }
+        OpCode::Bswap | OpCode::BitRev | OpCode::Pdep | OpCode::Pext => {
+            simplify_permutation(r, cx, st, x, m)?
+        }
+        OpCode::Select => simplify_choice(r, cx, st, x, m)?,
+        OpCode::Zext | OpCode::Sext | OpCode::Extract | OpCode::Concat => {
+            simplify_resize(r, cx, st, x, m)?
+        }
+        OpCode::FFromU | OpCode::FFromS | OpCode::FMul | OpCode::FDiv
+            if *m == BitVec::smin(m.width()) =>
+        {
+            simplify_sign(r, cx, st, x, m)?
+        }
+        _ => stop(cx, st)?,
+    };
+    record_demand(r, st, x, m, v, stops0, skip_same_cache);
+    Ok(v)
+}
+
+fn record_demand(
+    r: &Runner<'_, '_>,
+    st: &mut Demand,
+    x: u32,
+    m: &BitVec,
+    v: u32,
+    stops0: u32,
+    skip_same_cache: bool,
+) {
+    st.note(Key(x, *m), v);
+    // (Not above a sum with carries: what it is read as depends on its other users.)
+    if st.track_stops
+        && !skip_same_cache
+        && v == x
+        && x < st.before
+        && r.demanded.same.carried.get(&x) != Some(&true)
+    {
+        st.identities
+            .push((Key(x, *m), stops0, st.stops.len() as u32));
+    }
+}
+
+// A demand can follow a long chain of nodes. Keep temporary bit masks for
+// early folds and for unrelated operators out of the recursive stack frame,
+// including in builds without optimization.
+fn simplify_leaf(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    st: &mut Demand,
+    x: u32,
+    m: &BitVec,
+) -> Result<Option<u32>, Stop> {
     let w = m.width();
     if m.is_zero() {
-        return r.build(cx, |cx| cx.mk_const(&BitVec::zero(w)));
+        return r.build(cx, |cx| cx.mk_const(&BitVec::zero(w))).map(Some);
     }
     if let Some(&v) = st
         .memo
         .get(&Key(x, *m))
         .or_else(|| st.base.get(&Key(x, *m)))
     {
-        return Ok(v);
+        return Ok(Some(v));
     }
     // Found nothing to simplify under this mask in an earlier step of the phase run: the same
     // leaves as then.
@@ -854,9 +936,9 @@ fn simplify_in(
                 .extend_from_slice(&r.demanded.same.leaves[from..from + len]);
         }
         st.note(Key(x, *m), x);
-        return Ok(x);
+        return Ok(Some(x));
     }
-    let stops0 = st.stops.len() as u32;
+
     st.visits += 1;
     r.meter.charge(Counter::PassWork, 1)?;
     r.meter.check()?;
@@ -872,17 +954,17 @@ fn simplify_in(
     {
         let v = r.build(cx, |cx| cx.mk_const(&c2))?;
         st.note(Key(x, *m), v);
-        return Ok(v);
+        return Ok(Some(v));
     }
     if st.visits > st.cap || cx.const_val(x).is_some() {
         let v = stop(cx, st)?;
         st.note(Key(x, *m), v);
-        return Ok(v);
+        return Ok(Some(v));
     }
     if let Some(src) = super::relations::aligned_source(cx, x, m) {
         stop_at(cx, st, src);
         st.note(Key(x, *m), src);
-        return Ok(src);
+        return Ok(Some(src));
     }
     // The MBA sweep's private reduction cache doesn't carry reliance.
     if st.whole.is_none()
@@ -893,7 +975,7 @@ fn simplify_in(
         let c = r.build(cx, |cx| cx.mk_const(&value))?;
         st.fin = st.fin.and(proof);
         st.note(Key(x, *m), c);
-        return Ok(c);
+        return Ok(Some(c));
     }
     // Known demanded bits make the operand a constant: the value on them, if all are known.
     let (fold, fin) = if w.bits() <= 64 {
@@ -920,12 +1002,12 @@ fn simplify_in(
         if r.hooks.is_some_and(|h| !h.fold_known(cx, cx.handle(x))) {
             let value = stop(cx, st)?;
             st.note(Key(x, *m), value);
-            return Ok(value);
+            return Ok(Some(value));
         }
         st.fin = st.fin.and(fin);
         let c = r.build(cx, |cx| cx.mk_const(&v))?;
         st.note(Key(x, *m), c);
-        return Ok(c);
+        return Ok(Some(c));
     }
     // 2-adic Euler-Fermat squaring tower (`base^(2^k) ≡ base & 1 (mod 2^(k+2))` for `k >= 2`,
     // and `base^2 ≡ base & 1 (mod 4)` for `k == 1`).
@@ -936,7 +1018,7 @@ fn simplify_in(
             if m.bit(0) != Some(true) {
                 let z = r.build(cx, |cx| cx.mk_const(&BitVec::zero(w)))?;
                 st.note(Key(x, *m), z);
-                return Ok(z);
+                return Ok(Some(z));
             }
             stop_at(cx, st, base);
             let v = if *m == BitVec::one(w) {
@@ -948,7 +1030,7 @@ fn simplify_in(
                 })?
             };
             st.note(Key(x, *m), v);
-            return Ok(v);
+            return Ok(Some(v));
         }
     }
     // Demanded bits among the lowest few: the residues of `x` decide them (a constant, or a
@@ -958,12 +1040,8 @@ fn simplify_in(
             stop_at(cx, st, v);
         }
         st.note(Key(x, *m), v);
-        return Ok(v);
+        return Ok(Some(v));
     }
-    let bin = |r: &mut Runner<'_, '_>, cx: &mut Context, op: BinOp, a: u32, b: u32| {
-        r.build(cx, |cx| cx.c_bin(op, a, b))
-    };
-    let konst = |cx: &Context, j: u32| cx.const_val(j);
     // Arithmetic reading one condition several ways, merged and taken modulo the demanded
     // prefix (see `conditions`), at the operand observed (every operand a mask, an extraction
     // or a shift observes is one, in the pass's step at its user).
@@ -972,7 +1050,7 @@ fn simplify_in(
         && let Some(v) = merged(r, cx, st, x, m)?
     {
         st.note(Key(x, *m), v);
-        return Ok(v);
+        return Ok(Some(v));
     }
     // A sum with carries, read on a low prefix: the carries as the high digits they complete,
     // where the prefix is narrow enough for them (see `borrows`). The prefix is that of all
@@ -989,7 +1067,7 @@ fn simplify_in(
             }
             let v = r.build(cx, |cx| cx.c_zext(e, w.bits()))?;
             st.note(Key(x, *m), v);
-            return Ok(v);
+            return Ok(Some(v));
         }
     }
     // A slice of a sum with its carry out (`zext(a) + zext(b)`) read below the carry: the
@@ -1008,7 +1086,7 @@ fn simplify_in(
                 cx.c_zext(e, n)
             })?;
             st.note(Key(x, *m), v);
-            return Ok(v);
+            return Ok(Some(v));
         }
     }
     // The limbs of one word in a sum, joined modulo the demanded prefix (see `limbs`): a
@@ -1017,7 +1095,7 @@ fn simplify_in(
         && let Some(v) = joined(r, cx, st, x, m)?
     {
         st.note(Key(x, *m), v);
-        return Ok(v);
+        return Ok(Some(v));
     }
     // `popcnt` mod-2 parity homomorphism: on bit 0 (`m == 1`), `popcnt(u) ≡ xor_j u_j (mod 2)`
     // and `a ± b ≡ a ^ b (mod 2)`, so any `Xor`/`Add`/`Sub`/`Neg`/`Not` cone combining two or
@@ -1027,160 +1105,197 @@ fn simplify_in(
         && let Some(v) = popcnt_parity_fold(r, cx, st, x, m)?
     {
         st.note(Key(x, *m), v);
-        return Ok(v);
+        return Ok(Some(v));
     }
-    let mut skip_same_cache = false;
-    let v = match node.op {
-        OpCode::And => match (konst(cx, node.a), konst(cx, node.b)) {
-            (Some(k), _) | (_, Some(k)) => {
-                let a = if konst(cx, node.a).is_some() {
-                    node.b
+    Ok(None)
+}
+
+fn demand_bin(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    op: BinOp,
+    a: u32,
+    b: u32,
+) -> Result<u32, Stop> {
+    r.build(cx, |cx| cx.c_bin(op, a, b))
+}
+fn simplify_and(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    st: &mut Demand,
+    x: u32,
+    m: &BitVec,
+    skip_same_cache: &mut bool,
+) -> Result<u32, Stop> {
+    let w = m.width();
+    let node = cx.node(x);
+    Ok(match (cx.const_val(node.a), cx.const_val(node.b)) {
+        (Some(k), _) | (_, Some(k)) => {
+            let a = if cx.const_val(node.a).is_some() {
+                node.b
+            } else {
+                node.a
+            };
+            if subset(m, &k) {
+                simplify(r, cx, st, a, m)?
+            } else {
+                let a2 = simplify(r, cx, st, a, &bv_and(m, &k))?;
+                // Over an operand written anew the mask is new too, and is the bits of
+                // it that are read: `(t & 0x2441201) · c` under `& 0x7f` reads bit 0 of
+                // `t`, and `t & 1` says so to what reads the result next. Over the
+                // operand as it is, only where nothing else reads the masked value (it
+                // stays one node for its other readers): the narrower mask is then a
+                // constant for a constant, smaller where the candidate has it already.
+                let narrow = bv_and(m, &k);
+                let narrowed_once = narrow != k && read_once(r, cx, x)?;
+                let k_use = if a2 != a || narrowed_once {
+                    narrow
                 } else {
-                    node.a
-                };
-                if subset(m, &k) {
-                    simplify(r, cx, st, a, m)?
-                } else {
-                    let a2 = simplify(r, cx, st, a, &bv_and(m, &k))?;
-                    // Over an operand written anew the mask is new too, and is the bits of
-                    // it that are read: `(t & 0x2441201) · c` under `& 0x7f` reads bit 0 of
-                    // `t`, and `t & 1` says so to what reads the result next. Over the
-                    // operand as it is, only where nothing else reads the masked value (it
-                    // stays one node for its other readers): the narrower mask is then a
-                    // constant for a constant, smaller where the candidate has it already.
-                    let narrow = bv_and(m, &k);
-                    let narrowed_once = narrow != k && read_once(r, cx, x)?;
-                    let k_use = if a2 != a || narrowed_once {
-                        narrow
-                    } else {
-                        if narrow != k {
-                            st.fin = st.fin.and(Fin::PROVISIONAL);
-                            skip_same_cache = true;
-                        }
-                        k
-                    };
-                    let kc = r.build(cx, |cx| cx.mk_const(&k_use))?;
-                    bin(r, cx, BinOp::And, a2, kc)?
-                }
-            }
-            _ => {
-                let a = simplify(r, cx, st, node.a, m)?;
-                let b = simplify(r, cx, st, node.b, m)?;
-                // An operand the demanded bits made a constant: with every demanded bit
-                // set the other operand is the result there, and with none of them zero is.
-                match (konst(cx, a), konst(cx, b)) {
-                    (Some(k), None) if subset(m, &k) => b,
-                    (None, Some(k)) if subset(m, &k) => a,
-                    (Some(k), None) | (None, Some(k)) if bv_and(m, &k).is_zero() => {
-                        r.build(cx, |cx| cx.mk_const(&BitVec::zero(w)))?
+                    if narrow != k {
+                        st.fin = st.fin.and(Fin::PROVISIONAL);
+                        *skip_same_cache = true;
                     }
-                    _ => bin(r, cx, BinOp::And, a, b)?,
-                }
-            }
-        },
-        OpCode::Or => match (konst(cx, node.a), konst(cx, node.b)) {
-            (Some(k), _) | (_, Some(k)) => {
-                let a = if konst(cx, node.a).is_some() {
-                    node.b
-                } else {
-                    node.a
+                    k
                 };
-                if bv_and(m, &k).is_zero() {
-                    simplify(r, cx, st, a, m)?
-                } else if subset(m, &k) {
-                    r.build(cx, |cx| cx.mk_const(&k))?
-                } else {
-                    let a2 = simplify(r, cx, st, a, &bv_and(m, &bv_not(&k)))?;
-                    let narrow = bv_and(m, &k);
-                    let narrowed_once = narrow != k && read_once(r, cx, x)?;
-                    let k_use = if a2 != a || narrowed_once {
-                        narrow
-                    } else {
-                        if narrow != k {
-                            st.fin = st.fin.and(Fin::PROVISIONAL);
-                            skip_same_cache = true;
-                        }
-                        k
-                    };
-                    let kc = r.build(cx, |cx| cx.mk_const(&k_use))?;
-                    bin(r, cx, BinOp::Or, a2, kc)?
-                }
+                let kc = r.build(cx, |cx| cx.mk_const(&k_use))?;
+                demand_bin(r, cx, BinOp::And, a2, kc)?
             }
-            _ => {
-                let a = simplify(r, cx, st, node.a, m)?;
-                let b = simplify(r, cx, st, node.b, m)?;
-                // As for `&`: an operand that became a constant with none of the demanded
-                // bits leaves the other, and one with all of them is the result.
-                match (konst(cx, a), konst(cx, b)) {
-                    (Some(k), None) if bv_and(m, &k).is_zero() => b,
-                    (None, Some(k)) if bv_and(m, &k).is_zero() => a,
-                    (Some(k), None) if subset(m, &k) => a,
-                    (None, Some(k)) if subset(m, &k) => b,
-                    _ => bin(r, cx, BinOp::Or, a, b)?,
+        }
+        _ => {
+            let a = simplify(r, cx, st, node.a, m)?;
+            let b = simplify(r, cx, st, node.b, m)?;
+            // An operand the demanded bits made a constant: with every demanded bit
+            // set the other operand is the result there, and with none of them zero is.
+            match (cx.const_val(a), cx.const_val(b)) {
+                (Some(k), None) if subset(m, &k) => b,
+                (None, Some(k)) if subset(m, &k) => a,
+                (Some(k), None) | (None, Some(k)) if bv_and(m, &k).is_zero() => {
+                    r.build(cx, |cx| cx.mk_const(&BitVec::zero(w)))?
                 }
+                _ => demand_bin(r, cx, BinOp::And, a, b)?,
             }
-        },
-        // under the mask, `a ^ k` is `a` where `k` has none of its bits and `~a`
-        // where `k` has all of them (`(y ^ 63)` read by `& 63`).
-        OpCode::Xor => match (konst(cx, node.a), konst(cx, node.b)) {
-            (Some(k), _) | (_, Some(k)) if bv_and(m, &k).is_zero() || subset(m, &k) => {
-                let a = if konst(cx, node.a).is_some() {
-                    node.b
+        }
+    })
+}
+
+fn simplify_or(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    st: &mut Demand,
+    x: u32,
+    m: &BitVec,
+    skip_same_cache: &mut bool,
+) -> Result<u32, Stop> {
+    let node = cx.node(x);
+    Ok(match (cx.const_val(node.a), cx.const_val(node.b)) {
+        (Some(k), _) | (_, Some(k)) => {
+            let a = if cx.const_val(node.a).is_some() {
+                node.b
+            } else {
+                node.a
+            };
+            if bv_and(m, &k).is_zero() {
+                simplify(r, cx, st, a, m)?
+            } else if subset(m, &k) {
+                r.build(cx, |cx| cx.mk_const(&k))?
+            } else {
+                let a2 = simplify(r, cx, st, a, &bv_and(m, &bv_not(&k)))?;
+                let narrow = bv_and(m, &k);
+                let narrowed_once = narrow != k && read_once(r, cx, x)?;
+                let k_use = if a2 != a || narrowed_once {
+                    narrow
                 } else {
-                    node.a
+                    if narrow != k {
+                        st.fin = st.fin.and(Fin::PROVISIONAL);
+                        *skip_same_cache = true;
+                    }
+                    k
                 };
-                let a2 = simplify(r, cx, st, a, m)?;
-                if bv_and(m, &k).is_zero() {
-                    a2
-                } else {
-                    r.build(cx, |cx| cx.c_un(UnOp::Not, a2))?
-                }
+                let kc = r.build(cx, |cx| cx.mk_const(&k_use))?;
+                demand_bin(r, cx, BinOp::Or, a2, kc)?
             }
-            // `a ^ k2` is `~(a ^ k1)` where `k1 ^ k2` has every bit of the mask: one
-            // `a ^ k1` built under a mask that has this one's bits is shared, and a sum that
-            // reads both sees `y` and `~y`: `(t ^ c) + (t ^ c) + x - ~(t ^ c') -
-            // (x & (t ^ c)) - (x & (t ^ c'))`, with `c' = ~c` on the low 40 bits,
-            // read by bit 18.
-            (Some(k), _) | (_, Some(k)) => {
-                let a = if konst(cx, node.a).is_some() {
-                    node.b
-                } else {
-                    node.a
-                };
-                let same_twin = st.xors.iter().find(|(a1, k1, m1, _)| {
-                    *a1 == a
-                        && subset(m, m1)
-                        && bv_and(&BitVec::bin_unchecked(BinOp::Xor, k1, &k), m).is_zero()
+        }
+        _ => {
+            let a = simplify(r, cx, st, node.a, m)?;
+            let b = simplify(r, cx, st, node.b, m)?;
+            // As for `&`: an operand that became a constant with none of the demanded
+            // bits leaves the other, and one with all of them is the result.
+            match (cx.const_val(a), cx.const_val(b)) {
+                (Some(k), None) if bv_and(m, &k).is_zero() => b,
+                (None, Some(k)) if bv_and(m, &k).is_zero() => a,
+                (Some(k), None) if subset(m, &k) => a,
+                (None, Some(k)) if subset(m, &k) => b,
+                _ => demand_bin(r, cx, BinOp::Or, a, b)?,
+            }
+        }
+    })
+}
+
+// under the mask, `a ^ k` is `a` where `k` has none of its bits and `~a`
+// where `k` has all of them (`(y ^ 63)` read by `& 63`).
+fn simplify_xor(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    st: &mut Demand,
+    x: u32,
+    m: &BitVec,
+    skip_same_cache: &mut bool,
+) -> Result<u32, Stop> {
+    let w = m.width();
+    let node = cx.node(x);
+    Ok(match (cx.const_val(node.a), cx.const_val(node.b)) {
+        (Some(k), _) | (_, Some(k)) if bv_and(m, &k).is_zero() || subset(m, &k) => {
+            let a = if cx.const_val(node.a).is_some() {
+                node.b
+            } else {
+                node.a
+            };
+            let a2 = simplify(r, cx, st, a, m)?;
+            if bv_and(m, &k).is_zero() {
+                a2
+            } else {
+                r.build(cx, |cx| cx.c_un(UnOp::Not, a2))?
+            }
+        }
+        // `a ^ k2` is `~(a ^ k1)` where `k1 ^ k2` has every bit of the mask: one
+        // `a ^ k1` built under a mask that has this one's bits is shared, and a sum that
+        // reads both sees `y` and `~y`: `(t ^ c) + (t ^ c) + x - ~(t ^ c') -
+        // (x & (t ^ c)) - (x & (t ^ c'))`, with `c' = ~c` on the low 40 bits,
+        // read by bit 18.
+        (Some(k), _) | (_, Some(k)) => {
+            let a = if cx.const_val(node.a).is_some() {
+                node.b
+            } else {
+                node.a
+            };
+            let same_twin = st.xors.iter().find(|(a1, k1, m1, _)| {
+                *a1 == a
+                    && subset(m, m1)
+                    && bv_and(&BitVec::bin_unchecked(BinOp::Xor, k1, &k), m).is_zero()
+            });
+            if let Some(&(_, _, _, y)) = same_twin {
+                stop_at(cx, st, y);
+                y
+            } else {
+                let comp_twin = st.xors.iter().find(|(a1, k1, m1, _)| {
+                    *a1 == a && subset(m, m1) && subset(m, &bv_or(k1, &k)) && {
+                        let both = bv_and(k1, &k);
+                        bv_and(&both, m).is_zero()
+                    }
                 });
-                if let Some(&(_, _, _, y)) = same_twin {
+                if let Some(&(_, _, _, y)) = comp_twin {
                     stop_at(cx, st, y);
-                    y
+                    r.build(cx, |cx| cx.c_un(UnOp::Not, y))?
                 } else {
-                    let comp_twin = st.xors.iter().find(|(a1, k1, m1, _)| {
-                        *a1 == a && subset(m, m1) && subset(m, &bv_or(k1, &k)) && {
-                            let both = bv_and(k1, &k);
-                            bv_and(&both, m).is_zero()
-                        }
-                    });
-                    if let Some(&(_, _, _, y)) = comp_twin {
-                        stop_at(cx, st, y);
-                        r.build(cx, |cx| cx.c_un(UnOp::Not, y))?
-                    } else {
-                        let a2 = simplify(r, cx, st, a, m)?;
-                        let narrow = bv_and(m, &k);
-                        super::refresh_uses(r, cx)?;
-                        let existing_narrow = if narrow != k {
-                            narrow
-                                .to_u64()
-                                .and_then(|v| cx.find_const_u64(w.bits(), v))
-                                .and_then(|kc| {
-                                    cx.find(&crate::expr::Node::new(
-                                        OpCode::Xor,
-                                        w.bits(),
-                                        a2,
-                                        kc,
-                                        0,
-                                    ))
+                    let a2 = simplify(r, cx, st, a, m)?;
+                    let narrow = bv_and(m, &k);
+                    super::refresh_uses(r, cx)?;
+                    let existing_narrow = if narrow != k {
+                        narrow
+                            .to_u64()
+                            .and_then(|v| cx.find_const_u64(w.bits(), v))
+                            .and_then(|kc| {
+                                cx.find(&crate::expr::Node::new(OpCode::Xor, w.bits(), a2, kc, 0))
                                     .or_else(|| {
                                         cx.find(&crate::expr::Node::new(
                                             OpCode::Xor,
@@ -1190,187 +1305,250 @@ fn simplify_in(
                                             0,
                                         ))
                                     })
-                                })
-                                .filter(|&yid| {
-                                    !r.life.dead.contains(yid)
-                                        && r.life.live.uses(yid).is_some_and(|u| u > 0)
-                                })
-                        } else {
-                            None
-                        };
-                        if let Some(yid) = existing_narrow {
-                            stop_at(cx, st, yid);
-                            if a2 == a {
-                                st.ties = true;
-                            }
-                            st.xors.push((a, narrow, *m, yid));
-                            yid
-                        } else {
-                            let narrowed_once = narrow != k && read_once(r, cx, x)?;
-                            let k_use = if a2 != a || narrowed_once {
-                                narrow
-                            } else {
-                                if narrow != k {
-                                    st.fin = st.fin.and(Fin::PROVISIONAL);
-                                    skip_same_cache = true;
-                                }
-                                k
-                            };
-                            let kc = r.build(cx, |cx| cx.mk_const(&k_use))?;
-                            let y = bin(r, cx, BinOp::Xor, a2, kc)?;
-                            st.xors.push((a, k_use, *m, y));
-                            y
+                            })
+                            .filter(|&yid| {
+                                !r.life.dead.contains(yid)
+                                    && r.life.live.uses(yid).is_some_and(|u| u > 0)
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some(yid) = existing_narrow {
+                        stop_at(cx, st, yid);
+                        if a2 == a {
+                            st.ties = true;
                         }
+                        st.xors.push((a, narrow, *m, yid));
+                        yid
+                    } else {
+                        let narrowed_once = narrow != k && read_once(r, cx, x)?;
+                        let k_use = if a2 != a || narrowed_once {
+                            narrow
+                        } else {
+                            if narrow != k {
+                                st.fin = st.fin.and(Fin::PROVISIONAL);
+                                *skip_same_cache = true;
+                            }
+                            k
+                        };
+                        let kc = r.build(cx, |cx| cx.mk_const(&k_use))?;
+                        let y = demand_bin(r, cx, BinOp::Xor, a2, kc)?;
+                        st.xors.push((a, k_use, *m, y));
+                        y
                     }
                 }
             }
+        }
+        _ => {
+            let a = simplify(r, cx, st, node.a, m)?;
+            let b = simplify(r, cx, st, node.b, m)?;
+            demand_bin(r, cx, BinOp::Xor, a, b)?
+        }
+    })
+}
+
+fn simplify_arithmetic(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    st: &mut Demand,
+    x: u32,
+    m: &BitVec,
+    in_add_sub: bool,
+) -> Result<u32, Stop> {
+    let w = m.width();
+    let node = cx.node(x);
+    let value = {
+        let p = low_prefix(m);
+        let is_chain_top = node.op != OpCode::Mul && !in_add_sub;
+        let child_in_add = node.op != OpCode::Mul;
+        // One value read under several masks stays one value in the sweep's reductions:
+        // a sum's constant is the first one added to that operand in this call that
+        // agrees with it on the prefix, not its residue there, which differs from mask to
+        // mask (`t + k` under `& 0xff` and under `& 0xffff` would be two sums, each an atom
+        // of its own to a certificate, and what cancels through `t + k` is gone).
+        let whole_sum = st.whole_sums && node.op != OpCode::Mul;
+        let (ka, kb) = (cx.const_val(node.a), cx.const_val(node.b));
+        let (a, b) = match (whole_sum, ka, kb) {
+            (true, None, Some(k)) => {
+                let a = simplify_in(r, cx, st, node.a, &p, child_in_add)?;
+                let kind = u8::from(node.op == OpCode::Sub);
+                (a, same_on(r, cx, (a, kind), node.b, &k, &p))
+            }
+            (true, Some(k), None) => {
+                let b = simplify_in(r, cx, st, node.b, &p, child_in_add)?;
+                let kind = if node.op == OpCode::Sub { 2 } else { 0 };
+                (same_on(r, cx, (b, kind), node.a, &k, &p), b)
+            }
             _ => {
+                let (pa, pb) = if node.op == OpCode::Mul {
+                    match (&ka, &kb) {
+                        (Some(k), None) if !k.is_zero() => (p, scale_input(k, m, &p)),
+                        (None, Some(k)) if !k.is_zero() => (scale_input(k, m, &p), p),
+                        _ => (p, p),
+                    }
+                } else {
+                    add_sub_masks(cx, node.op, node.a, node.b, m, &p)
+                };
+                (
+                    simplify_in(r, cx, st, node.a, &pa, child_in_add)?,
+                    simplify_in(r, cx, st, node.b, &pb, child_in_add)?,
+                )
+            }
+        };
+        let op = node.op.as_bin().unwrap_or(BinOp::Add);
+        // a constant addend with none of the demanded bits goes (`63 - ~y`
+        // is `y + 64`, which is `y` on the low six bits).
+        // A constant addend whose every carry on the prefix is known flips known bits of
+        // the other operand: a xor there (see `carried`).
+        let flipped = match (node.op, dropped_constant(cx, node.op, a, b, &p)) {
+            (OpCode::Mul, _) | (_, Some(_)) => None,
+            // Over the operand as it is written: the same on the prefix, and the xor is
+            // then one node for one (the operand read under the prefix is new nodes
+            // wherever a constant below it has another residue there).
+            _ => {
+                let (ta, tb) = (
+                    if cx.const_val(a).is_some() { a } else { node.a },
+                    if cx.const_val(b).is_some() { b } else { node.b },
+                );
+                carried(r, cx, st, x, ta, tb, &p)?
+            }
+        };
+        let ones = |j: u32| cx.const_val(j).is_some_and(|k| k.is_ones());
+        let mut res = match dropped_constant(cx, node.op, a, b, &p).or(flipped) {
+            Some(t) => t,
+            // A factor that is −1 on the prefix (`0x3ffff` read by `& 0x1ffff`) negates.
+            None if node.op == OpCode::Mul && (ones(a) || ones(b)) => {
+                let t = if ones(a) { b } else { a };
+                r.build(cx, |cx| cx.c_un(UnOp::Neg, t))?
+            }
+            None => demand_bin(r, cx, op, a, b)?,
+        };
+        if is_chain_top && w.bits() <= 64 {
+            let k = crate::facts::known::count_ones(&p);
+            if k >= 1
+                && k < u32::from(w.bits())
+                && let Some(mba_simp) =
+                    super::linear_mba::simplify_prefix(r, cx, res, k as u16, *m == p)?
+            {
+                res = mba_simp;
+            }
+        }
+        res
+    };
+    Ok(value)
+}
+
+fn simplify_shift(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    st: &mut Demand,
+    x: u32,
+    m: &BitVec,
+) -> Result<Option<u32>, Stop> {
+    let node = cx.node(x);
+
+    // Apply the inverse operation to find which operand bits reach the mask.
+    let (op, back) = match node.op {
+        OpCode::Shl => (BinOp::Shl, BinOp::LShr),
+        OpCode::LShr => (BinOp::LShr, BinOp::Shl),
+        OpCode::AShr => (BinOp::AShr, BinOp::Shl),
+        OpCode::RotL => (BinOp::RotL, BinOp::RotR),
+        OpCode::RotR => (BinOp::RotR, BinOp::RotL),
+        _ => unreachable!(),
+    };
+    if let Some(k) = cx.const_val(node.b) {
+        let ma = if node.op == OpCode::AShr {
+            ashr_demand_mask(m, &k)
+        } else {
+            BitVec::bin_unchecked(back, m, &k)
+        };
+        let a = simplify(r, cx, st, node.a, &ma)?;
+        return demand_bin(r, cx, op, a, node.b).map(Some);
+    }
+    // A bit is dead if it is dead under all inverse rotations. The
+    // sweep's private reduction cache cannot represent fact dependence.
+    if matches!(node.op, OpCode::RotL | OpCode::RotR) && st.whole.is_none() && !m.is_ones() {
+        let (count, proof) = known(r, cx, node.b)?;
+        st.fin = st.fin.and(proof.unchanged());
+        let Some(count) = count else { return Ok(None) };
+        let ma = bv_not(&rotate_all(back, bv_not(m), &count));
+        if !ma.is_ones() {
+            let a = simplify(r, cx, st, node.a, &ma)?;
+            if a != node.a {
+                st.fin = st.fin.and(proof);
+            }
+            stop_at(cx, st, node.b);
+            return demand_bin(r, cx, op, a, node.b).map(Some);
+        }
+    }
+    stop_at(cx, st, x);
+    Ok(Some(x))
+}
+
+fn simplify_sign(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    st: &mut Demand,
+    x: u32,
+    m: &BitVec,
+) -> Result<u32, Stop> {
+    let w = m.width();
+    let node = cx.node(x);
+    Ok(match node.op {
+        // Only the IEEE sign bit is demanded: exact BV bridges that eliminate the FP operation.
+        OpCode::FFromU => r.build(cx, |cx| cx.mk_const(&BitVec::zero(w)))?,
+        OpCode::FFromS => {
+            let wa = cx.width_of(node.a);
+            if wa == w {
+                simplify(r, cx, st, node.a, m)?
+            } else {
+                let sign_a = simplify(r, cx, st, node.a, &BitVec::smin(wa))?;
+                let bit = r.build(cx, |cx| cx.c_extract(sign_a, wa.bits() - 1, 1))?;
+                let low = r.build(cx, |cx| {
+                    let lw = Width::new(w.bits() - 1).expect("float width > 1");
+                    cx.mk_const(&BitVec::zero(lw))
+                })?;
+                r.build(cx, |cx| cx.c_concat(bit, low))?
+            }
+        }
+        OpCode::FMul | OpCode::FDiv => {
+            let mut non_nan = None;
+            if let Some(d) = cx.fp_desc(x) {
+                let (fx, fin) = super::facts(r, cx, x)?;
+                if let Some(fx) = fx {
+                    let ((may_nan, _, _), fp_rel) =
+                        cx.fp_may_be_at(x, d.format, &fx, r.assumptions);
+                    if !may_nan {
+                        non_nan = Some(fin.and(Fin::relying(fp_rel)));
+                    }
+                }
+            }
+            if let Some(fin) = non_nan {
+                st.fin = st.fin.and(fin);
                 let a = simplify(r, cx, st, node.a, m)?;
                 let b = simplify(r, cx, st, node.b, m)?;
-                bin(r, cx, BinOp::Xor, a, b)?
-            }
-        },
-        OpCode::Not => {
-            let a = simplify_in(r, cx, st, node.a, m, in_add_sub)?;
-            r.build(cx, |cx| cx.c_un(UnOp::Not, a))?
-        }
-        OpCode::Add | OpCode::Sub | OpCode::Mul => {
-            let p = low_prefix(m);
-            let is_chain_top = node.op != OpCode::Mul && !in_add_sub;
-            let child_in_add = node.op != OpCode::Mul;
-            // One value read under several masks stays one value in the sweep's reductions:
-            // a sum's constant is the first one added to that operand in this call that
-            // agrees with it on the prefix, not its residue there, which differs from mask to
-            // mask (`t + k` under `& 0xff` and under `& 0xffff` would be two sums, each an atom
-            // of its own to a certificate, and what cancels through `t + k` is gone).
-            let whole_sum = st.whole_sums && node.op != OpCode::Mul;
-            let (ka, kb) = (cx.const_val(node.a), cx.const_val(node.b));
-            let (a, b) = match (whole_sum, ka, kb) {
-                (true, None, Some(k)) => {
-                    let a = simplify_in(r, cx, st, node.a, &p, child_in_add)?;
-                    let kind = u8::from(node.op == OpCode::Sub);
-                    (a, same_on(r, cx, (a, kind), node.b, &k, &p))
-                }
-                (true, Some(k), None) => {
-                    let b = simplify_in(r, cx, st, node.b, &p, child_in_add)?;
-                    let kind = if node.op == OpCode::Sub { 2 } else { 0 };
-                    (same_on(r, cx, (b, kind), node.a, &k, &p), b)
-                }
-                _ => {
-                    let (pa, pb) = if node.op == OpCode::Mul {
-                        match (&ka, &kb) {
-                            (Some(k), None) if !k.is_zero() => (p, scale_input(k, m, &p)),
-                            (None, Some(k)) if !k.is_zero() => (scale_input(k, m, &p), p),
-                            _ => (p, p),
-                        }
-                    } else {
-                        add_sub_masks(cx, node.op, node.a, node.b, m, &p)
-                    };
-                    (
-                        simplify_in(r, cx, st, node.a, &pa, child_in_add)?,
-                        simplify_in(r, cx, st, node.b, &pb, child_in_add)?,
-                    )
-                }
-            };
-            let op = node.op.as_bin().unwrap_or(BinOp::Add);
-            // a constant addend with none of the demanded bits goes (`63 - ~y`
-            // is `y + 64`, which is `y` on the low six bits).
-            // A constant addend whose every carry on the prefix is known flips known bits of
-            // the other operand: a xor there (see `carried`).
-            let flipped = match (node.op, dropped_constant(cx, node.op, a, b, &p)) {
-                (OpCode::Mul, _) | (_, Some(_)) => None,
-                // Over the operand as it is written: the same on the prefix, and the xor is
-                // then one node for one (the operand read under the prefix is new nodes
-                // wherever a constant below it has another residue there).
-                _ => {
-                    let (ta, tb) = (
-                        if cx.const_val(a).is_some() { a } else { node.a },
-                        if cx.const_val(b).is_some() { b } else { node.b },
-                    );
-                    carried(r, cx, st, x, ta, tb, &p)?
-                }
-            };
-            let ones = |j: u32| cx.const_val(j).is_some_and(|k| k.is_ones());
-            let mut res = match dropped_constant(cx, node.op, a, b, &p).or(flipped) {
-                Some(t) => t,
-                // A factor that is −1 on the prefix (`0x3ffff` read by `& 0x1ffff`) negates.
-                None if node.op == OpCode::Mul && (ones(a) || ones(b)) => {
-                    let t = if ones(a) { b } else { a };
-                    r.build(cx, |cx| cx.c_un(UnOp::Neg, t))?
-                }
-                None => bin(r, cx, op, a, b)?,
-            };
-            if is_chain_top && w.bits() <= 64 {
-                let k = crate::facts::known::count_ones(&p);
-                if k >= 1
-                    && k < u32::from(w.bits())
-                    && let Some(mba_simp) =
-                        super::linear_mba::simplify_prefix(r, cx, res, k as u16, *m == p)?
+                demand_bin(r, cx, BinOp::Xor, a, b)?
+            } else {
                 {
-                    res = mba_simp;
+                    stop_at(cx, st, x);
+                    x
                 }
             }
-            res
         }
-        OpCode::Neg => {
-            let a = simplify_in(r, cx, st, node.a, &low_prefix(m), in_add_sub)?;
-            r.build(cx, |cx| cx.c_un(UnOp::Neg, a))?
-        }
-        OpCode::Shl | OpCode::LShr if konst(cx, node.b).is_some() => {
-            let k = konst(cx, node.b).unwrap_or(BitVec::zero(w));
-            let (op, back) = if node.op == OpCode::Shl {
-                (BinOp::Shl, BinOp::LShr)
-            } else {
-                (BinOp::LShr, BinOp::Shl)
-            };
-            // The operand bits that reach the demanded ones.
-            let ma = BitVec::bin_unchecked(back, m, &k);
-            let a = simplify(r, cx, st, node.a, &ma)?;
-            let kb = node.b;
-            bin(r, cx, op, a, kb)?
-        }
-        OpCode::AShr if konst(cx, node.b).is_some() => {
-            let k = konst(cx, node.b).unwrap_or(BitVec::zero(w));
-            let ma = ashr_demand_mask(m, &k);
-            let a = simplify(r, cx, st, node.a, &ma)?;
-            bin(r, cx, BinOp::AShr, a, node.b)?
-        }
-        OpCode::RotL | OpCode::RotR if konst(cx, node.b).is_some() => {
-            let k = konst(cx, node.b).unwrap_or(BitVec::zero(w));
-            let (op, back) = if node.op == OpCode::RotL {
-                (BinOp::RotL, BinOp::RotR)
-            } else {
-                (BinOp::RotR, BinOp::RotL)
-            };
-            let ma = BitVec::bin_unchecked(back, m, &k);
-            let a = simplify(r, cx, st, node.a, &ma)?;
-            bin(r, cx, op, a, node.b)?
-        }
-        // A bit is dead if it is dead under *all* inverse rotations. The
-        // sweep's private reduction cache cannot represent fact dependence.
-        OpCode::RotL | OpCode::RotR if st.whole.is_none() && !m.is_ones() => {
-            let (op, back) = if node.op == OpCode::RotL {
-                (BinOp::RotL, BinOp::RotR)
-            } else {
-                (BinOp::RotR, BinOp::RotL)
-            };
-            let (count, proof) = known(r, cx, node.b)?;
-            st.fin = st.fin.and(proof.unchanged());
-            let Some(count) = count else {
-                return stop(cx, st);
-            };
-            let ma = bv_not(&rotate_all(back, bv_not(m), &count));
-            if ma.is_ones() {
-                stop(cx, st)?
-            } else {
-                let a = simplify(r, cx, st, node.a, &ma)?;
-                if a != node.a {
-                    st.fin = st.fin.and(proof);
-                }
-                stop_at(cx, st, node.b);
-                bin(r, cx, op, a, node.b)?
-            }
-        }
+        _ => unreachable!(),
+    })
+}
+
+fn simplify_permutation(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    st: &mut Demand,
+    x: u32,
+    m: &BitVec,
+) -> Result<u32, Stop> {
+    let w = m.width();
+    let node = cx.node(x);
+    Ok(match node.op {
         OpCode::Bswap | OpCode::BitRev => {
             let u = if node.op == OpCode::Bswap {
                 UnOp::Bswap
@@ -1381,57 +1559,85 @@ fn simplify_in(
             let a = simplify(r, cx, st, node.a, &ma)?;
             r.build(cx, |cx| cx.c_un(u, a))?
         }
-        OpCode::Pdep if konst(cx, node.b).is_some() => {
-            let mask = konst(cx, node.b).unwrap_or(BitVec::zero(w));
+        OpCode::Pdep if cx.const_val(node.b).is_some() => {
+            let mask = cx.const_val(node.b).unwrap_or(BitVec::zero(w));
             let ma = BitVec::bin_unchecked(BinOp::Pext, m, &mask);
             if ma.is_zero() {
                 r.build(cx, |cx| cx.mk_const(&BitVec::zero(w)))?
             } else {
                 let a = simplify(r, cx, st, node.a, &ma)?;
-                bin(r, cx, BinOp::Pdep, a, node.b)?
+                demand_bin(r, cx, BinOp::Pdep, a, node.b)?
             }
         }
-        OpCode::Pext if konst(cx, node.b).is_some() => {
-            let mask = konst(cx, node.b).unwrap_or(BitVec::zero(w));
+        OpCode::Pext if cx.const_val(node.b).is_some() => {
+            let mask = cx.const_val(node.b).unwrap_or(BitVec::zero(w));
             let ma = BitVec::bin_unchecked(BinOp::Pdep, m, &mask);
             if ma.is_zero() {
                 r.build(cx, |cx| cx.mk_const(&BitVec::zero(w)))?
             } else {
                 let a = simplify(r, cx, st, node.a, &ma)?;
-                bin(r, cx, BinOp::Pext, a, node.b)?
+                demand_bin(r, cx, BinOp::Pext, a, node.b)?
             }
         }
-        OpCode::Select => {
-            if let (Some(kt), Some(kf)) = (konst(cx, node.b), konst(cx, node.c)) {
-                let mt = bv_and(&kt, m);
-                if mt == bv_and(&kf, m) {
-                    r.build(cx, |cx| cx.mk_const(&mt))?
-                } else {
-                    let c = simplify(r, cx, st, node.a, &BitVec::one(Width::W1))?;
-                    let t = simplify(r, cx, st, node.b, m)?;
-                    let f = simplify(r, cx, st, node.c, m)?;
-                    if t == f {
-                        t
-                    } else {
-                        r.build(cx, |cx| cx.c_select(c, t, f))?
-                    }
-                }
+        _ => {
+            stop_at(cx, st, x);
+            x
+        }
+    })
+}
+
+fn simplify_choice(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    st: &mut Demand,
+    x: u32,
+    m: &BitVec,
+) -> Result<u32, Stop> {
+    let node = cx.node(x);
+    let value = {
+        if let (Some(kt), Some(kf)) = (cx.const_val(node.b), cx.const_val(node.c)) {
+            let mt = bv_and(&kt, m);
+            if mt == bv_and(&kf, m) {
+                r.build(cx, |cx| cx.mk_const(&mt))?
             } else {
                 let c = simplify(r, cx, st, node.a, &BitVec::one(Width::W1))?;
                 let t = simplify(r, cx, st, node.b, m)?;
                 let f = simplify(r, cx, st, node.c, m)?;
                 if t == f {
                     t
-                } else if let (Some(kt), Some(kf)) = (konst(cx, t), konst(cx, f))
-                    && bv_and(&kt, m) == bv_and(&kf, m)
-                {
-                    let mt = bv_and(&kt, m);
-                    r.build(cx, |cx| cx.mk_const(&mt))?
                 } else {
                     r.build(cx, |cx| cx.c_select(c, t, f))?
                 }
             }
+        } else {
+            let c = simplify(r, cx, st, node.a, &BitVec::one(Width::W1))?;
+            let t = simplify(r, cx, st, node.b, m)?;
+            let f = simplify(r, cx, st, node.c, m)?;
+            if t == f {
+                t
+            } else if let (Some(kt), Some(kf)) = (cx.const_val(t), cx.const_val(f))
+                && bv_and(&kt, m) == bv_and(&kf, m)
+            {
+                let mt = bv_and(&kt, m);
+                r.build(cx, |cx| cx.mk_const(&mt))?
+            } else {
+                r.build(cx, |cx| cx.c_select(c, t, f))?
+            }
         }
+    };
+    Ok(value)
+}
+
+fn simplify_resize(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    st: &mut Demand,
+    x: u32,
+    m: &BitVec,
+) -> Result<u32, Stop> {
+    let w = m.width();
+    let node = cx.node(x);
+    Ok(match node.op {
         OpCode::Zext => {
             let wa = cx.width_of(node.a);
             let ml = m.trunc(wa).map_err(|e| Stop::Error(e.into()))?;
@@ -1481,59 +1687,8 @@ fn simplify_in(
             let l = simplify(r, cx, st, node.b, &ml)?;
             r.build(cx, |cx| cx.c_concat(h, l))?
         }
-        // Only the IEEE sign bit is demanded: exact BV bridges that eliminate the FP operation.
-        OpCode::FFromU if *m == BitVec::smin(w) => {
-            r.build(cx, |cx| cx.mk_const(&BitVec::zero(w)))?
-        }
-        OpCode::FFromS if *m == BitVec::smin(w) => {
-            let wa = cx.width_of(node.a);
-            if wa == w {
-                simplify(r, cx, st, node.a, m)?
-            } else {
-                let sign_a = simplify(r, cx, st, node.a, &BitVec::smin(wa))?;
-                let bit = r.build(cx, |cx| cx.c_extract(sign_a, wa.bits() - 1, 1))?;
-                let low = r.build(cx, |cx| {
-                    let lw = Width::new(w.bits() - 1).expect("float width > 1");
-                    cx.mk_const(&BitVec::zero(lw))
-                })?;
-                r.build(cx, |cx| cx.c_concat(bit, low))?
-            }
-        }
-        OpCode::FMul | OpCode::FDiv if *m == BitVec::smin(w) => {
-            let mut non_nan = None;
-            if let Some(d) = cx.fp_desc(x) {
-                let (fx, fin) = super::facts(r, cx, x)?;
-                if let Some(fx) = fx {
-                    let ((may_nan, _, _), fp_rel) =
-                        cx.fp_may_be_at(x, d.format, &fx, r.assumptions);
-                    if !may_nan {
-                        non_nan = Some(fin.and(Fin::relying(fp_rel)));
-                    }
-                }
-            }
-            if let Some(fin) = non_nan {
-                st.fin = st.fin.and(fin);
-                let a = simplify(r, cx, st, node.a, m)?;
-                let b = simplify(r, cx, st, node.b, m)?;
-                bin(r, cx, BinOp::Xor, a, b)?
-            } else {
-                stop(cx, st)?
-            }
-        }
-        _ => stop(cx, st)?,
-    };
-    st.note(Key(x, *m), v);
-    // (Not above a sum with carries: what it is read as depends on its other users.)
-    if st.track_stops
-        && !skip_same_cache
-        && v == x
-        && x < st.before
-        && r.demanded.same.carried.get(&x) != Some(&true)
-    {
-        st.identities
-            .push((Key(x, *m), stops0, st.stops.len() as u32));
-    }
-    Ok(v)
+        _ => unreachable!(),
+    })
 }
 
 /// Whether `x` has one reader and is no root: what it is read as is that reader's alone.
@@ -4382,6 +4537,37 @@ pub(crate) struct State {
 mod tests {
     use crate::engine::{Engine, Phase, Strategy};
     use crate::{BitVec, Context, FnEnv, ParseOptions, SymbolKey, Width};
+
+    // The total visit cap can be reached along a single path. Reserve
+    // stack space only for the operator actually being simplified.
+    #[test]
+    fn deep_shift_at_full_visit_limit() {
+        let w = Width::new(512).unwrap();
+        let mut cx = Context::new();
+        let one = cx.constant_u64(w, 1).unwrap();
+        let mut e = cx.symbol("x", w).unwrap();
+        for i in 0..280 {
+            let item = cx.symbol(format!("v{i}"), w).unwrap();
+            let shift = cx.bin(crate::BinOp::Shl, e, one).unwrap();
+            e = cx.bin(crate::BinOp::Or, shift, item).unwrap();
+        }
+        let engine = Engine::builder()
+            .builtin()
+            .strategy(Strategy::new("demanded", vec![Phase::Demanded]))
+            .build()
+            .unwrap();
+        let reduced = engine.simplify(&mut cx, e).unwrap().expr;
+        for seed in [0u64, 1, 7] {
+            let env = FnEnv(|key: &SymbolKey, w| {
+                let v = format!("{key:?}")
+                    .bytes()
+                    .fold(seed, |a, b| a.wrapping_mul(31).wrapping_add(b.into()));
+                Some(BitVec::wrapping_from_u64(w, v))
+            });
+            let values = cx.eval(&[e, reduced], &env).unwrap();
+            assert_eq!(values[0], values[1]);
+        }
+    }
 
     fn simplify_demanded(src: &str, width: Width) -> (Context, crate::Expr, crate::Expr) {
         let engine = Engine::builder()

@@ -505,10 +505,17 @@ impl Tableau {
                 }
             }
         }
+        // A smaller positive epsilon preserves all strict inequalities.
+        // Prefer a unit fraction so its numerator cannot amplify a large
+        // coefficient during model construction.
+        if epsilon.num > 1 {
+            let den = epsilon.den / epsilon.num + i128::from(epsilon.den % epsilon.num != 0);
+            epsilon = Number::new(1, den);
+        }
         debug_assert!(epsilon > Number::ZERO);
         self.values[..n]
             .iter()
-            .map(|x| Ok(x.a.plus(x.b.times(epsilon)?)?))
+            .map(|x| Ok(x.a.add_product(x.b, epsilon)?))
             .collect()
     }
 }

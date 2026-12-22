@@ -14,6 +14,8 @@ use std::rc::Rc;
 mod boolean;
 #[path = "division.rs"]
 mod division;
+#[path = "functions.rs"]
+mod functions;
 #[path = "idl.rs"]
 mod idl;
 #[path = "linear.rs"]
@@ -40,7 +42,7 @@ struct Form {
 fn evaluate(row: &[(u32, Number)], values: &[Number]) -> Result<Number, Error> {
     row.iter().try_fold(Number::ZERO, |s, &(v, c)| {
         let value = values.get(v as usize).copied().unwrap_or_default();
-        s.plus(c.times(value)?)
+        s.add_product(c, value)
     })
 }
 
@@ -203,6 +205,7 @@ pub(crate) struct Mark {
     terms: usize,
     atoms: usize,
     quotients: usize,
+    applications: usize,
 }
 
 #[derive(Default)]
@@ -217,6 +220,7 @@ pub(crate) struct Theory {
     quotients: HashMap<(Form, i128), u32>,
     pub(crate) real: bool,
     linear: bool,
+    functions: Option<functions::Functions>,
     /// Nonempty only for a verified numeric witness, including position
     /// zero for the origin. Direct refutations leave both halves of the
     /// last model intact. Clear this before any Boolean-only search.
@@ -224,10 +228,11 @@ pub(crate) struct Theory {
 }
 
 impl Theory {
-    pub(crate) fn new(real: bool, linear: bool) -> Self {
+    pub(crate) fn new(real: bool, linear: bool, functions: bool) -> Self {
         Self {
             real,
             linear,
+            functions: functions.then(Default::default),
             ..Self::default()
         }
     }
@@ -238,10 +243,14 @@ impl Theory {
             terms: self.terms.len(),
             atoms: self.atoms.len(),
             quotients: self.quotients.len(),
+            applications: self.applications(),
         }
     }
 
     pub(crate) fn forget(&mut self, mark: Mark) {
+        if let Some(f) = &mut self.functions {
+            f.forget(mark.applications);
+        }
         self.variables.truncate(mark.variables);
         self.terms.truncate(mark.terms);
         if self.quotients.len() > mark.quotients {
@@ -308,14 +317,29 @@ impl Theory {
         cx.substitute(roots, &replacements)
     }
 }
-struct Work<'a> {
+/// A single check-sat may refine a candidate several times. All
+/// arithmetic searches and function interpretations share its limits.
+pub(in crate::smtlib) struct Work<'a> {
     conflicts: u64,
     propagations: u64,
     limit: u64,
     deadline: Option<Deadline<'a>>,
 }
 
-impl Work<'_> {
+impl<'a> Work<'a> {
+    pub(in crate::smtlib) fn new(limit: u64, deadline: Option<Deadline<'a>>) -> Self {
+        Self {
+            conflicts: 0,
+            propagations: 0,
+            limit,
+            deadline,
+        }
+    }
+
+    pub(in crate::smtlib) fn expired(&self) -> bool {
+        self.deadline.is_some_and(|d| d.clock.now_ticks() >= d.at)
+    }
+
     fn budget(&self) -> Unknown {
         Unknown::Budget {
             conflicts: self.conflicts,
@@ -438,7 +462,7 @@ impl<'s> State<'_, 's> {
     ) -> Result<Val, Error> {
         let theory = self.env.arithmetic.as_ref().expect("arithmetic");
         let (real, linear) = (theory.real, theory.linear);
-        if linear && op == "ite" {
+        if (linear || theory.functions.is_some()) && op == "ite" {
             return self.numeric_ite(sx, id, args);
         }
         let terms = args
@@ -525,15 +549,14 @@ impl<'s> State<'_, 's> {
 }
 
 impl Theory {
-    pub(crate) fn check(
+    pub(in crate::smtlib) fn check(
         &mut self,
         cx: &mut Context,
         solver: &mut Solver,
         assumptions: &[Expr],
-        deadline: Option<Deadline<'_>>,
+        work: &mut Work<'_>,
     ) -> Result<Status, Error> {
-        let expired = || deadline.is_some_and(|d| d.clock.now_ticks() >= d.at);
-        if expired() {
+        if work.expired() {
             return Ok(solver.arithmetic_unknown(Unknown::Deadline));
         }
         // Assertions, pop and reset invalidate the solver's last outcome.
@@ -551,13 +574,13 @@ impl Theory {
                     .transpose()
             })?
         {
-            return Ok(if expired() {
+            return Ok(if work.expired() {
                 solver.arithmetic_unknown(Unknown::Deadline)
             } else {
                 Status::Sat
             });
         }
-        let status = self.search(cx, solver, assumptions, deadline)?;
+        let status = self.search(cx, solver, assumptions, work)?;
         if status == Status::Unsat {
             self.conflict = Some(assumptions.to_vec());
         }
@@ -569,10 +592,15 @@ impl Theory {
         cx: &mut Context,
         solver: &mut Solver,
         assumptions: &[Expr],
-        deadline: Option<Deadline<'_>>,
+        work: &mut Work<'_>,
     ) -> Result<Status, Error> {
+        let deadline = work.deadline;
         let mut ps = solver.assertions().to_vec();
         ps.extend_from_slice(assumptions);
+        let cfg = solver.config().prove;
+        if let Some(status) = self.try_finite(cx, solver, &ps, work)? {
+            return Ok(status);
+        }
         let symbols: IdSet<_> = cx.symbols_in(&ps)?.into_iter().collect();
         let mut active = Vec::new();
         for (atom, var, id) in &self.atoms {
@@ -586,33 +614,18 @@ impl Theory {
         }
         match idl::edges(&active, self.real, self.variables.len()) {
             Ok((scale, edges)) => {
-                return self.check_differences(
-                    cx,
-                    solver,
-                    &ps,
-                    assumptions,
-                    &edges,
-                    scale,
-                    deadline,
-                );
+                return self.check_differences(cx, solver, &ps, assumptions, &edges, scale, work);
             }
             Err(e) if !self.linear => return Err(e),
             Err(_) => {}
         }
-        let cfg = solver.config().prove;
-        let mut work = Work {
-            conflicts: 0,
-            propagations: 0,
-            limit: cfg.max_propagations,
-            deadline,
-        };
         let answer = linear::solve(
             cx,
             &ps,
             &active,
             self.variables.len() + 1,
             self.real,
-            &mut work,
+            work,
             cfg.max_nodes,
             cfg.max_conflicts,
         );

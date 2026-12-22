@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.39.0
+
+- Support ground functions and predicates with numeric, Boolean and uninterpreted arguments and results in `QF_UFIDL`, `QF_UFLIA` and `QF_UFLRA` sessions. Model queries use the same total function interpretations as the satisfiability check.
+- Propagate known table entries across nested applications. Check finite argument domains before splitting on pairs of calls, and reuse congruence constraints across checks in the same scope.
+- Share arithmetic work limits across rounds of function refinement. Reduce stack use during demanded-bit simplification in unoptimized builds.
+- Add 15 mixed arithmetic and function sessions to the [CLI comparison](compare/README.md#smt-lib-session-comparison).
+
 ## 0.38.1
 
 - Emit an ordinary addition for a single full-width lane, keeping carry chains compact even when the optional MBA solver is disabled.

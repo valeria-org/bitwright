@@ -270,8 +270,14 @@ Use `--suite arithmetic` for 20 additional scripts covering the four
 numeric logics. Each script fixes all 144 variables to one. The scripts
 repeat a SAT or UNSAT check, extend the assertion stack, use push and pop,
 or alternate a contradictory assumption with a satisfiable check.
-`--suite all` runs both groups. Use v0.38.0 or later as the baseline
-when timing numeric sessions.
+Use `--suite functions` for 15 scripts combining uninterpreted functions
+with integer difference logic and linear integer and real arithmetic. Each
+logic has a chain of 24 nested calls, a partial table followed by its
+completion, repeated and scoped model checks, and a predicate with numeric
+and Boolean arguments.
+
+`--suite all` runs all three groups. Numeric sessions require v0.38.0 or
+later. Use v0.39.0 or later as a baseline for the function sessions.
 
 On Linux, `--cpu` measures user and system CPU time for the solver
 process and applies `--timeout` in CPU seconds. A separate wall limit

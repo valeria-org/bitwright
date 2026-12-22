@@ -571,6 +571,9 @@ pub(super) enum Val {
     /// A symbolic arithmetic term in a numeric session.
     #[cfg(feature = "prove")]
     Arithmetic(u32),
+    /// A tag in the numeric solver, with a separate nominal sort.
+    #[cfg(feature = "prove")]
+    Abstract(u32, u32),
 }
 
 /// An array that is not a declared one at a version.
@@ -603,7 +606,7 @@ impl Val {
             | Val::Int(e) => Some(e),
             Val::Rm(_) | Val::Array(..) | Val::Arr(..) | Val::ArrNode(..) | Val::Wide(_) => None,
             #[cfg(feature = "prove")]
-            Val::Arithmetic(_) => None,
+            Val::Arithmetic(_) | Val::Abstract(..) => None,
         }
     }
 }
@@ -1017,7 +1020,12 @@ impl<'a, 's> State<'a, 's> {
                     return self.declare(sx, args[0], args[2]);
                 }
                 #[cfg(feature = "prove")]
-                if self.env.arithmetic.is_some() {
+                if self
+                    .env
+                    .arithmetic
+                    .as_ref()
+                    .is_some_and(|t| !t.with_functions())
+                {
                     return Err(Error::Unsupported(
                         "uninterpreted functions in arithmetic logic".into(),
                     ));
@@ -1029,6 +1037,16 @@ impl<'a, 's> State<'a, 's> {
                     return Err(sx.err(args[0], "already declared"));
                 }
                 let scalar = |sort: Sort, at: u32| {
+                    #[cfg(feature = "prove")]
+                    if let Some(theory) = &self.env.arithmetic {
+                        return if matches!(sort, Sort::Bool | Sort::Free(_))
+                            || sort == theory.numeric_sort()
+                        {
+                            Ok(sort)
+                        } else {
+                            Err(sx.err(at, "unexpected function sort in arithmetic logic"))
+                        };
+                    }
                     match sort {
                     Sort::Bool | Sort::Bv(_) | Sort::Fp(_) | Sort::Free(_) => Ok(sort),
                     Sort::Rm | Sort::Array(..) | Sort::Wide(_) | Sort::Int | Sort::Real => Err(Error::Unsupported(
@@ -1045,9 +1063,11 @@ impl<'a, 's> State<'a, 's> {
                     sorts.push(scalar(self.sort(sx, p)?, p)?);
                 }
                 let result = scalar(self.sort(sx, args[2])?, args[2])?;
-                let table = if self.env.session
-                    && let Some((index, elem)) = table_sort(&sorts, result)
-                {
+                #[cfg(feature = "prove")]
+                let use_table = self.env.session && self.env.arithmetic.is_none();
+                #[cfg(not(feature = "prove"))]
+                let use_table = self.env.session;
+                let table = if use_table && let Some((index, elem)) = table_sort(&sorts, result) {
                     // A private key cannot collide even with a later user declaration.
                     let key = self.private_key();
                     Some(self.cx.array_symbol(key, index, elem)?)
@@ -1394,6 +1414,12 @@ impl<'a, 's> State<'a, 's> {
         for (&sort, &(a, v)) in uf.params.iter().zip(args) {
             self.check_sort(sx, a, v, sort)?;
         }
+        #[cfg(feature = "prove")]
+        if self.env.arithmetic.is_some()
+            && let AppFunction::Declared(name) = &function
+        {
+            return self.numeric_application(name, uf, args);
+        }
         if let Some(table) = uf.table {
             let word =
                 |&(at, v): &(u32, Val)| v.expr().ok_or_else(|| sx.err(at, "expected a scalar"));
@@ -1601,13 +1627,12 @@ impl<'a, 's> State<'a, 's> {
         let name = sx.name(name_id)?;
         let sort = self.sort(sx, sort_id)?;
         #[cfg(feature = "prove")]
-        if self.env.arithmetic.is_some() && sort != Sort::Bool {
-            let expected = if self.env.arithmetic.as_ref().unwrap().real {
-                Sort::Real
-            } else {
-                Sort::Int
-            };
-            if sort != expected {
+        if let Some(theory) = &self.env.arithmetic
+            && sort != Sort::Bool
+        {
+            if sort != theory.numeric_sort()
+                && !(matches!(sort, Sort::Free(_)) && theory.with_functions())
+            {
                 return Err(Error::Unsupported(
                     "unexpected variable sort in arithmetic logic".into(),
                 ));
@@ -1621,6 +1646,10 @@ impl<'a, 's> State<'a, 's> {
                 .as_mut()
                 .expect("arithmetic logic")
                 .variable(name)?;
+            let v = match (sort, v) {
+                (Sort::Free(sort), Val::Arithmetic(i)) => Val::Abstract(i, sort),
+                _ => v,
+            };
             return self.bind_global(sx, name_id, name, v);
         }
         if let Sort::Array(shape) = sort {
@@ -1715,11 +1744,13 @@ impl<'a, 's> State<'a, 's> {
             (Val::Wide(_), Sort::Wide(n)) => self.wide_bits(v) == n,
             (Val::Int(_), Sort::Int) => true,
             #[cfg(feature = "prove")]
+            (Val::Abstract(_, a), Sort::Free(b)) => a == b,
+            #[cfg(feature = "prove")]
             (Val::Arithmetic(_), sort) => self
                 .env
                 .arithmetic
                 .as_ref()
-                .is_some_and(|t| sort == if t.real { Sort::Real } else { Sort::Int }),
+                .is_some_and(|t| sort == t.numeric_sort()),
             (v, Sort::Array(shape)) => v.array_sort() == Some(shape),
             _ => false,
         };
@@ -2348,9 +2379,18 @@ impl<'a, 's> State<'a, 's> {
             return self.apply_float(sx, id, op, args);
         }
         #[cfg(feature = "prove")]
-        if args.iter().any(|&(_, v)| matches!(v, Val::Arithmetic(_))) {
-            if self.env.funs.contains_key(op) {
+        if args
+            .iter()
+            .any(|&(_, v)| matches!(v, Val::Arithmetic(_) | Val::Abstract(..)))
+        {
+            if self.env.funs.contains_key(op) || self.env.ufs.contains_key(op) {
                 return self.expand(sx, id, op, args);
+            }
+            if let Some(sort) = args.iter().find_map(|&(_, v)| match v {
+                Val::Abstract(_, s) => Some(s),
+                _ => None,
+            }) {
+                return self.abstract_operator(sx, id, op, args, sort);
             }
             return self.apply_arithmetic(sx, id, op, args);
         }
@@ -2537,7 +2577,9 @@ impl<'a, 's> State<'a, 's> {
                     Val::Int(_) => 6,
                     Val::Free(..) => 7,
                     #[cfg(feature = "prove")]
-                    Val::Arithmetic(_) => unreachable!("handled with the integer operators"),
+                    Val::Arithmetic(_) | Val::Abstract(..) => {
+                        unreachable!("handled with the integer operators")
+                    }
                 };
                 if args.iter().any(|&(_, v)| kind(v) != kind(args[0].1)) {
                     return Err(sx.err(id, "operands of different sorts"));

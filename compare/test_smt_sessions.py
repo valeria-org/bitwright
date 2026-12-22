@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from smt_sessions import Session, arithmetic_sessions, measure, sessions, trial
+from smt_sessions import Session, arithmetic_sessions, function_sessions, measure, sessions, trial
 
 
 class SmtSessions(unittest.TestCase):
@@ -27,6 +27,15 @@ class SmtSessions(unittest.TestCase):
             self.assertEqual(case.text().count("(check-sat"), len(case.expected()))
         one = Session("assuming", "QF_LIA", ["(check-sat-assuming (true))"])
         self.assertNotIn("(check-sat)", one.text())
+
+    def test_function_workloads_have_distinct_names_and_known_answers(self):
+        cases = list(function_sessions())
+        self.assertEqual(len(cases), 15)
+        all_cases = [*sessions(), *arithmetic_sessions(), *cases]
+        self.assertEqual(len({case.name for case in all_cases}), len(all_cases))
+        for case in cases:
+            self.assertEqual(case.text().count("(check-sat"), len(case.expected()))
+            self.assertLessEqual(set(case.answers), {"s", "u"})
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "uses the Linux process timer")
     def test_cpu_timeout_and_complete_answer(self):

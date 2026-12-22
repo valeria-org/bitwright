@@ -319,7 +319,7 @@ mod tests {
         ] {
             let mut cx = Context::new();
             let mut env = Env::new(true);
-            env.arithmetic = Some(Box::new(Theory::new(true, true)));
+            env.arithmetic = Some(Box::new(Theory::new(true, true, false)));
             let mut sx = Sx::default();
             let mut pos = 0;
             let mut src=String::from("(declare-const a Bool)(declare-const b Bool)(declare-const x Real)(declare-const y Real)

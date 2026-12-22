@@ -144,12 +144,10 @@ impl Number {
     #[inline]
     pub(super) fn add_product(self, a: Self, b: Self) -> Result<Self, Error> {
         if self.den == 1 && a.den == 1 && b.den == 1 {
-            return Ok(Self::integer(
-                a.num
-                    .checked_mul(b.num)
-                    .and_then(|x| x.checked_add(self.num))
-                    .ok_or_else(large)?,
-            ));
+            return match a.num.checked_mul(b.num) {
+                Some(x) => Ok(Self::integer(x.checked_add(self.num).ok_or_else(large)?)),
+                None => self.wide_sum(a, b),
+            };
         }
         if (self.num.unsigned_abs()
             | self.den as u128
@@ -165,15 +163,19 @@ impl Number {
                 self.den as i64 * d,
             ));
         }
-        self.plus(a.times(b)?)
+        match a.times(b) {
+            Ok(product) => self.plus(product),
+            Err(_) => self.wide_sum(a, b),
+        }
     }
 
     pub(super) fn plus(self, b: Self) -> Result<Self, Error> {
         if self.den == b.den {
-            return Ok(Self::new(
-                self.num.checked_add(b.num).ok_or_else(large)?,
-                self.den,
-            ));
+            return match self.num.checked_add(b.num) {
+                Some(num) => Ok(Self::new(num, self.den)),
+                None if self.den == 1 => Err(large()),
+                None => self.wide_sum(b, Self::ONE),
+            };
         }
         if self.num == 0 {
             return Ok(b);
@@ -188,10 +190,66 @@ impl Number {
             ));
         }
         let g = gcd(self.den, b.den);
-        let denom = self.den.checked_mul(b.den / g).ok_or_else(large)?;
-        let x = self.num.checked_mul(b.den / g).ok_or_else(large)?;
-        let y = b.num.checked_mul(self.den / g).ok_or_else(large)?;
-        Ok(Self::new(x.checked_add(y).ok_or_else(large)?, denom))
+        let denom = self.den.checked_mul(b.den / g);
+        let x = self.num.checked_mul(b.den / g);
+        let y = b.num.checked_mul(self.den / g);
+        if let (Some(den), Some(a), Some(c)) = (denom, x, y)
+            && let Some(n) = a.checked_add(c)
+        {
+            return Ok(Self::new(n, den));
+        }
+        self.wide_sum(b, Self::ONE)
+    }
+
+    /// Keep a pivot exact when only the *unreduced* intermediate overflows.
+    /// Each numerator product has magnitude at most 2^381, so their sum and
+    /// the positive denominator fit in a signed 384-bit temporary. Reduce
+    /// before requiring the result to fit the ordinary pair of i128s.
+    #[cold]
+    fn wide_sum(self, a: Self, b: Self) -> Result<Self, Error> {
+        use crate::value::wide::{self, Limbs};
+        const W: u16 = 384;
+        fn extend(n: i128) -> Limbs {
+            let mut x = [0; wide::MAX_LIMBS];
+            x[0] = n as u64;
+            x[1] = (n >> 64) as u64;
+            wide::sext(&x, 128, W)
+        }
+        fn product(x: i128, y: i128, z: i128) -> Limbs {
+            wide::mul(W, &wide::mul(W, &extend(x), &extend(y)), &extend(z))
+        }
+        fn reduced(x: &Limbs, g: &Limbs) -> Result<u128, Error> {
+            let (q, r) = wide::udivrem(W, x, g);
+            debug_assert!(wide::is_zero(&r));
+            if q[2..].iter().any(|&v| v != 0) {
+                return Err(large());
+            }
+            Ok(u128::from(q[0]) | (u128::from(q[1]) << 64))
+        }
+        let x = product(self.num, a.den, b.den);
+        let y = product(self.den, a.num, b.num);
+        let mut num = wide::add(W, &x, &y);
+        if wide::is_zero(&num) {
+            return Ok(Self::ZERO);
+        }
+        let negative = num[W as usize / 64 - 1] >> 63 != 0;
+        if negative {
+            num = wide::neg(W, &num);
+        }
+        let den = product(self.den, a.den, b.den);
+        let (mut g, mut r) = (num, den);
+        while !wide::is_zero(&r) {
+            (g, r) = (r, wide::udivrem(W, &g, &r).1);
+        }
+        let mag = reduced(&num, &g)?;
+        let num = if negative && mag == i128::MIN.unsigned_abs() {
+            i128::MIN
+        } else {
+            let signed = i128::try_from(mag).map_err(|_| large())?;
+            if negative { -signed } else { signed }
+        };
+        let den = i128::try_from(reduced(&den, &g)?).map_err(|_| large())?;
+        Ok(Self { num, den })
     }
 
     pub(super) fn divide(self, b: Self) -> Result<Self, Error> {
@@ -202,6 +260,17 @@ impl Number {
             return Err(Error::Unsupported(
                 "zero denominator in a rational constant".into(),
             ));
+        }
+        if b.num == i128::MIN {
+            // The reciprocal's denominator needs 128 magnitude bits.
+            // It can fit only after cancellation with an even numerator.
+            if self.num % 2 != 0 {
+                return Err(large());
+            }
+            return Self::new(self.num / 2, self.den).divide(Self {
+                num: b.num / 2,
+                ..b
+            });
         }
         self.times(Self {
             num: b.num.signum() * b.den,
@@ -270,6 +339,50 @@ impl PartialOrd for Number {
 mod tests {
     use super::*;
     use crate::testutil::Rng;
+
+    #[test]
+    fn overflowing_intermediates_reduce_before_narrowing() {
+        let m = i128::MAX;
+        let lo = Number::integer(i128::MIN);
+        let hi = Number::integer(m);
+        let half = Number::new(m, 2);
+        assert_eq!(half.plus(half).unwrap(), hi);
+        assert_eq!(lo.divide(lo).unwrap(), Number::ONE);
+        assert!(Number::ONE.divide(lo).is_err());
+        assert!(hi.add_product(lo, Number::integer(2)).is_err());
+        assert_eq!(
+            lo.add_product(hi, Number::integer(2)).unwrap(),
+            Number::integer(m - 1)
+        );
+        assert_eq!(
+            Number::MINUS_ONE
+                .add_product(Number::integer(1 << 126), Number::integer(2))
+                .unwrap(),
+            hi
+        );
+        assert_eq!(
+            Number::integer(2)
+                .add_product(Number::integer(-(1 << 126) - 1), Number::integer(2))
+                .unwrap(),
+            lo
+        );
+        assert!(hi.plus(Number::ONE).is_err());
+        assert!(Number::ZERO.add_product(hi, hi).is_err());
+        // All three denominators share a large factor. Adding before
+        // reduction would require about 380 bits.
+        let p = (1i128 << 120) - 1;
+        let x = Number::new(p + 1, p);
+        let y = Number::new(p - 1, p);
+        assert_eq!(x.wide_sum(y, Number::ONE).unwrap(), Number::integer(2));
+        for n in [m, m - 1, 1 << 126, -(1 << 126), i128::MIN] {
+            let x = Number::new(n, p);
+            let y = Number::new(n, p + 2);
+            assert_eq!(
+                x.add_product(y, Number::new(-p - 2, p)).unwrap(),
+                Number::ZERO
+            );
+        }
+    }
 
     #[test]
     fn short_rational_arithmetic_agrees_with_full_width_products() {

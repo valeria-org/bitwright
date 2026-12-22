@@ -142,15 +142,60 @@ quantifier-free fragments. Use `reset` to change logic.
 | `QF_RDL` | `Real` | `(< (- finish start) (/ 1 3))` |
 | `QF_LIA` | `Int` | `(= (+ (* 2 x) (* 3 y)) 11)` |
 | `QF_LRA` | `Real` | `(< (+ x (* 1.5 y)) 10)` |
+| `QF_UFIDL` | `Int` | `(<= (- (finish task) start) 8)` |
+| `QF_UFLIA` | `Int` | `(= (+ (cost a) (* 2 (cost b))) 17)` |
+| `QF_UFLRA` | `Real` | `(< (price item) (/ 7 2))` |
 
 Each supports Boolean combinations, `push`, `pop`, `check-sat-assuming`,
 named assertions, cores, models and value queries. The numeric solvers
 work on the current assertion set at each check. They share the search
 limits and deadline with the Boolean search. Numeric optimization,
-uninterpreted functions over numbers, mixed integer and real arithmetic
-and `get-proof` in these four logics are unsupported. The standalone
+mixed integer and real arithmetic and `get-proof` in these logics are
+unsupported. The standalone
 `smtlib::import` API continues to accept integers whose ranges fit
 bit-vector expressions.
+
+#### Functions over numbers
+
+Choose `QF_UFIDL`, `QF_UFLIA` or `QF_UFLRA` to add uninterpreted functions,
+predicates and abstract sorts. Function arguments and results can use
+`Bool`, the logic's numeric sort and declared sorts of arity zero.
+
+```smt2
+(set-logic QF_UFLIA)
+(declare-sort Product 0)
+(declare-const a Product)
+(declare-const b Product)
+(declare-fun price (Product) Int)
+(assert (= (price a) 7))
+(assert (> (price b) 8))
+(check-sat)
+(get-value ((= a b) (price a)))
+(push 1)
+(assert (= a b))
+(check-sat)
+(pop 1)
+(check-sat)
+```
+
+The first check returns `sat`. The products must be different and the price
+of `a` is 7. Equating the products forces their prices to agree, so the
+second check returns `unsat`. After `pop` the script is satisfiable again.
+
+The solver first treats applications as variables. It checks each candidate
+model for calls that agree on every argument but have different results.
+Each disagreement adds an implication requiring equal outputs on equal
+inputs. The search repeats within the same check budget. With an explicit
+finite domain the solver can also refute every possible choice using known
+function rows. A missing row leaves that choice open.
+
+A model supplies a default value for tuples outside its table. `get-model`
+and `get-value` use the same interpretation, including for a new tuple.
+A definition that introduces a fresh application after `check-sat` needs
+a new check before the model can be read. Use `reset` to change logics.
+All numeric bounds on the selected logic still apply. In `QF_UFIDL`,
+comparing two argument expressions may require a constraint outside
+difference logic. Such a refinement can leave the answer `unknown`.
 
 #### Difference constraints
 

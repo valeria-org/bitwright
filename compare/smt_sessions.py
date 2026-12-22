@@ -190,6 +190,51 @@ def arithmetic_sessions():
         yield Session(f"{tag}-alternate", logic, alternate, "s" + "us" * 45)
 
 
+def function_sessions():
+    for logic in ("QF_UFIDL", "QF_UFLIA", "QF_UFLRA"):
+        tag = logic[3:].lower()
+        sort = "Real" if logic == "QF_UFLRA" else "Int"
+        fn = f"(declare-fun f ({sort}) {sort})"
+        base = [fn, *declarations(2, sort)]
+        # Equal inputs force equal outputs, however many times f is applied.
+        # With different inputs the identity function satisfies the query.
+        left, right = "x0", "x1"
+        for _ in range(24):
+            left, right = f"(f {left})", f"(f {right})"
+        nested = base + [
+            f"(assert (distinct {left} {right}))", "(check-sat)",
+            "(check-sat-assuming ((= x0 x1)))", "(check-sat)",
+        ]
+        yield Session(f"{tag}-chain", logic, nested, "sus")
+
+        # A missing row can have any value. Completing the table forces f(x0) = x0+1.
+        n = 48
+        domain = " ".join(f"(= x0 {i})" for i in range(n))
+        table = base + [f"(assert (or {domain}))", "(assert (distinct (f x0) (+ x0 1)))"]
+        table += [f"(assert (= (f {i}) {i + 1}))" for i in range(n - 1)]
+        table += ["(check-sat)", "(push 1)", f"(assert (= (f {n - 1}) {n}))",
+                  "(check-sat)", "(pop 1)", "(check-sat)"]
+        yield Session(f"{tag}-table", logic, table, "sus")
+
+        # Check a fixed interpretation repeatedly, then recheck it after temporary aliases.
+        repeat = [fn, *declarations(n, sort)]
+        for i in range(n):
+            repeat += [f"(assert (= x{i} {i}))", f"(assert (= (f x{i}) {n - i}))"]
+        yield Session(f"{tag}-repeat", logic, repeat + ["(check-sat)"] * 60, "s" * 60)
+        scoped = repeat + ["(check-sat)"]
+        for i in range(n):
+            scoped += ["(push 1)", f"(assert (= (f {i}) {n - i}))", "(check-sat)", "(pop 1)"]
+        yield Session(f"{tag}-scope", logic, scoped, "s" * (n + 1))
+
+        # Predicates can use Boolean and numeric arguments in the same tuple.
+        pred = base + [
+            f"(declare-fun p ({sort} Bool) Bool)",
+            "(assert (p (+ x0 1) (< x0 x1)))", "(assert (not (p x1 true)))",
+            "(check-sat)", "(check-sat-assuming ((= x1 (+ x0 1))))", "(check-sat)",
+        ]
+        yield Session(f"{tag}-predicate", logic, pred, "sus")
+
+
 def child_seconds():
     import resource
 
@@ -260,7 +305,7 @@ def main():
     parser.add_argument("--z3", help="Optional reference executable")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=5)
-    parser.add_argument("--suite", choices=["default", "arithmetic", "all"], default="default")
+    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "all"], default="default")
     parser.add_argument("--cpu", action="store_true", help="Use child process CPU seconds on Linux")
     parser.add_argument("--jsonl", type=Path)
     args = parser.parse_args()
@@ -269,10 +314,12 @@ def main():
     if args.cpu and not sys.platform.startswith("linux"):
         parser.error("--cpu requires Linux")
     cases = []
-    if args.suite != "arithmetic":
+    if args.suite in ("default", "all"):
         cases.extend(sessions())
-    if args.suite != "default":
+    if args.suite in ("arithmetic", "all"):
         cases.extend(arithmetic_sessions())
+    if args.suite in ("functions", "all"):
+        cases.extend(function_sessions())
     commands = {"candidate": [args.candidate, "solve"]}
     if args.baseline:
         commands["baseline"] = [args.baseline, "solve"]
