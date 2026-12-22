@@ -107,6 +107,7 @@ enum Name {
     User(Rc<str>),
     Div,
     Mod,
+    RealDiv,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -400,42 +401,80 @@ impl Functions {
 }
 
 impl Theory {
-    /// On a zero divisor both operations are unspecified, but still
-    /// functions. Use the same congruence checks as for user functions.
-    /// The distinct keys cannot collide with any declared symbols.
+    /// Share a result between repeated calls. On a zero divisor the
+    /// result is unspecified, but equal inputs must still agree. Keep
+    /// integer division, remainder and real division in separate tables.
+    fn division_entry(&mut self, name: Name, args: Rc<[Argument]>) -> Result<(Form, bool), Error> {
+        let real = name == Name::RealDiv;
+        let call = Call { name, args };
+        let tables = self.functions.get_or_insert_with(|| Functions {
+            builtins_only: true,
+            ..Functions::default()
+        });
+        let (result, first) = if let Some(&v) = tables.by_call.get(&call) {
+            (v, false)
+        } else {
+            let v = self.fresh(None, real)?;
+            let f = self.functions.as_mut().expect("division functions");
+            f.by_call.insert(call.clone(), v);
+            f.calls.push((call, v));
+            (v, true)
+        };
+        let Val::Arithmetic(i) = result else {
+            unreachable!()
+        };
+        Ok((self.terms[i as usize].clone(), first))
+    }
+
     pub(super) fn div_pair(&mut self, n: &Form, d: &Form) -> Result<(Form, Form, bool), Error> {
         let args: Rc<[Argument]> =
             Rc::from([Argument::Numeric(n.clone()), Argument::Numeric(d.clone())]);
-        let mut first = false;
-        let mut term = |name| -> Result<Form, Error> {
-            let call = Call {
-                name,
-                args: args.clone(),
-            };
-            let tables = self.functions.get_or_insert_with(|| Functions {
-                builtins_only: true,
-                ..Functions::default()
-            });
-            let result = if let Some(&v) = tables.by_call.get(&call) {
-                v
-            } else {
-                first = true;
-                let v = self.fresh(None, false)?;
-                let f = self.functions.as_mut().expect("division functions");
-                f.by_call.insert(call.clone(), v);
-                f.calls.push((call, v));
-                v
-            };
-            let Val::Arithmetic(i) = result else {
-                unreachable!()
-            };
-            Ok(self.terms[i as usize].clone())
-        };
-        Ok((term(Name::Div)?, term(Name::Mod)?, first))
+        let (q, first) = self.division_entry(Name::Div, args.clone())?;
+        let (r, second) = self.division_entry(Name::Mod, args)?;
+        Ok((q, r, first || second))
+    }
+
+    pub(super) fn real_quotient(&mut self, n: &Form, d: &Form) -> Result<(Form, bool), Error> {
+        let args = Rc::from([Argument::Numeric(n.clone()), Argument::Numeric(d.clone())]);
+        self.division_entry(Name::RealDiv, args)
+    }
+
+    /// Outputs are fresh columns in dependency order. Divisions by a
+    /// known zero stay free until the congruence check.
+    pub(super) fn real_quotients(&self) -> impl Iterator<Item = (usize, &Form, &Form)> {
+        self.functions
+            .iter()
+            .flat_map(|f| f.calls.iter())
+            .filter_map(|(call, v)| {
+                if call.name != Name::RealDiv {
+                    return None;
+                }
+                let [Argument::Numeric(n), Argument::Numeric(d)] = &*call.args else {
+                    unreachable!()
+                };
+                if d.row.is_empty() {
+                    return None;
+                }
+                let Val::Arithmetic(i) = *v else {
+                    unreachable!()
+                };
+                Some((
+                    self.terms[i as usize].variable().expect("quotient column"),
+                    n,
+                    d,
+                ))
+            })
+    }
+
+    pub(super) fn real_divide_by_zero(&self, n: Number) -> Number {
+        self.zero_entry(Name::RealDiv, n)
     }
 
     pub(super) fn divide_by_zero(&self, n: Number, rem: bool) -> Number {
-        let name = if rem { Name::Mod } else { Name::Div };
+        self.zero_entry(if rem { Name::Mod } else { Name::Div }, n)
+    }
+
+    fn zero_entry(&self, name: Name, n: Number) -> Number {
         let args = [Value::Numeric(n), Value::Numeric(Number::ZERO)];
         match self
             .functions

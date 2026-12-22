@@ -42,10 +42,13 @@ pub struct Summary {
 ///
 /// An explicit `set-logic` before declarations selects integer or real difference
 /// constraints (`QF_IDL`, `QF_RDL`), linear arithmetic (`QF_LIA`, `QF_LRA`,
-/// `QF_LIRA`), or integer products and symbolic divisors (`QF_NIA`,
-/// incomplete on open domains). Add uninterpreted functions and sorts
-/// with `QF_UFIDL`, `QF_UFLIA`, `QF_UFLRA`, `QF_UFLIRA` or `QF_UFNIA`. Use `QF_ALIA` for linear integer arithmetic with
-/// arrays of sort `(Array Int Int)` or `QF_AUFLIA` to include functions over those arrays.
+/// `QF_LIRA`), integer products and symbolic divisors (`QF_NIA`,
+/// incomplete on open domains), or real products and symbolic division
+/// (`QF_NRA`). These real constraints use exact rational witnesses and a bounded refinement of
+/// linear constraints. Unresolved cases, including those requiring
+/// irrational witnesses, return `unknown`. Add uninterpreted functions and sorts
+/// with `QF_UFIDL`, `QF_UFLIA`, `QF_UFLRA`, `QF_UFLIRA`, `QF_UFNIA` or `QF_UFNRA`.
+/// Use `QF_ALIA` for linear integer arithmetic with arrays of sort `(Array Int Int)` or `QF_AUFLIA` to include functions over those arrays.
 /// These sessions allow Boolean combinations of constraints, scoped
 /// assertions, assumptions, models and cores. Numbers use checked 128-bit
 /// rational arithmetic. Scaled difference bounds must fit signed 89-bit
@@ -417,6 +420,8 @@ impl<'a> Session<'a> {
                                 | "QF_RDL"
                                 | "QF_LIA"
                                 | "QF_NIA"
+                                | "QF_NRA"
+                                | "QF_UFNRA"
                                 | "QF_UFNIA"
                                 | "QF_LRA"
                                 | "QF_LIRA"

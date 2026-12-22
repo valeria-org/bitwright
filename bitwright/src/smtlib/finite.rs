@@ -18,7 +18,11 @@ use super::super::equations::{Literal, Problem};
 
 impl Problem<'_> {
     /// Keep a domain only if *all* disjuncts force the same variable.
-    fn domain(&self, l: Literal, work: &mut Work<'_>) -> Option<(usize, Vec<Number>)> {
+    pub(in super::super) fn domain(
+        &self,
+        l: Literal,
+        work: &mut Work<'_>,
+    ) -> Option<(usize, Vec<Number>)> {
         let mut stack = vec![l];
         let mut var = None;
         let mut values = Vec::new();

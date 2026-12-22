@@ -1,6 +1,7 @@
-//! Integer products. Keep the arguments as affine forms and give each
-//! product a column. Definitions are acyclic in creation order. On a
-//! check, lower only the live definitions into a private word context.
+//! Keep the arguments of products as affine forms and give each
+//! product a column. Definitions are acyclic in creation order. Real
+//! products use linear refinement. Integer products can also lower
+//! the live definitions into a private word context.
 //! Widths are exact within each interval. Exhausting a trial interval
 //! cannot refute an open domain.
 
@@ -14,6 +15,8 @@ use std::borrow::Cow;
 #[path = "nonlinear/bounds.rs"]
 mod bounds;
 use bounds::Span;
+#[path = "nonlinear/grid.rs"]
+mod grid;
 #[path = "nonlinear/plan.rs"]
 mod plan;
 #[path = "nonlinear/probe.rs"]
@@ -170,7 +173,7 @@ impl Theory {
         let mut acc = first.clone();
         for next in vars {
             let mut key = (acc, next.clone());
-            let map = &self.products.as_ref().expect("integer products").pairs;
+            let map = &self.products.as_ref().expect("products").pairs;
             let found = map.get(&key).or_else(|| {
                 std::mem::swap(&mut key.0, &mut key.1);
                 map.get(&key)
@@ -178,9 +181,9 @@ impl Theory {
             let column = if let Some(&v) = found {
                 v
             } else {
-                self.fresh(None, false)?;
+                self.fresh(None, self.real)?;
                 let v = self.variables.len() as u32;
-                let pairs = self.products.as_mut().expect("integer products");
+                let pairs = self.products.as_mut().expect("products");
                 let key = Rc::new(key);
                 pairs.pairs.insert(key.clone(), v);
                 pairs.rows.push((v, key));
@@ -355,6 +358,12 @@ impl Encoding {
 
 type Assignment = Vec<(SymbolKey, BitVec)>;
 
+#[derive(Clone, Copy)]
+enum Search {
+    Integer,
+    RationalSample,
+}
+
 enum Trial {
     Infeasible,
     Point(Vec<Number>, Assignment),
@@ -371,7 +380,7 @@ struct Query<'a> {
 }
 
 impl Query<'_> {
-    /// Check all product definitions in integer arithmetic before mapping
+    /// Evaluate the unscaled definitions exactly before mapping
     /// the comparison keys back into the original Boolean problem.
     fn validate(
         &self,
@@ -381,9 +390,12 @@ impl Query<'_> {
     ) -> Result<bool, Error> {
         let term = |f: &Form| evaluate(&f.row, values)?.plus(f.offset);
         for (i, d) in &self.plan {
-            if let Definition::Product(pair) = d
-                && term(&pair.0)?.times(term(&pair.1)?)? != values[*i]
-            {
+            let expected = match d {
+                Definition::Input => continue,
+                Definition::Sum(f) => term(f)?,
+                Definition::Product(pair) => term(&pair.0)?.times(term(&pair.1)?)?,
+            };
+            if expected != values[*i] {
                 return Ok(false);
             }
         }
@@ -398,6 +410,7 @@ impl Query<'_> {
 
     fn words(
         &self,
+        mode: Search,
         cx: &Context,
         bits: u32,
         mut cfg: crate::solve::Config,
@@ -463,6 +476,33 @@ impl Query<'_> {
             .prove
             .max_propagations
             .min(work.limit.saturating_sub(work.propagations));
+        let point = |enc: &Encoding, model: &[(SymbolKey, BitVec)]| {
+            let values = enc.values(model, &self.plan)?;
+            for (k, v) in model {
+                if let Some(x) = keep.get_mut(k) {
+                    *x = *v;
+                }
+            }
+            Ok(Trial::Point(values, keep.into_iter().collect()))
+        };
+        if let Search::RationalSample = mode {
+            // The grid only supplies points. Skip core extraction and
+            // word-level proof passes on its very small numerators.
+            use crate::prove::{Incremental, IncrementalAnswer, Limits};
+            let mut probe = Incremental::new(cfg.prove.max_nodes);
+            let limits = Limits {
+                conflicts: cfg.prove.max_conflicts,
+                propagations: cfg.prove.max_propagations,
+            };
+            let answer = probe.solve_until(&mut enc.cx, &enc.tests, limits, work.deadline)?;
+            work.conflicts = work.conflicts.saturating_add(probe.conflicts());
+            work.propagations = work.propagations.saturating_add(probe.propagations());
+            return match answer {
+                IncrementalAnswer::Sat(model) => point(&enc, &model),
+                IncrementalAnswer::Unsat(_) => Ok(Trial::Infeasible),
+                IncrementalAnswer::Unknown(why) => Ok(Trial::Limit(why)),
+            };
+        }
         let mut words = Solver::new(cfg);
         for &e in &enc.tests {
             words.assert(&enc.cx, e)?;
@@ -470,16 +510,7 @@ impl Query<'_> {
         match words.check_within(&mut enc.cx, &[], work.deadline)? {
             Status::Unsat => Ok(Trial::Infeasible),
             Status::Unknown(why) => Ok(Trial::Limit(why)),
-            Status::Sat => {
-                let model = words.model().expect("SAT model");
-                let values = enc.values(model, &self.plan)?;
-                for (k, v) in model {
-                    if let Some(x) = keep.get_mut(k) {
-                        *x = *v;
-                    }
-                }
-                Ok(Trial::Point(values, keep.into_iter().collect()))
-            }
+            Status::Sat => point(&enc, words.model().expect("SAT model")),
         }
     }
 
@@ -504,7 +535,7 @@ impl Query<'_> {
     ) -> Result<Trial, Error> {
         let open = self.unbounded();
         if open == 0 {
-            return self.words(cx, 0, cfg, work);
+            return self.words(Search::Integer, cx, 0, cfg, work);
         }
         let explore = cfg.prove.max_conflicts >= 1024 && work.limit == u64::MAX;
         let mut widths: &[u32] = if !explore {
@@ -533,7 +564,7 @@ impl Query<'_> {
                 } else {
                     3
                 };
-                match self.words(cx, bits, small, work) {
+                match self.words(Search::Integer, cx, bits, small, work) {
                     Ok(t @ Trial::Point(..)) => return Ok(t),
                     Ok(Trial::Infeasible) => {
                         widths = &widths[widths.partition_point(|&w| w <= bits)..]
@@ -564,7 +595,7 @@ impl Query<'_> {
             if work.expired() {
                 return Ok(Trial::Limit(Unknown::Deadline));
             }
-            match self.words(cx, bits, cfg.clone(), work)? {
+            match self.words(Search::Integer, cx, bits, cfg.clone(), work)? {
                 Trial::Infeasible => continue,
                 other => return Ok(other),
             }
@@ -583,7 +614,7 @@ impl Theory {
         ps: &[Expr],
         work: &mut Work<'_>,
     ) -> Result<Option<Status>, Error> {
-        let products = self.products.as_ref().expect("integer products");
+        let products = self.products.as_ref().expect("products");
         let ids = cx.symbols_in(ps)?;
         let active: Vec<_> = ids
             .iter()
@@ -601,6 +632,41 @@ impl Theory {
         );
         if !products.rows.iter().any(|(i, _)| live[*i as usize]) {
             return Ok(None);
+        }
+        // Integer interval propagation, rounding, cuts and finite word
+        // domains are all inapplicable to real variables.
+        if self.real {
+            let answer = relax::real::attempt(cx, solver, ps, self, &active, &live, work);
+            let answer = match answer {
+                Err(why @ Unknown::Unsupported(_)) => {
+                    grid::witness(cx, solver, ps, self, &active, &live, work)
+                        .map(Some)
+                        .ok_or(why)
+                }
+                other => other,
+            };
+            return match answer {
+                Ok(Some(values)) => {
+                    // A long get-value list can read many products. The
+                    // validated prefix needs no per-term recomputation.
+                    let products = self.products.as_mut().expect("products");
+                    products.ready = products
+                        .rows
+                        .iter()
+                        .take_while(|(i, _)| live[*i as usize])
+                        .last()
+                        .map_or(0, |(i, _)| *i as usize);
+                    self.values = values;
+                    Ok(Some(Status::Sat))
+                }
+                Ok(None) => solver.arithmetic_decision(
+                    cx,
+                    ps,
+                    Err((0..ps.len()).collect()),
+                    DecidedBy::RealProducts,
+                ),
+                Err(why) => Ok(Some(solver.arithmetic_unknown(why))),
+            };
         }
         let mut cfg = solver.config().clone();
         cfg.prove.max_conflicts = cfg.prove.max_conflicts.saturating_sub(work.conflicts);

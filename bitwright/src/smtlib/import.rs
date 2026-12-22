@@ -1738,7 +1738,7 @@ impl<'a, 's> State<'a, 's> {
         }
         if sort == Sort::Real {
             return Err(Error::Unsupported(
-                "Real variables require QF_RDL or QF_LRA".into(),
+                "Real variables require a real arithmetic logic".into(),
             ));
         }
         if sort == Sort::Int {

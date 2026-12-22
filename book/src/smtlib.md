@@ -163,6 +163,8 @@ quantifier-free fragments. Use `reset` to change logic.
 | `QF_NIA` | `Int` | `(= (* width height) 84)` |
 | `QF_UFNIA` | `Int` | `(= (price (* width height)) 50)` |
 | `QF_LRA` | `Real` | `(< (+ x (* 1.5 y)) 10)` |
+| `QF_NRA` | `Real` | `(<= (+ (* x x) (* y y)) 1)` |
+| `QF_UFNRA` | `Real` | `(= (cost (* x y)) 0.5)` |
 | `QF_LIRA` | `Int`, `Real` | `(= (to_int price) units)` |
 | `QF_UFIDL` | `Int` | `(<= (- (finish task) start) 8)` |
 | `QF_UFLIA` | `Int` | `(= (+ (cost a) (* 2 (cost b))) 17)` |
@@ -181,7 +183,7 @@ bit-vector expressions.
 
 #### Functions over numbers
 
-Choose `QF_UFIDL`, `QF_UFLIA`, `QF_UFLRA`, `QF_UFLIRA` or `QF_UFNIA` to add uninterpreted
+Choose `QF_UFIDL`, `QF_UFLIA`, `QF_UFLRA`, `QF_UFLIRA`, `QF_UFNIA` or `QF_UFNRA` to add uninterpreted
 functions, predicates and abstract sorts. Function arguments and results
 can use `Bool`, the logic's numeric sorts and declared sorts of arity zero.
 For chains of applications, the solver can give independent groups of
@@ -462,7 +464,7 @@ satisfy the original constraints. Exhausting a trial range without a
 witness yields `unknown`. General nonlinear integer search is incomplete.
 The same numeric representation limits apply as for linear integer arithmetic.
 
-Use `QF_UFNIA` for functions over integer products. Both nonlinear
+Use `QF_UFNIA` for functions over integer products. Both nonlinear integer
 logics allow symbolic divisors in `div` and `mod`. For a nonzero
 divisor `d`, the quotient `q` and remainder `r` are the unique integers
 satisfying `x = d*q + r` and `0 <= r < abs(d)`.
@@ -484,6 +486,36 @@ Each operation must give the same answer on equal arguments. For
 example, after asserting `(= (div x 0) 7)`, a check with `x = 3` and
 `(distinct (div 3 0) 7)` is unsatisfiable. The value of `(mod x 0)`
 is independent. Use `get-value` to query those terms in a model.
+
+#### Real products and symbolic division
+
+Use `QF_NRA` for products and quotients of real expressions. Add
+uninterpreted functions and sorts with `QF_UFNRA`. This example asks
+whether two coordinates in a disk can have a product greater than one.
+
+```smt2
+(set-logic QF_NRA)
+(declare-const x Real)
+(declare-const y Real)
+(assert (<= (+ (* x x) (* y y)) 2))
+(check-sat-assuming ((> (* x y) 1)))
+(check-sat-assuming ((= x 1) (= y 1)))
+(get-value ((* x y) (/ y x)))
+```
+
+The first answer is `unsat` because `(x - y)² >= 0` implies
+`2xy <= x² + y²`. The second answer is `sat`. Both values are one.
+Division by zero has an unspecified result. Equal inputs must still
+give equal results. For example, an assertion that `(/ x y)` equals
+two only implies `x = 2y` when `y` is nonzero.
+
+The solver first relaxes products to linear constraints. It can rule
+out combinations using polynomial identities, sign and interval bounds,
+and exact bounds on polynomial coefficients over a box. It also searches
+for rational assignments and checks them against the original constraints.
+The search is incomplete. In particular, `(= (* x x) 2)` has only irrational
+solutions, so this version answers `unknown`. Exhausting the rational
+search alone never establishes `unsat`.
 
 #### Mixed integers and reals
 

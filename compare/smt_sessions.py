@@ -642,6 +642,72 @@ def nonlinear_sessions():
     ], "su" * 32)
 
 
+def real_product_sessions():
+    """Solve exact real product, quotient, inequality and congruence problems."""
+    xy = ["(declare-const x Real)", "(declare-const y Real)"]
+    yield Session("real-hyperbola", "QF_NRA", [
+        *xy, "(assert (= (* x y) (/ 5 7)))", "(check-sat)",
+        "(push 1)", "(assert (= y 0))", "(check-sat)", "(pop 1)",
+        "(check-sat-assuming ((= x (- 5))))",
+    ], "sus")
+    yield Session("real-algebraic-sign", "QF_NRA", [
+        *xy, "(assert (= (* x x) 2))", "(assert (= y (* x x x)))",
+        "(assert (distinct y (* 2 x)))",
+    ], "u")
+    yield Session("real-tangent", "QF_NRA", [
+        *xy, "(assert (< (+ (* x x) (* y y) 2) (* 2 (+ x y))))",
+    ], "u")
+    yield Session("real-radius", "QF_NRA", [
+        *xy, "(assert (<= (+ (* x x) (* y y)) 2))",
+        "(check-sat-assuming ((= x 1) (= y 1)))",
+        "(check-sat-assuming ((> (* x y) 1)))",
+        "(check-sat-assuming ((< (* x y) (- 1))))",
+        "(check-sat-assuming ((= x (- 1)) (= y 1)))",
+    ], "suus")
+    yield Session("real-signed-product", "QF_NRA", [
+        *xy, "(assert (< x (- 2)))", "(assert (> y 3))",
+        "(check-sat-assuming ((= x (- 3)) (= y 4)))",
+        "(check-sat-assuming ((>= (* x y) (- 6))))",
+    ], "su")
+    yield Session("real-project", "QF_NRA", [
+        *xy, "(declare-const z Real)", "(assert (= z (* x x)))",
+        "(assert (= y (* x z)))", "(assert (= z 3))", "(assert (< y (* 3 x)))",
+    ], "u")
+    yield Session("real-quartic", "QF_NRA", [
+        "(declare-const x Real)", "(define-fun y () Real (* x x))",
+        "(assert (< (+ (* y y) (* 6 y) 9) 0))",
+    ], "u")
+    yield Session("real-zero-quotient", "QF_NRA", [
+        *xy, "(assert (= y 0))", "(assert (= (/ (+ x 1) y) 7))", "(check-sat)",
+        "(push 1)", "(assert (= x 4))", "(assert (distinct (/ 5 y) 7))",
+        "(check-sat)", "(pop 1)", "(check-sat)",
+    ], "sus")
+    yield Session("real-cancellation", "QF_NRA", [
+        *xy, "(assert (= (* 5 y) (* 3 x)))", "(assert (distinct x 0))",
+        "(assert (distinct (/ y x) (/ 3 5)))",
+    ], "u")
+    yield Session("real-guarded-bounds", "QF_NRA", [
+        *xy, "(declare-const b Bool)", "(assert (or b (>= (* x x) 4)))",
+        "(assert (or b (< (* x x) 4)))",
+        "(check-sat-assuming (b))", "(check-sat-assuming ((not b)))", "(check-sat)",
+    ], "sus")
+    yield Session("real-functions", "QF_UFNRA", [
+        *xy, "(declare-fun f (Real) Real)", "(assert (= x (/ 3 7)))",
+        "(assert (= y (* x x)))", "(assert (= (f y) 2))",
+        "(check-sat)", "(check-sat-assuming ((distinct (f (/ 9 49)) 2)))",
+        "(check-sat-assuming ((= (* (f y) x) (/ 6 7))))",
+    ], "sus")
+    for n in (4, 12, 24):
+        body = declarations(n, "Real")
+        for i in range(n):
+            key = f"x{i}"
+            body.extend([f"(assert (= (* {key} {key}) 0.25))",
+                         f"(assert (> {key} 0))"])
+        body.extend(["(check-sat)", f"(check-sat-assuming ((distinct x0 x{n-1})))",
+                     "(check-sat-assuming ((= x0 0.5)))"])
+        yield Session(f"real-squares-{n}", "QF_NRA", body, "sus")
+
+
 def division_sessions():
     pair = ["(declare-const x Int)", "(declare-const d Int)"]
     terms = ["(define-fun q () Int (div x d))", "(define-fun r () Int (mod x d))"]
@@ -777,7 +843,7 @@ def main():
     parser.add_argument("--z3", help="Optional reference executable")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=5)
-    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "scheduling", "discrete", "closure", "memory", "all"], default="default")
+    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "scheduling", "discrete", "closure", "memory", "real-products", "all"], default="default")
     parser.add_argument("--cpu", action="store_true", help="Use child process CPU seconds on Linux")
     parser.add_argument("--jsonl", type=Path)
     args = parser.parse_args()
@@ -810,6 +876,8 @@ def main():
         cases.extend(closure_sessions())
     if args.suite in ("memory", "all"):
         cases.extend(memory_sessions())
+    if args.suite in ("real-products", "all"):
+        cases.extend(real_product_sessions())
     commands = {"candidate": [args.candidate, "solve"]}
     if args.baseline:
         commands["baseline"] = [args.baseline, "solve"]

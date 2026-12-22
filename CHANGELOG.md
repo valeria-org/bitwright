@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.48.0
+
+- Support real multiplication and symbolic division in SMT-LIB sessions with `QF_NRA` and `QF_UFNRA`. Check rational witnesses exactly, including values of function applications and division by zero. Questions that require irrational witnesses return `unknown`.
+- Prove inequalities using product identities, sign constraints, interval bounds and Bernstein coefficients. Refine linear constraints with the sign of a symbolic divisor, preserving the separate case where it is zero.
+- Add a [comparison suite](compare/README.md#smt-lib-session-comparison) covering real products, quotients, polynomial identities, strict bounds and scoped queries.
+
 ## 0.47.0
 
 - Solve more array problems before bit-blasting. Check when writes can commute, when a read must keep its old value and when a set of conditional exchanges preserves order or retains each original value. These proofs account for aliases and address wraparound.

@@ -344,6 +344,8 @@ pub enum DecidedBy {
     Linear,
     /// Integer products via range propagation and finite word constraints.
     IntegerProducts,
+    /// Real products via exact rational witnesses and linear relaxations.
+    RealProducts,
     /// Comparisons decided as a graph of finite word orders.
     Order,
     /// Boolean search with congruence closure on equality terms.

@@ -1,4 +1,4 @@
-//! Euclidean integer division. An auxiliary integer
+//! Euclidean integer division and exact real quotients. An auxiliary integer
 //! q is uniquely defined by 0 <= t - d*q < d, for positive constant d.
 //! Quotient, remainder, and divisibility can all use the same definition.
 //! Nonlinear sessions allow symbolic divisors of either sign. Keep
@@ -116,10 +116,53 @@ impl State<'_, '_> {
         }
     }
 
-    fn zero_integer(&mut self, f: &Form) -> Result<Expr, Error> {
+    fn numeric_zero(&mut self, f: &Form) -> Result<Expr, Error> {
         let le = self.arithmetic_atom(f, false)?;
         let ge = self.arithmetic_atom(&f.scaled(Number::MINUS_ONE)?, false)?;
         self.cx.bin(BinOp::And, le, ge)
+    }
+
+    /// For real terms, d*q = n uniquely determines q whenever d != 0.
+    /// The guard also matters for x/x and 0/x. Even a quotient that
+    /// cancels completely has an independent value if its divisor vanishes.
+    pub(super) fn divide_real(&mut self, n: &Form, d: &Form) -> Result<Form, Error> {
+        if d.row.is_empty() && d.offset != Number::ZERO {
+            return n.scaled(Number::ONE.divide(d.offset)?);
+        }
+        let t = self.env.arithmetic.as_mut().expect("arithmetic");
+        if self.model.is_some() {
+            let value = |f: &Form| evaluate(&f.row, &t.model_values(&f.row)?)?.plus(f.offset);
+            let x = value(n)?;
+            let y = value(d)?;
+            return Ok(Form::constant(if y == Number::ZERO {
+                t.real_divide_by_zero(x)
+            } else {
+                x.divide(y)?
+            }));
+        }
+        let (q, first) = t.real_quotient(n, d)?;
+        if first && !d.row.is_empty() {
+            // If n is a constant multiple of d, avoid introducing a
+            // nonlinear product. Cross-check the entire affine form.
+            let multiple = n
+                .row
+                .first()
+                .map_or(Some(Number::ZERO), |&(_, c)| c.divide(d.row[0].1).ok())
+                .filter(|&k| d.scaled(k).is_ok_and(|f| f == *n));
+            let residual = if let Some(k) = multiple {
+                Form::sum(&[q.clone(), Form::constant(k)], true)?
+            } else {
+                let product = t.multiply(&[d.clone(), q.clone()], false)?;
+                Form::sum(&[n.clone(), product], true)?
+            };
+            let zero = self.numeric_zero(d)?;
+            let equation = self.numeric_zero(&residual)?;
+            self.env
+                .out
+                .assertions
+                .push(self.cx.bin(BinOp::Or, zero, equation)?);
+        }
+        Ok(q)
     }
 
     /// d != 0 implies n = d*q + r and 0 <= r < |d|. These conditions
@@ -147,20 +190,20 @@ impl State<'_, '_> {
         if first && !d.row.is_empty() {
             let product = t.multiply(&[d.clone(), q.clone()], false)?;
             let residual = Form::sum(&[n.clone(), product, r.clone()], true)?;
-            let zero = self.zero_integer(d)?;
+            let zero = self.numeric_zero(d)?;
             let t = self.env.arithmetic.as_mut().expect("arithmetic");
             if let Some(old) = t
                 .products
                 .as_mut()
                 .and_then(|p| p.division(n, d, &q, &r, zero))
             {
-                let eq = self.zero_integer(&Form::sum(&[r.clone(), old], true)?)?;
+                let eq = self.numeric_zero(&Form::sum(&[r.clone(), old], true)?)?;
                 self.env
                     .out
                     .assertions
                     .push(self.cx.bin(BinOp::Or, zero, eq)?);
             }
-            let equation = self.zero_integer(&residual)?;
+            let equation = self.numeric_zero(&residual)?;
             let nonnegative = self.arithmetic_atom(&r.scaled(Number::MINUS_ONE)?, false)?;
             let positive =
                 self.arithmetic_atom(&Form::sum(&[r.clone(), d.clone()], true)?, true)?;

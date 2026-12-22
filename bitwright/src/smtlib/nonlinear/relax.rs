@@ -11,14 +11,28 @@ use super::{
 
 #[path = "order.rs"]
 mod order;
-struct Relaxation {
+#[path = "real.rs"]
+pub(super) mod real;
+
+struct Relaxation<const REAL: bool = false> {
     cx: Context,
     roots: Vec<Expr>,
     atoms: Vec<(Atom, Expr)>,
     keys: HashMap<Atom, Expr>,
 }
 
-impl Relaxation {
+fn plane(x: &Form, y: &Form, a: Number, b: Number) -> Result<Form, Error> {
+    Form::sum(
+        &[
+            x.scaled(b)?,
+            y.scaled(a)?,
+            Form::constant(a.times(b)?.negate()?),
+        ],
+        false,
+    )
+}
+
+impl<const REAL: bool> Relaxation<REAL> {
     fn new(cx: &Context, ps: &[Expr], active: &[(&Atom, Expr)]) -> Result<Self, Error> {
         let mut words = Context::new();
         let roots = words.import(cx, ps)?;
@@ -44,11 +58,11 @@ impl Relaxation {
         if f.row.is_empty() {
             return self.cx.bool(f.offset.num <= 0);
         }
-        let atom = f.atom(false, false)?;
+        let atom = f.atom(false, REAL)?;
         if let Some(&v) = self.keys.get(&atom) {
             return Ok(v);
         }
-        if let Some(&v) = self.keys.get(&atom.opposite(false)?) {
+        if let Some(&v) = self.keys.get(&atom.opposite(REAL)?) {
             return self.cx.not(v);
         }
         let e = self.cx.fresh_symbol(Width::W1)?;
@@ -68,7 +82,9 @@ impl Relaxation {
         self.roots.push(self.cx.bin(BinOp::Or, no, conclusion)?);
         Ok(())
     }
+}
 
+impl Relaxation<false> {
     /// For signed factors a,b >= 1, (a-1)(b-1) >= 0. For a fixed
     /// factor, in particular -1, 0, or 1, the product is linear.
     fn signs(&mut self, x: &Form, y: &Form, p: &Form) -> Result<(), Error> {
@@ -105,8 +121,10 @@ impl Relaxation {
         }
         Ok(())
     }
+}
 
-    /// Over the integers p - (a*y + b*x - a*b) = (x-a)*(y-b).
+impl<const REAL: bool> Relaxation<REAL> {
+    /// Both domains satisfy p - (a*y + b*x - a*b) = (x-a)*(y-b).
     /// The signs of these differences determine the correct side
     /// of the plane. Both guards for a violated bound hold at (a,b).
     fn separate(
@@ -118,14 +136,7 @@ impl Relaxation {
         b: Number,
         lower: bool,
     ) -> Result<(), Error> {
-        let plane = Form::sum(
-            &[
-                x.scaled(b)?,
-                y.scaled(a)?,
-                Form::constant(a.times(b)?.negate()?),
-            ],
-            false,
-        )?;
+        let plane = plane(x, y, a, b)?;
         let cut = if lower {
             self.le(&plane, p)?
         } else {
@@ -156,21 +167,24 @@ impl Relaxation {
         work: &mut Work<'_>,
         cap: usize,
         conflicts: u64,
-    ) -> Option<Trial> {
+    ) -> Result<Trial, super::Unknown> {
         let active: Vec<_> = self.atoms.iter().map(|(a, e)| (a, *e)).collect();
         let solution = linear::solve(
             &mut self.cx,
             &self.roots,
             &active,
             n,
-            linear::Domain::Integer,
+            if REAL {
+                linear::Domain::Real
+            } else {
+                linear::Domain::Integer
+            },
             linear::Input::Relaxation,
             work,
             cap,
             conflicts,
-        )
-        .ok()?;
-        Some(match solution {
+        )?;
+        Ok(match solution {
             None => Trial::Infeasible,
             Some((values, bools)) => Trial::Point(values, bools),
         })
@@ -185,7 +199,7 @@ pub(super) fn attempt(
 ) -> Option<Trial> {
     let (plan, bounds) = (&query.plan, &query.bounds);
     let n = bounds.len();
-    let mut r = Relaxation::new(cx, query.roots, &query.active).ok()?;
+    let mut r = Relaxation::<false>::new(cx, query.roots, &query.active).ok()?;
     let cap = limits.max_nodes;
     let conflicts = (limits.max_conflicts / 4).min(4096);
     // Quotient identities and positive products often benefit from
@@ -200,7 +214,7 @@ pub(super) fn attempt(
         if r.cx.len() > cap || work.expired() {
             return None;
         }
-        let trial = r.solve(n, work, cap, conflicts)?;
+        let trial = r.solve(n, work, cap, conflicts).ok()?;
         let Trial::Point(values, _) = &trial else {
             return Some(trial);
         };

@@ -279,12 +279,17 @@ impl Theory {
         let functions = logic.starts_with("QF_UF") || logic == "QF_AUFLIA";
         let arrays = matches!(logic, "QF_ALIA" | "QF_AUFLIA");
         Self {
-            real: mixed || matches!(logic, "QF_RDL" | "QF_LRA" | "QF_UFLRA"),
+            real: mixed
+                || matches!(
+                    logic,
+                    "QF_RDL" | "QF_LRA" | "QF_UFLRA" | "QF_NRA" | "QF_UFNRA"
+                ),
             linear: !matches!(logic, "QF_IDL" | "QF_UFIDL" | "QF_RDL"),
             functions: functions.then(Default::default),
             arrays: arrays.then(Default::default),
             mixed: mixed.then(Default::default),
-            products: matches!(logic, "QF_NIA" | "QF_UFNIA").then(Default::default),
+            products: matches!(logic, "QF_NIA" | "QF_UFNIA" | "QF_NRA" | "QF_UFNRA")
+                .then(Default::default),
             ..Self::default()
         }
     }
@@ -669,12 +674,20 @@ impl<'s> State<'_, 's> {
                 }
                 result
             }
+            "/" if real && theory.products.is_some() => {
+                let mut result = terms[0].clone();
+                for divisor in &terms[1..] {
+                    result = self.divide_real(&result, divisor)?;
+                }
+                result
+            }
             "/" if real
-                && terms.len() == 2
-                && terms[1].row.is_empty()
+                && terms[1..].iter().all(|d| d.row.is_empty())
                 && (linear || terms[0].row.is_empty()) =>
             {
-                terms[0].scaled(Number::ONE.divide(terms[1].offset)?)?
+                terms[1..].iter().try_fold(terms[0].clone(), |f, d| {
+                    f.scaled(Number::ONE.divide(d.offset)?)
+                })?
             }
             "*" if theory.products.is_some() => {
                 let read = self.model.is_some();
