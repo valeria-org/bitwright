@@ -70,6 +70,35 @@ says which:
    equalities explain the conflict. On conjunctions of array equalities
    and disequalities the solver can enumerate possible equalities among
    indices and compare the resulting cells.
+   For example, two stores may exchange places if their addresses
+   cannot coincide, or if they must write the same value whenever
+   the addresses coincide. In a read after many writes, subtracting
+   the base address at the original bit width keeps the alias test
+   valid when the address wraps.
+
+   The solver can also prove that a short range is sorted. If adjacent
+   outputs are inverted, some threshold separates them. Marking each
+   value below that threshold turns a minimum into Boolean OR and a
+   maximum into Boolean AND. Comparisons between values on the same
+   side can go either way. A separate proof tracks all copies of a
+   potentially missing value through reads, writes and conditional
+   exchanges. The latter proves presence, which by itself says nothing
+   about multiplicities. When the simplified question admits a possible
+   counterexample, the solver continues with the original constraints.
+
+   A small array holding words that only pass through bitwise
+   operations can sometimes be checked with one bit per cell. Every
+   true equality holds at each bit. A disequality has at least one
+   differing bit, but two disequalities may require different bits.
+   This proof checks how many differences any satisfying branch needs
+   and applies only if one witness suffices across all assertions.
+   Addresses and control signals must be independent of that choice.
+
+   For a disjunction of output differences, the solver may first give
+   each distinct array read or wide arithmetic operation an arbitrary
+   result. If no output can differ even with this extra freedom, the
+   original disjunction is unsatisfiable. The individual checks share
+   a SAT solver and retain the clauses learned on earlier outputs.
 7. **Boolean clauses** in a large conjunction can go directly to the native
    SAT solver. When positive clauses need one choice each and pairwise
    exclusions group the choices into mutually exclusive sets, the solver can

@@ -859,7 +859,8 @@ impl Splitter<'_> {
         bool_cut: Option<&Cut>,
     ) -> Result<Option<Case>, Error> {
         let max_vals = self.cfg.max_domain_values.min(HARD_MAX_DOMAIN_VALUES);
-        if max_vals < 2 || self.spent_out() {
+        // Domain cuts use scalar samples to check variation.
+        if max_vals < 2 || self.spent_out() || cx.has_arrays(node.index()) {
             return Ok(None);
         }
         let walk_cap = self
@@ -869,6 +870,19 @@ impl Splitter<'_> {
             .min(SELECTOR_WALK as u64) as usize;
         if walk_cap < 4 {
             return Ok(None);
+        }
+        if let Some(a) = active {
+            // Reaching constraints can refer to an array even when the
+            // candidate itself is scalar. Their values cannot be sampled
+            // without a concrete interpretation of that array.
+            if a.len() > walk_cap {
+                return Ok(None);
+            }
+            for (_, c, _) in a.constraints() {
+                if cx.has_arrays(cx.id(c)?) {
+                    return Ok(None);
+                }
+            }
         }
         let root = cx.id(node)?;
         let mut seen: crate::hash::IdMap<u32, ()> = crate::hash::IdMap::default();

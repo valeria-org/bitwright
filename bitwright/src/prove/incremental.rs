@@ -280,6 +280,16 @@ impl<B: Backend> Incremental<B> {
         predicates: &[Expr],
         limits: Limits,
     ) -> Result<Answer, Error> {
+        self.solve_until(cx, predicates, limits, None)
+    }
+
+    pub(crate) fn solve_until(
+        &mut self,
+        cx: &mut Context,
+        predicates: &[Expr],
+        limits: Limits,
+        deadline: Option<crate::engine::Deadline<'_>>,
+    ) -> Result<Answer, Error> {
         self.last_array_model = None;
         let ids = cx.ids(predicates)?;
         let arena = cx.arena_revision().0;
@@ -426,6 +436,7 @@ impl<B: Backend> Incremental<B> {
                             &model,
                             Some(&inputs.array_filter),
                             allowed,
+                            deadline,
                         ) {
                             Err(why) => return Ok(Answer::Unknown(why)),
                             Ok(arrays::RefineResult::Refined) => {
@@ -453,12 +464,15 @@ impl<B: Backend> Incremental<B> {
                     // Slices are cheap for small models. With many inputs a linear
                     // key search per symbol would make replay quadratic.
                     let vals = if out.len() <= 32 {
-                        cx.eval_with_arrays(predicates, &out[..], &arr_model)?
+                        cx.eval_with_arrays_until(predicates, &out[..], &arr_model, deadline)?
                     } else {
                         let map: std::collections::HashMap<_, _> =
                             out.iter().map(|(key, value)| (key, value)).collect();
                         let env = crate::FnEnv(|key: &SymbolKey, _| map.get(key).map(|&&v| v));
-                        cx.eval_with_arrays(predicates, &env, &arr_model)?
+                        cx.eval_with_arrays_until(predicates, &env, &arr_model, deadline)?
+                    };
+                    let Some(vals) = vals else {
+                        return Ok(Answer::Unknown(Unknown::Deadline));
                     };
                     if vals.iter().all(|v| !v.is_zero()) {
                         if inputs.arrays {

@@ -669,7 +669,8 @@ impl Solver {
 
     /// [`check_assuming`](Self::check_assuming), stopping once the deadline passes with
     /// [`Unknown::Deadline`]. The clock is read between attempts and every few thousand
-    /// conflicts of native search. Native simplification and word enumeration also poll it.
+    /// conflicts of native search. Native simplification, word enumeration,
+    /// array refinement and array model replay also poll it.
     /// Circuit construction and external backends can still overrun the deadline; bound
     /// their work with [`prove::Config::max_nodes`] and the search limits.
     pub fn check_within(
@@ -697,7 +698,7 @@ impl Solver {
             self.last = None;
             self.cache = Cache::default();
         }
-        let skip = match self.reuse(cx, assumptions)? {
+        let skip = match self.reuse(cx, assumptions, deadline)? {
             witness::Reuse::Holds => {
                 self.accept_last_model();
                 return Ok(Status::Sat);
@@ -931,16 +932,34 @@ impl Solver {
             .as_ref()
             .map(|m| witness::project(cx, es, m))
             .transpose()?;
-        if let Some(m) = old.as_ref()
-            && holds_with_arrays(cx, es, m, self.array_model.as_deref().unwrap_or(&[]))?
-        {
-            return Ok((
-                Ok(old),
-                None, // The merged model already contains this slice's old arrays.
-                DecidedBy::LastModel,
-                Some(Tier::Model),
-                None,
-            ));
+        if let Some(m) = old.as_ref() {
+            match holds_with_arrays_until(
+                cx,
+                es,
+                m,
+                self.array_model.as_deref().unwrap_or(&[]),
+                deadline,
+            )? {
+                Some(true) => {
+                    return Ok((
+                        Ok(old),
+                        None, // The merged model already contains this slice's old arrays.
+                        DecidedBy::LastModel,
+                        Some(Tier::Model),
+                        None,
+                    ));
+                }
+                Some(false) => {}
+                None => {
+                    return Ok((
+                        Err(Unknown::Deadline),
+                        None,
+                        DecidedBy::LastModel,
+                        None,
+                        None,
+                    ));
+                }
+            }
         }
         let old = old.as_deref();
         // The local cache stores only word assignments. An array
@@ -1266,7 +1285,7 @@ impl Solver {
                 // no evidence about the circuit in a later session.
                 name.tried_kept = can_search(&quick);
             }
-            if let Some((decided, arr_m)) = self.kept_attempt(cx, es, &quick)? {
+            if let Some((decided, arr_m)) = self.kept_attempt(cx, es, &quick, deadline)? {
                 return self.finish_slice(
                     cx,
                     es,
@@ -1743,21 +1762,29 @@ impl Solver {
         };
         let predicate = cx.un(UnOp::Not, left)?;
         let mut circuit = prove::Incremental::on((make.0)(), cfg.max_nodes);
-        Ok(match circuit.solve(cx, &[predicate], cfg.limits())? {
-            // Equal to `all` everywhere: a model of one is a model of the other.
-            prove::IncrementalAnswer::Sat(m) => {
-                let arr_m = circuit.array_model().cloned();
-                if holds_with_arrays(cx, &[all], &m, arr_m.as_deref().unwrap_or(&[]))? {
-                    Ok(Some((m, arr_m)))
-                } else {
-                    Err(Unknown::Unsupported(
-                        "the backend's model does not hold".into(),
-                    ))
+        Ok(
+            match circuit.solve_until(cx, &[predicate], cfg.limits(), deadline)? {
+                // Equal to `all` everywhere: a model of one is a model of the other.
+                prove::IncrementalAnswer::Sat(m) => {
+                    let arr_m = circuit.array_model().cloned();
+                    match holds_with_arrays_until(
+                        cx,
+                        &[all],
+                        &m,
+                        arr_m.as_deref().unwrap_or(&[]),
+                        deadline,
+                    )? {
+                        Some(true) => Ok(Some((m, arr_m))),
+                        Some(false) => Err(Unknown::Unsupported(
+                            "the backend's model does not hold".into(),
+                        )),
+                        None => Err(Unknown::Deadline),
+                    }
                 }
-            }
-            prove::IncrementalAnswer::Unsat(_) => Ok(None),
-            prove::IncrementalAnswer::Unknown(why) => Err(why),
-        })
+                prove::IncrementalAnswer::Unsat(_) => Ok(None),
+                prove::IncrementalAnswer::Unknown(why) => Err(why),
+            },
+        )
     }
 
     /// The quick attempt on the kept circuit: its answer when it has one worth having (a
@@ -1768,6 +1795,7 @@ impl Solver {
         cx: &mut Context,
         es: &[Expr],
         quick: &prove::Config,
+        deadline: Option<Deadline<'_>>,
     ) -> Result<Option<(prove::IncrementalAnswer, Option<crate::ArrayModel>)>, Error> {
         if (self.circuit.as_ref()).is_some_and(|c| c.nodes() > self.cfg.incremental_nodes) {
             self.circuit = None;
@@ -1781,17 +1809,21 @@ impl Solver {
                 .with_question_nodes(quick.max_nodes)
         });
         let before = circuit.conflicts();
-        let answer = circuit.solve(cx, es, quick.limits())?;
+        let answer = circuit.solve_until(cx, es, quick.limits(), deadline)?;
         let arr_m = circuit.array_model().cloned();
         self.kept_conflicts = circuit
             .exact_conflicts()
             .then(|| circuit.conflicts().saturating_sub(before));
         Ok(match answer {
-            prove::IncrementalAnswer::Sat(ref m)
-                if !holds_with_arrays(cx, es, m, arr_m.as_deref().unwrap_or(&[]))? =>
-            {
-                None
+            prove::IncrementalAnswer::Sat(ref m) => {
+                match holds_with_arrays_until(cx, es, m, arr_m.as_deref().unwrap_or(&[]), deadline)?
+                {
+                    Some(true) => Some((answer, arr_m)),
+                    Some(false) => None,
+                    None => Some((prove::IncrementalAnswer::Unknown(Unknown::Deadline), None)),
+                }
             }
+            prove::IncrementalAnswer::Unknown(Unknown::Deadline) => Some((answer, None)),
             prove::IncrementalAnswer::Unknown(_) => None,
             decided => Some((decided, arr_m)),
         })
@@ -3402,7 +3434,30 @@ impl Solver {
                     .map(|(_, &pair)| pair)
                     .collect();
                 let rest: Vec<Expr> = rest_items.iter().map(|&(_, e)| e).collect();
-                match inc.solve(cx, &rest, quick.limits())? {
+                // Native array and function queries can be cheap in the
+                // equality solver but expensive as bit-vector circuits.
+                // Try the same representation while deleting premises.
+                // Only a proof on this exact subset permits a deletion.
+                let mut probe = quick;
+                let native = self.cfg.congruence
+                    && self.cfg.backend.is_none()
+                    && self.cfg.simplifier.is_none()
+                    && self.cfg.prove.simplify
+                    && !self.cfg.prove.certificate
+                    && !quick.certificate
+                    && rest.iter().any(|e| cx.has_arrays(e.index()));
+                let decision = if native {
+                    probe.simplify = true;
+                    equality::attempt(cx, &rest, &mut probe, None, true)?
+                } else {
+                    None
+                };
+                let result = if let Some((answer, _)) = decision {
+                    answer
+                } else {
+                    inc.solve(cx, &rest, probe.limits())?
+                };
+                match result {
                     prove::IncrementalAnswer::Unsat(sub) => {
                         let prev_before = core[..i].to_vec();
                         core = sub.into_iter().map(|k| rest_items[k]).collect();
@@ -5670,6 +5725,16 @@ fn holds_with_arrays(
     model: &[(crate::SymbolKey, BitVec)],
     arrays: &[(crate::SymbolKey, crate::ConcreteArray)],
 ) -> Result<bool, Error> {
+    Ok(holds_with_arrays_until(cx, ps, model, arrays, None)?.expect("untimed evaluation"))
+}
+
+fn holds_with_arrays_until(
+    cx: &mut Context,
+    ps: &[Expr],
+    model: &[(crate::SymbolKey, BitVec)],
+    arrays: &[(crate::SymbolKey, crate::ConcreteArray)],
+    deadline: Option<Deadline<'_>>,
+) -> Result<Option<bool>, Error> {
     let map: HashMap<&crate::SymbolKey, BitVec> = model.iter().map(|(k, v)| (k, *v)).collect();
     if cx.any_declared() {
         for sym in cx.symbols_in(ps)? {
@@ -5682,13 +5747,14 @@ fn holds_with_arrays(
                 .filter(|v| v.width() == w)
                 .unwrap_or_else(|| default_for_symbol(cx, &k, w));
             if !satisfies_declared(cx, &k, &v) {
-                return Ok(false);
+                return Ok(Some(false));
             }
         }
     }
-    Ok(eval_in_map_with_arrays(cx, ps, &map, arrays)?
-        .iter()
-        .all(|v| !v.is_zero()))
+    let env = model_env(cx, ps, &map)?;
+    Ok(cx
+        .eval_with_arrays_until(ps, &env, arrays, deadline)?
+        .map(|values| values.iter().all(|v| !v.is_zero())))
 }
 
 /// Treat supplied expressions as leaves. Any remaining free word or array

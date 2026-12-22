@@ -363,10 +363,24 @@ impl ArrayState {
         model: &[bool],
         active_nodes: Option<&IdMap<u32, ()>>,
         max_nodes: usize,
+        deadline: Option<crate::engine::Deadline<'_>>,
     ) -> Result<RefineResult, Unknown> {
         if self.is_empty() {
             return Ok(RefineResult::Consistent(Vec::new()));
         }
+
+        // A single SAT assignment may require many separate graph walks.
+        // Interrupt only between complete theory updates, so the circuit
+        // (including any lemmas already added) remains reusable.
+        let mut meter = deadline
+            .map(|d| crate::engine::budget::Meter::new(crate::engine::Budget::UNLIMITED, Some(d)));
+        let mut check = || -> Result<(), Unknown> {
+            if let Some(m) = &mut meter {
+                m.visit().map_err(|_| Unknown::Deadline)?;
+            }
+            Ok(())
+        };
+        check()?;
 
         // Gather active indices into self.arr_nodes / self.reads / self.eqs, grouped by sort.
         #[derive(Default)]
@@ -377,11 +391,13 @@ impl ArrayState {
         }
         let mut groups: BTreeMap<(Width, Width), SortGroup> = BTreeMap::new();
         for (i, a) in self.arr_nodes.iter().enumerate() {
+            check()?;
             if active_nodes.is_none_or(|act| act.contains_key(&a.node)) {
                 groups.entry((a.idx_w, a.elem_w)).or_default().arrs.push(i);
             }
         }
         for (i, r) in self.reads.iter().enumerate() {
+            check()?;
             let active = match active_nodes {
                 None => true,
                 Some(act) => {
@@ -394,6 +410,7 @@ impl ArrayState {
             }
         }
         for (i, e) in self.eqs.iter().enumerate() {
+            check()?;
             if active_nodes.is_none_or(|act| act.contains_key(&e.node))
                 && self.node_to_arr.contains_key(&e.lhs)
                 && self.node_to_arr.contains_key(&e.rhs)
@@ -406,15 +423,19 @@ impl ArrayState {
             return Ok(RefineResult::Consistent(Vec::new()));
         }
 
-        // Evaluate all referenced index bit-vectors once.
-        let idx_vals: Vec<BitVec> = self
-            .idx_bits
-            .iter()
-            .map(|(_, bits)| {
-                let w = Width::new(bits.len() as u16).unwrap_or(Width::W1);
-                eval_bits(cnf, model, bits, w)
-            })
-            .collect();
+        // A kept circuit also holds indices from previous questions,
+        // including witnesses from scopes that have since been popped.
+        // Decode only active stores and reads. Cache repeated indices
+        // when there are fewer indices than active references.
+        let references = groups
+            .values()
+            .map(|group| group.arrs.len() + group.reads.len())
+            .sum::<usize>();
+        let mut index_cache = if self.idx_bits.len() < references {
+            vec![None; self.idx_bits.len()]
+        } else {
+            Vec::new()
+        };
 
         let mut emitted = false;
         let mut array_model: ArrayModel = Vec::new();
@@ -430,9 +451,18 @@ impl ArrayState {
             let mut node_to_local: IdMap<u32, usize> = IdMap::default();
             node_to_local.reserve(n);
             for (loc, &ai) in group.arrs.iter().enumerate() {
+                check()?;
                 node_to_local.insert(self.arr_nodes[ai].node, loc);
             }
 
+            let mut index_value = |id: IdxId| {
+                let i = id.0 as usize;
+                let read = || eval_bits(cnf, model, &self.idx_bits[i].1, idx_w);
+                match index_cache.get_mut(i) {
+                    Some(slot) => *slot.get_or_insert_with(read),
+                    None => read(),
+                }
+            };
             // Collect semantic graph edges and value sources.
             #[derive(Clone)]
             enum EdgeKind {
@@ -441,32 +471,42 @@ impl ArrayState {
                 Store(IdxId, BitVec),
             }
             let mut full_adj: Vec<Vec<(usize, EdgeKind)>> = vec![Vec::new(); n];
-            let mut consts: Vec<(usize, BitVec, Bits)> = Vec::new();
+            let mut consts = Vec::new();
 
-            #[derive(Clone)]
             struct ValSrc {
                 loc: usize,
                 idx: Option<IdxId>,
                 val: BitVec,
                 val_bits: Bits,
             }
-            let mut sources_by_k: BTreeMap<BitVec, Vec<ValSrc>> = BTreeMap::new();
+            #[derive(Default)]
+            struct Sources {
+                at: Vec<ValSrc>,
+                read: bool,
+            }
+            let mut sources_by_k: BTreeMap<BitVec, Sources> = BTreeMap::new();
 
             for (loc, &ai) in group.arrs.iter().enumerate() {
+                check()?;
                 match &self.arr_nodes[ai].kind {
                     ArrKind::Sym { .. } => {}
                     ArrKind::Const { val_bits } => {
                         let v = eval_bits(cnf, model, val_bits, elem_w);
-                        consts.push((loc, v, val_bits.clone()));
+                        consts.push(ValSrc {
+                            loc,
+                            idx: None,
+                            val: v,
+                            val_bits: val_bits.clone(),
+                        });
                     }
                     ArrKind::Store {
                         base,
                         idx,
                         val_bits,
                     } => {
-                        let k = idx_vals[idx.0 as usize];
+                        let k = index_value(*idx);
                         let v = eval_bits(cnf, model, val_bits, elem_w);
-                        sources_by_k.entry(k).or_default().push(ValSrc {
+                        sources_by_k.entry(k).or_default().at.push(ValSrc {
                             loc,
                             idx: Some(*idx),
                             val: v,
@@ -495,13 +535,16 @@ impl ArrayState {
             }
 
             for &ri in &group.reads {
+                check()?;
                 let r = &self.reads[ri];
                 let Some(&loc) = node_to_local.get(&r.arr) else {
                     continue;
                 };
-                let k = idx_vals[r.idx.0 as usize];
+                let k = index_value(r.idx);
                 let v = eval_bits(cnf, model, &r.out_bits, elem_w);
-                sources_by_k.entry(k).or_default().push(ValSrc {
+                let sources = sources_by_k.entry(k).or_default();
+                sources.read = true;
+                sources.at.push(ValSrc {
                     loc,
                     idx: Some(r.idx),
                     val: v,
@@ -509,7 +552,10 @@ impl ArrayState {
                 });
             }
 
+            let mut pending = Vec::new();
+            let mut joined = false;
             for &ei in &group.eqs {
+                check()?;
                 let e = &self.eqs[ei];
                 let Some(&lloc) = node_to_local.get(&e.lhs) else {
                     continue;
@@ -518,224 +564,69 @@ impl ArrayState {
                     continue;
                 };
                 if cnf.value(e.eq_bit, model) {
+                    joined = true;
                     let ek = EdgeKind::Eq(e.eq_bit);
                     full_adj[lloc].push((rloc, ek.clone()));
                     full_adj[rloc].push((lloc, ek));
+                } else {
+                    pending.push((ei, lloc, rloc));
                 }
             }
 
-            // Pass A: Per-index weak-equivalence checks (`ROW1`, `ROW2`, read congruence, const).
-            // Also record resolved values at each index `k` for model reconstruction when clean.
             let mut sort_emitted = false;
-            let mut per_k_vals: Vec<(BitVec, Vec<Option<BitVec>>)> = Vec::new();
             let mut parent: Vec<usize> = vec![usize::MAX; n];
             let mut parent_edge: Vec<Option<EdgeKind>> = vec![None; n];
             let mut comp_id: Vec<u32> = vec![u32::MAX; n];
             let mut queue: VecDeque<usize> = VecDeque::new();
 
-            for (k, k_sources) in &sources_by_k {
-                let rep_idx = k_sources.iter().find_map(|s| s.idx);
-                // Map each node to all value sources anchored directly on it at index `k`.
-                let mut srcs_at: Vec<Vec<ValSrc>> = vec![Vec::new(); n];
-                for s in k_sources {
-                    srcs_at[s.loc].push(s.clone());
-                }
-                for (cloc, cval, cbits) in &consts {
-                    srcs_at[*cloc].push(ValSrc {
-                        loc: *cloc,
-                        idx: None,
-                        val: *cval,
-                        val_bits: cbits.clone(),
-                    });
-                }
-
-                // First check same-node source conflicts (e.g., two reads on the same array at
-                // equal index `k` with different values, or a read on a store/const at `k`).
-                let mut k_conflict = false;
-                for loc_srcs in &srcs_at {
-                    if loc_srcs.len() < 2 {
-                        continue;
-                    }
-                    let first = &loc_srcs[0];
-                    for other in &loc_srcs[1..] {
-                        if other.val == first.val {
-                            continue;
-                        }
-                        let mut guards: Vec<(L, bool)> = Vec::new();
-                        if let (Some(i1), Some(i2)) = (first.idx, other.idx)
-                            && i1 != i2
-                        {
-                            let eq_l = self.eq_idx_lit(i1, i2, g, cnf, solver, max_nodes)?;
-                            guards.push((eq_l, true));
-                        }
-                        if emit_eq_implication(
-                            cnf,
-                            solver,
-                            &guards,
-                            &first.val_bits,
-                            &other.val_bits,
-                        ) {
-                            sort_emitted = true;
-                            k_conflict = true;
-                            break;
-                        }
-                    }
-                    if k_conflict {
-                        break;
-                    }
-                }
-                if k_conflict {
-                    continue;
-                }
-
-                // BFS connected components in `G_k` (excluding store edges whose index == k).
-                comp_id.fill(u32::MAX);
-                let mut comp_val: Vec<Option<BitVec>> = Vec::new();
-                let mut cur_comp = 0u32;
-                for start in 0..n {
-                    if comp_id[start] != u32::MAX || srcs_at[start].is_empty() {
-                        continue;
-                    }
-                    let seed_src = &srcs_at[start][0];
-                    let seed_val = seed_src.val;
-                    comp_id[start] = cur_comp;
-                    parent[start] = start;
-                    parent_edge[start] = None;
-                    queue.clear();
-                    queue.push_back(start);
-
-                    let mut conflict_target: Option<(usize, ValSrc)> = None;
-                    while let Some(u) = queue.pop_front() {
-                        if u != start
-                            && let Some(bad) = srcs_at[u].iter().find(|s| s.val != seed_val)
-                        {
-                            conflict_target = Some((u, bad.clone()));
-                            break;
-                        }
-                        for (v, ek) in &full_adj[u] {
-                            if let EdgeKind::Store(_, sk) = ek
-                                && sk == k
-                            {
-                                continue;
-                            }
-                            if comp_id[*v] == u32::MAX {
-                                comp_id[*v] = cur_comp;
-                                parent[*v] = u;
-                                parent_edge[*v] = Some(ek.clone());
-                                queue.push_back(*v);
-                            }
-                        }
-                    }
-
-                    if let Some((target_loc, target_src)) = conflict_target {
-                        // Pick a concrete symbolic anchor index evaluating to `k`.
-                        let (src_a, src_b) = if seed_src.idx.is_some() {
-                            (seed_src.clone(), target_src)
-                        } else {
-                            (target_src, seed_src.clone())
-                        };
-                        let anchor = src_a.idx.or(rep_idx);
-                        let mut guards: Vec<(L, bool)> = Vec::new();
-                        if let (Some(ia), Some(ib)) = (anchor, src_b.idx)
-                            && ia != ib
-                        {
-                            let eq_l = self.eq_idx_lit(ia, ib, g, cnf, solver, max_nodes)?;
-                            guards.push((eq_l, true));
-                        }
-                        let mut cur = target_loc;
-                        while cur != start {
-                            if let Some(ref ek) = parent_edge[cur] {
-                                match ek {
-                                    EdgeKind::Eq(eq_bit) => guards.push((*eq_bit, true)),
-                                    EdgeKind::Ite(cb, want) => guards.push((*cb, *want)),
-                                    EdgeKind::Store(s_idx, _) => {
-                                        if let Some(ia) = anchor {
-                                            let eq_l = self.eq_idx_lit(
-                                                ia, *s_idx, g, cnf, solver, max_nodes,
-                                            )?;
-                                            guards.push((eq_l, false));
-                                        }
-                                    }
-                                }
-                            }
-                            cur = parent[cur];
-                        }
-                        if emit_eq_implication(
-                            cnf,
-                            solver,
-                            &guards,
-                            &src_a.val_bits,
-                            &src_b.val_bits,
-                        ) {
-                            sort_emitted = true;
-                        }
-                    } else {
-                        comp_val.push(Some(seed_val));
-                    }
-                    cur_comp += 1;
-                }
-
-                if !sort_emitted {
-                    let mut vals = vec![None; n];
-                    for loc in 0..n {
-                        let cid = comp_id[loc];
-                        if cid != u32::MAX {
-                            vals[loc] = comp_val[cid as usize];
-                        }
-                    }
-                    per_k_vals.push((*k, vals));
-                }
+            // Full weak-equivalence graph `G` for `ArrConst` default consistency.
+            let mut g_default = Vec::new();
+            let mut sources = vec![None; n];
+            for c in &consts {
+                sources[c.loc] = Some(c);
             }
-
-            // Pass B: Full weak-equivalence graph `G` for `ArrConst` default consistency.
-            comp_id.fill(u32::MAX);
-            let mut g_default: Vec<Option<BitVec>> = Vec::new();
-            let mut cur_comp = 0u32;
-            let mut const_at: Vec<Option<(BitVec, Bits)>> = vec![None; n];
-            for (cloc, cval, cbits) in &consts {
-                const_at[*cloc] = Some((*cval, cbits.clone()));
-            }
+            let mut comp_consts = Vec::new();
             for start in 0..n {
+                check()?;
                 if comp_id[start] != u32::MAX {
                     continue;
                 }
+                let cur_comp = g_default.len() as u32;
                 comp_id[start] = cur_comp;
                 queue.clear();
                 queue.push_back(start);
-                let mut comp_nodes = vec![start];
+                comp_consts.clear();
                 while let Some(u) = queue.pop_front() {
+                    check()?;
+                    if sources[u].is_some() {
+                        comp_consts.push(u);
+                    }
                     for (v, _) in &full_adj[u] {
                         if comp_id[*v] == u32::MAX {
                             comp_id[*v] = cur_comp;
                             queue.push_back(*v);
-                            comp_nodes.push(*v);
                         }
                     }
                 }
-                let comp_consts: Vec<usize> = comp_nodes
-                    .iter()
-                    .copied()
-                    .filter(|&u| const_at[u].is_some())
-                    .collect();
-                let mut chosen_default = None;
-                if let Some(&c0) = comp_consts.first() {
-                    let (v0, bits0) = const_at[c0].as_ref().unwrap();
-                    chosen_default = Some(*v0);
-                    for &c1 in &comp_consts[1..] {
-                        let (v1, bits1) = const_at[c1].as_ref().unwrap();
-                        if v1 == v0 {
-                            continue;
-                        }
-                        // Shortest path in `G` from `c0` to `c1`.
-                        parent.fill(usize::MAX);
-                        parent_edge.fill(None);
+                let Some(&c0) = comp_consts.first() else {
+                    g_default.push(BitVec::zero(elem_w));
+                    continue;
+                };
+                let seed = sources[c0].expect("constant");
+                g_default.push(seed.val);
+                for &c1 in &comp_consts[1..] {
+                    check()?;
+                    let other = sources[c1].expect("constant");
+                    if other.val == seed.val {
+                        continue;
+                    }
+                    // One shortest-path tree per component, rooted at c0.
+                    // Distinct components can never share a parent slot.
+                    if parent[c0] == usize::MAX {
                         parent[c0] = c0;
-                        queue.clear();
                         queue.push_back(c0);
                         while let Some(u) = queue.pop_front() {
-                            if u == c1 {
-                                break;
-                            }
+                            check()?;
                             for (v, ek) in &full_adj[u] {
                                 if parent[*v] == usize::MAX {
                                     parent[*v] = u;
@@ -744,49 +635,65 @@ impl ArrayState {
                                 }
                             }
                         }
-                        let mut guards: Vec<(L, bool)> = Vec::new();
-                        let mut store_edges: Vec<(IdxId, BitVec)> = Vec::new();
-                        let mut cur = c1;
-                        while cur != c0 {
-                            if let Some(ref ek) = parent_edge[cur] {
-                                match ek {
-                                    EdgeKind::Eq(eq_bit) => guards.push((*eq_bit, true)),
-                                    EdgeKind::Ite(cb, want) => guards.push((*cb, *want)),
-                                    EdgeKind::Store(s_idx, sk) => store_edges.push((*s_idx, *sk)),
-                                }
+                    }
+                    let mut guards: Vec<(L, bool)> = Vec::new();
+                    let mut store_edges: Vec<(IdxId, BitVec)> = Vec::new();
+                    let mut cur = c1;
+                    while cur != c0 {
+                        check()?;
+                        if let Some(ref ek) = parent_edge[cur] {
+                            match ek {
+                                EdgeKind::Eq(eq_bit) => guards.push((*eq_bit, true)),
+                                EdgeKind::Ite(cb, want) => guards.push((*cb, *want)),
+                                EdgeKind::Store(s_idx, sk) => store_edges.push((*s_idx, *sk)),
                             }
-                            cur = parent[cur];
                         }
-                        let pigeonhole =
-                            iw_bits >= 64 || (1u128 << iw_bits) > (store_edges.len() as u128);
-                        if pigeonhole {
-                            if emit_eq_implication(cnf, solver, &guards, bits0, bits1) {
-                                sort_emitted = true;
+                        cur = parent[cur];
+                    }
+                    let pigeonhole =
+                        iw_bits >= 64 || (1u128 << iw_bits) > (store_edges.len() as u128);
+                    if pigeonhole {
+                        if emit_eq_implication(
+                            cnf,
+                            solver,
+                            &guards,
+                            &seed.val_bits,
+                            &other.val_bits,
+                        ) {
+                            sort_emitted = true;
+                        }
+                    } else {
+                        // Tiny index domain: check whether some concrete index `w` is not hit
+                        // by any store on this path.
+                        let total = 1u64 << iw_bits;
+                        // At most one slot per path edge. Avoid rescanning
+                        // the entire path for every candidate address.
+                        let mut covered = vec![false; total as usize];
+                        for (_, address) in &store_edges {
+                            covered[address.limbs()[0] as usize] = true;
+                        }
+                        if let Some(w_val) = covered.iter().position(|&hit| !hit) {
+                            let w_bits =
+                                blast::konst(&BitVec::wrapping_from_u64(idx_w, w_val as u64));
+                            let w_idx = self.add_fresh_idx(w_bits);
+                            for (s_idx, _) in &store_edges {
+                                check()?;
+                                let eq_l =
+                                    self.eq_idx_lit(*s_idx, w_idx, g, cnf, solver, max_nodes)?;
+                                guards.push((eq_l, false));
                             }
-                        } else {
-                            // Tiny index domain: check whether some concrete index `w` is not hit
-                            // by any store on this path.
-                            let total = 1u64 << iw_bits;
-                            if let Some(w_val) = (0..total).find(|&cand| {
-                                let cbv = BitVec::wrapping_from_u64(idx_w, cand);
-                                !store_edges.iter().any(|(_, sk)| *sk == cbv)
-                            }) {
-                                let w_bits = blast::konst(&BitVec::wrapping_from_u64(idx_w, w_val));
-                                let w_idx = self.add_fresh_idx(w_bits);
-                                for (s_idx, _) in &store_edges {
-                                    let eq_l =
-                                        self.eq_idx_lit(*s_idx, w_idx, g, cnf, solver, max_nodes)?;
-                                    guards.push((eq_l, false));
-                                }
-                                if emit_eq_implication(cnf, solver, &guards, bits0, bits1) {
-                                    sort_emitted = true;
-                                }
+                            if emit_eq_implication(
+                                cnf,
+                                solver,
+                                &guards,
+                                &seed.val_bits,
+                                &other.val_bits,
+                            ) {
+                                sort_emitted = true;
                             }
                         }
                     }
                 }
-                g_default.push(chosen_default);
-                cur_comp += 1;
             }
 
             if sort_emitted {
@@ -794,94 +701,179 @@ impl ArrayState {
                 continue;
             }
 
-            // Pass C: Reconstruct concrete array values and verify all `ArrEq == false`.
-            let mut local_concrete: Vec<Option<ConcreteArray>> = vec![None; n];
-            let mut sym_models: Vec<(SymbolKey, ConcreteArray)> = Vec::new();
+            // The component default is the actual value at every index
+            // outside the observed set. This set may cover the whole index
+            // domain, in which case different defaults alone prove nothing.
+            let default = |loc: usize| &g_default[comp_id[loc] as usize];
+            if 1usize
+                .checked_shl(u32::from(iw_bits))
+                .is_none_or(|size| size > sources_by_k.len())
+            {
+                pending.retain(|&(_, a, b)| default(a) == default(b));
+            }
+
+            // Only symbols need concrete maps. For each observed index k,
+            // propagate sources through the graph without edges writing k.
+            // A component without a source keeps its full-graph default.
+            // Check pending disequalities here too, before discarding k.
+            // This avoids both the dense index-by-version matrix and a copy
+            // of every intermediate store prefix.
+            let mut symbol_slots = vec![None; n];
             for (loc, &ai) in group.arrs.iter().enumerate() {
+                check()?;
                 if let ArrKind::Sym { key } = &self.arr_nodes[ai].kind {
-                    let def =
-                        g_default[comp_id[loc] as usize].unwrap_or_else(|| BitVec::zero(elem_w));
-                    let mut entries = BTreeMap::new();
-                    for (k, vals) in &per_k_vals {
-                        if let Some(v) = vals[loc]
-                            && v != def
-                        {
-                            entries.insert(*k, v);
+                    symbol_slots[loc] = Some(array_model.len());
+                    array_model.push((key.clone(), ConcreteArray::constant(idx_w, *default(loc))));
+                }
+            }
+            let mut assigned = vec![None; n];
+            let mut touched = Vec::new();
+            for (k, group_sources) in &sources_by_k {
+                check()?;
+                // With no asserted array equality, each node has at most
+                // one parent. Cutting edges writing k leaves a forest whose
+                // roots are symbols, constants, or writes at k. Without
+                // reads or unwitnessed disequalities there is nothing to test.
+                if !joined && !group_sources.read && (sort_emitted || pending.is_empty()) {
+                    continue;
+                }
+                let k_sources = &group_sources.at;
+                let rep_idx = k_sources[0].idx;
+                let mut k_conflict = false;
+                for s in k_sources {
+                    check()?;
+                    let Some(first) = sources[s.loc] else {
+                        sources[s.loc] = Some(s);
+                        continue;
+                    };
+                    if first.val == s.val {
+                        continue;
+                    }
+                    let mut guards = Vec::new();
+                    if let (Some(i1), Some(i2)) = (first.idx, s.idx)
+                        && i1 != i2
+                    {
+                        guards.push((self.eq_idx_lit(i1, i2, g, cnf, solver, max_nodes)?, true));
+                    }
+                    if emit_eq_implication(cnf, solver, &guards, &first.val_bits, &s.val_bits) {
+                        sort_emitted = true;
+                        k_conflict = true;
+                        break;
+                    }
+                }
+                if !k_conflict {
+                    for seed_src in k_sources.iter().chain(&consts) {
+                        let start = seed_src.loc;
+                        if assigned[start].is_some() {
+                            continue;
+                        }
+                        assigned[start] = Some(&seed_src.val);
+                        touched.push(start);
+                        parent[start] = start;
+                        queue.clear();
+                        queue.push_back(start);
+
+                        let mut conflict_target = None;
+                        while let Some(u) = queue.pop_front() {
+                            check()?;
+                            if let Some(bad) = sources[u]
+                                && bad.val != seed_src.val
+                            {
+                                conflict_target = Some((u, bad));
+                                break;
+                            }
+                            for (v, ek) in &full_adj[u] {
+                                if let EdgeKind::Store(_, sk) = ek
+                                    && sk == k
+                                {
+                                    continue;
+                                }
+                                if assigned[*v].is_none() {
+                                    assigned[*v] = Some(&seed_src.val);
+                                    touched.push(*v);
+                                    parent[*v] = u;
+                                    parent_edge[*v] = Some(ek.clone());
+                                    queue.push_back(*v);
+                                }
+                            }
+                        }
+                        if let Some((target_loc, target_src)) = conflict_target {
+                            // Pick a concrete symbolic anchor index evaluating to `k`.
+                            let (src_a, src_b) = if seed_src.idx.is_some() {
+                                (seed_src, target_src)
+                            } else {
+                                (target_src, seed_src)
+                            };
+                            let anchor = src_a.idx.or(rep_idx);
+                            let mut guards: Vec<(L, bool)> = Vec::new();
+                            if let (Some(ia), Some(ib)) = (anchor, src_b.idx)
+                                && ia != ib
+                            {
+                                let eq_l = self.eq_idx_lit(ia, ib, g, cnf, solver, max_nodes)?;
+                                guards.push((eq_l, true));
+                            }
+                            let mut cur = target_loc;
+                            while cur != start {
+                                check()?;
+                                if let Some(ref ek) = parent_edge[cur] {
+                                    match ek {
+                                        EdgeKind::Eq(eq_bit) => guards.push((*eq_bit, true)),
+                                        EdgeKind::Ite(cb, want) => guards.push((*cb, *want)),
+                                        EdgeKind::Store(s_idx, _) => {
+                                            if let Some(ia) = anchor {
+                                                let eq_l = self.eq_idx_lit(
+                                                    ia, *s_idx, g, cnf, solver, max_nodes,
+                                                )?;
+                                                guards.push((eq_l, false));
+                                            }
+                                        }
+                                    }
+                                }
+                                cur = parent[cur];
+                            }
+                            if emit_eq_implication(
+                                cnf,
+                                solver,
+                                &guards,
+                                &src_a.val_bits,
+                                &src_b.val_bits,
+                            ) {
+                                sort_emitted = true;
+                            }
                         }
                     }
-                    let ca = ConcreteArray {
-                        index_width: idx_w,
-                        elem_width: elem_w,
-                        default: def,
-                        entries,
-                    };
-                    sym_models.push((key.clone(), ca.clone()));
-                    local_concrete[loc] = Some(ca);
+                    if !sort_emitted {
+                        let value = |loc: usize| assigned[loc].unwrap_or_else(|| default(loc));
+                        pending.retain(|&(_, a, b)| value(a) == value(b));
+                    }
+                }
+                for loc in touched.drain(..) {
+                    check()?;
+                    let v = assigned[loc].take().expect("reached");
+                    if !sort_emitted
+                        && let Some(slot) = symbol_slots[loc]
+                        && v != default(loc)
+                    {
+                        array_model[slot].1.entries.insert(*k, *v);
+                    }
+                }
+                for source in k_sources {
+                    // Constants remain sources at every index.
+                    if sources[source.loc].is_some_and(|s| s.idx.is_some()) {
+                        sources[source.loc] = None;
+                    }
                 }
             }
-
-            // Evaluate all active array nodes of this sort in topological arena order.
-            let mut order_locs: Vec<usize> = (0..n).collect();
-            order_locs.sort_unstable_by_key(|&loc| self.arr_nodes[group.arrs[loc]].node);
-            for loc in order_locs {
-                if local_concrete[loc].is_some() {
-                    continue;
-                }
-                let ai = group.arrs[loc];
-                let ca = match &self.arr_nodes[ai].kind {
-                    ArrKind::Sym { .. } => unreachable!("already filled"),
-                    ArrKind::Const { val_bits } => {
-                        let v = eval_bits(cnf, model, val_bits, elem_w);
-                        ConcreteArray::constant(idx_w, v)
-                    }
-                    ArrKind::Store {
-                        base,
-                        idx,
-                        val_bits,
-                    } => {
-                        let bloc = node_to_local[base];
-                        let base_ca = local_concrete[bloc].as_ref().expect("topological");
-                        let k = idx_vals[idx.0 as usize];
-                        let v = eval_bits(cnf, model, val_bits, elem_w);
-                        base_ca.store(k, v)
-                    }
-                    ArrKind::Ite {
-                        cond_bit,
-                        then_arr,
-                        else_arr,
-                    } => {
-                        let c = cnf.value(*cond_bit, model);
-                        let chosen = if c { *then_arr } else { *else_arr };
-                        let cloc = node_to_local[&chosen];
-                        local_concrete[cloc].as_ref().expect("topological").clone()
-                    }
-                };
-                local_concrete[loc] = Some(ca);
-            }
-
-            // Check every `ArrEq` that evaluated to `false` under `model`.
-            let mut need_skolem = false;
-            for &ei in &group.eqs {
-                let e = &self.eqs[ei];
-                if cnf.value(e.eq_bit, model) {
-                    continue;
-                }
-                let lloc = node_to_local[&e.lhs];
-                let rloc = node_to_local[&e.rhs];
-                let lca = local_concrete[lloc].as_ref().expect("evaluated");
-                let rca = local_concrete[rloc].as_ref().expect("evaluated");
-                if lca.extensional_eq(rca) {
-                    skolem_requests.push(ei);
-                    need_skolem = true;
-                }
-            }
-            if !need_skolem {
-                array_model.extend(sym_models);
+            if sort_emitted {
+                emitted = true;
+            } else {
+                skolem_requests.extend(pending.into_iter().map(|(ei, _, _)| ei));
             }
         }
 
         // Materialize lazy Skolem extensionality witnesses for spurious disequalities.
         for ei in skolem_requests {
+            check()?;
             let e = &mut self.eqs[ei];
             if e.has_skolem {
                 continue;
@@ -957,17 +949,26 @@ impl ArrayState {
 
         // Fill any remaining array symbols in `cx` referenced by `active_nodes` if somehow
         // omitted (e.g., an unconstrained `ArrSym`), and sort deterministically by `SymbolKey`.
+        array_model.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         if let Some(act) = active_nodes {
+            let provided = array_model.len();
             for e in &cx.arr_symbols.entries {
-                if act.contains_key(&e.node) && !array_model.iter().any(|(k, _)| k == &e.key) {
+                check()?;
+                if act.contains_key(&e.node)
+                    && array_model[..provided]
+                        .binary_search_by(|(k, _)| k.cmp(&e.key))
+                        .is_err()
+                {
                     array_model.push((
                         e.key.clone(),
                         ConcreteArray::constant(e.index_width, BitVec::zero(e.elem_width)),
                     ));
                 }
             }
+            if array_model.len() != provided {
+                array_model.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            }
         }
-        array_model.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         array_model.dedup_by(|(a, _), (b, _)| a == b);
         Ok(RefineResult::Consistent(array_model))
     }
@@ -996,6 +997,9 @@ fn emit_eq_implication<S: Backend + ?Sized>(
 ) -> bool {
     debug_assert_eq!(v1.len(), v2.len());
     let mut neg_guards: Vec<Lit> = Vec::with_capacity(guards.len());
+    // Short paths need no auxiliary table. A long symbolic store chain
+    // can otherwise spend quadratic time deduplicating guard literals.
+    let mut seen = (guards.len() > 32).then(crate::hash::IdSet::<u32>::default);
     for &(l, want) in guards {
         if l <= aig::TRUE {
             let is_true = l == aig::TRUE;
@@ -1009,11 +1013,20 @@ fn emit_eq_implication<S: Backend + ?Sized>(
             return false;
         };
         let neg = if want { !lit } else { lit };
-        if neg_guards.contains(&!neg) {
-            return false;
-        }
-        if !neg_guards.contains(&neg) {
-            neg_guards.push(neg);
+        if let Some(ids) = &mut seen {
+            if ids.contains(&(!neg).0) {
+                return false;
+            }
+            if ids.insert(neg.0) {
+                neg_guards.push(neg);
+            }
+        } else {
+            if neg_guards.contains(&!neg) {
+                return false;
+            }
+            if !neg_guards.contains(&neg) {
+                neg_guards.push(neg);
+            }
         }
     }
 
@@ -1088,4 +1101,92 @@ fn emit_eq_implication<S: Backend + ?Sized>(
         }
     }
     added
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::engine::{Clock, Deadline};
+    use crate::prove::{
+        Config, Incremental, IncrementalAnswer, Limits, Outcome, Question, Unknown,
+    };
+    use crate::{Context, Error, Width};
+    use core::cell::Cell;
+
+    struct Ticks(Cell<u64>);
+    impl Clock for Ticks {
+        fn now_ticks(&self) -> u64 {
+            self.0.set(self.0.get() + 1);
+            self.0.get()
+        }
+    }
+
+    #[test]
+    fn rollback_leaves_only_live_indices_to_decode() -> Result<(), Error> {
+        let mut cx = Context::new();
+        let a = cx.array_symbol("a", Width::W16, Width::W1)?;
+        let key = cx.constant_u64(Width::W16, 0)?;
+        let live = cx.array_select(a, key)?;
+        let at = cx.checkpoint();
+        let mut reads = Vec::new();
+        for i in 1..=512 {
+            let k = cx.constant_u64(Width::W16, i)?;
+            reads.push(cx.array_select(a, k)?);
+        }
+        let limits = Limits::conflicts(10000);
+        let mut inc = Incremental::new(1 << 14);
+        assert!(matches!(
+            inc.solve(&mut cx, &reads, limits)?,
+            IncrementalAnswer::Sat(_)
+        ));
+        inc.forget_since(at);
+        cx.rollback(at)?;
+        let clock = Ticks(Cell::new(0));
+        let deadline = Deadline::new(&clock, 64).with_check_every(1);
+        assert!(matches!(
+            inc.solve_until(&mut cx, &[live], limits, Some(deadline))?,
+            IncrementalAnswer::Sat(_)
+        ));
+        assert_eq!(inc.array_model().unwrap()[0].1.entries.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_array_refinement_can_resume() -> Result<(), Error> {
+        let mut cx = Context::new();
+        let a = cx.array_symbol("a", Width::W8, Width::W8)?;
+        let b = cx.array_symbol("b", Width::W8, Width::W8)?;
+        let mut chain = a;
+        let v = cx.constant_u64(Width::W8, 77)?;
+        for i in 0..128 {
+            let k = cx.constant_u64(Width::W8, i)?;
+            chain = cx.array_store(chain, k, v)?;
+        }
+        let eq = cx.array_eq(chain, b)?;
+        let limits = Limits::conflicts(10000);
+        let mut inc = Incremental::new(1 << 14);
+        let clock = Ticks(Cell::new(0));
+        let deadline = Deadline::new(&clock, 2000).with_check_every(1);
+        assert!(matches!(
+            inc.solve_until(&mut cx, &[eq], limits, Some(deadline))?,
+            IncrementalAnswer::Unknown(Unknown::Deadline)
+        ));
+        assert!(inc.array_model().is_none());
+        assert!(matches!(
+            inc.solve(&mut cx, &[eq], limits)?,
+            IncrementalAnswer::Sat(_)
+        ));
+        assert_eq!(inc.array_model().unwrap()[1].1.entries.len(), 128);
+
+        let cfg = Config::default().with_simplify(false).with_samples(0);
+        let mut q = Question::valid(&mut cx, eq, &cfg)?;
+        clock.0.set(0);
+        let deadline = Deadline::new(&clock, 64).with_check_every(1);
+        assert!(matches!(
+            q.solve_until(&mut cx, limits, Some(deadline))?,
+            Outcome::Unknown(Unknown::Deadline)
+        ));
+        assert!(q.outcome().is_none());
+        assert!(matches!(q.solve(&mut cx, limits)?, Outcome::Refuted(_)));
+        Ok(())
+    }
 }

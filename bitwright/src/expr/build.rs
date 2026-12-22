@@ -547,6 +547,30 @@ impl Context {
         self.mk(Node::new(OpCode::from_cmp(op), 1, a, b, 0))
     }
 
+    /// Small sums of zero-extended bits. Count each occurrence even
+    /// if part of the sum is shared. An unsigned sum of n bits is at
+    /// most n, so crossing a zero extension requires n < 2^width.
+    fn bit_sum(&self, root: u32) -> Option<([u32; 8], usize)> {
+        let mut terms = [root; 8];
+        let (mut i, mut count) = (0, 1);
+        while i < count {
+            let n = self.node(terms[i]);
+            match n.op {
+                OpCode::Add if count < terms.len() => {
+                    terms[i] = n.a;
+                    terms[count] = n.b;
+                    count += 1;
+                }
+                OpCode::Zext if self.wid(n.a) == 1 => {
+                    terms[i] = n.a;
+                    i += 1;
+                }
+                _ => return None,
+            }
+        }
+        (count >= 3 && count < (1usize << self.wid(root).min(4))).then_some((terms, count))
+    }
+
     pub(crate) fn c_zext(&mut self, a: u32, to: u16) -> Result<u32, Error> {
         let w = self.wid(a);
         let tw = Width::new(to)?;
@@ -562,6 +586,18 @@ impl Context {
         let n = self.node(a);
         if n.op == OpCode::Zext {
             return self.c_zext(n.a, to);
+        }
+        if n.op == OpCode::Add
+            && self.len().saturating_add(16) <= self.config.max_nodes as usize
+            && self.engine_allowance.is_none_or(|left| left >= 16)
+            && let Some((bits, count)) = self.bit_sum(a)
+        {
+            let mut sum = self.c_zext(bits[0], to)?;
+            for &bit in &bits[1..count] {
+                let term = self.c_zext(bit, to)?;
+                sum = self.c_bin(BinOp::Add, sum, term)?;
+            }
+            return Ok(sum);
         }
         self.mk(Node::new(OpCode::Zext, to, a, 0, 0))
     }
@@ -1579,12 +1615,74 @@ impl Context {
         ))
     }
 
+    /// XOR as a word operation or its common two-level AND-inverter
+    /// form, !(x & y) & !(!x & !y). Check both pairings exactly.
+    fn xor_inputs(&self, id: u32) -> Option<(u32, u32)> {
+        let n = self.node(id);
+        if n.op == OpCode::Xor {
+            return Some((n.a, n.b));
+        }
+        if n.op != OpCode::And {
+            return None;
+        }
+        let nand = |id| {
+            let outer = self.node(id);
+            if outer.op != OpCode::Not {
+                return None;
+            }
+            let inner = self.node(outer.a);
+            (inner.op == OpCode::And).then_some((inner.a, inner.b))
+        };
+        let (a, b) = (nand(n.a)?, nand(n.b)?);
+        for ((x, y), (i, j)) in [(a, b), (b, a)] {
+            let (u, v) = (self.node(i), self.node(j));
+            if u.op == OpCode::Not
+                && v.op == OpCode::Not
+                && ((u.a, v.a) == (x, y) || (v.a, u.a) == (x, y))
+            {
+                return Some((x, y));
+            }
+        }
+        None
+    }
+
+    /// Cancel a repeated XOR before storing the value. Subsequent
+    /// reads of this cell then refer to the original word directly.
+    fn unmasked_value(&self, value: u32) -> Option<u32> {
+        let (a, b) = self.xor_inputs(value)?;
+        for (pair, mask) in [(a, b), (b, a)] {
+            if let Some((x, y)) = self.xor_inputs(pair) {
+                if mask == x {
+                    return Some(y);
+                }
+                if mask == y {
+                    return Some(x);
+                }
+            }
+        }
+        None
+    }
+
     pub(crate) fn c_array_store(
         &mut self,
         mut base: u32,
         idx: u32,
         val: u32,
     ) -> Result<u32, Error> {
+        let val = self.unmasked_value(val).unwrap_or(val);
+        // The last write to i hides an earlier one even across a write
+        // to j. This holds whether i and j alias or not. Only rebuild if
+        // the shortened prefix is available without allocating a node.
+        let prev = self.node(base);
+        if prev.op == OpCode::ArrStore && prev.b != idx {
+            let old = self.node(prev.a);
+            if old.op == OpCode::ArrStore
+                && old.b == idx
+                && let Some(prefix) = self.find(&Node { a: old.a, ..prev })
+            {
+                base = prefix;
+            }
+        }
         // Redundant same-index overwrite: `store(store(a, i, _), i, v) => store(a, i, v)`.
         while self.node(base).op == OpCode::ArrStore && self.node(base).b == idx {
             base = self.node(base).a;
@@ -1621,6 +1719,59 @@ impl Context {
         }
         let elem_w = self.wid(t);
         self.mk(Node::new(OpCode::ArrIte, elem_w, cond, t, e))
+    }
+
+    /// A fully initialized small table can be an affine function of
+    /// the index bits over the element's modular arithmetic. Derive the
+    /// bias and weights from zero and the unit vectors, then check every
+    /// cell before removing the array dependency.
+    fn table_weights(&self, mut arr: u32, bits: u16) -> Option<(BitVec, Vec<BitVec>)> {
+        if bits > 8 || self.node(arr).op != OpCode::ArrStore {
+            return None;
+        }
+        let count = 1usize << bits;
+        if self.meta[arr as usize].height < count as u32
+            || self.small_const(self.node(arr).b).is_none()
+            || self.len().saturating_add(5 * usize::from(bits) + 2) > self.config.max_nodes as usize
+        {
+            return None;
+        }
+        let mut cells = vec![None; count];
+        let mut missing = count;
+        // Newest write wins. A symbolic index can alias any remaining
+        // cell, so stop there. Limit the search through shadowed writes.
+        for _ in 0..2 * count {
+            let n = self.node(arr);
+            if n.op != OpCode::ArrStore {
+                return None;
+            }
+            let at = self.small_const(n.b)? as usize;
+            if cells[at].is_none() {
+                cells[at] = Some(self.const_val(n.c)?);
+                missing -= 1;
+                if missing == 0 {
+                    break;
+                }
+            }
+            arr = n.a;
+        }
+        if missing != 0 {
+            return None;
+        }
+        let bias = cells[0]?;
+        let mut weights = Vec::with_capacity(bits.into());
+        for i in 0..bits {
+            weights.push(BitVec::bin_unchecked(BinOp::Sub, &cells[1 << i]?, &bias));
+        }
+        // Clearing the lowest set bit gives a smaller, already checked
+        // index. This recurrence proves the formula by induction.
+        for i in 1..count {
+            let w = &weights[i.trailing_zeros() as usize];
+            if cells[i]? != BitVec::bin_unchecked(BinOp::Add, &cells[i & (i - 1)]?, w) {
+                return None;
+            }
+        }
+        Some((bias, weights))
     }
 
     pub(crate) fn c_array_select(&mut self, mut arr: u32, idx: u32) -> Result<u32, Error> {
@@ -1685,6 +1836,24 @@ impl Context {
         }
         let arr = uncertain_store.unwrap_or(arr);
         let elem_w = self.wid(arr);
+        if let Some((bias, weights)) = self.table_weights(arr, self.wid(idx)) {
+            let mut sum = self.mk_const(&bias)?;
+            for (i, weight) in weights.iter().enumerate() {
+                if weight.is_zero() {
+                    continue;
+                }
+                let bit = self.c_extract(idx, i as u16, 1)?;
+                let addend = if *weight == BitVec::one(weight.width()) {
+                    self.c_zext(bit, elem_w)?
+                } else {
+                    let term = self.mk_const(weight)?;
+                    let zero = self.c_zero(elem_w)?;
+                    self.c_select(bit, term, zero)?
+                };
+                sum = self.c_bin(BinOp::Add, sum, addend)?;
+            }
+            return Ok(sum);
+        }
         self.mk(Node::new(OpCode::ArrSelect, elem_w, arr, idx, 0))
     }
 

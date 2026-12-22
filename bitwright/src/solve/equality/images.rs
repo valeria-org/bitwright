@@ -6,7 +6,7 @@
 //! The extra bits are private to the refutation attempt. A SAT result
 //! cannot certify a model, since some table entries may be missing.
 
-use super::{Closure, Cnf, Counter, Fact, Formula, IdMap, IdSet, L, Lit, Meter, sat};
+use super::{Closure, Cnf, Counter, Facts, Formula, IdMap, IdSet, L, Lit, Meter, sat};
 
 fn pair(x: usize, y: usize) -> [usize; 2] {
     [x.min(y), x.max(y)]
@@ -24,7 +24,7 @@ impl Values {
         f: &Formula,
         cnf: &Cnf,
         units: &[Lit],
-        facts: &[Vec<Fact>],
+        facts: &[Facts],
         meter: &mut Meter<'_>,
     ) -> Option<Self> {
         let &truth = units.first()?;
@@ -39,7 +39,7 @@ impl Values {
         let roots: Vec<_> = (0..n).map(|v| closure.root(v)).collect();
         let mut different = IdSet::default();
         for l in units {
-            for fact in &facts[l.0 as usize] {
+            for fact in facts[l.0 as usize].as_slice() {
                 if !fact.equal {
                     let [a, b] = fact.terms.map(|x| roots[x]);
                     different.insert(pair(a, b));

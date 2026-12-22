@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.47.0
+
+- Solve more array problems before bit-blasting. Check when writes can commute, when a read must keep its old value and when a set of conditional exchanges preserves order or retains each original value. These proofs account for aliases and address wraparound.
+- Refute a disjunction of output mismatches one output at a time, sharing learned clauses. The proof can leave reads and arithmetic results unconstrained when routing alone determines the answer.
+- Prove some properties of small arrays one bit at a time. Bitwright checks that the addresses and branch decisions are independent of the chosen bit and that a single bit can witness every required difference.
+- Evaluate shared array histories with a small buffer of recent writes. Reuse an evaluation plan across assignments, avoid copying large prefixes on each branch and check deadlines during replay.
+- Handle deeper chains of stores and conditional array expressions in SMT-LIB sessions. Recognize fully initialized lookup tables whose entries equal a weighted sum of their index bits.
+- Reduce allocation in congruence closure, detect impossible counts in partially constrained function tables and reuse native equality reasoning when shrinking an unsatisfiable core.
+- Add a [comparison suite](compare/README.md#smt-lib-session-comparison) for repeated writes, guarded reads, conditional sorting and table lookups.
+
 ## 0.46.0
 
 - Fix a false SAT result in `smtlib::import` when equal arrays must agree outside the indices read or written in a script. The session solver already handled these defaults.

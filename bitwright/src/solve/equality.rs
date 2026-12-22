@@ -11,8 +11,9 @@ mod images;
 mod projection;
 mod symmetry;
 mod tables;
+mod writes;
 
-use super::{BitVec, Context, Deadline, Error, Expr, Model, holds_with_arrays, prove};
+use super::{BitVec, Context, Deadline, Error, Expr, Model, holds_with_arrays_until, prove};
 use crate::engine::budget::{Counter, Meter};
 use crate::expr::{ArraySymbolId, OpCode};
 use crate::hash::{IdMap, IdSet};
@@ -20,7 +21,7 @@ use crate::prove::{
     aig::{Aig, Cnf, FALSE, L, TRUE},
     sat::{self, Lit},
 };
-use closure::{Closure, Fact};
+use closure::{Closure, Fact, Facts};
 use std::collections::HashSet;
 
 struct Application {
@@ -42,6 +43,7 @@ struct Formula {
     /// Indices zero and one are the Boolean constants.
     constants: Vec<bool>,
     applications: Vec<Application>,
+    single_reads: IdSet<u32>,
     /// Boolean expressions used by functions also participate in equality.
     guards: Vec<(usize, L)>,
 }
@@ -58,6 +60,7 @@ impl Formula {
             terms: IdMap::default(),
             constants: vec![true, true],
             applications: Vec::new(),
+            single_reads: IdSet::default(),
             guards: Vec::new(),
         }
     }
@@ -83,13 +86,53 @@ impl Formula {
         v
     }
 
+    /// A table observed at only one key can always be constant. Even a
+    /// large index expression can then be omitted unless it has another
+    /// use. Keep the original symbols to construct a complete model.
+    /// This path runs only on read-only arrays without array equality.
+    fn single_reads(
+        cx: &Context,
+        roots: &[u32],
+        order: &mut Vec<u32>,
+        meter: &mut Meter<'_>,
+    ) -> Option<Self> {
+        meter
+            .charge(Counter::NodeVisits, 3 * order.len() as u64)
+            .ok()?;
+        let mut single = IdMap::default();
+        for &id in order.iter() {
+            let n = cx.node(id);
+            if n.op == OpCode::ArrSelect {
+                single
+                    .entry(n.a)
+                    .and_modify(|r| *r = None)
+                    .or_insert(Some(id));
+            }
+        }
+        let reads: IdSet<_> = single.into_values().flatten().collect();
+        if reads.is_empty() {
+            return None;
+        }
+        let mut live: IdSet<_> = roots.iter().copied().collect();
+        for &id in order.iter().rev() {
+            if live.contains(&id) && !reads.contains(&id) {
+                live.extend(cx.node(id).children());
+            }
+        }
+        order.retain(|&id| {
+            live.contains(&id) || matches!(cx.node(id).op, OpCode::Sym | OpCode::ArrSym)
+        });
+        Self::load(cx, roots, order, reads)
+    }
+
     /// Reuse a gate for a Boolean name when its first use defines it.
     /// The equality must itself be asserted. Postorder guarantees that
     /// the right side is already available and cannot depend on the name
     /// if we have not seen it as a child. Other equations, including
     /// repeated or cyclic definitions, are checked normally.
-    fn load(cx: &Context, roots: &[u32], order: &[u32]) -> Option<Self> {
+    fn load(cx: &Context, roots: &[u32], order: &[u32], reads: IdSet<u32>) -> Option<Self> {
         let mut f = Formula::new();
+        f.single_reads = reads;
         let bindings = if roots.len() >= 64 {
             roots.iter().copied().collect::<IdSet<_>>()
         } else {
@@ -163,6 +206,7 @@ impl Formula {
         let result = self.term(id, n.op == OpCode::Const);
         match n.op {
             OpCode::Sym | OpCode::Const => {}
+            OpCode::ArrSelect if self.single_reads.contains(&id) => {}
             OpCode::ArrSelect if cx.node(n.a).op == OpCode::ArrSym => {
                 let arg = self.term(n.b, false);
                 self.applications.push(Application {
@@ -241,7 +285,7 @@ impl Formula {
         }
     }
 
-    fn encode(&self, sat: &mut sat::Solver) -> (Cnf, Vec<Vec<Fact>>) {
+    fn encode(&self, sat: &mut sat::Solver) -> (Cnf, Vec<Facts>) {
         let mut roots = self.assertions.clone();
         roots.extend(self.definitions.iter().copied());
         roots.extend(self.equalities.values().copied());
@@ -256,7 +300,7 @@ impl Formula {
             sat.add_clause(&[!a, b, !c]);
             sat.add_clause(&[a, !b, !c]);
         }
-        let mut facts = vec![Vec::new(); sat.num_vars() as usize * 2];
+        let mut facts = vec![Facts::default(); sat.num_vars() as usize * 2];
         for (&terms, &l) in &self.equalities {
             let x = cnf.lit(l);
             facts[x.0 as usize].push(Fact { terms, equal: true });
@@ -279,7 +323,7 @@ impl Formula {
         (cnf, facts)
     }
 
-    fn instance(&self, symmetry: &[Vec<L>]) -> (sat::Solver, Cnf, Vec<Vec<Fact>>) {
+    fn instance(&self, symmetry: &[Vec<L>]) -> (sat::Solver, Cnf, Vec<Facts>) {
         let mut solver = sat::Solver::new();
         let (cnf, facts) = self.encode(&mut solver);
         for c in symmetry {
@@ -355,6 +399,10 @@ impl Formula {
                 OpCode::Sym => model.push((cx.symbol_key(crate::SymbolId(n.a))?.clone(), v)),
                 OpCode::ArrSelect => {
                     let table = &mut arrays[tables[&n.a]].1;
+                    if self.single_reads.contains(&id) {
+                        table.default = v;
+                        continue;
+                    }
                     if table
                         .entries
                         .insert(values[&n.b], v)
@@ -386,9 +434,11 @@ pub(crate) fn array_partition(
     let mut meter = Meter::new(cfg.simplify_budget, deadline);
     meter.charge(Counter::NodeVisits, order.len() as u64).ok()?;
     match arrays::attempt(cx, es, &order, &mut meter)? {
-        (prove::IncrementalAnswer::Sat(m), Some(a)) => holds_with_arrays(cx, es, &m, &a)
-            .ok()?
-            .then_some(Ok((m, a))),
+        (prove::IncrementalAnswer::Sat(m), Some(a)) => {
+            holds_with_arrays_until(cx, es, &m, &a, deadline)
+                .ok()??
+                .then_some(Ok((m, a)))
+        }
         (prove::IncrementalAnswer::Unsat(_), _) => Some(Err(())),
         _ => None,
     }
@@ -417,9 +467,10 @@ pub(super) fn attempt(
         return Ok(None);
     }
     let mut meter = Meter::new(cfg.simplify_budget, deadline);
+    let mut retry_trial = false;
     let mut run = || -> Option<Decision> {
         let roots: Vec<_> = es.iter().map(|e| e.index()).collect();
-        let order = cx.post_order_ids(&roots);
+        let mut order = cx.post_order_ids(&roots);
         if order.len() > cfg.max_nodes.min(1 << 18) || !arrays && order.len() < 24 {
             return None;
         }
@@ -427,6 +478,12 @@ pub(super) fn attempt(
             return None;
         }
         meter.charge(Counter::NodeVisits, order.len() as u64).ok()?;
+        if arrays && prove::order::refute(cx, es, &order, cfg, &mut meter) {
+            return Some((
+                prove::IncrementalAnswer::Unsat((0..es.len()).collect()),
+                None,
+            ));
+        }
         if arrays
             && order.iter().any(|&v| {
                 matches!(
@@ -435,10 +492,30 @@ pub(super) fn attempt(
                 )
             })
         {
-            return arrays::attempt(cx, es, &order, &mut meter);
+            if writes::refute(cx, es, &mut meter)?
+                || prove::cells::refute(cx, es, &order, cfg, &mut meter)
+                || prove::payload::refute(cx, es, &order, cfg, &mut meter)
+                || prove::read_eq::refute(cx, es, &order, cfg, &mut meter)
+            {
+                return Some((
+                    prove::IncrementalAnswer::Unsat((0..es.len()).collect()),
+                    None,
+                ));
+            }
+            return arrays::attempt(cx, es, &order, &mut meter).or_else(|| {
+                retry_trial = true;
+                writes::trial(cx, &order, &mut meter)
+            });
         }
-        let mut f = Formula::load(cx, &roots, &order)?;
-        if f.applications.is_empty() && f.equalities.is_empty() {
+        if arrays && prove::miter::refute(cx, es, &order, cfg, &mut meter) {
+            return Some((prove::IncrementalAnswer::Unsat(vec![0]), None));
+        }
+        let mut f = match Formula::load(cx, &roots, &order, IdSet::default()) {
+            Some(f) => f,
+            None if arrays => Formula::single_reads(cx, &roots, &mut order, &mut meter)?,
+            None => return None,
+        };
+        if f.applications.is_empty() && f.equalities.is_empty() && f.single_reads.is_empty() {
             return None;
         }
         let mut allowance = cfg.limits();
@@ -520,12 +597,31 @@ pub(super) fn attempt(
             sat::Answer::Unknown => None,
         }
     };
-    let answer = run();
+    let mut answer = run();
     cfg.simplify_budget = cfg.simplify_budget.saturating_sub(&meter.spent);
-    if let Some((prove::IncrementalAnswer::Sat(model), tables)) = &answer
-        && !holds_with_arrays(cx, es, model, tables.as_deref().unwrap_or(&[]))?
-    {
-        return Ok(None);
+    if let Some((prove::IncrementalAnswer::Sat(model), tables)) = &mut answer {
+        let hold =
+            holds_with_arrays_until(cx, es, model, tables.as_deref().unwrap_or(&[]), deadline)?;
+        if hold == Some(false) && retry_trial {
+            // A disabled guard may admit a simple model. Try the other
+            // control polarity with uniform array defaults. As above, the
+            // original assertions must all hold before returning it.
+            for (_, v) in model.iter_mut() {
+                if v.width().bits() == 1 {
+                    *v = crate::BitVec::from_bool(v.is_zero());
+                }
+            }
+            for (_, array) in tables.iter_mut().flatten() {
+                array.entries.clear();
+            }
+            if holds_with_arrays_until(cx, es, model, tables.as_deref().unwrap_or(&[]), deadline)?
+                != Some(true)
+            {
+                return Ok(None);
+            }
+        } else if hold != Some(true) {
+            return Ok(None);
+        }
     }
     Ok(answer)
 }
@@ -641,7 +737,12 @@ mod tests {
         let Some((prove::IncrementalAnswer::Sat(model), _)) = answer else {
             panic!("definitions should have a checked model")
         };
-        assert!(holds_with_arrays(&mut cx, &definitions, &model, &[])?);
+        assert!(crate::solve::holds_with_arrays(
+            &mut cx,
+            &definitions,
+            &model,
+            &[]
+        )?);
         let mismatch = cx.eq(other, previous)?;
         definitions.push(mismatch);
         assert!(matches!(

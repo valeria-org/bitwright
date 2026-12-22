@@ -35,6 +35,7 @@ pub mod aig;
 mod anf;
 pub(crate) mod arrays;
 pub mod blast;
+pub(crate) mod cells;
 mod cuts;
 pub mod domain;
 pub mod drup;
@@ -45,10 +46,14 @@ mod incremental;
 mod lanes;
 mod lean;
 pub mod lrat;
+pub(crate) mod miter;
 pub mod mixer;
 mod opaque;
+pub(crate) mod order;
+pub(crate) mod payload;
 mod products;
 pub(crate) mod prop;
+pub(crate) mod read_eq;
 mod relations;
 mod respelled;
 mod rule;
@@ -4707,11 +4712,15 @@ impl Question {
                                 &model,
                                 None,
                                 *max_nodes,
+                                deadline,
                             );
                             self.stats.nodes = g.len();
                             result
                         };
                         match res {
+                            Err(Unknown::Deadline) => {
+                                return Ok(Outcome::Unknown(Unknown::Deadline));
+                            }
                             Err(why) => break Outcome::Unknown(why),
                             Ok(arrays::RefineResult::Refined) => {
                                 let s = self.search.as_mut().expect("checked");
@@ -4731,9 +4740,15 @@ impl Question {
                                 continue;
                             }
                             Ok(arrays::RefineResult::Consistent(arr_model)) => {
-                                if let Some(refuted) =
-                                    self.try_refuted_with_arrays(cx, ce.clone(), &arr_model)?
-                                {
+                                if let Some(refuted) = self.try_refuted_with_arrays(
+                                    cx,
+                                    ce.clone(),
+                                    &arr_model,
+                                    deadline,
+                                )? {
+                                    if matches!(refuted, Outcome::Unknown(Unknown::Deadline)) {
+                                        return Ok(refuted);
+                                    }
                                     self.array_model = Some(arr_model);
                                     break refuted;
                                 }
@@ -5166,6 +5181,16 @@ impl Question {
         let Some(stage) = self.cases.take() else {
             return Ok(None);
         };
+        // A word model has no valuation for array reads. Sending an
+        // array here after SAT budget exhaustion can turn an unknown
+        // into a scalar evaluator error during case sampling.
+        if cx.has_arrays(self.root.index())
+            || cx.has_arrays(stage.goal)
+            || cx.has_arrays(stage.source)
+            || stage.cons.iter().any(|&v| cx.has_arrays(v))
+        {
+            return Ok(None);
+        }
         Ok(
             match stage.run(cx, limits, &mut self.stats.cases, large, deadline)? {
                 split::Verdict::Deadline => Some(Outcome::Unknown(Unknown::Deadline)),
@@ -5191,7 +5216,7 @@ impl Question {
 
     /// `Some(Refuted(ce))` if `ce` refutes `self.root` under `cx.eval`, else `None`.
     fn try_refuted(&self, cx: &mut Context, ce: Model) -> Result<Option<Outcome>, Error> {
-        self.try_refuted_with_arrays(cx, ce, &[])
+        self.try_refuted_with_arrays(cx, ce, &[], None)
     }
 
     fn try_refuted_with_arrays(
@@ -5199,14 +5224,17 @@ impl Question {
         cx: &mut Context,
         ce: Model,
         arrays: &[(SymbolKey, crate::ConcreteArray)],
+        deadline: Option<crate::engine::Deadline<'_>>,
     ) -> Result<Option<Outcome>, Error> {
         let mut env: std::collections::HashMap<SymbolKey, BitVec> =
             std::collections::HashMap::with_capacity(ce.len());
         for (k, v) in &ce {
             env.entry(k.clone()).or_insert(*v);
         }
-        let v = cx.eval_with_arrays(&[self.root], &env, arrays)?[0];
-        Ok(v.is_zero().then_some(Outcome::Refuted(ce)))
+        let Some(v) = cx.eval_with_arrays_until(&[self.root], &env, arrays, deadline)? else {
+            return Ok(Some(Outcome::Unknown(Unknown::Deadline)));
+        };
+        Ok(v[0].is_zero().then_some(Outcome::Refuted(ce)))
     }
 
     /// `Refuted(ce)`, checked by bitwright's evaluator: a solver or blaster bug cannot produce a

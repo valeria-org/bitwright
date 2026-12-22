@@ -306,7 +306,14 @@ Use `--suite closure` for twelve scripts with nested functions, finite
 projections, Boolean function keys and guarded differences. Each script
 introduces a temporary contradiction and restores the feasible question.
 
-`--suite all` runs all eleven groups. Numeric sessions require v0.38.0 or
+Use `--suite memory` for twelve bit-vector array scripts. Three reverse
+a sequence of writes whose data depends only on the address. Three guard
+a load against a region of writes, including addresses that wrap. Three
+check the adjacent pairs after a sequence of conditional exchanges and
+three compare fully populated tables with weighted sums of index bits.
+The scripts contain eighteen checks in total.
+
+`--suite all` runs all twelve groups. Numeric sessions require v0.38.0 or
 later. Use v0.39.0 or later as a baseline for the function sessions and
 v0.40.0 or later for integer arrays. Mixed integer and real sessions
 require v0.41.0 or later.

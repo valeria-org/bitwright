@@ -90,7 +90,86 @@ impl Key {
     }
 }
 
-pub(super) fn read(f: &Formula, work: &mut Work<'_, '_>) -> Result<Input> {
+/// A term constrained to k labels can induce at most k different
+/// tuples of outputs under the same observations. For example, if
+/// (f(x,t), g(t)) differs on five such terms, they cannot all belong
+/// to a four-element set. This only uses unit equalities to distinct
+/// labels. Neither complete function tables nor symmetry are needed.
+fn exceeds_capacity(
+    f: &Formula,
+    clauses: &[Vec<Test>],
+    labels: &[Var],
+    bounded: &IdSet<Var>,
+    work: &mut Work<'_, '_>,
+) -> Result<bool> {
+    let k = labels.len();
+    if bounded.len() <= k {
+        return Ok(false);
+    }
+    let n = f.constants.len();
+    work.reserve(2 * n + 3 * f.applications.len())?;
+    work.charge(n + clauses.len() + 3 * f.applications.len())?;
+    let mut fixed = vec![None; n];
+    for &v in labels {
+        fixed[v] = Some(v);
+    }
+    for clause in clauses {
+        if let [Test { x, y, equal: true }] = clause[..] {
+            for (v, w) in [(x, y), (y, x)] {
+                if let Some(value) = fixed[w] {
+                    if fixed[v].is_some_and(|old| old != value) {
+                        return Ok(true);
+                    }
+                    fixed[v] = Some(value);
+                }
+            }
+        }
+    }
+
+    let mut packed = vec![None; n];
+    // Key an observation by the function, varying argument position,
+    // and fixed sibling. A direct, unpacked argument has no sibling.
+    let mut observed = IdMap::<Var, Vec<_>>::default();
+    for a in &f.applications {
+        if a.op == u32::MAX {
+            packed[a.result] = Some(a.args);
+        } else if let Some(value) = fixed[a.result] {
+            let [arg, other] = a.args;
+            if arg != other {
+                continue;
+            }
+            if bounded.contains(&arg) {
+                observed.entry(arg).or_default().push(((a.op, None), value));
+            }
+            if let Some([l, r]) = packed[arg] {
+                for (pos, v, sibling) in [(0, l, r), (1, r, l)] {
+                    if bounded.contains(&v) {
+                        observed
+                            .entry(v)
+                            .or_default()
+                            .push(((a.op, Some((pos, sibling))), value));
+                    }
+                }
+            }
+        }
+    }
+    let mut tuples = IdMap::<Vec<_>, IdSet<Vec<_>>>::default();
+    for mut row in observed.into_values() {
+        work.charge(row.len() * (row.len().ilog2() as usize + 2))?;
+        row.sort_unstable();
+        row.dedup();
+        let (contexts, values) = row.into_iter().unzip();
+        let set = tuples.entry(contexts).or_default();
+        set.insert(values);
+        if set.len() > k {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// None denotes a direct contradiction in the observed domains.
+pub(super) fn read(f: &Formula, work: &mut Work<'_, '_>) -> Result<Option<Input>> {
     let n = f.constants.len();
     work.reserve(n + f.equalities.len())?;
     let raw = f.clauses(work.meter).ok_or(Open)?;
@@ -112,6 +191,9 @@ pub(super) fn read(f: &Formula, work: &mut Work<'_, '_>) -> Result<Input> {
     }
     clauses.sort_unstable();
     let (labels, bounded) = domain(&clauses, work)?;
+    if exceeds_capacity(f, &clauses, &labels, &bounded, work)? {
+        return Ok(None);
+    }
     // Every later branch that renames unused labels relies on this check.
     f.interchangeable(&labels, raw, work.meter).ok_or(Open)?;
     let k = labels.len();
@@ -192,10 +274,10 @@ pub(super) fn read(f: &Formula, work: &mut Work<'_, '_>) -> Result<Input> {
     clauses.retain(|c| {
         !membership(c).is_some_and(|(_, vs)| vs.len() == k && vs.iter().all(|&v| v < k))
     });
-    Ok(Input {
+    Ok(Some(Input {
         size: k,
         terms,
         tables,
         clauses,
-    })
+    }))
 }

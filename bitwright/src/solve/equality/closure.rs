@@ -11,6 +11,35 @@ pub(super) struct Fact {
     pub equal: bool,
 }
 
+/// Most SAT literals imply zero or one equality fact. Keep that
+/// case contiguous with the trail lookup. A shared Boolean definition
+/// can still imply arbitrarily many facts in either polarity.
+#[derive(Clone, Default)]
+pub(super) enum Facts {
+    #[default]
+    Empty,
+    One(Fact),
+    Many(Vec<Fact>),
+}
+
+impl Facts {
+    pub(super) fn push(&mut self, fact: Fact) {
+        match self {
+            Self::Empty => *self = Self::One(fact),
+            Self::One(old) => *self = Self::Many(vec![*old, fact]),
+            Self::Many(v) => v.push(fact),
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[Fact] {
+        match self {
+            Self::Empty => &[],
+            Self::One(fact) => std::slice::from_ref(fact),
+            Self::Many(v) => v,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Relation {
     terms: [usize; 2],
@@ -30,7 +59,6 @@ struct Merge {
 }
 
 struct Class {
-    parent: usize,
     /// Position of this link in the undo stack, or MAX at a root.
     link: usize,
     size: usize,
@@ -53,6 +81,9 @@ enum Undo {
 type Signature = (u32, usize, usize);
 
 pub(super) struct Closure<'a> {
+    // Representative lookups are much more common than list updates.
+    // Keep parent links together so these walks touch less memory.
+    parents: Vec<usize>,
     classes: Vec<Class>,
     applications: &'a [Application],
     table: IdMap<Signature, usize>,
@@ -71,7 +102,6 @@ impl<'a> Closure<'a> {
             .iter()
             .enumerate()
             .map(|(i, &fixed)| Class {
-                parent: i,
                 link: usize::MAX,
                 size: 1,
                 constant: fixed.then_some(i),
@@ -81,6 +111,7 @@ impl<'a> Closure<'a> {
             })
             .collect();
         let mut closure = Self {
+            parents: (0..constants.len()).collect(),
             classes,
             applications,
             table: IdMap::default(),
@@ -108,10 +139,10 @@ impl<'a> Closure<'a> {
     /// Each observed equality is equivalent to its literal. For a Boolean
     /// term its two literals equate it with distinct constants, so learning
     /// that it equals either constant also forces that literal.
-    pub fn observe(&mut self, facts: &[Vec<Fact>]) {
+    pub fn observe(&mut self, facts: &[Facts]) {
         self.assigned.resize(facts.len() / 2, false);
         for (i, events) in facts.iter().enumerate() {
-            for f in events.iter().filter(|f| f.equal) {
+            for f in events.as_slice().iter().filter(|f| f.equal) {
                 let watch = Relation {
                     terms: f.terms,
                     literal: Lit(i as u32),
@@ -124,8 +155,8 @@ impl<'a> Closure<'a> {
     }
 
     pub fn root(&self, mut v: usize) -> usize {
-        while self.classes[v].parent != v {
-            v = self.classes[v].parent;
+        while self.parents[v] != v {
+            v = self.parents[v];
         }
         v
     }
@@ -156,8 +187,8 @@ impl<'a> Closure<'a> {
                     ..
                 } => {
                     let c = &mut self.classes[child];
-                    let parent = c.parent;
-                    c.parent = child;
+                    let parent = self.parents[child];
+                    self.parents[child] = child;
                     c.link = usize::MAX;
                     let (size, uses, apart) = (c.size, c.uses.len(), c.forbidden.len());
                     let count = c.watches.len();
@@ -195,7 +226,7 @@ impl<'a> Closure<'a> {
                     std::mem::swap(&mut a, &mut b);
                 }
                 let i = self.classes[a].link;
-                let parent = self.classes[a].parent;
+                let parent = self.parents[a];
                 if !std::mem::replace(&mut self.seen[i], true) {
                     let Undo::Join { cause, .. } = self.undo[i] else {
                         unreachable!()
@@ -237,7 +268,7 @@ impl<'a> Closure<'a> {
                 1 + (c.uses.len() + c.forbidden.len() + c.watches.len()) as u64,
             )
             .map_err(|_| ())?;
-        c.parent = parent;
+        self.parents[child] = parent;
         c.link = self.undo.len();
         let (size, constant) = (c.size, c.constant);
         let p = &mut self.classes[parent];
@@ -296,7 +327,7 @@ impl<'a> Closure<'a> {
         &mut self,
         trail: &[Lit],
         keep: usize,
-        facts: &[Vec<Fact>],
+        facts: &[Facts],
         meter: &mut Meter<'_>,
     ) -> Result<Option<Vec<Lit>>, ()> {
         self.rollback(keep);
@@ -308,7 +339,7 @@ impl<'a> Closure<'a> {
             if let Some(flag) = self.assigned.get_mut(literal.var() as usize) {
                 *flag = true;
             }
-            for &Fact { terms, equal } in &facts[literal.0 as usize] {
+            for &Fact { terms, equal } in facts[literal.0 as usize].as_slice() {
                 if equal {
                     self.pending.push(Merge {
                         terms,
@@ -348,12 +379,32 @@ mod tests {
     use super::*;
     use crate::{engine::Budget, testutil::Rng};
 
+    #[test]
+    fn one_literal_can_feed_multiple_relations_in_trail_order() {
+        let mut events = Facts::default();
+        for n in 0..6 {
+            assert_eq!(events.as_slice().len(), n);
+            events.push(Fact {
+                terms: [n, n + 1],
+                equal: true,
+            });
+        }
+        let facts = [events, Facts::default()];
+        let mut c = Closure::new(&[false; 7], &[]);
+        let mut meter = Meter::new(Budget::default(), None);
+        c.observe(&facts);
+        assert_eq!(c.check(&[Lit(0)], 0, &facts, &mut meter), Ok(None));
+        assert!((1..7).all(|v| c.root(v) == c.root(0)));
+        assert_eq!(c.check(&[Lit(1)], 0, &facts, &mut meter), Ok(None));
+        assert!((0..7).all(|v| c.root(v) == v));
+    }
+
     // Reference closure by repeatedly scanning every pair of applications
     // and replacing all occurrences of one class label with the other.
     fn oracle(
         n: usize,
         apps: &[Application],
-        facts: &[Vec<Fact>],
+        facts: &[Facts],
         trail: &[Lit],
     ) -> Option<Vec<usize>> {
         let mut class: Vec<_> = (0..n).collect();
@@ -369,7 +420,7 @@ mod tests {
             }
             true
         };
-        let activity = || trail.iter().flat_map(|l| &facts[l.0 as usize]);
+        let activity = || trail.iter().flat_map(|l| facts[l.0 as usize].as_slice());
         for f in activity().filter(|f| f.equal) {
             join(&mut class, f.terms[0], f.terms[1]);
         }
@@ -421,7 +472,7 @@ mod tests {
                     });
                 }
             }
-            let mut facts = vec![Vec::new(); 80];
+            let mut facts = vec![Facts::default(); 80];
             for pair in facts.as_chunks_mut::<2>().0 {
                 for _ in 0..1 + u32::from(rng.chance(1, 10)) {
                     let terms = [rng.below(n as u64) as usize, rng.below(n as u64) as usize];

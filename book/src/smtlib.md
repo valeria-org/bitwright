@@ -115,6 +115,11 @@ checks. An unsatisfiable core can contain redundant assertions.
   arrays differ. A constant array written with `as const` needs a Boolean
   or bit-vector index. A declared sort could have just one element.
   The model describes an array by a default and a list of stores.
+  The reader handles long chains of stores and conditional arrays with
+  an explicit stack. For a table with at most eight index bits, it can
+  replace a read by a constant and a weighted sum of bits. It first
+  checks the most recent write to every possible index and verifies
+  the sum at each one, with arithmetic modulo the element width.
 - **Optimization objectives**: `(minimize <term>)` and `(maximize <term>)` register unsigned
   bit-vector objectives solved by `Solver::minimize` / `Solver::maximize` on `check-sat`, with
   optimal values reported by `(get-objectives)` (and pushed/popped with the assertion stack).

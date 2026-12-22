@@ -265,13 +265,21 @@ pub(super) fn check(src: &str) -> Result<HashSet<&str>, Error> {
     }
 }
 
-/// A chain of let bodies, or consecutive applications of the same
-/// associative connective, is evaluated in a loop. Charge depth when
-/// switching operators (including between a let and a connective), so a
-/// mixed chain cannot bypass the recursion limit.
+/// Consecutive stores and choices share one iterative evaluator. Let
+/// bodies and chains of a single associative operator are iterative too.
+/// Charge depth when crossing between these groups, where the reader
+/// can still make a recursive call.
 fn list_depth(items: usize, head: Option<&str>, src: &str, mut pos: usize) -> Result<usize, Error> {
     match head {
         Some("let") if items == 2 => Ok(0),
+        Some("store" | "ite")
+            if matches!(
+                lex(src, &mut pos)?,
+                Some((Lex::Atom(Tok::Sym("store" | "ite")), ..))
+            ) =>
+        {
+            Ok(0)
+        }
         Some(op @ ("and" | "or" | "+" | "*")) if matches!(lex(src, &mut pos)?, Some((Lex::Atom(Tok::Sym(h)), ..)) if h == op) => {
             Ok(0)
         }
@@ -1823,40 +1831,73 @@ impl<'a, 's> State<'a, 's> {
         v.expr().ok_or_else(|| sx.err(at, "expected a scalar"))
     }
 
-    /// The element of array `a` at index `i`.
+    /// Read through derived arrays in postorder. The same array can
+    /// occur on both sides of a choice, so consult the cache on entry
+    /// and fill it as soon as the result for this index is available.
     fn read(&mut self, a: Val, i: Expr) -> Result<Expr, Error> {
-        match a {
-            Val::Array(m, at, _) => {
-                let mem = &mut self.env.out.arrays[m as usize].1;
-                Ok(mem.load(self.cx, at, i, 1)?)
-            }
-            Val::Arr(k, _) => {
-                if let Some(&cached) = self.env.read_cache.get(&(k, i.index())) {
-                    return Ok(cached);
+        enum Step {
+            Read(Val),
+            Cache(u32),
+            Write(Expr, Expr),
+            Choose(Expr),
+        }
+        let mut todo = Vec::new();
+        let mut values = Vec::new();
+        let mut current = Step::Read(a);
+        loop {
+            let v = match current {
+                Step::Read(Val::Array(m, at, _)) => {
+                    let mem = &mut self.env.out.arrays[m as usize].1;
+                    mem.load(self.cx, at, i, 1)?
                 }
-                let res = match self.env.arrs[k as usize] {
-                    Arr::Const(v) => v,
-                    Arr::Ite(c, x, y) => {
-                        let (x, y) = (self.read(x, i)?, self.read(y, i)?);
-                        self.cx.select(c, x, y)?
-                    }
-                    Arr::Store(x, j, v) => {
-                        let here = self.cx.cmp(CmpOpExt::Eq, i, j)?;
-                        match self.cx.as_const(here)? {
-                            Some(b) if !b.is_zero() => v,
-                            Some(_) => self.read(x, i)?,
-                            None => {
-                                let below = self.read(x, i)?;
-                                self.cx.select(here, v, below)?
+                Step::Read(Val::Arr(k, _)) => {
+                    if let Some(&cached) = self.env.read_cache.get(&(k, i.index())) {
+                        cached
+                    } else {
+                        todo.push(Step::Cache(k));
+                        match self.env.arrs[k as usize] {
+                            Arr::Const(v) => v,
+                            Arr::Ite(c, x, y) => {
+                                todo.push(Step::Choose(c));
+                                todo.push(Step::Read(y));
+                                current = Step::Read(x);
+                                continue;
+                            }
+                            Arr::Store(x, j, v) => {
+                                let here = self.cx.cmp(CmpOpExt::Eq, i, j)?;
+                                match self.cx.as_const(here)? {
+                                    Some(b) if !b.is_zero() => v,
+                                    hit => {
+                                        if hit.is_none() {
+                                            todo.push(Step::Write(here, v));
+                                        }
+                                        current = Step::Read(x);
+                                        continue;
+                                    }
+                                }
                             }
                         }
                     }
-                };
-                self.env.read_cache.insert((k, i.index()), res);
-                Ok(res)
-            }
-            Val::ArrNode(arr, _) => self.cx.array_select(arr, i),
-            _ => Err(Error::Unsupported("expected an array".into())),
+                }
+                Step::Read(Val::ArrNode(arr, _)) => self.cx.array_select(arr, i)?,
+                Step::Read(_) => return Err(Error::Unsupported("expected an array".into())),
+                Step::Write(here, v) => {
+                    self.cx
+                        .select(here, v, values.pop().expect("prior element"))?
+                }
+                Step::Choose(c) => {
+                    let y = values.pop().expect("second array");
+                    self.cx.select(c, values.pop().expect("first array"), y)?
+                }
+                Step::Cache(k) => {
+                    let v = values.pop().expect("computed element");
+                    self.env.read_cache.insert((k, i.index()), v);
+                    v
+                }
+            };
+            let Some(next) = todo.pop() else { return Ok(v) };
+            current = next;
+            values.push(v);
         }
     }
 
@@ -2138,6 +2179,33 @@ impl<'a, 's> State<'a, 's> {
         Ok(id)
     }
 
+    /// Stores and conditionals can alternate along a chain of updates.
+    /// Both take three operands. Remember each operator until its own
+    /// operands are ready, in the usual left-to-right binding order.
+    fn nested(&mut self, sx: &Sx<'s>, id: u32) -> Result<Val, Error> {
+        let mut tasks = vec![(id, None)];
+        let mut values = Vec::new();
+        while let Some((at, ready)) = tasks.pop() {
+            if let Some(op) = ready {
+                let base = values.len() - 3;
+                let v = self.apply(sx, at, op, &values[base..])?;
+                values.truncate(base);
+                values.push((at, v));
+            } else if let Some(&[head, ref args @ ..]) = sx.list(at)
+                && let Some(op @ ("store" | "ite")) = sx.sym(head)
+            {
+                if args.len() != 3 {
+                    return Err(sx.err(at, "wrong number of operands"));
+                }
+                tasks.push((at, Some(op)));
+                tasks.extend(args.iter().rev().map(|&a| (a, None)));
+            } else {
+                values.push((at, self.term(sx, at)?));
+            }
+        }
+        Ok(values[0].1)
+    }
+
     /// A term that is not a `let`, in the current scope.
     fn term_in_scope(&mut self, sx: &Sx<'s>, id: u32) -> Result<Val, Error> {
         if let Some(&(_, m)) = self.forced.iter().rev().find(|f| f.0 == id) {
@@ -2162,6 +2230,13 @@ impl<'a, 's> State<'a, 's> {
                 let Some((&head, args)) = k.split_first() else {
                     return Err(sx.err(id, "empty term"));
                 };
+                if matches!(sx.sym(head), Some("store" | "ite"))
+                    && args.iter().any(|&a| {
+                        matches!(sx.list(a), Some(&[h, ..]) if matches!(sx.sym(h), Some("store" | "ite")))
+                    })
+                {
+                    return self.nested(sx, id);
+                }
                 let flat;
                 let args = if let Some(op @ ("and" | "or" | "+" | "*")) = sx.sym(head) {
                     if args.len() < 2 {

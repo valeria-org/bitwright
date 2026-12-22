@@ -55,7 +55,12 @@ pub(super) fn merge(model: &mut Model, mut updates: Model) {
 }
 
 impl Solver {
-    pub(super) fn reuse(&mut self, cx: &mut Context, assumptions: &[Expr]) -> Result<Reuse, Error> {
+    pub(super) fn reuse(
+        &mut self,
+        cx: &mut Context,
+        assumptions: &[Expr],
+        deadline: Option<crate::engine::Deadline<'_>>,
+    ) -> Result<Reuse, Error> {
         let Some(model) = self.model.as_mut() else {
             return Ok(Reuse::Full);
         };
@@ -77,7 +82,7 @@ impl Solver {
             return Ok(Reuse::Independent);
         }
         let arrays = self.array_model.as_deref().unwrap_or(&[]);
-        if super::holds_with_arrays(cx, &added, &values, arrays)? {
+        if super::holds_with_arrays_until(cx, &added, &values, arrays, deadline)? == Some(true) {
             values.retain(|(k, _)| lookup(model, k).is_none());
             merge(model, values);
             return Ok(Reuse::Holds);

@@ -105,7 +105,9 @@ pub(super) fn refute(
         space: cap.min(1_000_000),
     };
     let run = |work: &mut Work<'_, '_>| {
-        let input = extract::read(f, work)?;
+        let Some(input) = extract::read(f, work)? else {
+            return Ok(true);
+        };
         let plan = compile::build(input, work)?;
         plan.refuted(work)
     };

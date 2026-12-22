@@ -4,7 +4,7 @@
 //! only connect observations already present in the Boolean circuit.
 //! A cap can interrupt this preprocessing at any clause.
 
-use super::{Closure, Cnf, Counter, Fact, Formula, IdMap, Lit, Meter, sat};
+use super::{Closure, Cnf, Counter, Facts, Formula, IdMap, Lit, Meter, sat};
 
 struct Emitter<'a> {
     sat: &'a mut sat::Solver,
@@ -194,7 +194,7 @@ impl Formula {
         &self,
         sat: &mut sat::Solver,
         cnf: &Cnf,
-        facts: &[Vec<Fact>],
+        facts: &[Facts],
         meter: &mut Meter<'_>,
         limit: u64,
         cap: usize,

@@ -10,7 +10,7 @@ from unittest.mock import patch
 from smt_sessions import (
     Session, arithmetic_sessions, array_sessions, capacity_sessions, closure_sessions,
     discrete_sessions, division_sessions,
-    function_sessions, measure, mixed_sessions, nonlinear_sessions, scheduling_sessions, sessions, trial,
+    function_sessions, measure, memory_sessions, mixed_sessions, nonlinear_sessions, scheduling_sessions, sessions, trial,
 )
 
 
@@ -49,6 +49,19 @@ class SmtSessions(unittest.TestCase):
         for case in cases:
             self.assertEqual(case.text().count("(check-sat"), len(case.expected()))
             self.assertLessEqual(set(case.answers), {"s", "u"})
+
+    def test_memory_workloads_keep_modular_read_guards_scoped(self):
+        new = list(memory_sessions())
+        self.assertEqual(len(new), 12)
+        prior = [*sessions(), *arithmetic_sessions(), *function_sessions(), *array_sessions(),
+                 *mixed_sessions(), *capacity_sessions(), *nonlinear_sessions(), *division_sessions(),
+                 *scheduling_sessions(), *discrete_sessions(), *closure_sessions()]
+        self.assertEqual(len({case.name for case in prior + new}), len(prior + new))
+        for case in new:
+            expected = ["sat", "unsat", "sat"] if case.name.startswith("read-") else ["unsat"]
+            self.assertEqual(case.expected(), expected)
+            self.assertEqual(case.text().count("(check-sat)"), len(expected))
+            self.assertEqual(case.logic, "QF_ABV")
 
     def test_closure_workloads_restore_the_original_interpretation(self):
         new = list(closure_sessions())

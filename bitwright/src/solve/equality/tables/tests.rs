@@ -145,3 +145,43 @@ fn all_cycle_profiles_agree_with_enumerating_every_unary_table() {
         assert_eq!(check(&f), !feasible, "cycle profile {pattern}");
     }
 }
+
+#[test]
+fn more_distinct_observations_than_allowed_inputs() {
+    fn build(distinct: bool, extra: bool, shared: bool) -> Formula {
+        let mut f = Formula::new();
+        for i in LABELS {
+            assert_eq!(variable(&mut f), i);
+        }
+        if distinct {
+            for i in LABELS {
+                for j in LABELS {
+                    if i < j {
+                        require(&mut f, i, j, false);
+                    }
+                }
+            }
+        }
+        let x = variable(&mut f);
+        let y = variable(&mut f);
+        for i in LABELS {
+            for j in LABELS {
+                let v = variable(&mut f);
+                // Only one column is bounded, plus one extra cell.
+                if i == LABELS[0] || (extra && i == LABELS[1] && j == LABELS[0]) {
+                    bound(&mut f, v);
+                }
+                let s = if shared { x } else { variable(&mut f) };
+                let a = binary(&mut f, s, v);
+                let b = binary(&mut f, v, y);
+                require(&mut f, a, i, true);
+                require(&mut f, b, j, true);
+            }
+        }
+        f
+    }
+    assert!(check(&build(true, true, true)));
+    assert!(!check(&build(false, true, true)));
+    assert!(!check(&build(true, false, true)));
+    assert!(!check(&build(true, true, false)));
+}

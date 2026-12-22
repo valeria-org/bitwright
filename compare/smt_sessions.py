@@ -415,6 +415,74 @@ def scheduling_sessions():
         yield Session(f"grid-{n}-{'real' if real else 'int'}", "QF_RDL" if real else "QF_IDL", body, "sus")
 
 
+def memory_sessions():
+    word = "(_ BitVec 32)"
+    array = f"(Array {word} {word})"
+    base = f"(declare-const a {array})"
+
+    # Different orders produce the same array even when addresses
+    # collide, because equal addresses receive equal data.
+    for n in (6, 10, 14):
+        body = [base, *declarations(n, word)]
+
+        def write(order):
+            out = "a"
+            for i in order:
+                out = f"(store {out} x{i} (bvxor x{i} {bv(123)}))"
+            return out
+
+        left, right = write(range(n)), write(reversed(range(n)))
+        body.append(f"(assert (distinct {left} {right}))")
+        yield Session(f"reverse-stores-{n}", "QF_ABV", body, "u")
+
+    # The read can change only if its address is inside the written
+    # interval. The test uses modular subtraction to include wraparound.
+    for n in (8, 24, 48):
+        body = [base, *declarations(2, word)]
+        out = "a"
+        for i in range(n):
+            out = f"(store {out} (bvadd x0 {bv(i)}) {bv(i + 1)})"
+        body += [f"(assert (distinct (select {out} x1) (select a x1)))", "(check-sat)",
+                 "(push 1)", f"(assert (bvuge (bvsub x1 x0) {bv(n)}))",
+                 "(check-sat)", "(pop 1)", "(check-sat)"]
+        yield Session(f"read-outside-{n}", "QF_ABV", body, "sus")
+
+    # Each pass places the maximum remaining element at the end.
+    # An unsigned inversion in the final array is impossible.
+    for n in (4, 5, 6):
+        body = [base]
+        state = "a"
+        step = 0
+        for end in reversed(range(1, n)):
+            for i in range(end):
+                x = f"(select {state} {bv(i)})"
+                y = f"(select {state} {bv(i+1)})"
+                swap = f"(store (store {state} {bv(i)} {y}) {bv(i+1)} {x})"
+                step += 1
+                body.append(f"(define-fun a{step} () {array} (ite (bvult {y} {x}) {swap} {state}))")
+                state = f"a{step}"
+        output = [f"(select {state} {bv(i)})" for i in range(n)]
+        inversions = " ".join(f"(bvult {y} {x})" for x, y in zip(output, output[1:]))
+        body.append(f"(assert (or {inversions}))")
+        yield Session(f"order-{n}", "QF_ABV", body, "u")
+
+    # Compare a complete lookup table with its weighted bit sum.
+    for k in (4, 6, 7):
+        index = f"(_ BitVec {k})"
+        weights = [3 + 7 * i for i in range(k)]
+        body = [f"(declare-const t (Array {index} {word}))", f"(declare-const x {index})"]
+        out = "t"
+        for j in range(1 << k):
+            value = 5 + sum(w for i, w in enumerate(weights) if j & (1 << i))
+            out = f"(store {out} {bv(j,k)} {bv(value)})"
+        expected = bv(5)
+        for i, w in enumerate(weights):
+            bit = f"((_ zero_extend 31) ((_ extract {i} {i}) x))"
+            expected = f"(bvadd {expected} (bvmul {bit} {bv(w)}))"
+        body.append(f"(assert (distinct (select {out} x) {expected}))")
+        yield Session(f"weighted-table-{k}", "QF_ABV", body, "u")
+
+
 def closure_sessions():
     # The final check has to interpret all the intermediate results
     # after the equality assumption is removed.
@@ -709,7 +777,7 @@ def main():
     parser.add_argument("--z3", help="Optional reference executable")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=5)
-    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "scheduling", "discrete", "closure", "all"], default="default")
+    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "scheduling", "discrete", "closure", "memory", "all"], default="default")
     parser.add_argument("--cpu", action="store_true", help="Use child process CPU seconds on Linux")
     parser.add_argument("--jsonl", type=Path)
     args = parser.parse_args()
@@ -740,6 +808,8 @@ def main():
         cases.extend(discrete_sessions())
     if args.suite in ("closure", "all"):
         cases.extend(closure_sessions())
+    if args.suite in ("memory", "all"):
+        cases.extend(memory_sessions())
     commands = {"candidate": [args.candidate, "solve"]}
     if args.baseline:
         commands["baseline"] = [args.baseline, "solve"]

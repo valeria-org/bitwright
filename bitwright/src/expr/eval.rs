@@ -18,6 +18,7 @@ pub(super) struct Plan {
     roots: Vec<u32>,
     outputs: Vec<u32>,
     instructions: Vec<Instruction>,
+    arrays: Option<Box<ArraySchedule>>,
     narrow: bool,
     has_native: bool,
     /// Needed only by mixed plans; homogeneous plans keep their simpler loops.
@@ -104,6 +105,7 @@ impl Plan {
         self.roots.clear();
         self.outputs.clear();
         self.instructions.clear();
+        self.arrays = None;
         self.routes.clear();
         self.projections.0.clear();
         self.words.clear();
@@ -372,6 +374,216 @@ mod plan_tests {
             values.insert(id, v);
         }
         ids.iter().map(|i| values[i]).collect()
+    }
+
+    #[test]
+    fn many_array_bindings_preserve_first_match_and_missing_defaults() -> Result<(), Error> {
+        let w = Width::W8;
+        let mut cx = Context::new();
+        let k = cx.constant_u64(w, 0)?;
+        let mut roots = Vec::new();
+        let mut model = Vec::new();
+        let mut expected = Vec::new();
+        let word = |x| BitVec::wrapping_from_u64(w, x);
+        for id in 0..96 {
+            let key = SymbolKey::U64(id);
+            let a = cx.array_symbol(key.clone(), w, w)?;
+            roots.push(cx.array_select(a, k)?);
+            if id == 23 {
+                expected.push(word(0));
+            } else {
+                model.push((key, ConcreteArray::constant(w, word(id))));
+                expected.push(word(id));
+            }
+        }
+        let env: &[(SymbolKey, BitVec)] = &[];
+        assert_eq!(cx.eval_with_arrays(&roots, env, &model)?, expected);
+        model.insert(
+            13,
+            (SymbolKey::U64(13), ConcreteArray::constant(w, word(201))),
+        );
+        expected[13] = word(201);
+        assert_eq!(cx.eval_with_arrays(&roots, env, &model)?, expected);
+        model.reverse();
+        expected[13] = word(13);
+        assert_eq!(cx.eval_with_arrays(&roots, env, &model)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_writes_match_every_two_bit_table() -> Result<(), Error> {
+        let w = Width::new(2)?;
+        let keys = [0, 1, 2, 3].map(|i| BitVec::wrapping_from_u64(w, i));
+        let bits = [BitVec::from_bool(false), BitVec::from_bool(true)];
+        let mut updates = vec![None];
+        for k in &keys {
+            for v in &bits {
+                updates.push(Some((k, v)));
+            }
+        }
+        let mut cases = Vec::new();
+        for default in bits {
+            for mask in 0..16 {
+                let mut a = ConcreteArray::constant(w, default);
+                for (i, k) in keys.iter().enumerate() {
+                    let v = bits[(mask >> i) & 1];
+                    if v != default || i % 2 == 0 {
+                        a.entries.insert(*k, v);
+                    }
+                }
+                for &update in &updates {
+                    let expected = match update {
+                        Some((k, v)) => a.store(*k, *v),
+                        None => a.clone(),
+                    };
+                    cases.push((a.clone(), update, keys.map(|k| expected.get(&k))));
+                }
+            }
+        }
+        for (a, left, x) in &cases {
+            for (b, right, y) in &cases {
+                assert_eq!(a.equal_after(b, left.as_slice(), right.as_slice()), x == y);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_stores_coalesce_aliases_and_flush_at_capacity() {
+        let word = |x| BitVec::wrapping_from_u64(Width::W8, x);
+        let mut expected = ConcreteArray::constant(Width::W8, word(0));
+        for k in 0..128 {
+            expected.set(word(k), word(1));
+        }
+        let original = ArrayVersion::new(expected.clone());
+        let mut branch = original.clone();
+        let mut words = IdMap::default();
+        for i in 0..(2 * DEFERRED + 2) as u32 {
+            // Consecutive pairs alias, and every second write restores
+            // the default, masking a non-default entry of the base.
+            let k = word(u64::from(i / 2));
+            let v = word(if i % 2 == 0 { 2 } else { 0 });
+            words.insert(i, k);
+            words.insert(100 + i, v);
+            branch.store(&words, i, 100 + i);
+            expected.set(k, v);
+            let shared = i < 2 * DEFERRED as u32;
+            assert_eq!(Rc::ptr_eq(&branch.base, &original.base), shared);
+            assert_eq!(branch.get(&words, &k), v);
+            assert_eq!(original.get(&words, &k), word(1));
+            let changes = branch.pending(&words);
+            assert!(branch.base.equal_after(&expected, &changes, &[]));
+            assert!(!branch.base.equal_after(&original.base, &changes, &[]));
+            assert_eq!(branch.clone().finish(&words), expected);
+        }
+    }
+
+    #[test]
+    fn deferred_stores_survive_choices_reads_and_later_writes() -> Result<(), Error> {
+        let mut cx = Context::new();
+        let w = Width::W8;
+        let a = cx.array_symbol("a", w, w)?;
+        let i = cx.symbol("i", w)?;
+        let j = cx.symbol("j", w)?;
+        let cond = cx.symbol("cond", Width::W1)?;
+        let zero = cx.constant_u64(w, 0)?;
+        let one = cx.constant_u64(w, 1)?;
+        let two = cx.constant_u64(w, 2)?;
+        let left = cx.array_store(a, i, zero)?;
+        let right = cx.array_store(a, j, one)?;
+        let choose = cx.array_ite(cond, left, right)?;
+        let next = cx.array_store(choose, j, two)?;
+        let read = cx.array_select(choose, i)?;
+        let compare = cx.array_eq(next, right)?;
+        let aliased = cx.array_eq(left, right)?;
+        let word = |x| BitVec::wrapping_from_u64(w, x);
+        let mut base = ConcreteArray::constant(w, word(0));
+        for k in 0..128 {
+            base.entries.insert(word(k), word(1));
+        }
+        let arrays = [(SymbolKey::from("a"), base.clone())];
+        for j in [3, 5, 200] {
+            for c in [false, true] {
+                let env = [
+                    (SymbolKey::from("cond"), BitVec::from_bool(c)),
+                    (SymbolKey::from("i"), word(3)),
+                    (SymbolKey::from("j"), word(j)),
+                ];
+                let l = base.store(word(3), word(0));
+                let r = base.store(word(j), word(1));
+                let chosen = if c { &l } else { &r };
+                let expected = chosen.store(word(j), word(2));
+                assert_eq!(cx.eval_array(choose, &env[..], &arrays)?, *chosen);
+                assert_eq!(cx.eval_array(next, &env[..], &arrays)?, expected);
+                assert_eq!(
+                    cx.eval_with_arrays(&[read, compare, aliased], &env[..], &arrays)?,
+                    [
+                        chosen.get(&word(3)),
+                        BitVec::from_bool(false),
+                        BitVec::from_bool(false)
+                    ]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn array_schedules_refresh_bindings_and_clear_reused_indices() -> Result<(), Error> {
+        let mut cx = Context::new();
+        let w = Width::W8;
+        let env: &[(SymbolKey, BitVec)] = &[];
+        for name in ["x", "z"] {
+            let a = cx.array_symbol(name, w, w)?;
+            let k = cx.zero(w)?;
+            let v = cx.array_select(a, k)?;
+            for byte in [5, 8] {
+                let value = BitVec::wrapping_from_u64(w, byte);
+                let arrays = [(SymbolKey::from(name), ConcreteArray::constant(w, value))];
+                assert_eq!(cx.eval_with_arrays(&[v], env, &arrays)?, [value]);
+                assert!(cx.eval_plan.as_ref().unwrap().arrays.is_some());
+            }
+            assert_eq!(cx.eval(&[k], env)?, [BitVec::zero(w)]);
+            assert_eq!(cx.eval_with_arrays(&[v], env, &[])?, [BitVec::zero(w)]);
+            cx.clear();
+            assert!(cx.eval_plan.as_ref().unwrap().arrays.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stopped_array_replay_exposes_no_partial_values() -> Result<(), Error> {
+        use crate::engine::{Clock, Deadline};
+        use core::cell::Cell;
+        struct Counter(Cell<u64>);
+        impl Clock for Counter {
+            fn now_ticks(&self) -> u64 {
+                self.0.set(self.0.get() + 1);
+                self.0.get()
+            }
+        }
+        let clock = Counter(Cell::new(0));
+        let mut cx = Context::new();
+        let base = cx.array_symbol("a", Width::W8, Width::W1)?;
+        let mut writes = base;
+        let v = cx.bool(true)?;
+        for i in 0..64 {
+            let at = cx.constant_u64(Width::W8, i)?;
+            writes = cx.array_store(writes, at, v)?;
+        }
+        let eq = cx.array_eq(base, writes)?;
+        // First pass records last uses. Stop partway through actual stores.
+        let deadline = Deadline::new(&clock, 175).with_check_every(1);
+        let empty: &[(SymbolKey, BitVec)] = &[];
+        assert!(
+            cx.eval_with_arrays_until(&[eq], empty, &[], Some(deadline))?
+                .is_none()
+        );
+        assert_eq!(
+            cx.eval_with_arrays(&[eq], empty, &[])?,
+            [BitVec::from_bool(false)]
+        );
+        Ok(())
     }
 
     #[test]
@@ -804,32 +1016,57 @@ impl ConcreteArray {
     /// Extensional equality of two concrete arrays of the same sort, exact even when
     /// `2^index_width` is small enough to be completely covered by `entries`.
     pub fn extensional_eq(&self, other: &Self) -> bool {
+        self.equal_after(other, &[], &[])
+    }
+
+    fn get_after(&self, k: &BitVec, writes: &[(&BitVec, &BitVec)]) -> BitVec {
+        writes
+            .iter()
+            .find(|(at, _)| *at == k)
+            .map_or_else(|| self.get(k), |(_, v)| **v)
+    }
+
+    // Pending writes on each side have distinct concrete indices.
+    // Compare those cells first, then ignore their old values.
+    fn equal_after(
+        &self,
+        other: &Self,
+        left: &[(&BitVec, &BitVec)],
+        right: &[(&BitVec, &BitVec)],
+    ) -> bool {
         if self.index_width != other.index_width || self.elem_width != other.elem_width {
             return false;
         }
-        if self.default == other.default {
-            for k in self.entries.keys().chain(other.entries.keys()) {
-                if self.get(k) != other.get(k) {
-                    return false;
-                }
-            }
+        let same = |k: &BitVec| self.get_after(k, left) == other.get_after(k, right);
+        if left.iter().chain(right).any(|(k, _)| !same(k)) {
+            return false;
+        }
+        if core::ptr::eq(self, other) {
             return true;
         }
-        // Defaults differ: equal iff the union of explicit entries covers the entire `2^I`
-        // domain and agrees everywhere.
+        if self.default == other.default {
+            // Both maps are ordered. Ignore explicit copies of the default
+            // (entries is public) and the cells already compared above.
+            let keep = |&(k, v): &(&BitVec, &BitVec)| {
+                *v != self.default && left.iter().chain(right).all(|(a, _)| *a != k)
+            };
+            return self
+                .entries
+                .iter()
+                .filter(keep)
+                .eq(other.entries.iter().filter(keep));
+        }
+        // Defaults differ. Equality requires the union of overrides to
+        // cover the entire finite index domain.
         let iw = self.index_width.bits();
-        let max_covered = (self.entries.len() + other.entries.len()) as u128;
+        let max_covered = self.entries.len() as u128
+            + other.entries.len() as u128
+            + left.len() as u128
+            + right.len() as u128;
         if iw >= 64 || (1u128 << iw) > max_covered {
             return false;
         }
-        let total = 1u64 << iw;
-        for idx in 0..total {
-            let k = BitVec::wrapping_from_u64(self.index_width, idx);
-            if self.get(&k) != other.get(&k) {
-                return false;
-            }
-        }
-        true
+        (0..1u64 << iw).all(|idx| same(&BitVec::wrapping_from_u64(self.index_width, idx)))
     }
 }
 
@@ -874,10 +1111,86 @@ impl<F: Fn(&SymbolKey, Width) -> Option<BitVec>> Env for FnEnv<F> {
     }
 }
 
+// Shared by replays of the same roots. Keep only the traversal and
+// lifetimes here. Concrete array and symbol bindings belong to one run.
+struct ArraySchedule {
+    order: Vec<u32>,
+    last_use: IdMap<u32, u32>,
+    scalars: usize,
+}
+
 #[derive(Default)]
 struct ArrayEvaluation {
     words: IdMap<u32, BitVec>,
-    arrays: IdMap<u32, Rc<ConcreteArray>>,
+    arrays: IdMap<u32, ArrayVersion>,
+}
+
+// Defer a few writes to a shared map as pairs of existing word slots.
+// Materialize on longer branches and update unshared maps in place, so
+// reads and destruction remain bounded even on very deep store chains.
+const DEFERRED: usize = 8;
+
+#[derive(Clone)]
+struct ArrayVersion {
+    base: Rc<ConcreteArray>,
+    writes: Vec<(u32, u32)>,
+}
+
+impl ArrayVersion {
+    fn new(array: ConcreteArray) -> Self {
+        Self {
+            base: Rc::new(array),
+            writes: Vec::new(),
+        }
+    }
+
+    fn pending<'a>(&self, words: &'a IdMap<u32, BitVec>) -> Vec<(&'a BitVec, &'a BitVec)> {
+        self.writes
+            .iter()
+            .map(|(i, v)| (&words[i], &words[v]))
+            .collect()
+    }
+
+    fn get(&self, words: &IdMap<u32, BitVec>, k: &BitVec) -> BitVec {
+        for (i, v) in &self.writes {
+            if &words[i] == k {
+                return words[v];
+            }
+        }
+        self.base.get(k)
+    }
+
+    fn store(&mut self, words: &IdMap<u32, BitVec>, i: u32, v: u32) {
+        if self.base.entries.len() >= 64 && Rc::strong_count(&self.base) > 1 {
+            // Different index expressions can select the same address.
+            // Keep only the newest write to each concrete cell.
+            if let Some((_, value)) = self
+                .writes
+                .iter_mut()
+                .find(|(old, _)| words[old] == words[&i])
+            {
+                *value = v;
+                return;
+            }
+            if self.writes.len() < DEFERRED {
+                self.writes.push((i, v));
+                return;
+            }
+        }
+        let base = Rc::make_mut(&mut self.base);
+        for (at, value) in self.writes.drain(..) {
+            base.set(words[&at], words[&value]);
+        }
+        base.set(words[&i], words[&v]);
+    }
+
+    fn finish(self, words: &IdMap<u32, BitVec>) -> ConcreteArray {
+        let mut array = Rc::unwrap_or_clone(self.base);
+        for (i, v) in self.writes {
+            array.set(words[&i], words[&v]);
+        }
+        array
+    }
 }
 
 fn array_inputs(n: Node) -> impl Iterator<Item = u32> {
@@ -899,15 +1212,30 @@ impl Context {
         env: &(impl Env + ?Sized),
         arrays: &[(SymbolKey, ConcreteArray)],
     ) -> Result<Vec<BitVec>, Error> {
+        Ok(self
+            .eval_with_arrays_until(roots, env, arrays, None)?
+            .expect("untimed evaluation"))
+    }
+
+    /// The solver can stop an expensive array replay. An interrupted
+    /// evaluation has no result, never a partial interpretation.
+    pub(crate) fn eval_with_arrays_until(
+        &mut self,
+        roots: &[Expr],
+        env: &(impl Env + ?Sized),
+        arrays: &[(SymbolKey, ConcreteArray)],
+        deadline: Option<crate::engine::Deadline<'_>>,
+    ) -> Result<Option<Vec<BitVec>>, Error> {
         let ids = self.ids(roots)?;
         if ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         if ids.iter().all(|&i| !self.has_arrays(i)) {
-            return self.eval_ids(&ids, env);
+            return self.eval_ids(&ids, env).map(Some);
         }
-        let values = self.eval_array_nodes(&ids, env, arrays)?;
-        Ok(ids.iter().map(|i| values.words[i]).collect())
+        Ok(self
+            .eval_array_nodes(&ids, env, arrays, deadline)?
+            .map(|values| ids.iter().map(|i| values.words[i]).collect()))
     }
 
     /// Evaluates an array expression `root` under `env` and concrete `arrays`.
@@ -918,10 +1246,14 @@ impl Context {
         arrays: &[(SymbolKey, ConcreteArray)],
     ) -> Result<ConcreteArray, Error> {
         let rid = self.array_id(root)?;
-        let mut values = self.eval_array_nodes(&[rid], env, arrays)?;
-        Ok(Rc::unwrap_or_clone(
-            values.arrays.remove(&rid).expect("root evaluated"),
-        ))
+        let mut values = self
+            .eval_array_nodes(&[rid], env, arrays, None)?
+            .expect("untimed evaluation");
+        Ok(values
+            .arrays
+            .remove(&rid)
+            .expect("root evaluated")
+            .finish(&values.words))
     }
 
     fn eval_array_nodes(
@@ -929,30 +1261,84 @@ impl Context {
         roots: &[u32],
         env: &(impl Env + ?Sized),
         arrays: &[(SymbolKey, ConcreteArray)],
-    ) -> Result<ArrayEvaluation, Error> {
-        let order = self.post_order_ids(roots);
-        let mut last_use = IdMap::default();
-        let mut projections = Projections::default();
-        let mut tails = IdMap::default();
-        for &id in &order {
-            let n = self.node(id);
-            projections.record(&mut tails, id, n);
-            for input in array_inputs(n) {
-                last_use.insert(input, id);
+        deadline: Option<crate::engine::Deadline<'_>>,
+    ) -> Result<Option<ArrayEvaluation>, Error> {
+        let mut meter = deadline
+            .map(|d| crate::engine::budget::Meter::new(crate::engine::Budget::UNLIMITED, Some(d)));
+        if self
+            .eval_plan
+            .as_ref()
+            .is_none_or(|p| p.roots != roots || p.arrays.is_none())
+        {
+            let order = self.post_order_ids(roots);
+            let mut last_use = IdMap::default();
+            let mut projections = Projections::default();
+            let mut tails = IdMap::default();
+            let mut scalars = 0;
+            for &id in &order {
+                if meter.as_mut().is_some_and(|m| m.visit().is_err()) {
+                    return Ok(None);
+                }
+                let n = self.node(id);
+                projections.record(&mut tails, id, n);
+                if !matches!(
+                    n.op,
+                    OpCode::ArrSym | OpCode::ArrStore | OpCode::ArrConst | OpCode::ArrIte
+                ) {
+                    scalars += 1;
+                }
+                for input in array_inputs(n) {
+                    last_use.insert(input, id);
+                }
             }
+            // Publish only a complete schedule. As with scalar evaluation,
+            // context reset and rollback both invalidate the cached roots.
+            let plan = self.eval_plan.get_or_insert_with(Default::default);
+            plan.clear();
+            plan.roots.extend_from_slice(roots);
+            plan.projections = projections;
+            plan.arrays = Some(Box::new(ArraySchedule {
+                order,
+                last_use,
+                scalars,
+            }));
         }
+        let plan = self.eval_plan.as_ref().expect("prepared evaluation");
+        let projections = &plan.projections;
+        let ArraySchedule {
+            order,
+            last_use,
+            scalars,
+        } = plan.arrays.as_deref().expect("array schedule");
         let mut outputs = projections.0.iter();
+        // Solver models are sorted by symbol. Caller-provided models
+        // may be unsorted or contain duplicates, with the first binding
+        // winning. Check for strict order once before binary searching.
+        let sorted =
+            arrays.len() >= 64 && order.len() >= 64 && arrays.is_sorted_by(|(a, _), (b, _)| a < b);
         let mut values = ArrayEvaluation::default();
         let ArrayEvaluation {
             words,
             arrays: versions,
         } = &mut values;
-        for id in order {
+        words.reserve(*scalars);
+        for &id in order {
+            if meter.as_mut().is_some_and(|m| m.visit().is_err()) {
+                return Ok(None);
+            }
             let n = self.node(id);
             match n.op {
                 OpCode::ArrSym => {
                     let entry = &self.arr_symbols.entries[n.a as usize];
-                    let arr = match arrays.iter().find(|(k, _)| k == &entry.key) {
+                    let binding = if sorted {
+                        arrays
+                            .binary_search_by(|(k, _)| k.cmp(&entry.key))
+                            .ok()
+                            .map(|pos| &arrays[pos])
+                    } else {
+                        arrays.iter().find(|(k, _)| k == &entry.key)
+                    };
+                    let arr = match binding {
                         Some((_, a)) => {
                             if a.index_width != entry.index_width
                                 || a.elem_width != entry.elem_width
@@ -969,12 +1355,12 @@ impl Context {
                             BitVec::zero(entry.elem_width),
                         ),
                     };
-                    versions.insert(id, Rc::new(arr));
+                    versions.insert(id, ArrayVersion::new(arr));
                 }
                 OpCode::ArrConst => {
                     let iw = Width::new(n.b as u16)?;
                     let val = words[&n.a];
-                    versions.insert(id, Rc::new(ConcreteArray::constant(iw, val)));
+                    versions.insert(id, ArrayVersion::new(ConcreteArray::constant(iw, val)));
                 }
                 OpCode::ArrStore => {
                     // A chain of stores owns its map after the last read of the previous
@@ -982,10 +1368,21 @@ impl Context {
                     let mut base = if last_use[&n.a] == id {
                         versions.remove(&n.a).expect("evaluated store base")
                     } else {
-                        Rc::clone(&versions[&n.a])
+                        versions[&n.a].clone()
                     };
-                    Rc::make_mut(&mut base).set(words[&n.b], words[&n.c]);
+                    // A fork can copy a large map in a single visit.
+                    if base.writes.len() == DEFERRED
+                        && base.base.entries.len() >= 1024
+                        && Rc::strong_count(&base.base) > 1
+                        && meter.as_mut().is_some_and(|m| m.deadline_now().is_err())
+                    {
+                        return Ok(None);
+                    }
+                    base.store(words, n.b, n.c);
                     versions.insert(id, base);
+                    // The sole array operand was already taken on last
+                    // use. Skip the generic cleanup for this instruction.
+                    continue;
                 }
                 OpCode::ArrIte => {
                     let cond = words[&n.a];
@@ -994,11 +1391,22 @@ impl Context {
                     versions.insert(id, val);
                 }
                 OpCode::ArrSelect => {
-                    let val = versions[&n.a].get(&words[&n.b]);
+                    let a = &versions[&n.a];
+                    let val = a.get(words, &words[&n.b]);
                     words.insert(id, val);
                 }
                 OpCode::ArrEq => {
-                    let eq = versions[&n.a].extensional_eq(&versions[&n.b]);
+                    let (left, right) = (&versions[&n.a], &versions[&n.b]);
+                    if left.base.entries.len().max(right.base.entries.len()) >= 1024
+                        && meter.as_mut().is_some_and(|m| m.deadline_now().is_err())
+                    {
+                        return Ok(None);
+                    }
+                    let eq = left.base.equal_after(
+                        &right.base,
+                        &left.pending(words),
+                        &right.pending(words),
+                    );
                     words.insert(id, BitVec::from_bool(eq));
                 }
                 op if op.as_ext().is_some() => {
@@ -1021,7 +1429,7 @@ impl Context {
                 }
             }
         }
-        Ok(values)
+        Ok(Some(values))
     }
 
     /// Evaluates `roots` under `env`. Iterative and memoized per call: a shared node is
@@ -1046,7 +1454,7 @@ impl Context {
             return Ok(Vec::new());
         }
         let mut plan = self.eval_plan.take().unwrap_or_default();
-        if plan.roots != roots {
+        if plan.roots != roots || plan.arrays.is_some() {
             plan.prepare(self, roots);
         }
         let result = plan.run(self, env);
