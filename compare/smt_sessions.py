@@ -710,6 +710,58 @@ def numeric_sessions():
         yield Session(f"memory-function-{width}", "QF_AUFBV", body, "u")
 
 
+def quadratic_sessions():
+    """Exercise exact root isolation, correlated roots and boundary proofs."""
+    xy = ["(declare-const x Real)", "(declare-const y Real)"]
+    for k in (2, 3, 5, 11):
+        yield Session(f"quadratic-signs-{k}", "QF_NRA", [
+            xy[0], f"(assert (= (* x x) {k}))",
+            "(check-sat-assuming ((> x 0)))",
+            "(push 1)", "(assert (< x 0))", "(check-sat)",
+            "(check-sat-assuming ((> x 0)))", "(pop 1)", "(check-sat)",
+        ], "ssus")
+        yield Session(f"quadratic-related-{k}", "QF_NRA", [
+            *xy, f"(assert (= (* x x) {k}))", "(assert (> x 0))",
+            "(assert (= y (+ x 1)))", "(check-sat)",
+            f"(check-sat-assuming ((distinct (* y (- y 2)) {k - 1})))",
+            "(check-sat-assuming ((> y 2)))",
+        ], "sus")
+    yield Session("quadratic-antipodes", "QF_NRA", [
+        *xy, "(assert (= (* x x) 2))", "(assert (= (* y y) 8))",
+        "(check-sat-assuming ((> x 0) (< y 0)))",
+        "(check-sat-assuming ((> x 0) (< y 0) (> (+ (* 2 x) y) 0)))",
+        "(check-sat-assuming ((= y (* 2 x))))",
+    ], "sus")
+    yield Session("quadratic-shift", "QF_NRA", [
+        *xy, "(assert (= (* (- x 3) (- x 3)) 3))",
+        "(assert (= (* y (- x 3)) 1))",
+        "(check-sat-assuming ((< x 3)))",
+        "(check-sat-assuming ((> x 3)))",
+        "(check-sat-assuming ((> x 3) (< y 0)))",
+    ], "ssu")
+    yield Session("quadratic-interval", "QF_NRA", [
+        xy[0], "(assert (= (* x x) 2))", "(assert (> x 0))",
+        "(check-sat-assuming ((< 1.41421356 x 1.41421357)))",
+        "(check-sat-assuming ((>= x 1.41421357)))",
+        "(check-sat-assuming ((<= x 1.41421356)))",
+    ], "suu")
+    yield Session("quadratic-product", "QF_NRA", [
+        *xy, "(assert (= (+ (* x x) (* y y)) 1))", "(assert (= x y))",
+        "(check-sat-assuming ((< x 0)))", "(check-sat-assuming ((> x 0)))",
+        "(check-sat-assuming ((distinct (* 2 x y) 1)))",
+    ], "ssu")
+    for k in (1, 2, 3, 5):
+        yield Session(f"quadratic-cone-{k}", "QF_NRA", [
+            *xy, "(declare-const z Real)",
+            "(assert (<= (- z) x z))", "(assert (<= (- z) y z))",
+            f"(define-fun q () Real (- (* {k + 2} z z) (* x x) (* y y)))",
+            "(check-sat-assuming ((> z 0) (= q 0)))",
+            "(check-sat-assuming ((= q 0)))",
+            f"(check-sat-assuming ((> z 0) (= q (* {k} z z))))",
+            f"(check-sat-assuming ((> z 0) (= y 0) (= q (* {k} z z))))",
+        ], "ussu")
+
+
 def real_product_sessions():
     """Solve exact real product, quotient, inequality and congruence problems."""
     xy = ["(declare-const x Real)", "(declare-const y Real)"]
@@ -911,7 +963,7 @@ def main():
     parser.add_argument("--z3", help="Optional reference executable")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=5)
-    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "scheduling", "discrete", "closure", "memory", "real-products", "numeric", "all"], default="default")
+    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "scheduling", "discrete", "closure", "memory", "real-products", "numeric", "quadratic", "all"], default="default")
     parser.add_argument("--cpu", action="store_true", help="Use child process CPU seconds on Linux")
     parser.add_argument("--jsonl", type=Path)
     args = parser.parse_args()
@@ -948,6 +1000,8 @@ def main():
         cases.extend(real_product_sessions())
     if args.suite in ("numeric", "all"):
         cases.extend(numeric_sessions())
+    if args.suite in ("quadratic", "all"):
+        cases.extend(quadratic_sessions())
     commands = {"candidate": [args.candidate, "solve"]}
     if args.baseline:
         commands["baseline"] = [args.baseline, "solve"]

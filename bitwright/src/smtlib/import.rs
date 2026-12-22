@@ -1446,6 +1446,15 @@ impl<'a, 's> State<'a, 's> {
 
     /// Whether `name` is declared or defined (as a constant or a function).
     fn taken(&self, name: &str) -> bool {
+        #[cfg(feature = "prove")]
+        if self
+            .env
+            .arithmetic
+            .as_ref()
+            .is_some_and(|t| t.reserved_value(name))
+        {
+            return true;
+        }
         self.env.globals.contains_key(name)
             || self.env.funs.contains_key(name)
             || self.env.ufs.contains_key(name)
@@ -2454,6 +2463,12 @@ impl<'a, 's> State<'a, 's> {
                     if let Some(v) = self.lookup(s) {
                         return Ok(v);
                     }
+                    #[cfg(feature = "prove")]
+                    if s.starts_with('@')
+                        && let Some(v) = self.abstract_real(s)
+                    {
+                        return v;
+                    }
                     rounding_mode(s)
                         .map(Val::Rm)
                         .ok_or_else(|| sx.err(id, "undeclared symbol"))
@@ -2464,6 +2479,17 @@ impl<'a, 's> State<'a, 's> {
                 let Some((&head, args)) = k.split_first() else {
                     return Err(sx.err(id, "empty term"));
                 };
+                #[cfg(feature = "prove")]
+                if sx.sym(head) == Some("as")
+                    && let &[name, sort] = args
+                    && let Some(name) = sx.sym(name)
+                    && name.starts_with('@')
+                    && self.model.is_some()
+                    && self.sort(sx, sort)? == Sort::Real
+                    && let Some(v) = self.abstract_real(name)
+                {
+                    return v;
+                }
                 if matches!(sx.sym(head), Some("store" | "ite"))
                     && args.iter().any(|&a| {
                         matches!(sx.list(a), Some(&[h, ..]) if matches!(sx.sym(h), Some("store" | "ite")))

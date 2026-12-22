@@ -104,7 +104,7 @@ fn product(x: Range, y: Range) -> Range {
 
 // floor(sqrt(floor(x*d²))) / d rounds downward. The next step is
 // an upper bound. Large values can fall back to unit precision.
-fn root(x: Number, lower: bool) -> Option<Number> {
+pub(super) fn root(x: Number, lower: bool) -> Option<Number> {
     if let Some(v) = super::sqrt(x) {
         return Some(v);
     }

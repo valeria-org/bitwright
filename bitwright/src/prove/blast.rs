@@ -914,6 +914,32 @@ fn mul_carry_save_unfactored(g: &mut Aig, a: &[L], b: &[L]) -> Bits {
 /// gives exactly that).
 pub fn udivrem(g: &mut Aig, a: &[L], b: &[L]) -> (Bits, Bits) {
     let w = a.len();
+    if a == b {
+        // x / x is 1 for nonzero x and all ones for zero. Its low
+        // bit is always set. The remainder is zero in both cases.
+        let mut quotient = vec![g.or_all(a) ^ 1; w];
+        if let Some(low) = quotient.first_mut() {
+            *low = TRUE;
+        }
+        return (quotient, vec![FALSE; w]);
+    }
+    if let [TRUE, upper, rest @ ..] = b
+        && b.len() == w
+        && rest.iter().all(|bit| bit == upper)
+    {
+        // A divisor of one returns the dividend and zero. Division
+        // by the unsigned maximum can yield one only at that maximum.
+        if *upper == FALSE {
+            return (a.to_vec(), vec![FALSE; w]);
+        }
+        let full = g.and_all(a);
+        let one = g.and(*upper, full);
+        let keep = g.and(*upper, full ^ 1);
+        let mut q: Bits = a.iter().map(|&bit| g.and(bit, *upper ^ 1)).collect();
+        q[0] = g.or(q[0], one);
+        let r = a.iter().map(|&bit| g.and(bit, keep)).collect();
+        return (q, r);
+    }
     let mut r: Bits = vec![FALSE; w + 1];
     let mut nb = not(g, b);
     nb.push(TRUE);

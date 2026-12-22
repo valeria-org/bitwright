@@ -8,14 +8,10 @@ use super::{Atom, Factors, Number, Range, Unknown, Work};
 use std::collections::BTreeMap;
 
 const COLUMNS: usize = 32;
-const TERMS: usize = 20;
 const CAP: usize = 8192;
-// A key contains a sorted list of column indices, with repetition
-// denoting powers. The last two indices are reserved for fresh slacks.
-type Key = Vec<u8>;
-
-#[derive(Default)]
-struct Polynomial(BTreeMap<Key, Number>);
+// Reserve the last two indices for fresh slacks.
+use super::super::sparse::{Key, Sparse};
+type Polynomial = Sparse<20, 8>;
 
 struct Order {
     variable: u8,
@@ -25,73 +21,6 @@ struct Order {
 }
 
 impl Polynomial {
-    fn add(&mut self, mut term: Key, a: Number, room: &mut usize) -> Option<()> {
-        if term.len() > 8 {
-            return None;
-        }
-        *room = room.checked_sub(1 + term.len())?;
-        if a.num == 0 {
-            return Some(());
-        }
-        term.sort_unstable();
-        let c = self
-            .0
-            .get(&term)
-            .copied()
-            .unwrap_or_default()
-            .plus(a)
-            .ok()?;
-        if c.num == 0 {
-            self.0.remove(&term);
-        } else {
-            self.0.insert(term, c);
-        }
-        (self.0.len() <= TERMS).then_some(())
-    }
-
-    fn affine(
-        row: &[(u32, Number)],
-        offset: Number,
-        columns: &[Option<Self>],
-        room: &mut usize,
-    ) -> Option<Self> {
-        if row.len() > TERMS {
-            return None;
-        }
-        *room = room.checked_sub(row.len())?;
-        let mut p = Self::default();
-        p.add(Vec::new(), offset, room)?;
-        for &(i, k) in row {
-            for (term, &c) in &columns.get(i as usize)?.as_ref()?.0 {
-                p.add(term.clone(), k.times(c).ok()?, room)?;
-            }
-        }
-        Some(p)
-    }
-
-    fn multiply((x, y): &Factors, columns: &[Option<Self>], room: &mut usize) -> Option<Self> {
-        let x = Self::affine(&x.row, x.offset, columns, room)?;
-        let y = Self::affine(&y.row, y.offset, columns, room)?;
-        let mut p = Self::default();
-        for (t, &a) in &x.0 {
-            for (u, &b) in &y.0 {
-                p.add([&t[..], &u[..]].concat(), a.times(b).ok()?, room)?;
-            }
-        }
-        Some(p)
-    }
-
-    // Normalize the asserted side to p >= 0 or p > 0.
-    fn asserted(a: &Atom, columns: &[Option<Self>], room: &mut usize) -> Option<Self> {
-        let mut p = Self::affine(&a.row, a.bound.negate().ok()?, columns, room)?;
-        if !a.lower {
-            for c in p.0.values_mut() {
-                *c = c.negate().ok()?;
-            }
-        }
-        Some(p)
-    }
-
     fn orders(&self, strict: bool, out: &mut Vec<Order>) -> Option<()> {
         let mut pos = self.0.iter().filter(|(_, c)| c.num > 0);
         let (term, &a) = pos.next()?;
@@ -201,7 +130,7 @@ pub(super) fn refutes(
                     .or_else(|| r.hi.filter(|c| c.num <= 0).map(|_| Number::MINUS_ONE))
         {
             positive[i] = r.lo.is_some_and(|c| c.num > 0) || r.hi.is_some_and(|c| c.num < 0);
-            p = Some(Polynomial(BTreeMap::from([(vec![i as u8], s)])));
+            p = Some(Sparse(BTreeMap::from([(vec![i as u8], s)])));
         }
         columns.push(p);
         work.charge(before - room)?;

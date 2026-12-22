@@ -11,7 +11,7 @@ from smt_sessions import (
     Session, arithmetic_sessions, array_sessions, capacity_sessions, closure_sessions,
     discrete_sessions, division_sessions,
     function_sessions, measure, memory_sessions, mixed_sessions, nonlinear_sessions,
-    numeric_sessions, real_product_sessions, scheduling_sessions, sessions, trial,
+    numeric_sessions, quadratic_sessions, real_product_sessions, scheduling_sessions, sessions, trial,
 )
 
 
@@ -50,6 +50,19 @@ class SmtSessions(unittest.TestCase):
         for case in cases:
             self.assertEqual(case.text().count("(check-sat"), len(case.expected()))
             self.assertLessEqual(set(case.answers), {"s", "u"})
+
+    def test_quadratic_workloads_cover_both_signs_and_boundaries(self):
+        new = list(quadratic_sessions())
+        self.assertEqual(len(new), 16)
+        self.assertEqual(len({case.name for case in new}), len(new))
+        self.assertEqual(sum(len(case.answers) for case in new), 56)
+        for case in new:
+            text = case.text()
+            self.assertTrue(case.name.startswith("quadratic-"))
+            self.assertEqual(case.logic, "QF_NRA")
+            self.assertEqual(text.count("(check-sat"), len(case.expected()))
+            self.assertEqual(text.count("(push 1)"), text.count("(pop 1)"))
+            self.assertEqual(set(case.expected()), {"sat", "unsat"})
 
     def test_numeric_workloads_include_wide_addresses_and_float_scopes(self):
         new = list(numeric_sessions())

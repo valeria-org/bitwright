@@ -138,16 +138,14 @@ impl Db {
         while self.qhead < self.trail.len() {
             let p = self.trail[self.qhead];
             self.qhead += 1;
-            let ws = core::mem::take(&mut self.watches[p.0 as usize]);
-            let mut keep = Vec::with_capacity(ws.len());
+            let mut ws = core::mem::take(&mut self.watches[p.0 as usize]);
             let mut conflict = None;
-            for (n, &ci) in ws.iter().enumerate() {
+            ws.retain(|&ci| {
                 if conflict.is_some() {
-                    keep.extend_from_slice(&ws[n..]);
-                    break;
+                    return true;
                 }
                 if !self.alive[ci] {
-                    continue;
+                    return false;
                 }
                 let false_lit = !p;
                 let c = &mut self.clauses[ci];
@@ -155,35 +153,31 @@ impl Db {
                     c.swap(0, 1);
                 }
                 if c[1] != false_lit {
-                    // A stale watch (the clause moved its watch): drop it.
-                    continue;
+                    return false;
                 }
                 let first = c[0];
                 if self.val(first) == V::T {
-                    keep.push(ci);
-                    continue;
+                    return true;
                 }
-                let mut moved = false;
                 for k in 2..self.clauses[ci].len() {
                     let l = self.clauses[ci][k];
                     if self.val(l) != V::F {
                         self.clauses[ci].swap(1, k);
                         self.watches[(!l).0 as usize].push(ci);
-                        moved = true;
-                        break;
+                        return false;
                     }
                 }
-                if moved {
-                    continue;
-                }
-                keep.push(ci);
                 match self.val(first) {
                     V::F => conflict = Some(ci),
                     V::U => self.set(first, Some(ci)),
                     V::T => {}
                 }
-            }
-            self.watches[p.0 as usize].extend(keep);
+                true
+            });
+            // A replacement watch cannot point back here. It selects a
+            // literal which is not false, whereas !p is false.
+            debug_assert!(self.watches[p.0 as usize].is_empty());
+            self.watches[p.0 as usize] = ws;
             if conflict.is_some() {
                 return conflict;
             }

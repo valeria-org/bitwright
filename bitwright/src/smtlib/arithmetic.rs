@@ -20,6 +20,8 @@ mod boolean;
 mod division;
 #[path = "equations.rs"]
 mod equations;
+#[path = "field_model.rs"]
+mod field_model;
 #[path = "flat.rs"]
 mod flat;
 #[path = "functions.rs"]
@@ -34,8 +36,12 @@ mod mixed;
 mod nonlinear;
 #[path = "number.rs"]
 mod number;
+#[path = "quadratic_value.rs"]
+mod quadratic_value;
 
+use field_model::QuadraticModel;
 use number::{Number, gcd};
+use quadratic_value::{Field, Scalar};
 
 fn large() -> Error {
     Error::Unsupported("arithmetic needs a larger numerator or denominator".into())
@@ -223,11 +229,15 @@ impl Atom {
             Ok(value) => value.cmp(&self.bound),
             Err(e) => number::integer_order(&self.row, values, self.bound).ok_or(e)?,
         };
-        Ok(if order.is_eq() {
+        Ok(self.accepts(order))
+    }
+
+    fn accepts(&self, order: std::cmp::Ordering) -> bool {
+        if order.is_eq() {
             !self.strict
         } else {
             order.is_gt() == self.lower
-        })
+        }
     }
 }
 
@@ -271,6 +281,8 @@ pub(crate) struct Theory {
     /// zero for the origin. Direct refutations leave both halves of the
     /// last model intact. Clear this before any Boolean-only search.
     values: Vec<Number>,
+    /// Alternative to the rational vector, only for pure real products.
+    quadratic: Option<Box<QuadraticModel>>,
 }
 
 impl Theory {
@@ -343,6 +355,9 @@ impl Theory {
         }
         // Rollback of a failed command preserves the preceding model.
         self.values.truncate(mark.variables + 1);
+        if let Some(m) = &mut self.quadratic {
+            m.truncate(mark.variables);
+        }
     }
 
     /// Only the final comparison rows survive a plain assertion.
@@ -397,18 +412,22 @@ impl Theory {
 
     pub(crate) fn model(&self) -> impl Iterator<Item = (&str, &'static str, String)> {
         self.variables.iter().enumerate().filter_map(|(i, name)| {
+            let name = name.as_deref()?;
+            if let Some(m) = &self.quadratic {
+                let x = m.values.get(i + 1).copied().unwrap_or_default();
+                return Some((name, "Real", m.text(x)));
+            }
             let value = self.values.get(i + 1).copied().unwrap_or_default();
             let real = self.mixed.as_ref().map_or(self.real, |m| !m.integers[i]);
-            Some((
-                name.as_deref()?,
-                if real { "Real" } else { "Int" },
-                value.text(real),
-            ))
+            Some((name, if real { "Real" } else { "Int" }, value.text(real)))
         })
     }
 
     pub(crate) fn value(&self, id: u32) -> Result<String, Error> {
         let f = &self.terms[id as usize];
+        if let Some(m) = &self.quadratic {
+            return Ok(m.text(self.quadratic_form(m, &f.row, f.offset)?));
+        }
         Ok(evaluate(&f.row, &self.model_values(&f.row)?)?
             .plus(f.offset)?
             .text(self.real_term(id)))
@@ -421,7 +440,7 @@ impl Theory {
         for sym in cx.symbols_in(roots)? {
             if let Some(&i) = self.by_symbol.get(&sym) {
                 let (atom, v, _) = &self.atoms[i];
-                replacements.push((*v, cx.bool(atom.holds(&self.model_values(&atom.row)?)?)?));
+                replacements.push((*v, cx.bool(self.model_atom(atom)?)?));
             }
         }
         cx.substitute(roots, &replacements)
@@ -653,6 +672,9 @@ impl<'s> State<'_, 's> {
                 _ => Err(sx.err(i, "expected a numeric term")),
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if self.model.is_some() && theory.quadratic.is_some() {
+            return self.model_arithmetic(sx, id, op, &terms);
+        }
         let f = match op {
             "abs" if linear && !real && terms.len() == 1 => {
                 let c = self.arithmetic_atom(&terms[0], false)?;
@@ -770,16 +792,13 @@ impl Theory {
             return Ok(Status::Unsat);
         }
         self.conflict = None;
-        if !self.values.is_empty()
+        if (!self.values.is_empty() || (self.quadratic.is_some() && self.applications() == 0))
             && (self.products.as_ref().is_none_or(|p| p.is_empty())
                 || (work.limit == u64::MAX && work.deadline.is_none()))
             && match solver.replay_arithmetic(cx, assumptions, |id| {
                 self.by_symbol
                     .get(&id)
-                    .map(|&i| {
-                        let a = &self.atoms[i].0;
-                        a.holds(&self.model_values(&a.row)?)
-                    })
+                    .map(|&i| self.model_atom(&self.atoms[i].0))
                     .transpose()
             }) {
                 // A failed probe of the previous witness says nothing
@@ -794,6 +813,7 @@ impl Theory {
                 Status::Sat
             });
         }
+        self.quadratic = None;
         if let Some(p) = &mut self.products {
             p.ready = 0;
         }

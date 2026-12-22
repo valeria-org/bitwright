@@ -330,3 +330,73 @@ fn a_quadratic_extension_accepts_both_root_signs_and_included_endpoints() -> Res
     assert_eq!(out, "unsat\nsat\nsat\nsat\nsat\n");
     Ok(())
 }
+
+#[test]
+fn positive_weights_preserve_a_strict_coordinate() -> Result<(), Error> {
+    let out = run("(set-logic QF_NRA)
+        (declare-const x Real)(declare-const y Real)
+        (declare-const u Real)(declare-const v Real)
+        (declare-const p Real)(declare-const q Real)
+        (declare-const a Real)(declare-const b Real)
+        (assert (= a (+ (* x u) (* y p))))
+        (assert (= b (+ (* x v) (* y q))))
+        (assert (= a b))
+        (assert (> u v))(assert (>= p q))
+        (assert (> y 0))
+        (check-sat-assuming ((> x 0)))
+        (check-sat-assuming ((= x 0) (= p q)))
+        (check-sat-assuming ((= x 0) (> p q)))")?;
+    assert_eq!(out, "unsat\nsat\nunsat\n");
+    Ok(())
+}
+
+#[test]
+fn every_sign_branch_must_exclude_a_zero_divisor() -> Result<(), Error> {
+    let out = run("(set-logic QF_NRA)
+        (declare-const x Real)(declare-const y Real)
+        (declare-const w Real)(declare-const t Real)
+        (assert (= t (* (- x 2) w w w)))
+        (assert (= t (* (- y 2) w w w)))
+        (assert (distinct x y))
+        (check-sat-assuming ((or (> w 0) (< w 0))))
+        (check-sat-assuming ((or (> w 0) (= w 0))))
+        (get-value ((= w 0) (distinct x y) t))
+        (check-sat-assuming ((< w 0)))")?;
+    assert_eq!(
+        out,
+        "unsat\nsat\n(((= w 0) true) ((distinct x y) true) (t 0.0))\nunsat\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_strict_premise_requires_a_positive_multiplier() -> Result<(), Error> {
+    let out = run("(set-logic QF_NRA)
+        (declare-const a Real)(declare-const b Real)
+        (declare-const x Real)(declare-const y Real)
+        (declare-const p Real)(declare-const q Real)
+        (assert (= p (* a x)))(assert (= q (* b y)))
+        (assert (>= a b))(assert (>= x y))(assert (> b 0))
+        (assert (= p q))
+        (check-sat-assuming ((> a b) (> y 0)))
+        (check-sat-assuming ((> a b) (= y 0)))
+        (check-sat-assuming ((> x y) (> y 0)))")?;
+    assert_eq!(out, "unsat\nsat\nunsat\n");
+    Ok(())
+}
+
+#[test]
+fn shifted_bounds_restart_signs_on_both_branches() -> Result<(), Error> {
+    let out = run("(set-logic QF_NRA)
+        (declare-const x Real)(declare-const y Real)
+        (declare-const p Real)(declare-const q Real)
+        (define-fun a () Real (+ x (* x p p) (* x q q)))
+        (define-fun b () Real (+ y (* y p p) (* y q q)))
+        (assert (= a b))
+        (check-sat-assuming ((or (> x y) (< x y))))
+        (check-sat-assuming ((or (> x y) (= x y))))
+        (get-value ((= x y) (= a b)))
+        (check-sat-assuming ((> x y)))")?;
+    assert_eq!(out, "unsat\nsat\n(((= x y) true) ((= a b) true))\nunsat\n");
+    Ok(())
+}

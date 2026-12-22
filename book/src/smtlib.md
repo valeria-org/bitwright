@@ -520,13 +520,47 @@ Division by zero has an unspecified result. Equal inputs must still
 give equal results. For example, an assertion that `(/ x y)` equals
 two only implies `x = 2y` when `y` is nonzero.
 
-The solver first relaxes products to linear constraints. It can rule
-out combinations using polynomial identities, sign and interval bounds,
-and exact bounds on polynomial coefficients over a box. It also searches
-for rational assignments and checks them against the original constraints.
-The search is incomplete. In particular, `(= (* x x) 2)` has only irrational
-solutions, so this version answers `unknown`. Exhausting the rational
-search alone never establishes `unsat`.
+Bitwright checks rational assignments and can also find exact irrational
+solutions. In this example the two coordinates on a unit circle are equal.
+Substituting `y = x` gives `2x² = 1`. Only the positive root satisfies
+the last assertion.
+
+```smt2
+(set-logic QF_NRA)
+(declare-const x Real)
+(declare-const y Real)
+(assert (= (+ (* x x) (* y y)) 1))
+(assert (= x y))
+(assert (> x 0))
+(check-sat)
+(get-value (x y (* x y)))
+```
+
+The result can look like this.
+
+```text
+sat
+((x (as @bw_real_1_0 Real)) (y (as @bw_real_1_0 Real)) ((* x y) (/ 1.0 2.0)))
+```
+
+The repeated identifier denotes the same exact irrational number. To
+inspect its value, use the identifier that the solver returned in a
+subsequent `get-value` command on that model. For example, with this
+output, `(get-value ((< 0.707 @bw_real_1_0 0.708)))` returns true. The
+identifier belongs to this model only. It cannot be used in assertions
+or carried across solver checks. Its spelling can change.
+
+A quadratic model represents every real coordinate as `a + b√d` with
+rational coefficients and a single positive rational `d` shared by the
+model. This covers related roots such as `√2` and `√8`. Independent
+roots such as `√2` and `√3`, higher-degree equations and combinations
+with uninterpreted functions can still return `unknown`.
+
+For proofs, Bitwright can eliminate variables using mandatory equations,
+check all roots of a univariate quadratic, or bound polynomials by signs,
+intervals and exact coefficients over a box. It can also bound quadratic
+forms on certain three-dimensional cones. Sampling is useful for finding
+witnesses. Exhausting a set of samples never establishes `unsat`.
 
 #### Mixed integers and reals
 

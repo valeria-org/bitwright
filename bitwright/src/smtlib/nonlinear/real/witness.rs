@@ -4,6 +4,12 @@
 //! grids of small rationals and interval interiors. These are witness
 //! proposals only. Neither exhaustion nor a non-square proves anything.
 
+#[path = "crossings.rs"]
+mod crossings;
+
+#[path = "completion.rs"]
+mod completion;
+
 use super::{Assignment, Atom, Check, Form, Number, Range, Unknown, Work, product, sqrt};
 
 #[derive(Default)]
@@ -264,7 +270,10 @@ impl Facts {
         }
         let grid = self.equations.is_empty();
         let mut vars: Vec<_> = (1..n).filter(|&v| active[v]).collect();
-        if vars.is_empty() || vars.len() > if grid { 4 } else { 12 } {
+        if !grid && vars.len() > 12 {
+            return self.complete(question, &vars, bounds, bools, cost, work);
+        }
+        if vars.is_empty() || vars.len() > if grid { 5 } else { 12 } {
             return Ok(None);
         }
         work.charge(cost)?;
@@ -320,10 +329,14 @@ impl Facts {
             cost,
         };
         let found = if grid {
-            search.grid(work)?
+            (search.axes.len() <= 4 && search.grid(work)?) || search.crossings(bounds, work)?
         } else {
             search.visit(work)?
         };
+        if !found && !grid && search.axes.len() >= 4 {
+            let inputs: Vec<_> = search.axes.iter().map(|a| a.id).collect();
+            return self.complete(search.question, &inputs, bounds, bools, cost, work);
+        }
         Ok(found.then_some(search.values))
     }
 }

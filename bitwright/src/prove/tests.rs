@@ -23,6 +23,47 @@ mod sums;
 mod sweeping;
 
 #[test]
+fn self_division_reuses_one_zero_test() {
+    for width in [1, 3, 8, 32, 65, 128] {
+        let mut g = Aig::new();
+        let x: Vec<_> = (0..width).map(|_| g.input()).collect();
+        let (q, r) = g
+            .bounded_gates(g.len() + width - 1, |g| blast::udivrem(g, &x, &x))
+            .expect("one shared zero test suffices");
+        assert_eq!(q[0], aig::TRUE);
+        assert_eq!(r, vec![aig::FALSE; width]);
+        for set in [None, Some(0), Some(width - 1)] {
+            let vals = g.eval_all(|i| Some(i as usize) == set);
+            for (i, &bit) in q.iter().enumerate() {
+                assert_eq!(Aig::value(&vals, bit), i == 0 || set.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_divisor_bits_select_one_or_the_unsigned_maximum() {
+    let mut g = Aig::new();
+    let x: Vec<_> = (0..5).map(|_| g.input()).collect();
+    let high = g.input();
+    let d = [aig::TRUE, high, high, high, high];
+    let (q, r) = g
+        .bounded_gates(g.len() + 4 * x.len() + 2, |g| blast::udivrem(g, &x, &d))
+        .expect("one maximum test plus masked results");
+    for value in 0..64u32 {
+        let vals = g.eval_all(|i| value >> i & 1 != 0);
+        let read = |bits: &[aig::L]| {
+            bits.iter()
+                .enumerate()
+                .fold(0, |v, (i, &l)| v | (u32::from(Aig::value(&vals, l)) << i))
+        };
+        let a = value & 31;
+        let b = if value < 32 { 1 } else { 31 };
+        assert_eq!((read(&q), read(&r)), (a / b, a % b));
+    }
+}
+
+#[test]
 fn division_gate_budget_stops_all_four_word_operations() {
     let mut cx = Context::new();
     let w = Width::W128;

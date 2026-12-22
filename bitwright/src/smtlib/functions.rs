@@ -466,6 +466,25 @@ impl Theory {
             })
     }
 
+    /// A discarded assumption can leave a division table alive. The
+    /// constant zero interpretation is valid for *all* arguments of
+    /// division by a known zero, even irrational arguments. Check every
+    /// output column and do not admit any other kind of application.
+    pub(super) fn only_zero_divisors(&self, valid: impl Fn(usize) -> bool) -> bool {
+        !self.with_functions()
+            && self
+                .functions
+                .iter()
+                .flat_map(|f| &f.calls)
+                .all(|(call, v)| {
+                    let Val::Arithmetic(i) = *v else { return false };
+                    call.name == Name::RealDiv
+                        && matches!(&*call.args, [Argument::Numeric(_), Argument::Numeric(d)]
+                    if d.row.is_empty() && d.offset == Number::ZERO)
+                        && self.terms[i as usize].variable().is_some_and(&valid)
+                })
+    }
+
     pub(super) fn real_divide_by_zero(&self, n: Number) -> Number {
         self.zero_entry(Name::RealDiv, n)
     }
@@ -632,6 +651,18 @@ impl<'s> State<'_, 's> {
     ) -> Result<Vec<Expr>, Unknown> {
         let unsupported = |e: Error| Unknown::Unsupported(e.to_string());
         let t = self.env.arithmetic.as_mut().expect("arithmetic");
+        if let Some(model) = &t.quadratic {
+            work.charge(t.applications())?;
+            if !t.only_zero_divisors(|i| model.values.get(i) == Some(&super::Scalar::ZERO)) {
+                return Err(Unknown::Unsupported(
+                    "quadratic function interpretation".into(),
+                ));
+            }
+            let f = t.functions.as_mut().expect("functions");
+            f.model.clear();
+            f.interpreted = f.calls.len();
+            return Ok(Vec::new());
+        }
         let free = if t.has_arrays() {
             vec![false; t.variables.len() + 1]
         } else {

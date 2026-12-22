@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.50.0
+
+- Solve real equations that require one square root, including related roots and coordinates linked by affine equations. Check both signs before ruling out a quadratic. Verify each satisfying assignment against the original assertions.
+- Return exact irrational results as [model-scoped abstract values](book/src/smtlib.md#real-products-and-symbolic-division). Clients can use the names returned by `get-value` or `get-model` in later `get-value` calls on the same model.
+- Prove more polynomial inequalities using substitution, signs, discriminants and bounds on homogeneous quadratic forms. Add a [CLI comparison suite](compare/README.md#smt-lib-session-comparison) for conjugate roots, strict inequalities and boundaries of cones.
+- Share the search budget across larger rational grids and try setting a common factor to zero first. A failed search leaves the real problem open.
+- Reduce bit-blasting for division by the dividend itself or by a choice of one and the unsigned maximum. Reuse watch lists while checking DRUP proofs.
+
 ## 0.49.0
 
 - Solve more bounded floating-point problems before building a Boolean circuit. Track rounding error through sums, products and fused multiply-add operations. Check linear contradictions with exact weights and single-input ranges with software floating point. Replay every proposed assignment on the original constraints.

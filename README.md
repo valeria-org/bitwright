@@ -140,8 +140,9 @@ unsat
 ### Solve linear constraints (CLI)
 
 Choose the arithmetic logic before declaring variables. Bitwright uses
-checked rational arithmetic and can return `unknown` when a number or a
-search exceeds its limits. The [arithmetic session guide](https://valeria-org.github.io/bitwright/smtlib.html#arithmetic-sessions)
+checked rational arithmetic and can also represent exact quadratic
+irrationals in nonlinear real models. Limits on numbers and search
+can produce `unknown`. The [arithmetic session guide](https://valeria-org.github.io/bitwright/smtlib.html#arithmetic-sessions)
 describes the supported fragments.
 
 ```sh

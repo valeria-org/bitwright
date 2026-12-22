@@ -39,6 +39,11 @@ impl Span {
 }
 
 impl Bounds {
+    /// An offset for a finite sample, never a proof of a real bound.
+    pub(super) fn sample_from_zero(hi: Option<i128>) -> Self {
+        Self { lo: Some(0), hi }
+    }
+
     pub(super) fn nonnegative(self) -> bool {
         self.lo.is_some_and(|x| x >= 0)
     }

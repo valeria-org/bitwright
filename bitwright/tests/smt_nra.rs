@@ -102,7 +102,7 @@ fn expansion_preserves_cancellation_cross_terms_and_constant_offsets() -> Result
 }
 
 #[test]
-fn an_unrepresentable_witness_cannot_refute_a_real_equation() -> Result<(), Error> {
+fn irrational_and_rational_witnesses_are_separate_models() -> Result<(), Error> {
     let out = run("(set-logic QF_NRA)
         (declare-const x Real)
         (assert (> x 0))
@@ -111,10 +111,10 @@ fn an_unrepresentable_witness_cannot_refute_a_real_equation() -> Result<(), Erro
         (check-sat-assuming ((= (* x x) 2) (< x (/ 7 5))))
         (check-sat-assuming ((= (* x x) (/ 4 9))))
         (get-value (x))")?;
-    let lines = out.lines().collect::<Vec<_>>();
-    assert_eq!(lines[0], "unknown", "{out}");
-    assert!(lines[1].starts_with("(error "), "{out}");
-    assert_eq!(&lines[2..], ["unsat", "sat", "((x (/ 2.0 3.0)))"]);
+    assert_eq!(
+        out,
+        "sat\n(\n  (define-fun x () Real (as @bw_real_1_0 Real))\n)\nunsat\nsat\n((x (/ 2.0 3.0)))\n"
+    );
     Ok(())
 }
 
@@ -478,12 +478,13 @@ fn propagate_rational_roots_through_equations_and_recheck_signs() -> Result<(), 
         (check-sat)
         (get-value (lengths scaled weight (< z 0)))
         (check-sat-assuming ((= x 1)))
+        (get-value ((= (* y y) 2) (= z (* (- 2) y)) (= t (- y 1))))
         (check-sat-assuming ((= x 0)))
         (check-sat)
         (get-value ((= (* t (+ x y)) 1)))")?;
     assert_eq!(
         out,
-        "sat\n((lengths true) (scaled true) (weight true) ((< z 0) true))\nunknown\nunsat\nsat\n(((= (* t (+ x y)) 1) true))\n"
+        "sat\n((lengths true) (scaled true) (weight true) ((< z 0) true))\nsat\n(((= (* y y) 2) true) ((= z (* (- 2) y)) true) ((= t (- y 1)) true))\nunsat\nsat\n(((= (* t (+ x y)) 1) true))\n"
     );
     Ok(())
 }
@@ -907,5 +908,71 @@ fn a_real_product_is_accepted_in_nonlinear_logic() -> Result<(), Error> {
         (check-sat)(check-sat-assuming ((= x (- 3))))(check-sat-assuming ((= x 3)))",
     )?;
     assert_eq!(out, "sat\nunsat\nunsat\n");
+    Ok(())
+}
+
+#[test]
+fn crossings_probe_guarded_open_intervals() -> Result<(), Error> {
+    let out = run("(set-logic QF_NRA)
+        (declare-const x Real)(declare-const y Real)(declare-const z Real)
+        (assert (>= x 0))(assert (>= y 1))(assert (>= z 1))
+        (define-fun guard () Bool (< (+ y z) 0))
+        (define-fun p () Real (* x (+ 2 y z (* y z) (* y y) (* z z))))
+        (define-fun q () Real (* 7 x (+ 5 y (* 3 y z) (* z z z))))
+        (define-fun r () Real (* 7 x (+ (* y y y) (* y z) (* z z z z))))
+        (define-fun inside () Bool (and (< 18.999 p 19.001) (< 189.999 q 190.001) (< 56.999 r 57.001)))
+        (assert (or guard inside))
+        (check-sat)
+        (get-value (guard inside))
+        (check-sat-assuming ((not inside)))")?;
+    assert_eq!(out, "sat\n((guard false) (inside true))\nunsat\n");
+    Ok(())
+}
+
+#[test]
+fn coupled_products_admit_exact_rational_completion() -> Result<(), Error> {
+    let out = run("(set-logic QF_NRA)
+        (declare-const x Real)(declare-const y Real)(declare-const z Real)
+        (declare-const p Real)(declare-const q Real)
+        (assert (> q p 0))
+        (define-fun a () Real (+ (* p x) (* q y)))
+        (define-fun b () Real (+ (* q x) (* p y)))
+        (define-fun c () Real (+ (* p z) (* q y)))
+        (assert (= a (/ 11 7)))(assert (= b (- (/ 2 11))))(assert (= c (/ 5 13)))
+        (check-sat)
+        (get-value (a b c))
+        (check-sat-assuming ((< a 1)))")?;
+    assert_eq!(
+        out,
+        "sat\n((a (/ 11.0 7.0)) (b (- (/ 2.0 11.0))) (c (/ 5.0 13.0)))\nunsat\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn nonnegative_grids_find_coupled_real_products() -> Result<(), Error> {
+    use std::fmt::Write as _;
+    let mut query = String::from("(set-logic QF_NRA)");
+    let value = |i| 1 + (2 * i) % 7;
+    for i in 0..12 {
+        write!(query, "(declare-const u{i} Real)(assert (>= u{i} 0))").unwrap();
+    }
+    for i in 0..12 {
+        let j = (i + 1) % 12;
+        let k = (i + 3) % 12;
+        let c = 32 * (value(i) + value(j)) * value(k);
+        write!(
+            query,
+            "(assert (< {} (* 32 (+ u{i} u{j}) u{k}) {}))",
+            c - 1,
+            c + 1
+        )
+        .unwrap();
+    }
+    query.push_str("(check-sat)(get-value ((> u0 0) (> u11 0)))(check-sat-assuming ((< u0 0)))");
+    assert_eq!(
+        run(&query)?,
+        "sat\n(((> u0 0) true) ((> u11 0) true))\nunsat\n"
+    );
     Ok(())
 }

@@ -350,6 +350,7 @@ impl<'a> Session<'a> {
         let mut pos = 0;
         while let Some(top) = sx.read(text, &mut pos)? {
             let env_mark = self.env.mark();
+            let issued = self.env.arithmetic.as_ref().map_or(0, |t| t.issued_names());
             let said = self.command(&sx, top);
             if said.is_ok()
                 && (self.env.arithmetic.is_some() || self.env.wide_arrays.query_read)
@@ -370,6 +371,9 @@ impl<'a> Session<'a> {
                 // Roll back partial bindings/applications and discard any pending side
                 // constraints from the failed command so the solver's state stays intact.
                 self.env.forget(&env_mark);
+                if let Some(t) = &mut self.env.arithmetic {
+                    t.restore_names(issued);
+                }
                 self.env.out.assertions.clear();
             }
             let said = match said {
@@ -1185,6 +1189,7 @@ impl<'a> Session<'a> {
         match status {
             Status::Sat => {
                 self.summary.sat += 1;
+                self.env.begin_model(self.summary.sat);
                 "sat"
             }
             Status::Unsat => {

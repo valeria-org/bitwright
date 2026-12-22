@@ -16,14 +16,22 @@ use crate::{BitVec, CmpOpExt, hash::IdMap};
 
 type Result<T> = std::result::Result<T, Error>;
 
+#[path = "real/cone.rs"]
+mod cone;
 #[path = "real/directions.rs"]
 mod directions;
+#[path = "real/field.rs"]
+pub(in super::super) mod field;
 #[path = "real/interval.rs"]
 mod interval;
 #[path = "real/magnitude.rs"]
 mod magnitude;
 #[path = "real/quadratic.rs"]
 mod quadratic;
+#[path = "real/sparse.rs"]
+mod sparse;
+#[path = "real/substitution.rs"]
+mod substitution;
 #[path = "real/univariate.rs"]
 mod univariate;
 #[path = "real/witness.rs"]
@@ -611,6 +619,14 @@ pub(in super::super) fn attempt(
         return Ok(None);
     }
     if quadratic::refutes(&facts.bounds, &bounds, products, work)? {
+        return Ok(None);
+    }
+    // Substitution uses only equations, inequalities and polynomial
+    // products. Leave symbolic division to the existing relaxation.
+    if !theory.real_quotients().any(|(i, _, _)| live[i])
+        && (cone::refutes(&facts, live, &rows, work)?
+            || substitution::refutes(Problem { cx, t: theory }, roots, n, &rows, work)?)
+    {
         return Ok(None);
     }
     let directions = std::mem::take(&mut magnitudes.directions);
