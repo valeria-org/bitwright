@@ -58,6 +58,16 @@ pub fn lean_theorem(
     if !matches!(cx.dag_size(predicates, MAX_TREE)?, crate::Bounded::Exact(_)) {
         return Err(unsupported("the statement is too large to write out"));
     }
+    if predicates.iter().any(|e| cx.has_arrays(e.index())) {
+        // Keep the new variables local to this theorem, including when a
+        // script asks for the proof again or goes on to declare more symbols.
+        let mut local = cx.fork();
+        let flat = scalar_reads(&mut local, predicates)?;
+        let comment = format!(
+            "{comment}\nArray reads are fresh variables with equal results at equal indices."
+        );
+        return lean_theorem(&mut local, name, &flat, &comment);
+    }
     let names = symbol_names(cx, predicates)?;
     let mut out = String::from("import Std.Tactic.BVDecide\n\n");
     for line in comment.lines() {
@@ -83,6 +93,51 @@ pub fn lean_theorem(
     }
     out.push_str(") := by\n  bv_decide\n");
     Ok(out)
+}
+
+/// A finite set of reads of a plain array can have exactly the values
+/// respecting pairwise congruence. Substitute simultaneously in the indices
+/// too, since an index can itself contain a read.
+fn scalar_reads(cx: &mut Context, predicates: &[Expr]) -> Result<Vec<Expr>, Error> {
+    use crate::expr::OpCode;
+    let mut groups: crate::hash::IdMap<u32, Vec<usize>> = Default::default();
+    let mut roots = predicates.to_vec();
+    let mut replacements = Vec::new();
+    let mut pairs = Vec::new();
+    let ids = cx.ids(predicates)?;
+    for id in cx.post_order_ids(&ids) {
+        let n = cx.node(id);
+        match n.op {
+            OpCode::ArrSelect => {
+                let row = groups.entry(n.a).or_default();
+                if pairs.len() + row.len() > MAX_TREE as usize {
+                    return Err(Error::Unsupported(
+                        "no Lean theorem: too many pairs of reads".into(),
+                    ));
+                }
+                let i = replacements.len();
+                pairs.extend(row.iter().map(|&j| (j, i)));
+                row.push(i);
+                roots.push(cx.handle(n.b));
+                let fresh = cx.fresh_symbol(cx.width_of(id))?;
+                replacements.push((cx.handle(id), fresh));
+            }
+            OpCode::ArrConst | OpCode::ArrStore | OpCode::ArrIte | OpCode::ArrEq => {
+                return Err(Error::Unsupported(
+                    "no Lean theorem: only reads of plain array symbols are supported".into(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    let mut flat = cx.substitute(&roots, &replacements)?;
+    let indices = flat.split_off(predicates.len());
+    for (i, j) in pairs {
+        let different = cx.cmp(CmpOp::Ne, indices[i], indices[j])?;
+        let same = cx.eq(replacements[i].1, replacements[j].1)?;
+        flat.push(cx.bin(BinOp::Or, different, same)?);
+    }
+    Ok(flat)
 }
 
 /// `a = b` for every value of the symbols, as a Lean 4 theorem (without the import line)

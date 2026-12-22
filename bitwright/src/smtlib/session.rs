@@ -2,9 +2,10 @@
 //! [`Solver`](crate::solve::Solver), their responses written as the standard prescribes.
 
 use core::fmt::{self, Write};
-use std::collections::BTreeMap;
 
-use super::import::{AppFunction, Arr, Env, EnvMark, Sort, State, Sx, Tok, Val, check};
+use super::import::{
+    AppFunction, ArraySort, CellSort, Env, EnvMark, Sort, State, Sx, Tok, Val, check,
+};
 use crate::engine::{Clock, Deadline};
 use crate::error::Error;
 use crate::expr::{Context, Expr};
@@ -36,7 +37,14 @@ pub struct Summary {
 /// `:version`, `:reason-unknown`), `set-option` (`:print-success`; any other is accepted and
 /// has no effect: models and cores are always available), `echo`, `reset`,
 /// `reset-assertions`, `get-assertions`, `get-option`, `get-proof` (after `unsat`: the core as
-/// a Lean 4 theorem for `lean` to prove again, in a string) and `exit`. Terms and sorts are the importer's.
+/// a Lean 4 theorem for `lean` to prove again, in a string) and `exit`.
+///
+/// An explicit `set-logic` before declarations selects integer or real difference
+/// constraints (`QF_IDL`, `QF_RDL`) or linear arithmetic (`QF_LIA`, `QF_LRA`).
+/// These sessions allow Boolean combinations of numeric constraints, scoped
+/// assertions, assumptions, models and cores. Numbers use checked 128-bit
+/// rational arithmetic. Scaled difference bounds must fit signed 89-bit
+/// integers. Numeric optimization and Lean proofs in these logics are unsupported.
 ///
 /// A command that fails (an unsupported one, an ill-sorted term) answers `(error "…")` and the
 /// script goes on, as the standard has it; what it had declared before failing stays. The
@@ -334,7 +342,18 @@ impl<'a> Session<'a> {
         while let Some(top) = sx.read(text, &mut pos)? {
             let env_mark = self.env.mark();
             let said = self.command(&sx, top);
-            if said.is_ok() {
+            if said.is_ok()
+                && self.env.arithmetic.is_some()
+                && sx
+                    .list(top)
+                    .and_then(|k| k.first())
+                    .and_then(|&id| sx.sym(id))
+                    == Some("get-value")
+            {
+                // Arithmetic queries can simplify branches in the current
+                // model. Their temporary bindings must stay local.
+                self.env.forget(&env_mark);
+            } else if said.is_ok() {
                 // What reading the command asserted besides what it says (rounding-mode
                 // bounds, UF congruence, array extensionality): of the current scope.
                 self.sides()?;
@@ -384,6 +403,33 @@ impl<'a> Session<'a> {
             }
         };
         match sx.sym(head) {
+            Some("set-logic")
+                if args.len() == 1
+                    && matches!(
+                        sx.sym(args[0]),
+                        Some("QF_IDL" | "QF_RDL" | "QF_LIA" | "QF_LRA")
+                    ) =>
+            {
+                if !self.env.journal.is_empty()
+                    || !self.env.uf_journal.is_empty()
+                    || !self.frames.is_empty()
+                    || !self.solver.assertions().is_empty()
+                {
+                    return Err(sx.err(
+                        id,
+                        "select arithmetic logic before declarations, scopes and assertions",
+                    ));
+                }
+                let real = matches!(sx.sym(args[0]), Some("QF_RDL" | "QF_LRA"));
+                let linear = matches!(sx.sym(args[0]), Some("QF_LIA" | "QF_LRA"));
+                self.env.arithmetic = Some(Box::new(super::import::arithmetic::Theory::new(
+                    real, linear,
+                )));
+                Ok(None)
+            }
+            Some("set-logic") if self.env.arithmetic.is_some() => {
+                Err(sx.err(id, "use reset before changing logic"))
+            }
             Some("assert") => {
                 arity(args.len() == 1)?;
                 let name = named(sx, args[0]).map(str::to_string);
@@ -402,6 +448,11 @@ impl<'a> Session<'a> {
             }
             Some("minimize" | "maximize") => {
                 arity(args.len() == 1)?;
+                if self.env.arithmetic.is_some() {
+                    return Err(Error::Unsupported(
+                        "optimization in arithmetic logic".into(),
+                    ));
+                }
                 let Val::Bv(e) = self.state().term(sx, args[0])? else {
                     return Err(sx.err(args[0], "an objective must be a bit-vector"));
                 };
@@ -422,10 +473,13 @@ impl<'a> Session<'a> {
                         "no objectives: the last check was not sat".into(),
                     ));
                 };
-                let dummy = self.cx.bool(false)?;
                 let mut text = String::from("(objectives\n");
                 for (term_text, val) in objs {
-                    let _ = writeln!(text, " ({term_text} {})", Value(Val::Bv(dummy), val));
+                    let _ = writeln!(
+                        text,
+                        " ({term_text} {})",
+                        Value(Sort::Bv(val.width()), val, &self.env.sort_journal)
+                    );
                 }
                 text.push(')');
                 Ok(Some(text))
@@ -503,9 +557,15 @@ impl<'a> Session<'a> {
                         text,
                         "\n  (define-fun {} () {} {})",
                         Symbol(&name),
-                        SortOf(val, v.width()),
-                        Value(val, &v)
+                        SortText(scalar_sort(val, v.width()), &self.env.sort_journal),
+                        Value(scalar_sort(val, v.width()), &v, &self.env.sort_journal)
                     );
+                }
+                if let Some(theory) = &self.env.arithmetic {
+                    let sort = if theory.real { "Real" } else { "Int" };
+                    for (name, value) in theory.model() {
+                        let _ = write!(text, "\n  (define-fun {} () {sort} {value})", Symbol(name));
+                    }
                 }
                 for (name, at) in self.env.wide_symbols.clone() {
                     let wide = self.env.wides[at as usize].clone();
@@ -518,25 +578,13 @@ impl<'a> Session<'a> {
                         );
                     }
                 }
-                for name in self.env.journal.clone() {
-                    let Some(&(val, _)) = self.env.globals.get(name.as_str()) else {
-                        continue;
-                    };
-                    let (idx_w, elem_w) = match val {
-                        Val::Array(idx, _) => {
-                            let mem = &self.env.out.arrays[idx as usize].1;
-                            (mem.addr_width(), mem.cell_width())
-                        }
-                        Val::ArrNode(arr) => self.cx.array_sort(arr)?,
-                        _ => continue,
-                    };
-                    if let Some(value) = self.array_text(val)? {
+                for (name, arr, shape) in self.env.array_symbols.clone() {
+                    if let Some(value) = self.array_text(arr, shape)? {
                         let _ = write!(
                             text,
-                            "\n  (define-fun {} () (Array (_ BitVec {}) (_ BitVec {})) {value})",
+                            "\n  (define-fun {} () {} {value})",
                             Symbol(&name),
-                            idx_w.bits(),
-                            elem_w.bits()
+                            SortText(Sort::Array(shape), &self.env.sort_journal)
                         );
                     }
                 }
@@ -558,7 +606,9 @@ impl<'a> Session<'a> {
                 let mut vals = Vec::with_capacity(terms.len());
                 let mut wides: Vec<(usize, super::import::Wide)> = Vec::new();
                 for &t in terms {
-                    let val = self.state().term(sx, t)?;
+                    let mut state = State::new(self.cx, &mut self.env);
+                    state.model = Some(&self.solver);
+                    let val = state.term(sx, t)?;
                     if let Val::Wide(at) = val {
                         // Its limbs are read when the others are.
                         wides.push((vals.len(), self.env.wides[at as usize].clone()));
@@ -566,7 +616,7 @@ impl<'a> Session<'a> {
                         vals.push((t, val, zero));
                         continue;
                     }
-                    if matches!(val, Val::Array(..) | Val::Arr(_) | Val::ArrNode(_)) {
+                    if matches!(val, Val::ArrNode(..) | Val::Arithmetic(_)) {
                         let zero = self.cx.bool(false)?;
                         vals.push((t, val, zero));
                         continue;
@@ -585,8 +635,25 @@ impl<'a> Session<'a> {
                         return Err(sx.err(args[0], "no model for these terms"));
                     }
                 }
+                if let Some(theory) = &self.env.arithmetic {
+                    let roots: Vec<_> = vals.iter().map(|&(_, _, e)| e).collect();
+                    let instantiated = theory.instantiate(self.cx, &roots)?;
+                    for (item, e) in vals.iter_mut().zip(instantiated) {
+                        item.2 = e;
+                    }
+                }
                 let mut parts = Vec::with_capacity(terms.len());
                 for (k, (t, val, e)) in vals.into_iter().enumerate() {
+                    if let Val::Arithmetic(i) = val {
+                        let value = self
+                            .env
+                            .arithmetic
+                            .as_ref()
+                            .expect("arithmetic logic")
+                            .value(i)?;
+                        parts.push(format!("({} {value})", sx.text(t)));
+                        continue;
+                    }
                     if let Some((_, wide)) = wides.iter().find(|(at, _)| *at == k) {
                         let wide = wide.clone();
                         let Some(value) = self.wide_text(&wide)? else {
@@ -595,8 +662,8 @@ impl<'a> Session<'a> {
                         parts.push(format!("({} {value})", sx.text(t)));
                         continue;
                     }
-                    if matches!(val, Val::Array(..) | Val::Arr(_) | Val::ArrNode(_)) {
-                        let Some(value) = self.array_text(val)? else {
+                    if let Val::ArrNode(arr, shape) = val {
+                        let Some(value) = self.array_text(arr, shape)? else {
                             return Err(sx.err(t, "no model"));
                         };
                         parts.push(format!("({} {value})", sx.text(t)));
@@ -605,7 +672,11 @@ impl<'a> Session<'a> {
                     let Some(v) = self.solver.value(self.cx, e)? else {
                         return Err(sx.err(t, "no model"));
                     };
-                    parts.push(format!("({} {})", sx.text(t), Value(val, &v)));
+                    parts.push(format!(
+                        "({} {})",
+                        sx.text(t),
+                        Value(scalar_sort(val, v.width()), &v, &self.env.sort_journal)
+                    ));
                 }
                 Ok(Some(format!("({})", parts.join(" "))))
             }
@@ -635,6 +706,11 @@ impl<'a> Session<'a> {
             }
             Some("get-proof") => {
                 arity(args.is_empty())?;
+                if self.env.arithmetic.is_some() {
+                    return Err(Error::Unsupported(
+                        "Lean proofs of integer differences".into(),
+                    ));
+                }
                 self.need(Status::Unsat, "no proof: the last check was not unsat")?;
                 // What Lean is to prove again: the core, as a theorem, in a string.
                 let name = format!("unsat_{}", self.summary.unsat);
@@ -671,6 +747,7 @@ impl<'a> Session<'a> {
                                 "false"
                             }
                         }
+                        Some(":produce-proofs") if self.env.arithmetic.is_some() => "false",
                         // Always available, whatever a script sets.
                         Some(
                             ":produce-models"
@@ -808,7 +885,11 @@ impl<'a> Session<'a> {
             .limit
             .map(|(clock, ticks)| Deadline::new(clock, clock.now_ticks().saturating_add(ticks)));
         if self.objectives.is_empty() {
-            let status = self.solver.check_within(self.cx, assumptions, deadline)?;
+            let status = if let Some(theory) = &mut self.env.arithmetic {
+                theory.check(self.cx, &mut self.solver, assumptions, deadline)?
+            } else {
+                self.solver.check_within(self.cx, assumptions, deadline)?
+            };
             if status == Status::Sat {
                 self.last_objectives = Some(Vec::new());
             }
@@ -873,232 +954,33 @@ impl<'a> Session<'a> {
         Ok(self.solver.unsat_core(self.cx)?.unwrap_or_default())
     }
 
-    /// Evaluates an array value in the current model as `(index_width, elem_width, default, map)`.
-    #[allow(clippy::type_complexity)]
-    fn eval_array_model(
+    /// Sessions always use native arrays. The representation stored by the
+    /// solver has word indices and cells, while the declared sorts tell us
+    /// how to render them. Write long store chains in linear time.
+    fn array_text(
         &mut self,
-        val: Val,
-        depth: u32,
-    ) -> Result<Option<(Width, Width, BitVec, BTreeMap<BitVec, BitVec>)>, Error> {
-        let mut visited = Vec::new();
-        Ok(self
-            .eval_array_model_inner(val, depth, &mut visited)?
-            .map(|(iw, ew, d, _, map)| (iw, ew, d, map)))
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn eval_array_model_inner(
-        &mut self,
-        val: Val,
-        depth: u32,
-        visited: &mut Vec<Val>,
-    ) -> Result<Option<(Width, Width, BitVec, bool, BTreeMap<BitVec, BitVec>)>, Error> {
-        if depth > 64 || visited.contains(&val) {
-            return Ok(None);
-        }
-        visited.push(val);
-        let res = match val {
-            Val::Array(m, ver) => {
-                let (idx_w, elem_w, init_ver, reads) = {
-                    let mem = &self.env.out.arrays[m as usize].1;
-                    (
-                        mem.addr_width(),
-                        mem.cell_width(),
-                        mem.initial(),
-                        mem.reads().to_vec(),
-                    )
-                };
-                // Infer default cell value if an asserted equality ties this base array (or any
-                // store-derived version of it) to a constant array or transitively equal array.
-                let base_val = Val::Array(m, init_ver);
-                let mut fallback: Option<(BitVec, BTreeMap<BitVec, BitVec>)> = None;
-                let mut explicit_default: Option<BitVec> = None;
-                for &(eq_e, lhs, rhs) in &self.env.array_eqs.clone() {
-                    if !self
-                        .solver
-                        .value(self.cx, eq_e)?
-                        .is_some_and(|v| !v.is_zero())
-                    {
-                        continue;
-                    }
-                    let base_other = if lhs == base_val {
-                        Some(rhs)
-                    } else if rhs == base_val {
-                        Some(lhs)
-                    } else {
-                        None
-                    };
-                    if let Some(other_arr) = base_other
-                        && let Some((_, _, d, has_const, other_map)) =
-                            self.eval_array_model_inner(other_arr, depth + 1, visited)?
-                    {
-                        let mut map = other_map;
-                        for (ra, rs) in reads.clone() {
-                            let (Some(iv), Some(cv)) = (
-                                self.solver.value(self.cx, ra)?,
-                                self.solver.value(self.cx, rs)?,
-                            ) else {
-                                visited.pop();
-                                return Ok(None);
-                            };
-                            map.entry(iv).or_insert(cv);
-                        }
-                        self.apply_array_stores(m, init_ver, ver, &mut map)?;
-                        if has_const {
-                            visited.pop();
-                            return Ok(Some((idx_w, elem_w, d, true, map)));
-                        }
-                        if fallback.is_none() {
-                            fallback = Some((d, map));
-                        }
-                        continue;
-                    }
-                    let same_mem_other = match (lhs, rhs) {
-                        (Val::Array(lm, _), other) if lm == m => Some(other),
-                        (other, Val::Array(rm, _)) if rm == m => Some(other),
-                        _ => None,
-                    };
-                    if explicit_default.is_none()
-                        && let Some(other_arr) = same_mem_other
-                        && let Some((_, _, d, true, _)) =
-                            self.eval_array_model_inner(other_arr, depth + 1, visited)?
-                    {
-                        explicit_default = Some(d);
-                    }
-                }
-                if let Some((d, map)) = fallback
-                    && explicit_default.is_none()
-                {
-                    visited.pop();
-                    return Ok(Some((idx_w, elem_w, d, false, map)));
-                }
-                let default_cell = explicit_default.unwrap_or_else(|| BitVec::zero(elem_w));
-                let mut map: BTreeMap<BitVec, BitVec> = BTreeMap::new();
-                for (ra, rs) in reads {
-                    let (Some(iv), Some(cv)) = (
-                        self.solver.value(self.cx, ra)?,
-                        self.solver.value(self.cx, rs)?,
-                    ) else {
-                        visited.pop();
-                        return Ok(None);
-                    };
-                    // Earlier reads first: the first read at an equal address answers.
-                    map.entry(iv).or_insert(cv);
-                }
-                self.apply_array_stores(m, init_ver, ver, &mut map)?;
-                Ok(Some((
-                    idx_w,
-                    elem_w,
-                    default_cell,
-                    explicit_default.is_some(),
-                    map,
-                )))
-            }
-            Val::Arr(k) => match self.env.arrs[k as usize] {
-                Arr::Const(idx_w, elem_e) => {
-                    let elem_w = self.cx.width(elem_e)?;
-                    let Some(dv) = self.solver.value(self.cx, elem_e)? else {
-                        visited.pop();
-                        return Ok(None);
-                    };
-                    Ok(Some((idx_w, elem_w, dv, true, BTreeMap::new())))
-                }
-                Arr::Ite(cond, t_arr, e_arr) => {
-                    let Some(cv) = self.solver.value(self.cx, cond)? else {
-                        visited.pop();
-                        return Ok(None);
-                    };
-                    let chosen = if !cv.is_zero() { t_arr } else { e_arr };
-                    self.eval_array_model_inner(chosen, depth + 1, visited)
-                }
-                Arr::Store(base, i_e, v_e) => {
-                    let Some((idx_w, elem_w, dv, has_const, mut map)) =
-                        self.eval_array_model_inner(base, depth + 1, visited)?
-                    else {
-                        visited.pop();
-                        return Ok(None);
-                    };
-                    let (Some(iv), Some(vv)) = (
-                        self.solver.value(self.cx, i_e)?,
-                        self.solver.value(self.cx, v_e)?,
-                    ) else {
-                        visited.pop();
-                        return Ok(None);
-                    };
-                    map.insert(iv, vv);
-                    Ok(Some((idx_w, elem_w, dv, has_const, map)))
-                }
-            },
-            Val::ArrNode(arr) => {
-                let Some(ca) = self.solver.array_value(self.cx, arr)? else {
-                    visited.pop();
-                    return Ok(None);
-                };
-                Ok(Some((
-                    ca.index_width,
-                    ca.elem_width,
-                    ca.default,
-                    true,
-                    ca.entries,
-                )))
-            }
-            _ => Ok(None),
-        };
-        visited.pop();
-        res
-    }
-
-    fn apply_array_stores(
-        &mut self,
-        m: u32,
-        init_ver: crate::memory::Version,
-        mut cur: crate::memory::Version,
-        map: &mut BTreeMap<BitVec, BitVec>,
-    ) -> Result<(), Error> {
-        let mut chain: Vec<(Expr, Expr)> = Vec::new();
-        while cur != init_ver {
-            let Some(&(_, _, parent, i_e, v_e)) = self
-                .env
-                .array_stores
-                .iter()
-                .find(|&&(arr, v, ..)| arr == m && v == cur)
-            else {
-                break;
-            };
-            chain.push((i_e, v_e));
-            cur = parent;
-        }
-        for (i_e, v_e) in chain.into_iter().rev() {
-            if let (Some(iv), Some(vv)) = (
-                self.solver.value(self.cx, i_e)?,
-                self.solver.value(self.cx, v_e)?,
-            ) {
-                map.insert(iv, vv);
-            }
-        }
-        Ok(())
-    }
-
-    /// Formats an array term's value in the current model as SMT-LIB 2.6 syntax.
-    fn array_text(&mut self, val: Val) -> Result<Option<String>, Error> {
-        let Some((idx_w, elem_w, default_bv, map)) = self.eval_array_model(val, 0)? else {
+        arr: crate::ArrayExpr,
+        shape: ArraySort,
+    ) -> Result<Option<String>, Error> {
+        let Some(model) = self.solver.array_value(self.cx, arr)? else {
             return Ok(None);
         };
-        let dummy = self.cx.bool(false)?;
-        let mut term = format!(
-            "((as const (Array (_ BitVec {}) (_ BitVec {}))) {})",
-            idx_w.bits(),
-            elem_w.bits(),
-            Value(Val::Bv(dummy), &default_bv)
+        let names = &self.env.sort_journal;
+        let entries = model.entries.iter().filter(|(_, v)| **v != model.default);
+        let mut term = "(store ".repeat(entries.clone().count());
+        let _ = write!(
+            term,
+            "((as const {}) {})",
+            SortText(Sort::Array(shape), names),
+            Value(shape.element.sort(), &model.default, names)
         );
-        for (k, v) in map {
-            if v != default_bv {
-                term = format!(
-                    "(store {term} {} {})",
-                    Value(Val::Bv(dummy), &k),
-                    Value(Val::Bv(dummy), &v)
-                );
-            }
+        for (index, value) in entries {
+            let _ = write!(
+                term,
+                " {} {})",
+                Value(shape.index.sort(), index, names),
+                Value(shape.element.sort(), value, names)
+            );
         }
         Ok(Some(term))
     }
@@ -1108,22 +990,11 @@ impl<'a> Session<'a> {
         let Some(uf) = self.env.ufs.get(name).cloned() else {
             return Ok(None);
         };
-        let dummy = self.cx.bool(false)?;
-        let sort_text = |s: Sort| -> String {
-            match s {
-                Sort::Bool => "Bool".into(),
-                Sort::Bv(w) => format!("(_ BitVec {})", w.bits()),
-                Sort::Fp(f) => format!("(_ FloatingPoint {} {})", f.eb(), f.sb()),
-                _ => "Bool".into(),
-            }
-        };
-        let default_val = |s: Sort| -> (Val, BitVec) {
-            match s {
-                Sort::Bool => (Val::Bool(dummy), BitVec::zero(Width::W1)),
-                Sort::Bv(w) => (Val::Bv(dummy), BitVec::zero(w)),
-                Sort::Fp(f) => (Val::Fp(dummy, f), f.zero(false)),
-                _ => (Val::Bool(dummy), BitVec::zero(Width::W1)),
-            }
+        let names = &self.env.sort_journal;
+        let sort_text = |sort| SortText(sort, names);
+        let default_val = |sort| match sort {
+            Sort::Fp(f) => f.zero(false),
+            s => BitVec::zero(CellSort::of(s).expect("checked function sort").width()),
         };
         let mut params_str = String::new();
         for (i, &ps) in uf.params.iter().enumerate() {
@@ -1133,6 +1004,38 @@ impl<'a> Session<'a> {
             let _ = write!(params_str, "(x!{i} {})", sort_text(ps));
         }
         let ret_str = sort_text(uf.result);
+
+        if let Some(table) = uf.table {
+            let Some(model) = self.solver.array_value(self.cx, table)? else {
+                return Ok(None);
+            };
+            // Use the table's actual default even on inputs not mentioned
+            // by the script. A subsequent get-value reads this very model.
+            let mut text = format!("(define-fun {} ({params_str}) {ret_str} ", Symbol(name));
+            for (key, value) in &model.entries {
+                text.push_str("(ite ");
+                if uf.params.len() > 1 {
+                    text.push_str("(and ");
+                }
+                let mut offset = key.width().bits();
+                for (i, &sort) in uf.params.iter().enumerate() {
+                    let width = CellSort::of(sort).expect("checked table sort").width();
+                    offset -= width.bits();
+                    let arg = key.extract(offset, width)?;
+                    if i != 0 {
+                        text.push(' ');
+                    }
+                    let _ = write!(text, "(= x!{i} {})", Value(sort, &arg, names));
+                }
+                if uf.params.len() > 1 {
+                    text.push(')');
+                }
+                let _ = write!(text, " {} ", Value(uf.result, value, names));
+            }
+            let _ = write!(text, "{}", Value(uf.result, &model.default, names));
+            text.extend(std::iter::repeat_n(')', model.entries.len() + 1));
+            return Ok(Some(text));
+        }
 
         // Collect distinct evaluated application rows `(arg_conds_key, cond_str, result_str)`.
         let apps: Vec<(Vec<Val>, Val)> = self
@@ -1167,7 +1070,7 @@ impl<'a> Session<'a> {
                     bv = f.nan();
                     conds.push(format!("(fp.isNaN x!{i})"));
                 } else {
-                    conds.push(format!("(= x!{i} {})", Value(av, &bv)));
+                    conds.push(format!("(= x!{i} {})", Value(ps, &bv, names)));
                 }
                 key.push((ps, bv));
             }
@@ -1180,7 +1083,7 @@ impl<'a> Session<'a> {
             } else {
                 format!("(and {})", conds.join(" "))
             };
-            let res_str = Value(res, &rv).to_string();
+            let res_str = Value(uf.result, &rv, names).to_string();
             rows.push((Vec::new(), cond, res_str));
         }
         let body = if let Some((_, _, last_res)) = rows.pop() {
@@ -1192,8 +1095,7 @@ impl<'a> Session<'a> {
             }
             acc
         } else {
-            let (dv_kind, dv_bv) = default_val(uf.result);
-            Value(dv_kind, &dv_bv).to_string()
+            Value(uf.result, &default_val(uf.result), names).to_string()
         };
         Ok(Some(format!(
             "(define-fun {} ({params_str}) {ret_str} {body})",
@@ -1261,23 +1163,46 @@ impl fmt::Display for Symbol<'_> {
     }
 }
 
-/// The sort of a value of this kind and width.
-struct SortOf(Val, Width);
+/// The original sort of a scalar evaluated as a word. Real and integer
+/// differences are printed directly by their own solver.
+fn scalar_sort(v: Val, w: Width) -> Sort {
+    match v {
+        Val::Bv(_) => Sort::Bv(w),
+        Val::Free(_, id) => Sort::Free(id),
+        Val::Bool(_) => Sort::Bool,
+        Val::Int(_) => Sort::Int,
+        Val::RmVar(_) => Sort::Rm,
+        Val::Fp(_, format) => Sort::Fp(format),
+        _ => unreachable!("expected a scalar expression"),
+    }
+}
 
-impl fmt::Display for SortOf {
+struct SortText<'a>(Sort, &'a [String]);
+
+impl fmt::Display for SortText<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
-            Val::Bool(_) => f.write_str("Bool"),
-            Val::Int(_) => f.write_str("Int"),
-            Val::RmVar(_) => f.write_str("RoundingMode"),
-            Val::Fp(_, format) => write!(f, "(_ FloatingPoint {} {})", format.eb(), format.sb()),
-            _ => write!(f, "(_ BitVec {})", self.1.bits()),
+            Sort::Free(id) => write!(f, "{}", Symbol(&self.1[id as usize])),
+            Sort::Bool => f.write_str("Bool"),
+            Sort::Int => f.write_str("Int"),
+            Sort::Real => f.write_str("Real"),
+            Sort::Rm => f.write_str("RoundingMode"),
+            Sort::Fp(format) => write!(f, "(_ FloatingPoint {} {})", format.eb(), format.sb()),
+            Sort::Bv(w) => write!(f, "(_ BitVec {})", w.bits()),
+            Sort::Wide(n) => write!(f, "(_ BitVec {n})"),
+            Sort::Array(shape) => write!(
+                f,
+                "(Array {} {})",
+                SortText(shape.index.sort(), self.1),
+                SortText(shape.element.sort(), self.1)
+            ),
         }
     }
 }
 
-/// A value as a term of its sort.
-struct Value<'v>(Val, &'v BitVec);
+/// A value as a term of its sort. Abstract elements always have the same
+/// name across all results, function tables and array entries of a model.
+struct Value<'v>(Sort, &'v BitVec, &'v [String]);
 
 impl fmt::Display for Value<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1290,15 +1215,21 @@ impl fmt::Display for Value<'_> {
                 .try_for_each(|i| f.write_str(if v.bit(i) == Some(true) { "1" } else { "0" }))
         };
         match self.0 {
-            Val::Bool(_) => f.write_str(if v.is_zero() { "false" } else { "true" }),
-            Val::Int(_) => f.write_str(&super::import::decimal(v)),
-            Val::RmVar(_) => f.write_str(
+            Sort::Free(id) => write!(
+                f,
+                "(as @bw!{id}!{} {})",
+                v.limbs()[0],
+                SortText(self.0, self.2)
+            ),
+            Sort::Bool => f.write_str(if v.is_zero() { "false" } else { "true" }),
+            Sort::Int => f.write_str(&super::import::decimal(v)),
+            Sort::Rm => f.write_str(
                 ["RNE", "RNA", "RTP", "RTN", "RTZ"]
                     .get(v.to_u64().unwrap_or(0) as usize)
                     .copied()
                     .unwrap_or("RNE"),
             ),
-            Val::Fp(_, format) => {
+            Sort::Fp(format) => {
                 let frac = format.sb() as u16 - 1;
                 f.write_str("(fp ")?;
                 bits(f, n, n - 1)?;

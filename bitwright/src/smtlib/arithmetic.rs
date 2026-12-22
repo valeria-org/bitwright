@@ -1,0 +1,599 @@
+//! Numeric SMT-LIB sessions. Normalize every comparison to one bound
+//! on a sparse linear form. Keep difference logic on the graph solvers,
+//! even in a linear session whose current checks need nothing stronger.
+
+use super::{BinOp, Context, Error, Expr, HashMap, State, Sx, Val, Width};
+use crate::engine::Deadline;
+use crate::hash::IdSet;
+use crate::prove::Unknown;
+use crate::solve::{DecidedBy, Solver, Status};
+use std::rc::Rc;
+
+#[path = "boolean.rs"]
+mod boolean;
+#[path = "division.rs"]
+mod division;
+#[path = "idl.rs"]
+mod idl;
+#[path = "linear.rs"]
+mod linear;
+#[path = "number.rs"]
+mod number;
+
+use number::{Number, gcd};
+
+fn large() -> Error {
+    Error::Unsupported("arithmetic needs a larger numerator or denominator".into())
+}
+
+type Row = Rc<[(u32, Number)]>;
+
+/// Variables are numbered from one. The graph solver reserves zero for
+/// the origin. A row is sorted, unique and has no zero coefficients.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+struct Form {
+    row: Row,
+    offset: Number,
+}
+
+fn evaluate(row: &[(u32, Number)], values: &[Number]) -> Result<Number, Error> {
+    row.iter().try_fold(Number::ZERO, |s, &(v, c)| {
+        let value = values.get(v as usize).copied().unwrap_or_default();
+        s.plus(c.times(value)?)
+    })
+}
+
+impl Form {
+    fn constant(offset: Number) -> Self {
+        Self {
+            offset,
+            ..Self::default()
+        }
+    }
+
+    fn scaled(&self, factor: Number) -> Result<Self, Error> {
+        if factor == Number::ZERO {
+            return Ok(Self::default());
+        }
+        if factor == Number::ONE {
+            return Ok(self.clone());
+        }
+        let row = self
+            .row
+            .iter()
+            .map(|&(v, c)| Ok((v, c.times(factor)?)))
+            .collect::<Result<_, Error>>()?;
+        Ok(Self {
+            row,
+            offset: self.offset.times(factor)?,
+        })
+    }
+
+    /// Flatten an n-ary sum once, including cancellations across all
+    /// operands. Repeated pairwise merging would be quadratic on long sums.
+    fn sum(terms: &[Self], subtract: bool) -> Result<Self, Error> {
+        let mut row = Vec::with_capacity(terms.iter().map(|t| t.row.len()).sum());
+        let mut offset = Number::ZERO;
+        for (i, t) in terms.iter().enumerate() {
+            if subtract && i != 0 {
+                offset = offset.plus(t.offset.negate()?)?;
+                for &(v, c) in &*t.row {
+                    row.push((v, c.negate()?));
+                }
+            } else {
+                offset = offset.plus(t.offset)?;
+                row.extend_from_slice(&t.row);
+            }
+        }
+        row.sort_unstable_by_key(|&(v, _)| v);
+        let mut end = 0;
+        for i in 0..row.len() {
+            let (v, c) = row[i];
+            if end > 0 && row[end - 1].0 == v {
+                row[end - 1].1 = row[end - 1].1.plus(c)?;
+                if row[end - 1].1 == Number::ZERO {
+                    end -= 1;
+                }
+            } else {
+                row[end] = (v, c);
+                end += 1;
+            }
+        }
+        row.truncate(end);
+        Ok(Self {
+            row: row.into(),
+            offset,
+        })
+    }
+
+    fn is_difference(&self) -> bool {
+        matches!(
+            &*self.row,
+            [] | [(_, Number::ONE | Number::MINUS_ONE)]
+                | [(_, Number::ONE), (_, Number::MINUS_ONE)]
+                | [(_, Number::MINUS_ONE), (_, Number::ONE)]
+        )
+    }
+
+    /// Make the leading coefficient positive. Over the reals divide by
+    /// its magnitude. Over the integers divide by the coefficient gcd
+    /// and round the bound inwards. Thus x+x = 1 is inconsistent already
+    /// at the two normalized bounds, without an integer split.
+    fn atom(&self, strict: bool, real: bool) -> Result<Atom, Error> {
+        let lead = self.row.first().map_or(Number::ONE, |&(_, c)| c);
+        let lower = lead.num < 0;
+        let divisor = if real || lead.den == 1 && lead.num.unsigned_abs() == 1 {
+            lead
+        } else {
+            let g = self.row.iter().try_fold(0, |g, &(_, c)| {
+                Ok::<_, Error>(gcd(g, c.num.checked_abs().ok_or_else(large)?))
+            })?;
+            Number::integer(if lower { -g } else { g })
+        };
+        let row = if divisor == Number::ONE {
+            self.row.clone()
+        } else {
+            self.row
+                .iter()
+                .map(|&(v, c)| Ok((v, c.divide(divisor)?)))
+                .collect::<Result<_, Error>>()?
+        };
+        let mut bound = self.offset.negate()?.divide(divisor)?;
+        if !real {
+            let exact = bound.den == 1;
+            let adjust = if lower && (strict || !exact) {
+                1
+            } else if !lower && strict && exact {
+                -1
+            } else {
+                0
+            };
+            bound = Number::integer(bound.floor().checked_add(adjust).ok_or_else(large)?);
+        }
+        Ok(Atom {
+            row,
+            bound,
+            lower,
+            strict: strict && real,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct Atom {
+    row: Row,
+    bound: Number,
+    lower: bool,
+    strict: bool,
+}
+
+impl Atom {
+    fn opposite(&self, real: bool) -> Result<Self, Error> {
+        let bound = if real {
+            self.bound
+        } else {
+            self.bound.plus(if self.lower {
+                Number::MINUS_ONE
+            } else {
+                Number::ONE
+            })?
+        };
+        Ok(Self {
+            row: self.row.clone(),
+            lower: !self.lower,
+            strict: real && !self.strict,
+            bound,
+        })
+    }
+
+    fn holds(&self, values: &[Number]) -> Result<bool, Error> {
+        let value = evaluate(&self.row, values)?;
+        Ok(if self.bound == value {
+            !self.strict
+        } else {
+            (value > self.bound) == self.lower
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Mark {
+    variables: usize,
+    terms: usize,
+    atoms: usize,
+    quotients: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct Theory {
+    variables: Vec<Option<String>>,
+    terms: Vec<Form>,
+    atoms: Vec<(Atom, Expr)>,
+    by_atom: HashMap<Atom, Expr>,
+    quotients: HashMap<(Form, i128), u32>,
+    pub(crate) real: bool,
+    linear: bool,
+    values: Vec<Number>,
+}
+
+impl Theory {
+    pub(crate) fn new(real: bool, linear: bool) -> Self {
+        Self {
+            real,
+            linear,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn mark(&self) -> Mark {
+        Mark {
+            variables: self.variables.len(),
+            terms: self.terms.len(),
+            atoms: self.atoms.len(),
+            quotients: self.quotients.len(),
+        }
+    }
+
+    pub(crate) fn forget(&mut self, mark: Mark) {
+        self.variables.truncate(mark.variables);
+        self.terms.truncate(mark.terms);
+        if self.quotients.len() > mark.quotients {
+            self.quotients.retain(|_, id| (*id as usize) < mark.terms);
+        }
+        for (atom, _) in self.atoms.drain(mark.atoms..) {
+            self.by_atom.remove(&atom);
+        }
+        // Rollback of a failed command preserves the preceding model.
+        self.values.truncate(mark.variables + 1);
+    }
+
+    fn save(&mut self, f: Form) -> Result<Val, Error> {
+        let id = u32::try_from(self.terms.len())
+            .map_err(|_| Error::Unsupported("too many arithmetic terms".into()))?;
+        self.terms.push(f);
+        Ok(Val::Arithmetic(id))
+    }
+
+    pub(super) fn literal(&mut self, text: &str) -> Result<Val, Error> {
+        self.save(Form::constant(Number::parse(text, self.real)?))
+    }
+
+    pub(super) fn variable(&mut self, name: &str) -> Result<Val, Error> {
+        self.fresh(Some(name.to_string()))
+    }
+
+    fn fresh(&mut self, name: Option<String>) -> Result<Val, Error> {
+        let v = u32::try_from(self.variables.len() + 1)
+            .map_err(|_| Error::Unsupported("too many arithmetic variables".into()))?;
+        let term = self.save(Form {
+            row: Rc::from([(v, Number::ONE)]),
+            offset: Number::ZERO,
+        })?;
+        self.variables.push(name);
+        Ok(term)
+    }
+
+    pub(crate) fn model(&self) -> impl Iterator<Item = (&str, String)> {
+        self.variables.iter().enumerate().filter_map(|(i, name)| {
+            let value = self.values.get(i + 1).copied().unwrap_or_default();
+            Some((name.as_deref()?, value.text(self.real)))
+        })
+    }
+
+    pub(crate) fn value(&self, id: u32) -> Result<String, Error> {
+        let f = &self.terms[id as usize];
+        Ok(evaluate(&f.row, &self.values)?
+            .plus(f.offset)?
+            .text(self.real))
+    }
+
+    /// Interpret comparisons introduced in get-value, including terms
+    /// which the search never saw, at the same assignment.
+    pub(crate) fn instantiate(&self, cx: &mut Context, roots: &[Expr]) -> Result<Vec<Expr>, Error> {
+        let mut replacements = Vec::with_capacity(self.atoms.len());
+        for (atom, v) in &self.atoms {
+            replacements.push((*v, cx.bool(atom.holds(&self.values)?)?));
+        }
+        cx.substitute(roots, &replacements)
+    }
+}
+struct Work<'a> {
+    conflicts: u64,
+    propagations: u64,
+    limit: u64,
+    deadline: Option<Deadline<'a>>,
+}
+
+impl Work<'_> {
+    fn budget(&self) -> Unknown {
+        Unknown::Budget {
+            conflicts: self.conflicts,
+            propagations: self.propagations,
+        }
+    }
+
+    fn step(&mut self) -> Result<(), Unknown> {
+        self.charge(1)
+    }
+
+    /// Charge a bounded block of work, checking the same deadline even
+    /// if a block would skip over one of the periodic clock readings.
+    fn charge(&mut self, amount: usize) -> Result<(), Unknown> {
+        let amount = amount as u64;
+        if amount > self.limit.saturating_sub(self.propagations) {
+            return Err(self.budget());
+        }
+        if (self.propagations.is_multiple_of(1024) || amount > 1024 - self.propagations % 1024)
+            && self.deadline.is_some_and(|d| d.clock.now_ticks() >= d.at)
+        {
+            return Err(Unknown::Deadline);
+        }
+        self.propagations += amount;
+        Ok(())
+    }
+}
+
+impl<'s> State<'_, 's> {
+    fn arithmetic_atom(&mut self, f: &Form, strict: bool) -> Result<Expr, Error> {
+        let theory = self.env.arithmetic.as_ref().expect("arithmetic");
+        if !theory.linear && !f.is_difference() {
+            return Err(Error::Unsupported(
+                "expression outside difference logic".into(),
+            ));
+        }
+        let atom = f.atom(strict, theory.real)?;
+        if atom.row.is_empty() {
+            return self.cx.bool(atom.holds(&[])?);
+        }
+        if !theory.linear {
+            atom.validate_difference(theory.real)?;
+        }
+        if let Some(&v) = theory.by_atom.get(&atom) {
+            return Ok(v);
+        }
+        if let Some(&v) = theory.by_atom.get(&atom.opposite(theory.real)?) {
+            return self.cx.not(v);
+        }
+        let v = self.private_symbol(Width::W1)?;
+        let theory = self.env.arithmetic.as_mut().expect("arithmetic");
+        theory.by_atom.insert(atom.clone(), v);
+        theory.atoms.push((atom, v));
+        Ok(v)
+    }
+
+    /// One fresh variable with a guarded definition avoids distributing
+    /// a sum or a comparison over all combinations of nested branches.
+    fn numeric_ite(&mut self, sx: &Sx<'s>, id: u32, args: &[(u32, Val)]) -> Result<Val, Error> {
+        let &[
+            (at, Val::Bool(c)),
+            (_, t @ Val::Arithmetic(_)),
+            (_, f @ Val::Arithmetic(_)),
+        ] = args
+        else {
+            return Err(sx.err(id, "expected a Boolean condition and two numeric terms"));
+        };
+        if t == f {
+            return Ok(t);
+        }
+        if let Some(b) = self.cx.as_const(c)? {
+            return Ok(if b.is_zero() { f } else { t });
+        }
+        if let Some(model) = self.model {
+            let theory = self.env.arithmetic.as_ref().expect("arithmetic");
+            let guard = theory.instantiate(self.cx, &[c])?[0];
+            let value = model
+                .value(self.cx, guard)?
+                .ok_or_else(|| sx.err(at, "no model"))?;
+            return Ok(if value.is_zero() { f } else { t });
+        }
+        let v = self
+            .env
+            .arithmetic
+            .as_mut()
+            .expect("arithmetic")
+            .fresh(None)?;
+        let mut equality = |arm| {
+            let Val::Bool(e) = self.apply_arithmetic(sx, id, "=", &[(id, v), (id, arm)])? else {
+                unreachable!()
+            };
+            Ok::<_, Error>(e)
+        };
+        let (a, b) = (equality(t)?, equality(f)?);
+        self.env.out.assertions.push(self.cx.select(c, a, b)?);
+        Ok(v)
+    }
+
+    pub(super) fn linear_divisible(&mut self, term: u32, d: u32) -> Result<Val, Error> {
+        let theory = self.env.arithmetic.as_ref().expect("arithmetic");
+        if !theory.linear || theory.real || d == 0 {
+            return Err(Error::Unsupported(
+                "divisible requires a positive index in linear integer logic".into(),
+            ));
+        }
+        let f = theory.terms[term as usize].clone();
+        let r = self.divide_integer(&f, &Form::constant(Number::integer(i128::from(d))), true)?;
+        // Remainders are always nonnegative.
+        Ok(Val::Bool(self.arithmetic_atom(&r, false)?))
+    }
+
+    pub(super) fn apply_arithmetic(
+        &mut self,
+        sx: &Sx<'s>,
+        id: u32,
+        op: &str,
+        args: &[(u32, Val)],
+    ) -> Result<Val, Error> {
+        let theory = self.env.arithmetic.as_ref().expect("arithmetic");
+        let (real, linear) = (theory.real, theory.linear);
+        if linear && op == "ite" {
+            return self.numeric_ite(sx, id, args);
+        }
+        let terms = args
+            .iter()
+            .map(|&(i, v)| match v {
+                Val::Arithmetic(j) => Ok(theory.terms[j as usize].clone()),
+                _ => Err(sx.err(i, "expected a numeric term")),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let f = match op {
+            "abs" if linear && !real && terms.len() == 1 => {
+                let c = self.arithmetic_atom(&terms[0], false)?;
+                let negative = self
+                    .env
+                    .arithmetic
+                    .as_mut()
+                    .expect("arithmetic")
+                    .save(terms[0].scaled(Number::MINUS_ONE)?)?;
+                return self.numeric_ite(sx, id, &[(id, Val::Bool(c)), (id, negative), args[0]]);
+            }
+            "-" if terms.len() == 1 => terms[0].scaled(Number::MINUS_ONE)?,
+            _ if terms.len() < 2 => return Err(sx.err(id, "expected at least two operands")),
+            "+" | "-" => Form::sum(&terms, op == "-")?,
+            "div" | "mod" if linear && !real && (op == "div" || terms.len() == 2) => {
+                let mut result = terms[0].clone();
+                for divisor in &terms[1..] {
+                    result = self.divide_integer(&result, divisor, op == "mod")?;
+                }
+                result
+            }
+            "/" if real
+                && terms.len() == 2
+                && terms[1].row.is_empty()
+                && (linear || terms[0].row.is_empty()) =>
+            {
+                terms[0].scaled(Number::ONE.divide(terms[1].offset)?)?
+            }
+            "*" if linear => {
+                let mut factor = Number::ONE;
+                let mut arg = None;
+                for t in &terms {
+                    if t.row.is_empty() {
+                        factor = factor.times(t.offset)?;
+                    } else if arg.replace(t).is_some() {
+                        return Err(Error::Unsupported("nonlinear product".into()));
+                    }
+                }
+                if let Some(x) = arg {
+                    x.scaled(factor)?
+                } else {
+                    Form::constant(factor)
+                }
+            }
+            "<" | "<=" | ">" | ">=" | "=" | "distinct" => {
+                return self.comparisons(terms.len(), op == "distinct", |this, i, j| {
+                    let (i, j) = if matches!(op, ">" | ">=") {
+                        (j, i)
+                    } else {
+                        (i, j)
+                    };
+                    let d = Form::sum(&[terms[i].clone(), terms[j].clone()], true)?;
+                    let first = this.arithmetic_atom(&d, matches!(op, "<" | ">"))?;
+                    if !matches!(op, "=" | "distinct") {
+                        return Ok(first);
+                    }
+                    let second = this.arithmetic_atom(&d.scaled(Number::MINUS_ONE)?, false)?;
+                    let equal = this.cx.bin(BinOp::And, first, second)?;
+                    if op == "=" {
+                        Ok(equal)
+                    } else {
+                        this.cx.not(equal)
+                    }
+                });
+            }
+            _ => return Err(Error::Unsupported(format!("the arithmetic operator {op}"))),
+        };
+        if !linear && !f.is_difference() {
+            return Err(Error::Unsupported(
+                "expression outside difference logic".into(),
+            ));
+        }
+        self.env.arithmetic.as_mut().expect("arithmetic").save(f)
+    }
+}
+
+impl Theory {
+    pub(crate) fn check(
+        &mut self,
+        cx: &mut Context,
+        solver: &mut Solver,
+        assumptions: &[Expr],
+        deadline: Option<Deadline<'_>>,
+    ) -> Result<Status, Error> {
+        self.values.clear();
+        let mut ps = solver.assertions().to_vec();
+        ps.extend_from_slice(assumptions);
+        let symbols: IdSet<_> = cx.symbols_in(&ps)?.into_iter().collect();
+        let mut active = Vec::new();
+        for (atom, var) in &self.atoms {
+            if cx.symbol_id(*var)?.is_some_and(|id| symbols.contains(&id)) {
+                active.push((atom, *var));
+            }
+        }
+        if active.is_empty() {
+            return solver.check_within(cx, assumptions, deadline);
+        }
+        match idl::edges(&active, self.real, self.variables.len()) {
+            Ok((scale, edges)) => {
+                return self.check_differences(
+                    cx,
+                    solver,
+                    &ps,
+                    assumptions,
+                    &edges,
+                    scale,
+                    deadline,
+                );
+            }
+            Err(e) if !self.linear => return Err(e),
+            Err(_) => {}
+        }
+        let cfg = solver.config().prove;
+        let mut work = Work {
+            conflicts: 0,
+            propagations: 0,
+            limit: cfg.max_propagations,
+            deadline,
+        };
+        let answer = linear::solve(
+            cx,
+            &ps,
+            &active,
+            self.variables.len() + 1,
+            self.real,
+            &mut work,
+            cfg.max_nodes,
+            cfg.max_conflicts,
+        );
+        let status = match answer {
+            _ if deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) => {
+                Status::Unknown(Unknown::Deadline)
+            }
+            Err(why) => Status::Unknown(why),
+            Ok(result) => {
+                let decision = if let Some((values, mut assignment)) = result {
+                    assignment.reserve(active.len());
+                    for (atom, symbol) in active {
+                        let key = cx
+                            .symbol_key(cx.symbol_id(symbol)?.expect("atom"))
+                            .expect("active atom");
+                        assignment
+                            .push((key.clone(), crate::BitVec::from_bool(atom.holds(&values)?)));
+                    }
+                    self.values = values;
+                    Ok(assignment)
+                } else {
+                    Err((0..ps.len()).collect())
+                };
+                if let Some(status) =
+                    solver.arithmetic_decision(cx, &ps, decision, DecidedBy::Linear)?
+                {
+                    return Ok(status);
+                }
+                self.values.clear();
+                Status::Unknown(Unknown::Unsupported("invalid linear model".into()))
+            }
+        };
+        solver.arithmetic_answer(&status, DecidedBy::Linear);
+        Ok(status)
+    }
+}

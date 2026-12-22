@@ -1,0 +1,239 @@
+//! DPLL(T) for linear bounds. Reuse an exact tableau through Boolean
+//! conflicts. For integer variables, a fractional solution introduces a
+//! new complementary pair of bounds. Search and learning continue on the
+//! same SAT instance. The work limits bound integer search as well.
+
+use super::{Atom, Context, Error, Expr, HashMap, Number, Unknown, Work, boolean};
+use crate::{
+    BitVec, SymbolKey,
+    prove::{Limits, sat},
+};
+#[path = "linear/channels.rs"]
+mod channels;
+#[path = "linear/integers.rs"]
+mod integers;
+#[path = "linear/interval.rs"]
+mod interval;
+#[path = "linear/projection.rs"]
+mod projection;
+#[path = "linear/tableau.rs"]
+mod tableau;
+use tableau::{Bound, Tableau};
+
+#[derive(Debug)]
+struct Stop(Unknown);
+
+impl From<Error> for Stop {
+    fn from(e: Error) -> Self {
+        Self(Unknown::Unsupported(e.to_string()))
+    }
+}
+
+impl From<Unknown> for Stop {
+    fn from(why: Unknown) -> Self {
+        Self(why)
+    }
+}
+
+type Result<T> = std::result::Result<T, Stop>;
+type Model = (Vec<Number>, Vec<(SymbolKey, BitVec)>);
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve(
+    cx: &mut Context,
+    ps: &[Expr],
+    active: &[(&Atom, Expr)],
+    n: usize,
+    real: bool,
+    work: &mut Work<'_>,
+    cap: usize,
+    max_conflicts: u64,
+) -> std::result::Result<Option<Model>, Unknown> {
+    let mut limits = SearchLimits {
+        cap,
+        max_conflicts,
+        cuts: 16,
+        retried: false,
+        controls: Vec::new(),
+    };
+    let plan = if real {
+        channels::Plan::compile(cx, ps, active, n, cap, work)?
+    } else {
+        None
+    };
+    loop {
+        let plan = plan.as_ref().filter(|_| !limits.retried);
+        let roots = plan.map_or(ps, |p| &p.roots);
+        let Some(mut encoding) = boolean::encode(cx, roots, active, work, cap)? else {
+            return Err(Unknown::Unsupported(
+                "unsupported Boolean structure in arithmetic".into(),
+            ));
+        };
+        let expanded: Vec<_>;
+        let (atoms, n) = if let Some(plan) = plan {
+            limits.controls = plan.bind(&mut encoding, active.len());
+            expanded = plan.atoms.iter().map(|(a, e)| (a, *e)).collect();
+            (expanded.as_slice(), plan.n)
+        } else {
+            (active, n)
+        };
+        let answer = search(encoding, atoms, n, real, work, &mut limits).and_then(|mut item| {
+            if let Some((values, _)) = &mut item
+                && let Some(plan) = plan
+            {
+                plan.restore(values)?;
+            }
+            Ok(item)
+        });
+        match answer {
+            // Extra rows can make the rational coefficients grow faster.
+            // If that happened, retry exactly once on the original rows.
+            // Conflict counts, the propagation budget and deadline carry
+            // over to the retry.
+            Err(Stop(Unknown::Unsupported(_)))
+                if (limits.cuts < 16 || plan.is_some()) && !limits.retried =>
+            {
+                limits.cuts = 0;
+                limits.retried = true;
+                limits.controls.clear();
+            }
+            result => return result.map_err(|e| e.0),
+        }
+    }
+}
+
+struct SearchLimits {
+    cap: usize,
+    max_conflicts: u64,
+    cuts: usize,
+    retried: bool,
+    controls: Vec<(usize, sat::Lit)>,
+}
+
+fn search(
+    encoding: boolean::Encoding,
+    active: &[(&Atom, Expr)],
+    n: usize,
+    real: bool,
+    work: &mut Work<'_>,
+    limits: &mut SearchLimits,
+) -> Result<Option<Model>> {
+    let boolean::Encoding {
+        mut sat,
+        bounds: atoms,
+        symbols,
+    } = encoding;
+    if !real && !limits.retried && symbols.is_empty() {
+        match integers::attempt(&mut sat, &atoms, active, n, work)? {
+            integers::Outcome::Point(values) => return Ok(Some((values, Vec::new()))),
+            integers::Outcome::Infeasible => return Ok(None),
+            integers::Outcome::Open => {}
+        }
+    }
+    let mut domains = if !real && !limits.retried {
+        interval::Domains::compile(&atoms, active, n, work)?
+    } else {
+        None
+    };
+    let projection = if real {
+        projection::Projection::default()
+    } else {
+        projection::Projection::find(active, &atoms, n, work)?
+    };
+    let mut tab = Tableau::new(n);
+    let mut rows = HashMap::new();
+    let mut bounds = Vec::with_capacity(atoms.len());
+    for a in atoms {
+        let Some((i, neg)) = a else {
+            bounds.push(None);
+            continue;
+        };
+        if projection.skip(i) {
+            bounds.push(None);
+            continue;
+        }
+        let atom = active[i].0;
+        work.charge(atom.row.len())?;
+        let v = *rows
+            .entry(atom.row.as_ref())
+            .or_insert_with(|| projection.add_row(&mut tab, &atom.row));
+        let opposite;
+        let atom = if neg {
+            opposite = atom.opposite(real)?;
+            &opposite
+        } else {
+            atom
+        };
+        bounds.push(Some(Bound::new(v, atom.lower, atom.bound, atom.strict)));
+    }
+    let prior_conflicts = work.conflicts;
+    loop {
+        let initial = work.conflicts;
+        let baseline = sat.propagations;
+        let mut previous = 0;
+        let budget = Limits {
+            conflicts: limits.max_conflicts.saturating_sub(initial),
+            propagations: work.limit.saturating_sub(work.propagations),
+        };
+        let answer = sat.solve_guided(budget, |trail, keep, c, p, hint| {
+            work.conflicts = initial + c;
+            work.charge((p - previous) as usize)?;
+            previous = p;
+            if let Some(d) = &mut domains {
+                match d.check(trail, keep, work)? {
+                    interval::Progress::Stable => return Ok(None),
+                    interval::Progress::Lemma(reason) => return Ok(Some(reason)),
+                    interval::Progress::Fallback => domains = None,
+                }
+            }
+            let lemma = tab.check(trail, keep, &bounds, work)?;
+            if lemma.is_none() && !limits.controls.is_empty() {
+                work.charge(limits.controls.len())?;
+                *hint = tab.branch(&limits.controls);
+            }
+            Ok::<_, Stop>(lemma)
+        })?;
+        work.conflicts = prior_conflicts + sat.conflicts;
+        work.charge((sat.propagations - baseline - previous) as usize)?;
+        let bits = match answer {
+            sat::Answer::Sat(bits) => bits,
+            sat::Answer::Unsat => return Ok(None),
+            sat::Answer::Unknown => return Err(work.budget().into()),
+        };
+        work.charge(n)?;
+        if let Some(d) = domains.take() {
+            if let Some(values) = d.point(work)? {
+                return Ok(Some((values, boolean::model(&symbols, &bits))));
+            }
+            // Keep the learned clauses and restart with full simplex.
+            continue;
+        }
+        if !real && let Some((v, x)) = tab.fractional(n) {
+            if sat.num_vars() as usize >= limits.cap {
+                return Err(work.budget().into());
+            }
+            // With a fully forced SAT trail every bound on which the
+            // cut relies is permanent for the duration of this check.
+            if limits.cuts > 0
+                && sat.num_fixed() == sat.num_vars() as usize
+                && let Some(bound) = tab.strengthen(work)?
+            {
+                let l = sat::Lit::pos(sat.new_var());
+                sat.add_clause(&[l]);
+                bounds.push(Some(bound));
+                bounds.push(None);
+                limits.cuts -= 1;
+                continue;
+            }
+            let floor = x.floor();
+            // The initially preferred negative SAT literal rounds down.
+            sat.new_var();
+            bounds.push(Some(Bound::new(v, true, Number::integer(floor + 1), false)));
+            bounds.push(Some(Bound::new(v, false, Number::integer(floor), false)));
+            continue;
+        }
+        let mut values = tab.model(n, real)?;
+        projection.restore(&mut values)?;
+        return Ok(Some((values, boolean::model(&symbols, &bits))));
+    }
+}

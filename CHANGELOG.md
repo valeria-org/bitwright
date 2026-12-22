@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.38.0
+
+- SMT-LIB solver sessions now support integer and real difference constraints and linear arithmetic. Select `QF_IDL`, `QF_RDL`, `QF_LIA` or `QF_LRA` before declarations. Arithmetic uses checked 128-bit rational numbers. The [session guide](book/src/smtlib.md#arithmetic-sessions) covers supported terms, limits and model queries.
+- Reuse the satisfied prefix of the assertion stack and project the last model onto each independent slice. Repeated checks, small extensions and changes of assumptions do less work.
+- Solve word orders, modular offsets and small finite domains before building a circuit. Large Boolean conjunctions can use the native SAT solver directly, and suitable assignment problems use bipartite matching.
+- Combine Boolean search with congruence closure for functions and array reads. Handle conjunctions of array equalities by considering possible index aliases. Uninterpreted sorts retain their identities when reading terms and printing models.
+- Added `solve::Config::orders` and `congruence`, both enabled by default. `DecidedBy` now distinguishes `Order`, `Congruence`, `Clauses`, `Difference` and `Linear`.
+- Check quotient and remainder identities, polynomial equalities and repeated shifts with bounded counts at word level. Process large `distinct` expressions, Boolean chains and nested bindings with less intermediate work.
+- Added a [reproducible CLI comparison](compare/README.md#smt-lib-session-comparison) covering 16 SMT-LIB sessions.
+
 ## 0.37.10
 
 - Fixed a wrong simplification and false proofs involving zero-extended complements of masked expressions. Linear MBA now checks the actual operands of each bitwise function and charges for each shared node once per walk.

@@ -137,6 +137,29 @@ unsat
 (small_input)
 ```
 
+### Solve linear constraints (CLI)
+
+Choose the arithmetic logic before declaring variables. Bitwright uses
+checked rational arithmetic and can return `unknown` when a number or a
+search exceeds its limits. The [arithmetic session guide](https://valeria-org.github.io/bitwright/smtlib.html#arithmetic-sessions)
+describes the supported fragments.
+
+```sh
+bitwright solve - <<'EOF'
+(set-logic QF_LIA)
+(declare-const x Int)
+(declare-const y Int)
+(assert (= (+ (* 2 x) (* 3 y)) 11))
+(assert (>= x 0))
+(assert (>= y 0))
+(assert (= (mod x 2) 0))
+(check-sat)
+(get-value (x y))
+EOF
+# sat
+# ((x 4) (y 1))
+```
+
 ### Deobfuscate and solve (CLI)
 
 `bitwright simplify` runs the deobfuscation strategy with the MBA solver.
@@ -203,8 +226,8 @@ unsat
 
 | Area | Summary | Guide |
 |-|-|-|
-| **Solver** | Incremental `QF_BV` / `QF_UFBV` / `QF_ABV`, models, unsat cores, OMT (`minimize`/`maximize`), fact tightening, and functional definitions; word-level repair and 2-adic Hensel lifting before bit-blasting + CDCL | [Solving](https://valeria-org.github.io/bitwright/solving.html) |
-| **SMT-LIB 2** | Export, import, and full solver sessions (`QF_BV`, `QF_BVFP`, `QF_UFBV`, `QF_ABV`, objectives) from files or pipes | [SMT-LIB](https://valeria-org.github.io/bitwright/smtlib.html) |
+| **Solver** | Incremental bit-vector search, word orders, finite domains, congruence closure, direct Boolean clauses, array reasoning, models, unsatisfiable cores and bit-vector optimization | [Solving](https://valeria-org.github.io/bitwright/solving.html) |
+| **SMT-LIB 2** | Export, import and solver sessions for bit-vectors, floating point, uninterpreted functions and arrays. Sessions also support integer and real differences and linear arithmetic (`QF_IDL`, `QF_RDL`, `QF_LIA`, `QF_LRA`) | [SMT-LIB](https://valeria-org.github.io/bitwright/smtlib.html) |
 | **Compiler verification** | Alive-syntax peephole proofs and LLVM IR translation validation under poison/UB/FP semantics, with counterexamples, precondition inference, and DRUP certificates | [Transformations](https://valeria-org.github.io/bitwright/transformations.html) |
 | **Custom rules & traces** | `.bwr` rule language (linted, verified, exported to SMT or Lean 4) and JSONL rewrite traces with a visual viewer | [Rules](https://valeria-org.github.io/bitwright/rules.html), [Checking](https://valeria-org.github.io/bitwright/checking.html), [workbench](workbench/README.md) |
 

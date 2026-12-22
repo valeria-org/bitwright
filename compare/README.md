@@ -236,3 +236,35 @@ instead of `Engine::standard()`.
 `CASE.smt2`, and with `--facts` the identity itself as `CASE.fact.smt2`, for any SMT solver to
 prove (`unsat`). The obligation reads the input from the original text, so it checks the whole
 path from the text to the answer, bitwright's reading of the text included.
+
+## SMT-LIB session comparison
+
+`smt_sessions.py` generates 16 small workloads with known answers. They cover
+incremental checks, ordering, placement, Boolean assignment, uninterpreted
+functions, arrays and numeric constraints. The only required tools are Python
+3.10 or later and the Bitwright CLI. To compare the current checkout to the
+last patch release in the 0.37 series, run these commands from the repository root.
+
+```sh
+tmp=$(mktemp -d)
+git archive v0.37.10 | tar -x -C "$tmp"
+cargo build --release --locked --manifest-path "$tmp/Cargo.toml" -p bitwright-cli
+cargo build --release --locked -p bitwright-cli
+python3 compare/smt_sessions.py \
+    --baseline "$tmp/target/release/bitwright" \
+    --candidate target/release/bitwright \
+    --repeat 5 --timeout 5 --jsonl "$tmp/sessions.jsonl"
+```
+
+Each measurement includes process startup, parsing, every check in the script
+and writing the results. Executable order alternates. The reported time is
+the median of complete, successful trials in milliseconds. Errors, timeouts
+and `unknown` stop further trials of that executable on that case and have
+no median. Older releases can reject the arithmetic scripts. The command
+fails on any wrong answer or any incomplete candidate run. Add `--z3 z3`
+for another comparison, or omit `--baseline` to check a single build.
+On Linux, prefix the Python command with `taskset -c N` to run all solvers
+on the same available logical CPU.
+
+These examples each exercise a particular kind of reasoning. Use a separate,
+representative corpus to estimate performance for an application.

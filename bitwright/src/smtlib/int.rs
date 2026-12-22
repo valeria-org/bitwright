@@ -1,11 +1,11 @@
 //! Integers where bit-vectors bound them: `bv2nat` of a bit-vector, numerals, and sums,
 //! differences, products, quotients and remainders by constants, and comparisons of those.
 //!
-//! The library has no theory of integers. But the integers a bit-vector script writes are
-//! mostly of this kind (`(bv2nat x)`, `(mod (+ a b) 256)`, `((_ int2bv 32) n)`), and each has
+//! The integers in a bit-vector script are mostly of this kind (`(bv2nat x)`, `(mod (+ a b) 256)`, `((_ int2bv 32) n)`), and each has
 //! a range: an integer term is read as a signed bit-vector wide enough that nothing it
 //! computes wraps, so the arithmetic is the integers' own. An integer variable has no range
 //! and is refused, and so is a term that would need more than 512 bits.
+//! Explicit QF_IDL sessions use a separate difference-logic solver.
 
 use super::*;
 

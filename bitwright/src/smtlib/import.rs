@@ -10,6 +10,9 @@ use crate::ops::{BinOp, CmpOpExt, UnOp};
 use crate::text::SyntaxError;
 use crate::{BitVec, SymbolKey, Width};
 
+#[cfg(feature = "prove")]
+#[path = "arithmetic.rs"]
+pub(super) mod arithmetic;
 #[path = "int.rs"]
 mod int;
 #[cfg(feature = "prove")]
@@ -19,7 +22,7 @@ mod wide;
 use wide::MAX_WIDE;
 pub(super) use wide::Wide;
 
-/// The most deeply nested list the reader accepts.
+/// The reader counts depth at the points where evaluation can recurse.
 const MAX_DEPTH: usize = 512;
 
 /// A script's declarations, definitions and assertions, in order.
@@ -53,9 +56,8 @@ impl Import {
 ///
 /// Accepted: `set-logic`, `set-info`, `set-option`, `declare-const`, `declare-fun` without
 /// parameters, `define-fun` (one with parameters is expanded where it is applied),
-/// `define-const`, `define-sort` and `declare-sort` without parameters (a declared sort is
-/// read as 64-bit vectors, which a quantifier-free script cannot tell from any other set of
-/// values; its values print as such), `assert`, the query commands (`check-sat`, `get-model`,
+/// `define-const`, `define-sort` and `declare-sort` without parameters (the reader keeps
+/// declared sorts distinct and represents their elements by opaque 64-bit values), `assert`, the query commands (`check-sat`, `get-model`,
 /// `get-value`, `echo`), which are ignored, and `exit`, which ends the script: no command after
 /// it runs (the whole text must still be well formed). Sorts are `Bool` and `(_ BitVec n)` with
 /// `1 ≤ n ≤ 512`. Terms are literals (`#b…`, `#x…`, `(_ bvN n)`), `let`, `ite`, `=`,
@@ -212,20 +214,21 @@ fn lex<'s>(src: &'s str, i: &mut usize) -> Result<Option<(Lex<'s>, usize, usize)
 /// Checks the syntax of the whole script (balance, depth, quoted symbols and strings) without
 /// building anything, reserving prefixes of numbered symbols for array reads.
 pub(super) fn check(src: &str) -> Result<HashSet<&str>, Error> {
-    // Every open list: its start, its depth, its elements so far, and whether it is a `let`.
-    let mut open: Vec<(usize, usize, usize, bool)> = Vec::new();
+    // Every open list: its start, its depth, its elements so far, and its head.
+    let mut open: Vec<(usize, usize, usize, Option<&str>)> = Vec::new();
     let mut i = 0;
     let mut reserved_read_prefixes = HashSet::new();
     while let Some((lexeme, start, end)) = lex(src, &mut i)? {
         match lexeme {
             Lex::Open => {
-                let depth = open
-                    .last()
-                    .map_or(0, |&(_, d, items, is_let)| d + list_depth(items, is_let));
+                let depth = match open.last() {
+                    Some(&(_, d, items, head)) => d + list_depth(items, head, src, i)?,
+                    None => 0,
+                };
                 if depth >= MAX_DEPTH {
                     return Err(syntax("nested too deeply", start, end));
                 }
-                open.push((start, depth, 0, false));
+                open.push((start, depth, 0, None));
             }
             Lex::Close => {
                 if open.pop().is_none() {
@@ -237,7 +240,11 @@ pub(super) fn check(src: &str) -> Result<HashSet<&str>, Error> {
             }
             Lex::Atom(tok) => {
                 if let Some(list) = open.last_mut() {
-                    list.3 |= list.2 == 0 && matches!(tok, Tok::Sym("let"));
+                    if list.2 == 0
+                        && let Tok::Sym(head) = tok
+                    {
+                        list.3 = Some(head);
+                    }
                     list.2 += 1;
                 }
                 if let Tok::Sym(name) = tok
@@ -256,11 +263,18 @@ pub(super) fn check(src: &str) -> Result<HashSet<&str>, Error> {
     }
 }
 
-/// The depth a list adds to its elements' when it has `items` before the next one: one,
-/// except for a `let`'s body (its third element), which the import evaluates in a loop, not
-/// nested in the `let`. So a chain of `let`s, as z3 prints a large term, is as deep as one.
-fn list_depth(items: usize, is_let: bool) -> usize {
-    usize::from(!(is_let && items == 2))
+/// A chain of let bodies, or consecutive applications of the same
+/// associative connective, is evaluated in a loop. Charge depth when
+/// switching operators (including between a let and a connective), so a
+/// mixed chain cannot bypass the recursion limit.
+fn list_depth(items: usize, head: Option<&str>, src: &str, mut pos: usize) -> Result<usize, Error> {
+    match head {
+        Some("let") if items == 2 => Ok(0),
+        Some(op @ ("and" | "or" | "+" | "*")) if matches!(lex(src, &mut pos)?, Some((Lex::Atom(Tok::Sym(h)), ..)) if h == op) => {
+            Ok(0)
+        }
+        _ => Ok(1),
+    }
 }
 
 /// One s-expression node stored by byte span into `Sx::src`, so parsed trees have no
@@ -335,12 +349,13 @@ impl<'s> Sx<'s> {
         while let Some((lexeme, start, end)) = lex(src, pos)? {
             let node = match lexeme {
                 Lex::Open => {
-                    let depth = self.open.last().map_or(0, |&(_, base, d)| {
-                        let items = self.stack.len() - base;
-                        let is_let =
-                            items > 0 && matches!(self.tok(self.stack[base]), Tok::Sym("let"));
-                        d + list_depth(items, is_let)
-                    });
+                    let depth = match self.open.last() {
+                        Some(&(_, base, d)) => {
+                            let head = self.stack.get(base).and_then(|&id| self.sym(id));
+                            d + list_depth(self.stack.len() - base, head, src, *pos)?
+                        }
+                        None => 0,
+                    };
                     if depth >= MAX_DEPTH {
                         return Err(syntax("nested too deeply", start, end));
                     }
@@ -409,6 +424,36 @@ impl<'s> Sx<'s> {
         }
     }
 
+    /// Collect an associative expression in source order without
+    /// recursively evaluating its spine. Preserve each inner arity check.
+    fn operands<'a>(
+        &self,
+        op: &str,
+        args: &'a [u32],
+        min: usize,
+    ) -> Result<std::borrow::Cow<'a, [u32]>, Error> {
+        let nested = |id| {
+            let (&head, rest) = self.list(id)?.split_first()?;
+            (self.sym(head) == Some(op)).then_some(rest)
+        };
+        if !args.iter().any(|&a| nested(a).is_some()) {
+            return Ok(std::borrow::Cow::Borrowed(args));
+        }
+        let mut pending: Vec<_> = args.iter().rev().copied().collect();
+        let mut flat = Vec::new();
+        while let Some(a) = pending.pop() {
+            if let Some(children) = nested(a) {
+                if children.len() < min {
+                    return Err(self.err(a, "wrong number of operands"));
+                }
+                pending.extend(children.iter().rev().copied());
+            } else {
+                flat.push(a);
+            }
+        }
+        Ok(std::borrow::Cow::Owned(flat))
+    }
+
     pub(super) fn sym(&self, id: u32) -> Option<&'s str> {
         match self.tok(id) {
             Tok::Sym(s) => Some(s),
@@ -444,6 +489,7 @@ impl<'s> Sx<'s> {
         match self.sym(id) {
             Some("Bool") => return Ok(Sort::Bool),
             Some("Int") => return Ok(Sort::Int),
+            Some("Real") => return Ok(Sort::Real),
             Some("RoundingMode") => return Ok(Sort::Rm),
             Some("Float16") => return Ok(Sort::Fp(FpFormat::F16)),
             Some("Float32") => return Ok(Sort::Fp(FpFormat::F32)),
@@ -476,10 +522,18 @@ impl<'s> Sx<'s> {
             && k.len() == 3
             && self.sym(k[0]) == Some("Array")
         {
-            return match (self.sort(k[1], defined)?, self.sort(k[2], defined)?) {
-                (Sort::Bv(i), Sort::Bv(e)) => Ok(Sort::Array(i, e)),
-                _ => Err(self.err(id, "arrays from bit-vectors to bit-vectors only")),
+            let cell = |at| {
+                CellSort::of(self.sort(at, defined)?).ok_or_else(|| {
+                    self.err(
+                        at,
+                        "array indices and elements must be Boolean, bit-vectors or declared sorts",
+                    )
+                })
             };
+            return Ok(Sort::Array(ArraySort {
+                index: cell(k[1])?,
+                element: cell(k[2])?,
+            }));
         }
         Err(self.err(
             id,
@@ -496,6 +550,8 @@ impl<'s> Sx<'s> {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Val {
     Bv(Expr),
+    /// A value of an uninterpreted sort and its nominal sort identity.
+    Free(Expr, u32),
     Bool(Expr),
     Fp(Expr, FpFormat),
     Rm(RoundingMode),
@@ -503,40 +559,58 @@ pub(super) enum Val {
     /// [`MODES`]' order (a declared one is constrained to that range).
     RmVar(Expr),
     /// An array: a memory of [`Import::arrays`] at a version.
-    Array(u32, crate::memory::Version),
+    Array(u32, crate::memory::Version, ArraySort),
     /// An array made from others (an [`Arr`] of the environment).
-    Arr(u32),
+    Arr(u32, ArraySort),
     /// A native `QF_ABV` array node in the expression context (used in solver sessions).
-    ArrNode(crate::ArrayExpr),
+    ArrNode(crate::ArrayExpr, ArraySort),
     /// A bit-vector above 512 bits (a [`Wide`] of the environment): limbs.
     Wide(u32),
     /// An integer with a range: a signed bit-vector wide enough for it (see `int`).
     Int(Expr),
+    /// A symbolic arithmetic term in a numeric session.
+    #[cfg(feature = "prove")]
+    Arithmetic(u32),
 }
 
 /// An array that is not a declared one at a version.
 #[derive(Copy, Clone)]
-pub(super) enum Arr {
+enum Arr {
     /// `(ite c a b)`.
     Ite(Expr, Val, Val),
-    /// `((as const (Array I E)) v)`: the index width and the value.
-    Const(Width, Expr),
+    /// `((as const (Array I E)) v)`: the value at every index.
+    Const(Expr),
     /// `(store a i v)` where `a` is not a declared array at a version.
     Store(Val, Expr, Expr),
 }
 
 impl Val {
+    pub(super) fn array_sort(self) -> Option<ArraySort> {
+        match self {
+            Self::Array(_, _, sort) | Self::Arr(_, sort) | Self::ArrNode(_, sort) => Some(sort),
+            _ => None,
+        }
+    }
+
     /// The expression of a value that has one (a rounding mode has none).
     pub(super) fn expr(self) -> Option<Expr> {
         match self {
-            Val::Bv(e) | Val::Bool(e) | Val::Fp(e, _) | Val::RmVar(e) | Val::Int(e) => Some(e),
-            Val::Rm(_) | Val::Array(..) | Val::Arr(_) | Val::ArrNode(_) | Val::Wide(_) => None,
+            Val::Bv(e)
+            | Val::Free(e, _)
+            | Val::Bool(e)
+            | Val::Fp(e, _)
+            | Val::RmVar(e)
+            | Val::Int(e) => Some(e),
+            Val::Rm(_) | Val::Array(..) | Val::Arr(..) | Val::ArrNode(..) | Val::Wide(_) => None,
+            #[cfg(feature = "prove")]
+            Val::Arithmetic(_) => None,
         }
     }
 }
 
 #[derive(Copy, Clone)]
 enum BoundSort {
+    Free(u32),
     Bool,
     Bv(Width),
     Fp(FpFormat),
@@ -545,15 +619,68 @@ enum BoundSort {
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) enum Sort {
+    Free(u32),
     Bool,
     Bv(Width),
     Fp(FpFormat),
     Rm,
-    Array(Width, Width),
+    Array(ArraySort),
     /// A bit-vector above 512 bits, of this many.
     Wide(u32),
     /// The integers (read where a bit-vector bounds them).
     Int,
+    /// Real variables are available in explicit QF_RDL and QF_LRA sessions.
+    Real,
+}
+
+/// Index and element sorts retain their identities even when their
+/// representations in the word solver have the same width.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) struct ArraySort {
+    pub(super) index: CellSort,
+    pub(super) element: CellSort,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum CellSort {
+    Bool,
+    Bv(Width),
+    Free(u32),
+}
+
+impl CellSort {
+    pub(super) fn of(sort: Sort) -> Option<Self> {
+        match sort {
+            Sort::Bool => Some(Self::Bool),
+            Sort::Bv(w) => Some(Self::Bv(w)),
+            Sort::Free(id) => Some(Self::Free(id)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn sort(self) -> Sort {
+        match self {
+            Self::Bool => Sort::Bool,
+            Self::Bv(w) => Sort::Bv(w),
+            Self::Free(id) => Sort::Free(id),
+        }
+    }
+
+    pub(super) fn width(self) -> Width {
+        match self {
+            Self::Bool => Width::W1,
+            Self::Bv(w) => w,
+            Self::Free(_) => Width::W64,
+        }
+    }
+
+    fn value(self, e: Expr) -> Val {
+        match self {
+            Self::Bool => Val::Bool(e),
+            Self::Bv(_) => Val::Bv(e),
+            Self::Free(id) => Val::Free(e, id),
+        }
+    }
 }
 
 /// `let` bindings: each name's values, innermost last, and the names in binding order.
@@ -594,6 +721,8 @@ impl<'s> Scope<'s> {
 /// What a script has declared and defined so far: all that outlives a command, none of it
 /// borrowed from the script's text (so a script may arrive in pieces).
 pub(super) struct Env {
+    #[cfg(feature = "prove")]
+    pub(super) arithmetic: Option<Box<arithmetic::Theory>>,
     /// Declared and defined names, and whether a term has read each so far.
     pub(super) globals: HashMap<String, (Val, bool)>,
     /// Those names in the order they were bound: a scope's are the ones after its start.
@@ -609,25 +738,20 @@ pub(super) struct Env {
     /// Arrays made from others, the equalities of arrays read so far (the Boolean that
     /// stands for each, and its sides), and every index an array was read or written at:
     /// an equality says its sides agree at each of them.
-    pub(super) arrs: Vec<Arr>,
+    arrs: Vec<Arr>,
     /// Memoized `(arr_id, index_node_id) -> elem_expr` for derived arrays (`Arr::Ite`/`Store`),
     /// avoiding exponential re-traversal of shared diamond `ite` chains.
     read_cache: HashMap<(u32, u32), Expr>,
     /// Memoized `(a_limbs, b_limbs) -> (q, r)` for wide schoolbook division so `(bvudiv a b)`
     /// and `(bvurem a b)` share one division circuit.
     pub(super) wide_div_cache: HashMap<(Vec<u32>, Vec<u32>), (Wide, Wide)>,
-    /// Stores made on declared arrays `(array_index, new_ver, parent_ver, idx_expr, val_expr)`.
-    pub(super) array_stores: Vec<(
-        u32,
-        crate::memory::Version,
-        crate::memory::Version,
-        Expr,
-        Expr,
-    )>,
+    /// Only declared arrays belong in a session's model, even when a
+    /// definition or a named term refers to the same array node.
+    pub(super) array_symbols: Vec<(String, crate::ArrayExpr, ArraySort)>,
     /// The bit-vectors above 512 bits made so far, and the declared ones by name.
     pub(super) wides: Vec<Wide>,
     pub(super) wide_symbols: Vec<(String, u32)>,
-    pub(super) array_eqs: Vec<(Expr, Val, Val)>,
+    array_eqs: Vec<(Expr, Val, Val)>,
     indices: Vec<Expr>,
     index_set: HashSet<Expr>,
     /// Counter for symbols private to the import.
@@ -636,7 +760,7 @@ pub(super) struct Env {
     fp_choices: HashMap<(FpFormat, FpChoice), Expr>,
     /// Defined sorts (`define-sort` without parameters), and their names in order.
     sorts: HashMap<String, Sort>,
-    sort_journal: Vec<String>,
+    pub(super) sort_journal: Vec<String>,
     /// Prefixes of numbered script symbols, including declarations after an array's first read.
     reserved_read_prefixes: HashSet<String>,
     /// Whether `(exit)` ran: the commands after it are not part of the script.
@@ -650,6 +774,8 @@ pub(super) struct Env {
 impl Env {
     pub(super) fn new(session: bool) -> Self {
         Env {
+            #[cfg(feature = "prove")]
+            arithmetic: None,
             globals: HashMap::new(),
             journal: Vec::new(),
             funs: HashMap::new(),
@@ -660,7 +786,7 @@ impl Env {
             arrs: Vec::new(),
             read_cache: HashMap::new(),
             wide_div_cache: HashMap::new(),
-            array_stores: Vec::new(),
+            array_symbols: Vec::new(),
             wides: Vec::new(),
             wide_symbols: Vec::new(),
             array_eqs: Vec::new(),
@@ -686,12 +812,14 @@ impl Env {
     #[cfg_attr(not(feature = "prove"), allow(dead_code))]
     pub(super) fn mark(&self) -> EnvMark {
         EnvMark {
+            #[cfg(feature = "prove")]
+            arithmetic: self.arithmetic.as_ref().map(|t| t.mark()),
             globals: self.journal.len(),
             funs: self.fun_journal.len(),
             ufs: self.uf_journal.len(),
             apps: self.apps.len(),
             arrs: self.arrs.len(),
-            array_stores: self.array_stores.len(),
+            array_symbols: self.array_symbols.len(),
             wides: self.wides.len(),
             wide_symbols: self.wide_symbols.len(),
             array_eqs: self.array_eqs.len(),
@@ -708,6 +836,15 @@ impl Env {
     /// scope closing).
     #[cfg_attr(not(feature = "prove"), allow(dead_code))]
     pub(super) fn forget(&mut self, at: &EnvMark) {
+        #[cfg(feature = "prove")]
+        if let Some(mark) = at.arithmetic {
+            self.arithmetic
+                .as_mut()
+                .expect("arithmetic logic")
+                .forget(mark);
+        } else {
+            self.arithmetic = None;
+        }
         for name in self.journal.drain(at.globals..) {
             self.globals.remove(&name);
         }
@@ -726,7 +863,7 @@ impl Env {
         self.arrs.truncate(at.arrs);
         self.read_cache.clear();
         self.wide_div_cache.clear();
-        self.array_stores.truncate(at.array_stores);
+        self.array_symbols.truncate(at.array_symbols);
         self.wides.truncate(at.wides);
         self.wide_symbols.truncate(at.wide_symbols);
         // So does an equality of arrays, and an index: what they said of each other was
@@ -748,12 +885,14 @@ impl Env {
 #[derive(Clone, Default)]
 #[cfg_attr(not(feature = "prove"), allow(dead_code))]
 pub(super) struct EnvMark {
+    #[cfg(feature = "prove")]
+    arithmetic: Option<arithmetic::Mark>,
     globals: usize,
     funs: usize,
     ufs: usize,
     apps: usize,
     arrs: usize,
-    array_stores: usize,
+    array_symbols: usize,
     wides: usize,
     wide_symbols: usize,
     array_eqs: usize,
@@ -769,6 +908,19 @@ pub(super) struct EnvMark {
 pub(super) struct Uf {
     pub(super) params: Vec<Sort>,
     pub(super) result: Sort,
+    /// In sessions, one private array stores the graph of a function on
+    /// Booleans, bit-vectors and declared sorts whose tuple fits in one word.
+    pub(super) table: Option<crate::ArrayExpr>,
+}
+
+/// The concatenation of fixed-width arguments is injective. Float encodings
+/// need different treatment because SMT-LIB identifies all NaNs.
+fn table_sort(params: &[Sort], result: Sort) -> Option<(Width, Width)> {
+    let width = |s| CellSort::of(s).map(CellSort::width);
+    let bits = params
+        .iter()
+        .try_fold(0u16, |n, &s| n.checked_add(width(s)?.bits()))?;
+    Some((Width::new(bits).ok()?, width(result)?))
 }
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
@@ -795,6 +947,10 @@ pub(super) struct App {
 pub(super) struct State<'a, 's> {
     pub(super) cx: &'a mut Context,
     pub(super) env: &'a mut Env,
+    /// During get-value, numeric conditionals can use the current
+    /// assignment without introducing a fresh variable or a new solve.
+    #[cfg(feature = "prove")]
+    pub(super) model: Option<&'a crate::solve::Solver>,
     /// How many function bodies are being expanded, one in another.
     expanding: u32,
     /// `let` bindings.
@@ -827,6 +983,8 @@ impl<'a, 's> State<'a, 's> {
         State {
             cx,
             env,
+            #[cfg(feature = "prove")]
+            model: None,
             expanding: 0,
             scope: Scope::default(),
             readings: 1,
@@ -858,16 +1016,22 @@ impl<'a, 's> State<'a, 's> {
                 if params.is_empty() {
                     return self.declare(sx, args[0], args[2]);
                 }
-                // An uninterpreted function: each application is a symbol, equal to another
-                // application's whenever their arguments are (see `apply_uf`).
+                #[cfg(feature = "prove")]
+                if self.env.arithmetic.is_some() {
+                    return Err(Error::Unsupported(
+                        "uninterpreted functions in arithmetic logic".into(),
+                    ));
+                }
+                // A function is a table in a session when its arguments can
+                // be packed without loss. Otherwise use pairwise congruence.
                 let name = sx.name(args[0])?;
                 if self.taken(name) {
                     return Err(sx.err(args[0], "already declared"));
                 }
                 let scalar = |sort: Sort, at: u32| {
                     match sort {
-                    Sort::Bool | Sort::Bv(_) | Sort::Fp(_) => Ok(sort),
-                    Sort::Rm | Sort::Array(..) | Sort::Wide(_) | Sort::Int => Err(Error::Unsupported(
+                    Sort::Bool | Sort::Bv(_) | Sort::Fp(_) | Sort::Free(_) => Ok(sort),
+                    Sort::Rm | Sort::Array(..) | Sort::Wide(_) | Sort::Int | Sort::Real => Err(Error::Unsupported(
                         sx.err(
                             at,
                             "a function over rounding modes, arrays or bit-vectors above 512 bits",
@@ -880,9 +1044,20 @@ impl<'a, 's> State<'a, 's> {
                 for &p in params {
                     sorts.push(scalar(self.sort(sx, p)?, p)?);
                 }
+                let result = scalar(self.sort(sx, args[2])?, args[2])?;
+                let table = if self.env.session
+                    && let Some((index, elem)) = table_sort(&sorts, result)
+                {
+                    // A private key cannot collide even with a later user declaration.
+                    let key = self.private_key();
+                    Some(self.cx.array_symbol(key, index, elem)?)
+                } else {
+                    None
+                };
                 let uf = Uf {
                     params: sorts,
-                    result: scalar(self.sort(sx, args[2])?, args[2])?,
+                    result,
+                    table,
                 };
                 self.env.ufs.insert(name.to_string(), Rc::new(uf));
                 self.env.uf_journal.push(name.to_string());
@@ -899,9 +1074,8 @@ impl<'a, 's> State<'a, 's> {
                 if self.env.sorts.contains_key(name) || sx.sort(args[0], &HashMap::new()).is_ok() {
                     return Err(sx.err(args[0], "already a sort"));
                 }
-                self.env
-                    .sorts
-                    .insert(name.to_string(), Sort::Bv(Width::W64));
+                let id = self.env.sort_journal.len() as u32;
+                self.env.sorts.insert(name.to_string(), Sort::Free(id));
                 self.env.sort_journal.push(name.to_string());
                 Ok(())
             }
@@ -992,19 +1166,15 @@ impl<'a, 's> State<'a, 's> {
                     let e = self.assertion(sx, t, !positive)?;
                     return self.cx.un(UnOp::Not, e);
                 }
-                (Some("and"), args) if positive && !args.is_empty() => {
-                    let mut acc = self.assertion(sx, args[0], true)?;
+                (Some(op @ ("and" | "or")), args)
+                    if (op == "and") == positive && !args.is_empty() =>
+                {
+                    let args = sx.operands(op, args, 1)?;
+                    let bin = if positive { BinOp::And } else { BinOp::Or };
+                    let mut acc = self.assertion(sx, args[0], positive)?;
                     for &a in &args[1..] {
-                        let e = self.assertion(sx, a, true)?;
-                        acc = self.cx.bin(BinOp::And, acc, e)?;
-                    }
-                    return Ok(acc);
-                }
-                (Some("or"), args) if !positive && !args.is_empty() => {
-                    let mut acc = self.assertion(sx, args[0], false)?;
-                    for &a in &args[1..] {
-                        let e = self.assertion(sx, a, false)?;
-                        acc = self.cx.bin(BinOp::Or, acc, e)?;
+                        let e = self.assertion(sx, a, positive)?;
+                        acc = self.cx.bin(bin, acc, e)?;
                     }
                     return Ok(acc);
                 }
@@ -1019,24 +1189,11 @@ impl<'a, 's> State<'a, 's> {
                     }
                     return Ok(acc);
                 }
-                (Some("let"), &[bindings, body]) => {
-                    let Some(list) = sx.list(bindings) else {
-                        return Err(sx.err(bindings, "expected a list of bindings"));
-                    };
-                    let mut bound = Vec::with_capacity(list.len());
-                    for &b in list {
-                        let Some(&[name, term]) = sx.list(b) else {
-                            return Err(sx.err(b, "expected (name term)"));
-                        };
-                        let name = sx.name(name)?;
-                        let v = self.term(sx, term)?;
-                        bound.push((name, v));
-                    }
+                (Some("let"), _) => {
                     let outer = self.scope.len();
-                    for (name, v) in bound {
-                        self.scope.bind(name, v);
-                    }
-                    let r = self.assertion(sx, body, positive);
+                    let r = self
+                        .let_chain(sx, id)
+                        .and_then(|body| self.assertion(sx, body, positive));
                     self.scope.truncate(outer);
                     return r;
                 }
@@ -1047,6 +1204,7 @@ impl<'a, 's> State<'a, 's> {
                     let bound = self.bound(sx, bindings)?;
                     for (name, bsort) in bound {
                         let val = match bsort {
+                            BoundSort::Free(id) => Val::Free(self.private_symbol(Width::W64)?, id),
                             BoundSort::Bool => Val::Bool(self.private_symbol(Width::W1)?),
                             BoundSort::Bv(w) => Val::Bv(self.private_symbol(w)?),
                             BoundSort::Fp(f) => Val::Fp(self.private_symbol(f.width())?, f),
@@ -1088,11 +1246,12 @@ impl<'a, 's> State<'a, 's> {
                 return Err(sx.err(name, "expected a name"));
             };
             let bsort = match self.sort(sx, sort)? {
+                Sort::Free(id) => BoundSort::Free(id),
                 Sort::Bool => BoundSort::Bool,
                 Sort::Bv(w) => BoundSort::Bv(w),
                 Sort::Fp(f) => BoundSort::Fp(f),
                 Sort::Rm => BoundSort::Rm,
-                Sort::Array(..) | Sort::Wide(_) | Sort::Int => {
+                Sort::Array(..) | Sort::Wide(_) | Sort::Int | Sort::Real => {
                     return Err(Error::Unsupported(
                         "a quantifier over arrays, integers, or bit-vectors above 512 bits".into(),
                     ));
@@ -1120,6 +1279,11 @@ impl<'a, 's> State<'a, 's> {
         let mut total = 1u64;
         for &(_, bsort) in &bound {
             let card = match bsort {
+                BoundSort::Free(_) => {
+                    return Err(Error::Unsupported(
+                        "enumerating a quantified uninterpreted sort".into(),
+                    ));
+                }
                 BoundSort::Bool => 2u64,
                 BoundSort::Rm => 5u64,
                 BoundSort::Bv(w) => 1u64.checked_shl(u32::from(w.bits())).unwrap_or(u64::MAX),
@@ -1144,6 +1308,7 @@ impl<'a, 's> State<'a, 's> {
             let mut rem = point;
             for &(name, bsort) in &bound {
                 let val = match bsort {
+                    BoundSort::Free(_) => unreachable!("checked above"),
                     BoundSort::Rm => {
                         let idx = (rem % 5) as usize;
                         rem /= 5;
@@ -1211,11 +1376,10 @@ impl<'a, 's> State<'a, 's> {
         }
     }
 
-    /// `(f a…)` of an uninterpreted function: the symbol of this application, the same as
-    /// an earlier one's when the arguments are the same terms, and otherwise asserted equal
-    /// to each earlier one's wherever all the arguments are equal (the function's only
-    /// property). So a function costs a constraint per pair of its applications, and none
-    /// when it is applied once.
+    /// `(f a…)` is a read at the concatenated arguments when the function
+    /// has a table. The array solver enforces congruence on demand. Plain
+    /// imports and the remaining sorts use one symbol per distinct application
+    /// and explicit congruence for pairs of applications.
     fn apply_uf(
         &mut self,
         sx: &Sx<'s>,
@@ -1230,6 +1394,18 @@ impl<'a, 's> State<'a, 's> {
         for (&sort, &(a, v)) in uf.params.iter().zip(args) {
             self.check_sort(sx, a, v, sort)?;
         }
+        if let Some(table) = uf.table {
+            let word =
+                |&(at, v): &(u32, Val)| v.expr().ok_or_else(|| sx.err(at, "expected a scalar"));
+            let mut index = word(&args[0])?;
+            for arg in &args[1..] {
+                index = self.cx.concat(index, word(arg)?)?;
+            }
+            let read = self.cx.array_select(table, index)?;
+            return Ok(CellSort::of(uf.result)
+                .expect("checked table sort")
+                .value(read));
+        }
         let vals: Vec<Val> = args.iter().map(|&(_, v)| v).collect();
         if let Some(app) =
             (self.env.apps.iter()).find(|app| app.function == function && app.args == vals)
@@ -1239,14 +1415,16 @@ impl<'a, 's> State<'a, 's> {
         let w = match uf.result {
             Sort::Bool => Width::W1,
             Sort::Bv(w) => w,
+            Sort::Free(_) => Width::W64,
             Sort::Fp(f) => f.width(),
-            Sort::Rm | Sort::Array(..) | Sort::Wide(_) | Sort::Int => {
+            Sort::Rm | Sort::Array(..) | Sort::Wide(_) | Sort::Int | Sort::Real => {
                 unreachable!("refused at the declaration")
             }
         };
         let e = self.private_symbol(w)?;
         let result = match uf.result {
             Sort::Bool => Val::Bool(e),
+            Sort::Free(id) => Val::Free(e, id),
             Sort::Fp(f) => Val::Fp(e, f),
             _ => Val::Bv(e),
         };
@@ -1404,6 +1582,8 @@ impl<'a, 's> State<'a, 's> {
         let mut inner = State {
             cx: &mut *self.cx,
             env: &mut *self.env,
+            #[cfg(feature = "prove")]
+            model: self.model,
             expanding: self.expanding + 1,
             scope: Scope::default(),
             readings: self.readings,
@@ -1420,10 +1600,36 @@ impl<'a, 's> State<'a, 's> {
     fn declare(&mut self, sx: &Sx<'s>, name_id: u32, sort_id: u32) -> Result<(), Error> {
         let name = sx.name(name_id)?;
         let sort = self.sort(sx, sort_id)?;
-        if let Sort::Array(i, e) = sort {
+        #[cfg(feature = "prove")]
+        if self.env.arithmetic.is_some() && sort != Sort::Bool {
+            let expected = if self.env.arithmetic.as_ref().unwrap().real {
+                Sort::Real
+            } else {
+                Sort::Int
+            };
+            if sort != expected {
+                return Err(Error::Unsupported(
+                    "unexpected variable sort in arithmetic logic".into(),
+                ));
+            }
+            if self.taken(name) {
+                return Err(sx.err(name_id, "already declared"));
+            }
+            let v = self
+                .env
+                .arithmetic
+                .as_mut()
+                .expect("arithmetic logic")
+                .variable(name)?;
+            return self.bind_global(sx, name_id, name, v);
+        }
+        if let Sort::Array(shape) = sort {
+            let (i, e) = (shape.index.width(), shape.element.width());
             if self.env.session {
                 let a = self.array_symbol_of(name, i, e)?;
-                return self.bind_global(sx, name_id, name, Val::ArrNode(a));
+                self.bind_global(sx, name_id, name, Val::ArrNode(a, shape))?;
+                self.env.array_symbols.push((name.to_string(), a, shape));
+                return Ok(());
             }
             // Read symbols must not capture any script name, even one declared later.
             // Keep the usual readable prefix unless its numbered reads could collide.
@@ -1434,9 +1640,14 @@ impl<'a, 's> State<'a, 's> {
                 suffix += 1;
             }
             let m = crate::memory::Memory::new(&read_name, i, e, crate::memory::Endian::Little);
-            let v = Val::Array(self.env.out.arrays.len() as u32, m.initial());
+            let v = Val::Array(self.env.out.arrays.len() as u32, m.initial(), shape);
             self.env.out.arrays.push((name.to_string(), m));
             return self.bind_global(sx, name_id, name, v);
+        }
+        if sort == Sort::Real {
+            return Err(Error::Unsupported(
+                "Real variables require QF_RDL or QF_LRA".into(),
+            ));
         }
         if sort == Sort::Int {
             // An integer of any size: no bit-vector bounds it.
@@ -1464,6 +1675,7 @@ impl<'a, 's> State<'a, 's> {
         let w = match sort {
             Sort::Bool => Width::W1,
             Sort::Bv(w) => w,
+            Sort::Free(_) => Width::W64,
             Sort::Fp(f) => f.width(),
             Sort::Rm => {
                 // A rounding mode is one of five: a 3-bit symbol below 5. An operation that
@@ -1478,11 +1690,14 @@ impl<'a, 's> State<'a, 's> {
                 self.env.out.symbols.push((name.to_string(), e));
                 return Ok(());
             }
-            Sort::Array(..) | Sort::Wide(_) | Sort::Int => unreachable!("declared above"),
+            Sort::Array(..) | Sort::Wide(_) | Sort::Int | Sort::Real => {
+                unreachable!("declared above")
+            }
         };
         let e = self.symbol_of(name, w)?;
         let v = match sort {
             Sort::Bool => Val::Bool(e),
+            Sort::Free(id) => Val::Free(e, id),
             Sort::Fp(f) => Val::Fp(e, f),
             _ => Val::Bv(e),
         };
@@ -1495,12 +1710,17 @@ impl<'a, 's> State<'a, 's> {
         let ok = match (v, sort) {
             (Val::Bool(_), Sort::Bool) | (Val::Rm(_) | Val::RmVar(_), Sort::Rm) => true,
             (Val::Bv(e), Sort::Bv(w)) => self.cx.width(e)? == w,
+            (Val::Free(_, a), Sort::Free(b)) => a == b,
             (Val::Fp(_, f), Sort::Fp(g)) => f == g,
             (Val::Wide(_), Sort::Wide(n)) => self.wide_bits(v) == n,
             (Val::Int(_), Sort::Int) => true,
-            (Val::Array(..) | Val::Arr(_) | Val::ArrNode(_), Sort::Array(i, e)) => {
-                self.array_sort(v)? == Some((i, e))
-            }
+            #[cfg(feature = "prove")]
+            (Val::Arithmetic(_), sort) => self
+                .env
+                .arithmetic
+                .as_ref()
+                .is_some_and(|t| sort == if t.real { Sort::Real } else { Sort::Int }),
+            (v, Sort::Array(shape)) => v.array_sort() == Some(shape),
             _ => false,
         };
         if ok {
@@ -1510,38 +1730,24 @@ impl<'a, 's> State<'a, 's> {
         }
     }
 
-    /// The index and element widths of an array value.
-    fn array_sort(&self, v: Val) -> Result<Option<(Width, Width)>, Error> {
-        let mut v = v;
-        loop {
-            match v {
-                Val::Array(m, _) => {
-                    let mem = &self.env.out.arrays[m as usize].1;
-                    return Ok(Some((mem.addr_width(), mem.cell_width())));
-                }
-                Val::Arr(k) => match self.env.arrs[k as usize] {
-                    Arr::Const(i, e) => return Ok(Some((i, self.cx.width(e)?))),
-                    Arr::Ite(_, a, _) | Arr::Store(a, ..) => v = a,
-                },
-                Val::ArrNode(a) => return Ok(Some(self.cx.array_sort(a)?)),
-                _ => return Ok(None),
-            }
-        }
+    fn cell(&self, sx: &Sx<'s>, (at, v): (u32, Val), sort: CellSort) -> Result<Expr, Error> {
+        self.check_sort(sx, at, v, sort.sort())?;
+        v.expr().ok_or_else(|| sx.err(at, "expected a scalar"))
     }
 
     /// The element of array `a` at index `i`.
     fn read(&mut self, a: Val, i: Expr) -> Result<Expr, Error> {
         match a {
-            Val::Array(m, at) => {
+            Val::Array(m, at, _) => {
                 let mem = &mut self.env.out.arrays[m as usize].1;
                 Ok(mem.load(self.cx, at, i, 1)?)
             }
-            Val::Arr(k) => {
+            Val::Arr(k, _) => {
                 if let Some(&cached) = self.env.read_cache.get(&(k, i.index())) {
                     return Ok(cached);
                 }
                 let res = match self.env.arrs[k as usize] {
-                    Arr::Const(_, v) => v,
+                    Arr::Const(v) => v,
                     Arr::Ite(c, x, y) => {
                         let (x, y) = (self.read(x, i)?, self.read(y, i)?);
                         self.cx.select(c, x, y)?
@@ -1561,7 +1767,7 @@ impl<'a, 's> State<'a, 's> {
                 self.env.read_cache.insert((k, i.index()), res);
                 Ok(res)
             }
-            Val::ArrNode(arr) => self.cx.array_select(arr, i),
+            Val::ArrNode(arr, _) => self.cx.array_select(arr, i),
             _ => Err(Error::Unsupported("expected an array".into())),
         }
     }
@@ -1582,7 +1788,7 @@ impl<'a, 's> State<'a, 's> {
 
     /// Asserts that `e` (an equality of the arrays `a` and `b`) implies they agree at `i`.
     fn agree_at(&mut self, e: Expr, a: Val, b: Val, i: Expr) -> Result<(), Error> {
-        if self.array_sort(a)?.map(|s| s.0) != Some(self.cx.width(i)?) {
+        if a.array_sort().map(|s| s.index.width()) != Some(self.cx.width(i)?) {
             return Ok(());
         }
         let (x, y) = (self.read(a, i)?, self.read(b, i)?);
@@ -1600,7 +1806,7 @@ impl<'a, 's> State<'a, 's> {
         if a == b {
             return self.cx.bool(true);
         }
-        if let (Val::ArrNode(aa), Val::ArrNode(bb)) = (a, b) {
+        if let (Val::ArrNode(aa, _), Val::ArrNode(bb, _)) = (a, b) {
             return self.cx.array_eq(aa, bb);
         }
         if let Some(&(e, ..)) =
@@ -1608,11 +1814,11 @@ impl<'a, 's> State<'a, 's> {
         {
             return Ok(e);
         }
-        let Some((index, _)) = self.array_sort(a)? else {
+        let Some(shape) = a.array_sort() else {
             return Err(Error::Unsupported("expected an array".into()));
         };
         let e = self.private_symbol(Width::W1)?;
-        let witness = self.private_symbol(index)?;
+        let witness = self.private_symbol(shape.index.width())?;
         self.note_index(witness)?;
         let (x, y) = (self.read(a, witness)?, self.read(b, witness)?);
         let differ = self.cx.cmp(CmpOpExt::Ne, x, y)?;
@@ -1691,6 +1897,9 @@ impl<'a, 's> State<'a, 's> {
             acc = match (this, acc) {
                 (Val::Bool(a), Val::Bool(b)) => Val::Bool(self.cx.select(is, a, b)?),
                 (Val::Bv(a), Val::Bv(b)) => Val::Bv(self.cx.select(is, a, b)?),
+                (Val::Free(a, x), Val::Free(b, y)) if x == y => {
+                    Val::Free(self.cx.select(is, a, b)?, x)
+                }
                 (Val::RmVar(a), Val::RmVar(b)) => Val::RmVar(self.cx.select(is, a, b)?),
                 (Val::Fp(a, f), Val::Fp(b, g)) if f == g => Val::Fp(self.cx.select(is, a, b)?, f),
                 _ => {
@@ -1804,6 +2013,16 @@ impl<'a, 's> State<'a, 's> {
                 let Some((&head, args)) = k.split_first() else {
                     return Err(sx.err(id, "empty term"));
                 };
+                let flat;
+                let args = if let Some(op @ ("and" | "or" | "+" | "*")) = sx.sym(head) {
+                    if args.len() < 2 {
+                        return Err(sx.err(id, "wrong number of operands"));
+                    }
+                    flat = sx.operands(op, args, 2)?;
+                    flat.as_ref()
+                } else {
+                    args
+                };
                 // An operand that names a rounding-mode variable: the term once for each
                 // mode, the mode chosen by the variable.
                 for &a in args {
@@ -1846,23 +2065,28 @@ impl<'a, 's> State<'a, 's> {
                         && sx.sym(a) == Some("as")
                         && sx.sym(c) == Some("const")
                     {
-                        let Sort::Array(index, element) = self.sort(sx, sort)? else {
+                        let Sort::Array(shape) = self.sort(sx, sort)? else {
                             return Err(sx.err(sort, "expected an array sort"));
                         };
                         let [v] = *args else {
                             return Err(sx.err(id, "wrong number of operands"));
                         };
                         let value = self.term(sx, v)?;
-                        let value = self.bv(sx, v, value)?;
-                        if self.cx.width(value)? != element {
-                            return Err(sx.err(v, "the value is not the array's element sort"));
+                        let value = self.cell(sx, (v, value), shape.element)?;
+                        // With select, store and equality, extra indices can all
+                        // have the same default value. A constant array can
+                        // instead force a finite upper bound on the index sort.
+                        if matches!(shape.index, CellSort::Free(_)) {
+                            return Err(Error::Unsupported(
+                                "constant array with an uninterpreted index sort".into(),
+                            ));
                         }
                         if self.env.session {
-                            let arr = self.cx.array_const(index, value)?;
-                            return Ok(Val::ArrNode(arr));
+                            let arr = self.cx.array_const(shape.index.width(), value)?;
+                            return Ok(Val::ArrNode(arr, shape));
                         }
-                        self.env.arrs.push(Arr::Const(index, value));
-                        return Ok(Val::Arr(self.env.arrs.len() as u32 - 1));
+                        self.env.arrs.push(Arr::Const(value));
+                        return Ok(Val::Arr(self.env.arrs.len() as u32 - 1, shape));
                     }
                     // An indexed operator applied: `((_ extract i j) t)`.
                     return self.indexed(sx, id, h, args);
@@ -1919,6 +2143,10 @@ impl<'a, 's> State<'a, 's> {
         } else if let Some(d) = s.strip_prefix("#x") {
             (4, d)
         } else {
+            #[cfg(feature = "prove")]
+            if let Some(theory) = &mut self.env.arithmetic {
+                return theory.literal(s);
+            }
             if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
                 return self.int_literal(sx, id, s);
             }
@@ -2052,6 +2280,10 @@ impl<'a, 's> State<'a, 's> {
         if let (Val::Int(i), "int2bv" | "int_to_bv", &[n]) = (v, op, nums) {
             return self.int_to_bv(i, n);
         }
+        #[cfg(feature = "prove")]
+        if let (Val::Arithmetic(i), "divisible", &[n]) = (v, op, nums) {
+            return self.linear_divisible(i, n);
+        }
         if let (Val::Int(i), "divisible", &[n]) = (v, op, nums) {
             return self.int_divisible(i, n);
         }
@@ -2115,6 +2347,13 @@ impl<'a, 's> State<'a, 's> {
         if op.starts_with("fp") && (op == "fp" || op.starts_with("fp.")) {
             return self.apply_float(sx, id, op, args);
         }
+        #[cfg(feature = "prove")]
+        if args.iter().any(|&(_, v)| matches!(v, Val::Arithmetic(_))) {
+            if self.env.funs.contains_key(op) {
+                return self.expand(sx, id, op, args);
+            }
+            return self.apply_arithmetic(sx, id, op, args);
+        }
         if self.int_case(op, args) {
             return self.apply_int(sx, id, op, args);
         }
@@ -2124,37 +2363,26 @@ impl<'a, 's> State<'a, 's> {
         if op == "select" || op == "store" {
             arity(n == if op == "select" { 2 } else { 3 })?;
             let array = args[0].1;
-            let Some((index, element)) = self.array_sort(array)? else {
+            let Some(shape) = array.array_sort() else {
                 return Err(sx.err(args[0].0, "expected an array"));
             };
-            let i = self.bv(sx, args[1].0, args[1].1)?;
-            if self.cx.width(i)? != index {
-                return Err(sx.err(args[1].0, "the index is not the array's index sort"));
-            }
-            if !matches!(array, Val::ArrNode(_)) {
+            let i = self.cell(sx, args[1], shape.index)?;
+            if !matches!(array, Val::ArrNode(..)) {
                 self.note_index(i)?;
             }
             if op == "select" {
-                return Ok(Val::Bv(self.read(array, i)?));
+                return Ok(shape.element.value(self.read(array, i)?));
             }
-            let v = self.bv(sx, args[2].0, args[2].1)?;
-            if self.cx.width(v)? != element {
-                return Err(sx.err(
-                    args[2].0,
-                    "the stored value is not the array's element sort",
-                ));
-            }
+            let v = self.cell(sx, args[2], shape.element)?;
             return Ok(match array {
-                Val::ArrNode(arr) => Val::ArrNode(self.cx.array_store(arr, i, v)?),
-                Val::Array(m, at) => {
+                Val::ArrNode(arr, _) => Val::ArrNode(self.cx.array_store(arr, i, v)?, shape),
+                Val::Array(m, at, _) => {
                     let mem = &mut self.env.out.arrays[m as usize].1;
-                    let next = mem.store(self.cx, at, i, v)?;
-                    self.env.array_stores.push((m, next, at, i, v));
-                    Val::Array(m, next)
+                    Val::Array(m, mem.store(self.cx, at, i, v)?, shape)
                 }
                 _ => {
                     self.env.arrs.push(Arr::Store(array, i, v));
-                    Val::Arr(self.env.arrs.len() as u32 - 1)
+                    Val::Arr(self.env.arrs.len() as u32 - 1, shape)
                 }
             });
         }
@@ -2304,37 +2532,35 @@ impl<'a, 's> State<'a, 's> {
                     Val::Bv(_) => 1,
                     Val::Fp(..) => 2,
                     Val::Rm(_) | Val::RmVar(_) => 3,
-                    Val::Array(..) | Val::Arr(_) | Val::ArrNode(_) => 4,
+                    Val::Array(..) | Val::Arr(..) | Val::ArrNode(..) => 4,
                     Val::Wide(_) => 5,
                     Val::Int(_) => 6,
+                    Val::Free(..) => 7,
+                    #[cfg(feature = "prove")]
+                    Val::Arithmetic(_) => unreachable!("handled with the integer operators"),
                 };
                 if args.iter().any(|&(_, v)| kind(v) != kind(args[0].1)) {
                     return Err(sx.err(id, "operands of different sorts"));
                 }
-                if kind(args[0].1) == 4 {
-                    let sort = self.array_sort(args[0].1)?;
+                if let Val::Free(_, id) = args[0].1 {
+                    for &(at, v) in &args[1..] {
+                        self.check_sort(sx, at, v, Sort::Free(id))?;
+                    }
+                }
+                if let Some(sort) = args[0].1.array_sort() {
                     for &(a, v) in &args[1..] {
-                        if self.array_sort(v)? != sort {
+                        if v.array_sort() != Some(sort) {
                             return Err(sx.err(a, "operands of different sorts"));
                         }
                     }
-                    // `=` chains; `distinct` is pairwise.
-                    let mut acc = self.cx.bool(true)?;
-                    for i in 0..n {
-                        let others = if op == "=" {
-                            i + 1..(i + 2).min(n)
+                    return self.comparisons(n, op == "distinct", |this, i, j| {
+                        let e = this.array_equal(args[i].1, args[j].1)?;
+                        if op == "distinct" {
+                            this.cx.un(UnOp::Not, e)
                         } else {
-                            i + 1..n
-                        };
-                        for j in others {
-                            let mut e = self.array_equal(args[i].1, args[j].1)?;
-                            if op == "distinct" {
-                                e = self.cx.un(UnOp::Not, e)?;
-                            }
-                            acc = self.cx.bin(BinOp::And, acc, e)?;
+                            Ok(e)
                         }
-                    }
-                    return Ok(Val::Bool(acc));
+                    });
                 }
                 if let Val::Fp(_, f) = args[0].1 {
                     return self.float_equality(sx, id, op, f, args);
@@ -2366,32 +2592,53 @@ impl<'a, 's> State<'a, 's> {
                         distinct
                     })?));
                 }
-                let mut pairs = Vec::new();
-                if op == "=" {
-                    pairs.extend((1..n).map(|k| (k - 1, k)));
-                } else {
+                let value = |i: usize| {
+                    args[i]
+                        .1
+                        .expr()
+                        .ok_or_else(|| sx.err(id, "operands without a value"))
+                };
+                let distinct = op == "distinct";
+                if distinct && n > 2 {
+                    // Check *all* widths before folding a duplicate or a domain
+                    // overflow. An ill-sorted tail must still be rejected.
+                    let w = self.cx.width(value(0)?)?.bits();
+                    let mut constants = true;
                     for i in 0..n {
-                        pairs.extend((i + 1..n).map(|j| (i, j)));
+                        let x = value(i)?;
+                        let right = self.cx.width(x)?.bits();
+                        if w != right {
+                            return Err(crate::WidthError::Mismatch { left: w, right }.into());
+                        }
+                        constants &= self.cx.is_const(x.index());
+                    }
+                    if 1usize.checked_shl(w.into()).is_some_and(|size| n > size) {
+                        return Ok(Val::Bool(self.cx.bool(false)?));
+                    }
+                    if constants {
+                        let mut seen = HashSet::with_capacity(n);
+                        for i in 0..n {
+                            let k = self
+                                .cx
+                                .const_val(value(i)?.index())
+                                .expect("checked constant");
+                            if !seen.insert(k) {
+                                return Ok(Val::Bool(self.cx.bool(false)?));
+                            }
+                        }
+                        return Ok(Val::Bool(self.cx.bool(true)?));
+                    }
+                    let mut seen = crate::hash::IdSet::default();
+                    for i in 0..n {
+                        if !seen.insert(value(i)?.index()) {
+                            return Ok(Val::Bool(self.cx.bool(false)?));
+                        }
                     }
                 }
-                let c = if op == "=" {
-                    CmpOpExt::Eq
-                } else {
-                    CmpOpExt::Ne
-                };
-                let mut acc: Option<Expr> = None;
-                for (i, j) in pairs {
-                    let (Some(a), Some(b)) = (args[i].1.expr(), args[j].1.expr()) else {
-                        return Err(sx.err(id, "operands without a value"));
-                    };
-                    let t = self.cx.cmp(c, a, b)?;
-                    acc = Some(match acc {
-                        Some(x) => self.cx.bin(BinOp::And, x, t)?,
-                        None => t,
-                    });
-                }
-                acc.map(Val::Bool)
-                    .ok_or_else(|| sx.err(id, "wrong number of operands"))
+                let c = if distinct { CmpOpExt::Ne } else { CmpOpExt::Eq };
+                self.comparisons(n, distinct, |this, i, j| {
+                    this.cx.cmp(c, value(i)?, value(j)?)
+                })
             }
             "ite" => {
                 arity(n == 3)?;
@@ -2399,6 +2646,9 @@ impl<'a, 's> State<'a, 's> {
                 let (t, f) = (args[1].1, args[2].1);
                 match (t, f) {
                     (Val::Bv(a), Val::Bv(b)) => Ok(Val::Bv(self.cx.select(c, a, b)?)),
+                    (Val::Free(a, x), Val::Free(b, y)) if x == y => {
+                        Ok(Val::Free(self.cx.select(c, a, b)?, x))
+                    }
                     (Val::Bool(a), Val::Bool(b)) => Ok(Val::Bool(self.cx.select(c, a, b)?)),
                     (Val::Fp(a, fa), Val::Fp(b, fb)) if fa == fb => {
                         Ok(Val::Fp(self.cx.select(c, a, b)?, fa))
@@ -2415,30 +2665,27 @@ impl<'a, 's> State<'a, 's> {
                         let (a, b) = (number(t)?, number(f)?);
                         Ok(Val::RmVar(self.cx.select(c, a, b)?))
                     }
-                    (
-                        Val::Array(..) | Val::Arr(_) | Val::ArrNode(_),
-                        Val::Array(..) | Val::Arr(_) | Val::ArrNode(_),
-                    ) => {
-                        if self.array_sort(t)? != self.array_sort(f)? {
+                    (Val::Array(_, _, shape) | Val::Arr(_, shape) | Val::ArrNode(_, shape), _) => {
+                        if Some(shape) != f.array_sort() {
                             return Err(sx.err(id, "ite arms of different sorts"));
                         }
                         if t == f {
                             return Ok(t);
                         }
-                        if let (Val::ArrNode(ta), Val::ArrNode(fa)) = (t, f) {
-                            return Ok(Val::ArrNode(self.cx.array_ite(c, ta, fa)?));
+                        if let (Val::ArrNode(ta, _), Val::ArrNode(fa, _)) = (t, f) {
+                            return Ok(Val::ArrNode(self.cx.array_ite(c, ta, fa)?, shape));
                         }
                         if !self.env.session
-                            && let (Val::Array(m1, v1), Val::Array(m2, v2)) = (t, f)
+                            && let (Val::Array(m1, v1, _), Val::Array(m2, v2, _)) = (t, f)
                             && m1 == m2
                         {
                             let merged = self.env.out.arrays[m1 as usize]
                                 .1
                                 .merge(self.cx, c, v1, v2)?;
-                            return Ok(Val::Array(m1, merged));
+                            return Ok(Val::Array(m1, merged, shape));
                         }
                         self.env.arrs.push(Arr::Ite(c, t, f));
-                        Ok(Val::Arr(self.env.arrs.len() as u32 - 1))
+                        Ok(Val::Arr(self.env.arrs.len() as u32 - 1, shape))
                     }
                     _ => Err(sx.err(id, "ite arms of different sorts")),
                 }
@@ -2492,16 +2739,23 @@ fn rounding_mode(s: &str) -> Option<RoundingMode> {
 
 /// Whether two forms are the same text (up to blanks and comments).
 fn same(sx: &Sx<'_>, a: u32, b: u32) -> bool {
-    match (sx.tok(a), sx.tok(b)) {
-        (Tok::Sym(x), Tok::Sym(y)) | (Tok::Lit(x), Tok::Lit(y)) => x == y,
-        (Tok::List(..), Tok::List(..)) => match (sx.list(a), sx.list(b)) {
-            (Some(ka), Some(kb)) => {
-                ka.len() == kb.len() && ka.iter().zip(kb).all(|(&x, &y)| same(sx, x, y))
+    let mut pending = vec![(a, b)];
+    while let Some((a, b)) = pending.pop() {
+        match (sx.tok(a), sx.tok(b)) {
+            (Tok::Sym(x), Tok::Sym(y)) | (Tok::Lit(x), Tok::Lit(y)) if x == y => {}
+            (Tok::List(..), Tok::List(..)) => {
+                let (Some(ka), Some(kb)) = (sx.list(a), sx.list(b)) else {
+                    return false;
+                };
+                if ka.len() != kb.len() {
+                    return false;
+                }
+                pending.extend(ka.iter().copied().zip(kb.iter().copied()));
             }
-            _ => false,
-        },
-        _ => false,
+            _ => return false,
+        }
     }
+    true
 }
 
 /// Little-endian limbs of a decimal digit string (at most 1,280 bits).
@@ -2689,6 +2943,7 @@ impl<'s> State<'_, 's> {
                 let uf = Uf {
                     params: vec![Sort::Fp(f)],
                     result: Sort::Bv(w),
+                    table: None,
                 };
                 let Val::Bv(any) = self.apply_uf(
                     sx,
@@ -2861,6 +3116,44 @@ impl<'s> State<'_, 's> {
         }
     }
 
+    /// Equality chains adjacent terms. Distinctness compares every pair.
+    /// Stream the comparisons into a balanced conjunction, keeping only
+    /// one partial tree per level even for a large all-different constraint.
+    fn comparisons(
+        &mut self,
+        n: usize,
+        distinct: bool,
+        mut pair: impl FnMut(&mut Self, usize, usize) -> Result<Expr, Error>,
+    ) -> Result<Val, Error> {
+        debug_assert!(n >= 2);
+        if n == 2 {
+            return Ok(Val::Bool(pair(self, 0, 1)?));
+        }
+        let mut levels: Vec<Option<Expr>> = Vec::new();
+        for i in 0..n - 1 {
+            let end = if distinct { n } else { i + 2 };
+            for j in i + 1..end {
+                let mut term = pair(self, i, j)?;
+                let mut level = 0;
+                while level < levels.len()
+                    && let Some(left) = levels[level].take()
+                {
+                    term = self.cx.bin(BinOp::And, left, term)?;
+                    level += 1;
+                }
+                if level == levels.len() {
+                    levels.push(None);
+                }
+                levels[level] = Some(term);
+            }
+        }
+        let mut terms = levels.into_iter().flatten();
+        let first = terms.next().expect("at least one comparison");
+        Ok(Val::Bool(
+            terms.try_fold(first, |a, b| self.cx.bin(BinOp::And, b, a))?,
+        ))
+    }
+
     /// SMT-LIB's `=` and `distinct` on floats: equal values, all NaNs being one value.
     fn float_equality(
         &mut self,
@@ -2874,33 +3167,20 @@ impl<'s> State<'_, 's> {
         if g != f {
             return Err(sx.err(id, "floats of different formats"));
         }
-        let n = xs.len();
-        let pairs: Vec<(usize, usize)> = if op == "=" {
-            (1..n).map(|k| (k - 1, k)).collect()
-        } else {
-            (0..n)
-                .flat_map(|i| (i + 1..n).map(move |j| (i, j)))
-                .collect()
-        };
-        let mut acc: Option<Expr> = None;
-        for (i, j) in pairs {
-            let same_bits = self.cx.cmp(CmpOpExt::Eq, xs[i], xs[j])?;
-            let na = self.cx.fp_test(f, FpTest::Nan, xs[i])?;
-            let nb = self.cx.fp_test(f, FpTest::Nan, xs[j])?;
-            let both_nan = self.cx.bin(BinOp::And, na, nb)?;
-            let equal = self.cx.bin(BinOp::Or, same_bits, both_nan)?;
-            let t = if op == "=" {
-                equal
+        let nan = xs
+            .iter()
+            .map(|&x| self.cx.fp_test(f, FpTest::Nan, x))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.comparisons(xs.len(), op == "distinct", |this, i, j| {
+            let same_bits = this.cx.cmp(CmpOpExt::Eq, xs[i], xs[j])?;
+            let both_nan = this.cx.bin(BinOp::And, nan[i], nan[j])?;
+            let equal = this.cx.bin(BinOp::Or, same_bits, both_nan)?;
+            if op == "=" {
+                Ok(equal)
             } else {
-                self.cx.un(UnOp::Not, equal)?
-            };
-            acc = Some(match acc {
-                Some(a) => self.cx.bin(BinOp::And, a, t)?,
-                None => t,
-            });
-        }
-        acc.map(Val::Bool)
-            .ok_or_else(|| sx.err(id, "wrong number of operands"))
+                this.cx.un(UnOp::Not, equal)
+            }
+        })
     }
 
     /// The exporter's naming of a float result's bits,

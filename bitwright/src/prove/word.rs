@@ -2,8 +2,13 @@
 //! full simplifier. On a miss, keep the original goal, including its scope.
 use super::{Config, Context, Error, Expr, OpCode, split};
 
+mod arithmetic;
 mod counts;
 mod identity;
+
+fn bit(op: OpCode) -> u128 {
+    1u128 << op as u8
+}
 
 /// One round can recover counts and rotations from SMT-LIB encodings and
 /// fold their comparisons. Accept only complete unconditional constants.
@@ -22,7 +27,6 @@ pub(crate) fn constant(
     // A partial allowance already covers small native predicates.
     // Reserve the full trial only for larger, lowered SMT terms.
     const MIN_FUEL: u64 = 256;
-    let bit = |op: OpCode| 1u128 << op as u8;
     let input = cx.meta[id as usize];
     if cfg.certificate
         || !cfg.simplify
@@ -73,6 +77,13 @@ pub(crate) fn constant(
     let n = cx.node(id);
     let p = if n.op == Not { n.a } else { id };
     let n = cx.node(p);
+    if input.tree <= MAX_TREE
+        && input.ops & bit(Mul) != 0
+        && (arithmetic::reconstructed(cx, p, allowance)
+            || crate::engine::pass::polynomial_identity(cx, p, allowance))
+    {
+        return Ok(Some(matches!(n.op, Eq | Ule | Sle) ^ (p != id)));
+    }
     let worth_it = match n.op {
         Or | And => crate::engine::pass::directed_zero_pair(cx, p),
         Eq | Ne if cx.wid(n.a) == 1 => candidate(n.a, true) || candidate(n.b, true),
@@ -170,6 +181,7 @@ pub(super) fn conflict(
 ) -> Option<Vec<usize>> {
     crate::engine::pass::div_rem_conflict(cx, ops, units, external, allowance)
         .or_else(|| crate::engine::pass::polynomial_conflict(cx, units, external, allowance))
+        .or_else(|| arithmetic::conflict(cx, ops, units, external, allowance))
 }
 
 /// Original indices of contradictory assertions before incremental
@@ -189,7 +201,7 @@ pub(crate) fn early_core(
         let value = constant(cx, e.index(), cfg, allowance, deadline)?;
         return Ok((value == Some(false)).then(|| vec![0]));
     }
-    if !(3..=MAX_CLAUSES).contains(&assertions.len()) {
+    if !(2..=MAX_CLAUSES).contains(&assertions.len()) {
         return Ok(None);
     }
     let mut ids = [0; MAX_CLAUSES];

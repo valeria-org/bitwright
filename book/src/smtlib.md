@@ -82,18 +82,25 @@ unsat
 (small)
 ```
 
-A check answers by the stages the chapter [Solving](solving.md) describes, on a circuit the
-session keeps from one check to the next, and a core is sound but not minimal. Beyond the
-quantifier-free theories the session reads:
+For bit-vector questions the session uses the stages described in
+[Solving](solving.md). It can reuse a circuit and earlier assignments between
+checks. An unsatisfiable core can contain redundant assertions.
 
-- **Uninterpreted functions and sorts** a script declares (`QF_UFBV`): native Ackermann
-  functional-consistency axioms in `prove`, with `define-fun` model reconstruction in `get-model`
-  and `get-value`.
-- **Arrays that are compared, chosen and constant** (`QF_ABV`): `(= a b)` and `distinct` over
-  arrays, `(ite c a b)`, `((as const (Array I E)) v)` and stores into any of them, with full
-  `(store ((as const …) …) …)` array reconstruction in `get-model` and `get-value`. An equality
-  is a Boolean with the constraints of extensionality: an index where the two differ when it is
-  false, agreement at every index the script reads or writes when it is true.
+- **Uninterpreted functions and sorts** (`QF_UF` and `QF_UFBV`).
+  Each `(declare-sort U 0)` introduces a distinct sort. Its elements have
+  opaque 64-bit identifiers inside the solver. A `define-sort` alias keeps
+  the identity of the original sort. Models print abstract values with
+  their sort, including arguments and results of functions. Supported
+  functions with a scalar result and an argument tuple of at most 512 bits
+  can use a private read-only array. Other supported signatures use
+  pairwise consistency constraints.
+- **Arrays** (`QF_AX` and `QF_ABV`). Indices and elements may be Boolean,
+  native bit-vector or declared sorts. The session handles `select`, `store`,
+  equality, `distinct` and `ite`. Extensional equality requires agreement
+  at every relevant index. Disequality needs a witness where the two
+  arrays differ. A constant array written with `as const` needs a Boolean
+  or bit-vector index. A declared sort could have just one element.
+  The model describes an array by a default and a list of stores.
 - **Optimization objectives**: `(minimize <term>)` and `(maximize <term>)` register unsigned
   bit-vector objectives solved by `Solver::minimize` / `Solver::maximize` on `check-sat`, with
   optimal values reported by `(get-objectives)` (and pushed/popped with the assertion stack).
@@ -118,11 +125,117 @@ read of a compared array) is tied to the others before it is answered.
 - **Integers where a bit-vector bounds them**: `(bv2nat x)`, numerals, sums, differences,
   products, `div` and `mod` by a constant that is not zero, comparisons, `ite` and
   `((_ int2bv n) i)`. Each is read as a bit-vector wide enough that nothing it computes
-  wraps (up to 512 bits), so the arithmetic is the integers' own. A variable of sort `Int`
-  has no such bound and is refused, as is a division by anything else.
+  wraps (up to 512 bits), so the arithmetic is the integers' own. In a bit-vector script,
+  an unbounded variable of sort `Int` and division by a symbolic integer are unsupported.
 
-A command that needs what is not read answers `(error "…")` and the script goes on. The 65 scripts this was measured on are answered as z3 and Bitwuzla
-answer them.
+A command outside the supported language produces an `(error "…")` response.
+The session continues with the next command.
+
+### Arithmetic sessions
+
+Select a logic before declaring variables. The session supports the following
+quantifier-free fragments. Use `reset` to change logic.
+
+| Logic | Variable sort | Typical constraint |
+| --- | --- | --- |
+| `QF_IDL` | `Int` | `(<= (- finish start) 8)` |
+| `QF_RDL` | `Real` | `(< (- finish start) (/ 1 3))` |
+| `QF_LIA` | `Int` | `(= (+ (* 2 x) (* 3 y)) 11)` |
+| `QF_LRA` | `Real` | `(< (+ x (* 1.5 y)) 10)` |
+
+Each supports Boolean combinations, `push`, `pop`, `check-sat-assuming`,
+named assertions, cores, models and value queries. The numeric solvers
+work on the current assertion set at each check. They share the search
+limits and deadline with the Boolean search. Numeric optimization,
+uninterpreted functions over numbers, mixed integer and real arithmetic
+and `get-proof` in these four logics are unsupported. The standalone
+`smtlib::import` API continues to accept integers whose ranges fit
+bit-vector expressions.
+
+#### Difference constraints
+
+Select `(set-logic QF_IDL)` at the start of a solver session to declare integer
+variables. Bitwright accepts Boolean combinations of difference constraints.
+For instance, `(<= (- finish start) 8)` limits the time between two events.
+A single variable can also be compared with a constant. Offsets, strict
+comparisons, equality, `distinct`, and Boolean assumptions are supported.
+
+```smt2
+(set-logic QF_IDL)
+(declare-const start Int)
+(declare-const finish Int)
+(assert (! (>= (- finish start) 3) :named duration))
+(assert (! (= start 5) :named release))
+(push 1)
+(assert (! (< finish 8) :named deadline))
+(check-sat)
+(get-unsat-core)
+(pop 1)
+(check-sat)
+(get-value (start finish))
+```
+
+The first check is unsatisfiable. All three assertions are needed. After
+`pop`, a schedule with `start = 5` and `finish = 8` satisfies both remaining
+assertions.
+
+A bound `x - y <= c` gives a directed edge from `y` to `x` of weight `c`.
+A negative cycle proves that the inequalities cannot hold together.
+Otherwise distances give an integer model after translating the origin
+to zero. A clause with two alternatives can leave the other bound open
+when one holds. For more general Boolean structure, Bitwright learns a
+clause excluding each inconsistent set of comparisons and searches again.
+Cores refer to the original assertions and assumptions. Integer values
+and new comparisons in `get-value` use the same assignment.
+
+In `QF_RDL`, strict bounds really are open. The solver scales rational
+edge weights by a common denominator and a factor larger than the number
+of vertices. It then subtracts one unit from each strict upper bound.
+This leaves every positive simple cycle nonnegative and exposes a zero
+cycle containing a strict inequality as a contradiction. Dividing a
+witness by the scale gives a rational model. The resulting integer
+weights in both difference logics must fit in `[-2^88, 2^88 - 1]`.
+
+#### Linear constraints
+
+`QF_LIA` and `QF_LRA` allow sums of variables, multiplication by constants
+and numeric `ite`. Real terms also support decimals and division by a
+nonzero rational constant. Integer terms support `abs`, `div` and `mod`
+by nonzero integer constants and `((_ divisible n) x)` for a positive
+32-bit index. Remainders are nonnegative even for negative divisors.
+
+```smt2
+(set-logic QF_LIA)
+(declare-const x Int)
+(declare-const y Int)
+(assert (= (+ (* 2 x) (* 3 y)) 11))
+(assert (>= x 0))
+(assert (>= y 0))
+(assert (= (mod x 2) 0))
+(check-sat)
+(get-value (x y))
+(push 1)
+(assert (> y 1))
+(check-sat)
+(pop 1)
+```
+
+The unique first solution is `x = 4`, `y = 1`. Requiring `y > 1` makes
+the system unsatisfiable.
+
+The solver uses the graph procedure when the active constraints are
+differences. Otherwise it maintains a sparse simplex tableau during
+Boolean search. It compares strict real bounds symbolically, solves
+integer equations, propagates integer ranges and can split fractional
+solutions into complementary integer bounds. Every proposed assignment
+must satisfy the original assertions.
+
+Variables have no fixed word width. Arithmetic uses checked signed
+128-bit numerators and denominators. A term outside the supported
+fragment, an unrepresentable literal or an oversized intermediate can
+produce a command error or `unknown`. Integer search can also reach
+a work limit. A limit never proves infeasibility. Use
+`(get-info :reason-unknown)` after an inconclusive check.
 
 ## Rule obligations
 

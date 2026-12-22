@@ -1,0 +1,236 @@
+//! End-to-end tests for integer difference logic and its session boundary.
+#![cfg(all(feature = "smtlib", feature = "prove"))]
+
+use bitwright::{
+    Context, Error,
+    engine::Clock,
+    smtlib::{self, Session},
+    solve::Config,
+};
+
+fn run(s: &str) -> Result<String, Error> {
+    let mut out = String::new();
+    smtlib::run(&mut Context::new(), s, &Config::default(), &mut out)?;
+    Ok(out)
+}
+
+#[test]
+fn integer_models_have_no_word_wrap_and_new_queries_use_the_same_assignment() -> Result<(), Error> {
+    let out = run("(set-logic QF_IDL)
+        (declare-const x Int)
+        (declare-fun y () Int)
+        (declare-const p Bool)
+        (define-fun near ((a Int) (b Int)) Bool (<= (- a b) 4))
+        (assert (and (= y 9223372036854775808) (= (- x y) 4)))
+        (assert (= p (near x y)))
+        (check-sat)
+        (get-model)
+        (get-value (x y (- y x) (near x y) (<= x 0) (and p (> x y))))
+        (get-value ((let ((d (- y x))) (= d (- 4))) (distinct x y)))")?;
+    assert!(
+        out.contains("(define-fun x () Int 9223372036854775812)"),
+        "{out}"
+    );
+    assert!(out.contains("(define-fun p () Bool true)"));
+    assert!(out.contains("((x 9223372036854775812) (y 9223372036854775808) ((- y x) (- 4)) ((near x y) true) ((<= x 0) false) ((and p (> x y)) true))"));
+    assert!(out.ends_with("(((let ((d (- y x))) (= d (- 4))) true) ((distinct x y) true))\n"));
+    Ok(())
+}
+
+#[test]
+fn theory_conflicts_do_not_leak_into_later_checks() -> Result<(), Error> {
+    let src = "(set-logic QF_IDL)
+        (declare-const a Int) (declare-const b Int) (declare-const c Int)
+        (declare-const p Bool)
+        (assert (! (< a b) :named ab)) (assert (! (< b c) :named bc))
+        (assert (! (or p (< c a)) :named either))
+        (check-sat-assuming ((not p))) (get-unsat-core) (get-unsat-assumptions)
+        (check-sat) (get-value (p (< a c)))
+        (push)
+        (assert (not p)) (check-sat)
+        (pop)
+        (check-sat)
+        (reset-assertions)
+        (assert (= c 19))
+        (push)
+        (declare-const temp Int)
+        (assert (and (= temp 12) (= c temp))) (check-sat)
+        (pop)
+        (declare-const temp Int)
+        (assert (= temp 12)) (check-sat) (get-value (temp c))
+        (reset)
+        (set-logic QF_BV)
+        (declare-const c (_ BitVec 2)) (assert (= c #b11)) (check-sat) (get-value (c))";
+    let mut cx = Context::new();
+    let mut session = Session::new(&mut cx, &Config::default());
+    let mut out = String::new();
+    for piece in src.as_bytes().chunks(17) {
+        session.feed(core::str::from_utf8(piece).unwrap(), &mut out)?;
+    }
+    assert_eq!(
+        out,
+        "unsat\n(ab bc either)\n((not p))\nsat\n((p true) ((< a c) true))\nunsat\nsat\nunsat\nsat\n((temp 12) (c 19))\nsat\n((c #b11))\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn unit_cycles_name_only_the_relevant_roots_and_assumptions() -> Result<(), Error> {
+    let out = run("(set-logic QF_IDL)
+        (declare-const a Int) (declare-const b Int) (declare-const c Int)
+        (assert (! (<= (- a b) (- 4)) :named ab))
+        (assert (! (<= (- b c) (- 1)) :named bc))
+        (assert (! (< a 99) :named extra))
+        (check-sat-assuming ((<= (- c a) 4)))
+        (get-unsat-core) (get-unsat-assumptions)
+        (check-sat-assuming ((= (- c a) 5)))
+        (get-value ((- c a)))")?;
+    assert_eq!(
+        out,
+        "unsat\n(ab bc)\n((<= (- c a) 4))\nsat\n(((- c a) 5))\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn difference_logic_limits_do_not_publish_a_boolean_candidate() -> Result<(), Error> {
+    let mut cfg = Config::default();
+    cfg.prove.max_propagations = 2;
+    for s in ["(assert (< a b))", "(assert (or p (< a b)))"] {
+        let mut cx = Context::new();
+        let mut out = String::new();
+        let mut session = Session::new(&mut cx, &cfg);
+        session.feed(
+            "(set-logic QF_IDL)(declare-const a Int)(declare-const b Int)(declare-const p Bool)",
+            &mut out,
+        )?;
+        session.feed(s, &mut out)?;
+        session.feed("(check-sat)", &mut out)?;
+        assert_eq!(out, "unknown\n");
+        session.feed("(get-model)", &mut out)?;
+        assert!(out.starts_with("unknown\n(error "), "{out}");
+    }
+    struct Expired;
+    impl Clock for Expired {
+        fn now_ticks(&self) -> u64 {
+            10
+        }
+    }
+    let mut out = String::new();
+    smtlib::run_within(
+        &mut Context::new(),
+        "(set-logic QF_IDL)(declare-const a Int)(assert (= a 0))(check-sat)",
+        &Config::default(),
+        &Expired,
+        0,
+        &mut out,
+    )?;
+    assert_eq!(out, "unknown\n");
+    Ok(())
+}
+
+#[test]
+fn reject_unsupported_integer_theories_and_proofs() {
+    for s in [
+        "(declare-const x Int)",
+        "(set-logic QF_NIA)(declare-const x Int)",
+        "(set-logic QF_IDL)(declare-const x Int)(assert (< (* x x) 9))",
+        "(set-logic QF_IDL)(declare-const x Int)(declare-const y Int)(assert (<= (+ x y) 9))",
+        "(set-logic QF_IDL)(declare-const x Int)(assert (< x 10000000000000000000000000000000000))",
+        "(set-logic QF_IDL)(declare-const x Int)(assert (= x true))",
+        "(set-logic QF_IDL)(declare-const x Int)(assert (< x 0))(assert (> x 0))(check-sat)(get-proof)",
+    ] {
+        assert!(run(s).unwrap().contains("(error "), "{s}");
+    }
+}
+
+#[test]
+fn failed_commands_preserve_the_integer_model_and_bindings() -> Result<(), Error> {
+    let output = run("(set-logic QF_IDL)
+        (declare-const x Int)
+        (assert (= x (- 13))) (check-sat)
+        (get-value ((+ x 1) (* x x)))
+        (declare-const x Int)
+        (get-value (x (- x) (< x 0)))
+        (get-option :produce-proofs)")?;
+    assert_eq!(output.matches("(error ").count(), 2, "{output}");
+    assert!(
+        output.ends_with("((x (- 13)) ((- x) 13) ((< x 0) true))\nfalse\n"),
+        "{output}"
+    );
+    Ok(())
+}
+
+#[test]
+fn real_open_intervals_are_dense_and_scoped() -> Result<(), Error> {
+    let output = run("(set-logic QF_RDL)
+        (declare-const x Real) (declare-const y Real)
+        (declare-const p Bool)
+        (assert (and (< 0.1 x) (< x y) (< y 0.1001)))
+        (assert (= p (<= x 0.1)))
+        (check-sat)
+        (get-value (p (< 0.1 x) (< x y) (< y 0.1001)))
+        (push 1)
+        (assert (not (< (- y x) (/ 1 10000))))
+        (check-sat)
+        (pop 1)
+        (check-sat-assuming (p))
+        (check-sat)
+        (reset)
+        (set-logic QF_IDL)
+        (declare-const x Int)
+        (assert (and (< 0 x) (< x 1))) (check-sat)")?;
+    assert_eq!(
+        output,
+        "sat\n((p false) ((< 0.1 x) true) ((< x y) true) ((< y 0.1001) true))\nunsat\nunsat\nsat\nunsat\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn real_models_and_later_denominators_are_exact() -> Result<(), Error> {
+    let output = run("(set-logic QF_RDL)
+        (declare-const x Real)
+        (declare-const y Real)
+        (define-fun shift ((s Real)) Real (+ s 0.1250))
+        (assert (= x (- (/ 1.0 3.0))))
+        (assert (= (shift y) x))
+        (check-sat) (get-model)
+        (get-value (x y (- x y) (+ x (/ 1 7)) (< x (- (/ 1 4))) (> x (- 0.34))))
+        (get-value ((= (shift y) x) (distinct x y) (/ 1.5 0.75)))")?;
+    assert!(
+        output.contains("(define-fun x () Real (- (/ 1.0 3.0)))"),
+        "{output}"
+    );
+    assert!(
+        output.contains("(define-fun y () Real (- (/ 11.0 24.0)))"),
+        "{output}"
+    );
+    assert!(
+        output.contains("((- x y) (/ 1.0 8.0)) ((+ x (/ 1 7)) (- (/ 4.0 21.0)))"),
+        "{output}"
+    );
+    assert!(
+        output.ends_with("(((= (shift y) x) true) ((distinct x y) true) ((/ 1.5 0.75) 2.0))\n"),
+        "{output}"
+    );
+    assert!(!output.contains("false"), "{output}");
+    Ok(())
+}
+
+#[test]
+fn real_and_integer_syntax_stay_separate() -> Result<(), Error> {
+    for source in [
+        "(set-logic QF_IDL)(declare-const x Real)",
+        "(set-logic QF_IDL)(assert (= 1.2 1))",
+        "(set-logic QF_RDL)(declare-const x Int)",
+        "(set-logic QF_RDL)(declare-const x Real)(assert (< (/ x 2) 1))",
+        "(set-logic QF_RDL)(assert (= (/ 1.0 0.0) 0.0))",
+        "(set-logic QF_RDL)(assert (= 0.3.2 1))",
+        "(set-logic QF_RDL)(declare-const x Real)(assert (< x 0.0))(get-proof)",
+    ] {
+        let response = run(source)?;
+        assert!(response.starts_with("(error "), "{source} -> {response}");
+    }
+    Ok(())
+}

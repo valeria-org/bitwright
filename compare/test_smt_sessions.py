@@ -1,0 +1,48 @@
+"""Regression checks for the CLI comparison. No external solver required."""
+
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from smt_sessions import Session, measure, sessions, trial
+
+
+class SmtSessions(unittest.TestCase):
+    def test_every_check_has_a_known_answer(self):
+        cases = list(sessions())
+        self.assertEqual(len(cases), 16)
+        self.assertEqual(len({case.name for case in cases}), len(cases))
+        for case in cases:
+            self.assertLessEqual(set(case.answers), {"s", "u"})
+            self.assertEqual(case.text().count("(check-sat)"), len(case.expected()))
+
+    @patch("smt_sessions.subprocess.run")
+    def test_only_complete_answers_get_times(self, run):
+        for text, expected in [
+            ("sat\nunsat\n", "ok"),
+            ("unknown\nunsat\n", "unknown"),
+            ("sat\n", "mismatch"),
+            ("unsat\nsat\n", "mismatch"),
+            ('(error "unsupported")\nsat\nunsat\n', "error"),
+        ]:
+            run.return_value = subprocess.CompletedProcess([], 0, text, "")
+            result = trial([], ["sat", "unsat"], 1)
+            self.assertEqual(result["result"], expected)
+            self.assertEqual("ms" in result, expected == "ok")
+
+    @patch("smt_sessions.subprocess.run")
+    def test_timeout_keeps_other_executable_running(self, run):
+        ok = subprocess.CompletedProcess([], 0, "sat\n", "")
+        run.side_effect = [ok, ok, subprocess.TimeoutExpired([], 1), ok, ok]
+        with tempfile.TemporaryDirectory() as tmp:
+            case = Session("empty", "QF_BV", [])
+            commands = {"candidate": ["one"], "baseline": ["two"]}
+            a, b = measure(case, Path(tmp, "input.smt2"), commands, 3, 1)
+        self.assertEqual([call.args[0][0] for call in run.call_args_list],
+                         ["one", "two", "two", "one", "one"])
+        self.assertEqual(a["result"], "ok")
+        self.assertEqual(len(a["trials"]), 3)
+        self.assertEqual(b["result"], "timeout")
+        self.assertIsNone(b["median_ms"])

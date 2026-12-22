@@ -45,6 +45,12 @@
 //! unsatisfiable together: the slice that is, less each member the quick attempt shows is
 //! not needed ([`Config::minimize_cores`]). A core is sound, not minimal.
 
+mod clauses;
+pub(crate) mod domains;
+mod equality;
+mod order;
+mod witness;
+
 use std::collections::{HashMap, HashSet};
 
 use crate::engine::Deadline;
@@ -66,6 +72,14 @@ pub struct Config {
     /// 1,000 conflicts and 50,000 circuit nodes. This settles most
     /// satisfiable path conditions for a fraction of what simplifying them first costs.
     pub quick: Option<prove::Config>,
+    /// Propagate bounds on a graph of word orders and search small finite
+    /// domains before bit-blasting. Requires [`prove::Config::simplify`].
+    /// Any candidate model is evaluated on the original assertions.
+    pub orders: bool,
+    /// Use congruence closure for equality, uninterpreted functions and
+    /// read-only arrays, and try index partitions for array equalities
+    /// before building a bit-vector circuit.
+    pub congruence: bool,
     /// How many assignments a question is evaluated at before any search (none: no such
     /// stage). First the last model repaired at the level of words: a predicate that is
     /// false there is made true by solving it for one symbol through the operators that can
@@ -172,6 +186,8 @@ impl Default for Config {
         Config {
             prove: prove::Config::default(),
             quick: Some(Self::quick_default()),
+            orders: true,
+            congruence: true,
             probes: 4,
             local_search: 0,
             learn_budgets: false,
@@ -197,6 +213,8 @@ impl Default for Config {
 setters!(Config {
     with_prove: prove: prove::Config,
     with_quick: quick: Option<prove::Config>,
+    with_orders: orders: bool,
+    with_congruence: congruence: bool,
     with_probes: probes: u32,
     with_local_search: local_search: u32,
     with_learn_budgets: learn_budgets: bool,
@@ -317,8 +335,18 @@ pub enum DecidedBy {
     Cache,
     /// An answer from the solver's [`Answers`]: of another solver, context or run.
     Remembered,
+    /// Integer or real difference constraints combined with Boolean search.
+    Difference,
+    /// Linear arithmetic via exact simplex and integer splits.
+    Linear,
+    /// Comparisons decided as a graph of finite word orders.
+    Order,
+    /// Boolean search with congruence closure on equality terms.
+    Congruence,
     /// [`Config::probes`]: an assignment tried before any search.
     Probe,
+    /// Boolean clauses decided directly by matching or the native SAT solver.
+    Clauses,
     /// [`Config::quick`], on the circuit the solver keeps ([`Config::incremental`]).
     Incremental,
     /// [`Config::abstraction`]: products and divisions as unknowns, defined where a model
@@ -425,8 +453,7 @@ const SUBSET_TESTS: usize = 256;
 /// The check an answer is of: what was asked, and what came of it.
 #[derive(Clone, Debug)]
 struct Checked {
-    /// The assertions and assumptions of the check, with what each is: all of them, or after
-    /// `Unsat` the slice that is unsatisfiable.
+    /// After `Unsat`, the conflicting assertions and assumptions with their original indices.
     asked: Vec<(CoreItem, Expr)>,
     status: Status,
     by: Option<DecidedBy>,
@@ -447,6 +474,10 @@ pub struct Solver {
     frames: Vec<usize>,
     /// The model of the last `Sat`, kept across checks (and pops) as a first guess.
     model: Option<Model>,
+    /// Assertions up to `end` are true in the retained model. `start` is the
+    /// first nonconstant one, so an empty range leaves folding in charge.
+    /// Assumptions of a previous check never count towards this prefix.
+    model_prefix: std::ops::Range<usize>,
     /// Concrete array values of the last `Sat` over array assertions, if any.
     array_model: Option<crate::ArrayModel>,
     last: Option<Checked>,
@@ -521,6 +552,7 @@ impl Solver {
             let keep = self.frames[self.frames.len() - n];
             self.frames.truncate(self.frames.len() - n);
             self.assertions.truncate(keep);
+            self.model_prefix.end = self.model_prefix.end.min(keep);
             self.last = None;
         }
         Ok(())
@@ -537,6 +569,7 @@ impl Solver {
         self.assertions.clear();
         self.frames.clear();
         self.model = None;
+        self.model_prefix = 0..0;
         self.array_model = None;
         self.last = None;
     }
@@ -604,6 +637,7 @@ impl Solver {
         }
         self.last = None;
         self.model = None;
+        self.model_prefix = 0..0;
         self.array_model = None;
         self.cache.exact.retain(|key, _| !key.iter().any(since));
         self.cache.unsat.retain(|(key, _)| !key.iter().any(since));
@@ -644,7 +678,36 @@ impl Solver {
                 return Err(Error::Unsupported("an assumption must be 1 bit".into()));
             }
         }
-        let asked: Vec<(CoreItem, Expr)> = (self.assertions.iter().copied().enumerate())
+        let arena = cx.arena_revision().0;
+        if self.arena != Some(arena) || self.declaration_revision != cx.declaration_revision {
+            if self.arena != Some(arena) {
+                self.circuit = None;
+                self.kept_conflicts = None;
+                self.arena = Some(arena);
+            }
+            self.declaration_revision = cx.declaration_revision;
+            self.model = None;
+            self.model_prefix = 0..0;
+            self.array_model = None;
+            self.last = None;
+            self.cache = Cache::default();
+        }
+        let skip = match self.reuse(cx, assumptions)? {
+            witness::Reuse::Holds => {
+                self.model_prefix.end = self.assertions.len();
+                self.last = Some(Checked {
+                    asked: Vec::new(),
+                    status: Status::Sat,
+                    by: Some(DecidedBy::LastModel),
+                    tier: Some(Tier::Model),
+                    core: None,
+                });
+                return Ok(Status::Sat);
+            }
+            witness::Reuse::Independent => self.model_prefix.end,
+            witness::Reuse::Full => 0,
+        };
+        let asked: Vec<(CoreItem, Expr)> = (self.assertions.iter().copied().enumerate().skip(skip))
             .map(|(i, e)| (CoreItem::Assertion(i), e))
             .chain(
                 (assumptions.iter().copied().enumerate())
@@ -653,7 +716,7 @@ impl Solver {
             .collect();
         let d = self.decide(cx, &asked, deadline)?;
         self.last = Some(Checked {
-            asked: d.scope.unwrap_or(asked),
+            asked: d.scope.unwrap_or_default(),
             status: d.status.clone(),
             by: d.by,
             tier: d.tier,
@@ -668,19 +731,6 @@ impl Solver {
         asked: &[(CoreItem, Expr)],
         deadline: Option<Deadline<'_>>,
     ) -> Result<Decision, Error> {
-        let arena = cx.arena_revision().0;
-        if self.arena != Some(arena) || self.declaration_revision != cx.declaration_revision {
-            if self.arena != Some(arena) {
-                self.circuit = None;
-                self.kept_conflicts = None;
-                self.arena = Some(arena);
-            }
-            self.declaration_revision = cx.declaration_revision;
-            self.model = None;
-            self.array_model = None;
-            self.last = None;
-            self.cache = Cache::default();
-        }
         // Constants: one false assertion is a core by itself.
         let mut open: Vec<(CoreItem, Expr)> = Vec::with_capacity(asked.len());
         for &(item, e) in asked {
@@ -691,6 +741,7 @@ impl Solver {
                         Some(DecidedBy::Constants),
                         Some(Tier::Folding),
                     );
+                    d.scope = Some(vec![(item, e)]);
                     d.core = Some(vec![item]);
                     return Ok(d);
                 }
@@ -699,38 +750,34 @@ impl Solver {
             }
         }
         let mut checked_live = false;
-        let old = self.model.clone();
-        let old_arrays = self.array_model.clone();
-        let mut model_map: HashMap<crate::SymbolKey, BitVec> = old
-            .as_ref()
-            .map(|m| m.iter().cloned().collect())
-            .unwrap_or_default();
-        let mut array_model_map: HashMap<crate::SymbolKey, crate::ConcreteArray> = old_arrays
-            .as_ref()
-            .map(|m| m.iter().cloned().collect())
-            .unwrap_or_default();
-        let mut by = DecidedBy::Constants;
+        let mut updates = Vec::new();
+        let mut array_updates: Option<HashMap<_, _>> = None;
+        let mut by = if self.model_prefix.is_empty() {
+            DecidedBy::Constants
+        } else {
+            DecidedBy::LastModel
+        };
         let mut unknown = None;
         for part in self.slices(cx, &open)? {
+            if part
+                .iter()
+                .all(|&i| matches!(open[i].0, CoreItem::Assertion(k) if k < self.model_prefix.end))
+            {
+                continue;
+            }
             let es: Vec<Expr> = part.iter().map(|&i| open[i].1).collect();
-            let (answer, arr_ans, how, tier, conflicting) = self.answer(
-                cx,
-                &es,
-                &open,
-                &mut checked_live,
-                old.as_deref(),
-                old_arrays.as_deref(),
-                deadline,
-            )?;
+            let (answer, arr_ans, how, tier, conflicting) =
+                self.answer(cx, &es, &open, &mut checked_live, deadline)?;
             by = by.max(how);
             match answer {
                 Ok(Some(m)) => {
-                    for (key, v) in m {
-                        model_map.insert(key, v);
-                    }
+                    updates.extend(m);
                     if how != DecidedBy::LastModel && es.iter().any(|e| cx.has_arrays(e.index())) {
                         // Only replace arrays read by this slice. An omitted assignment in
                         // its checked model means the all-zero array.
+                        let array_model_map = array_updates.get_or_insert_with(|| {
+                            self.array_model.iter().flatten().cloned().collect()
+                        });
                         let roots: Vec<_> = es.iter().map(|e| e.index()).collect();
                         let mut arrays: HashMap<_, _> =
                             arr_ans.unwrap_or_default().into_iter().collect();
@@ -765,12 +812,19 @@ impl Solver {
         if let Some(why) = unknown {
             return Ok(Decision::of(Status::Unknown(why), None, None));
         }
-        let mut model: Model = model_map.into_iter().collect();
-        model.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-        self.model = Some(model);
-        let mut array_model: crate::ArrayModel = array_model_map.into_iter().collect();
-        array_model.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-        self.array_model = (!array_model.is_empty()).then_some(array_model);
+        witness::merge(self.model.get_or_insert_with(Vec::new), updates);
+        if self.model_prefix.is_empty() {
+            self.model_prefix.start = match open.first() {
+                Some((CoreItem::Assertion(i), _)) => *i,
+                _ => self.assertions.len(),
+            };
+        }
+        self.model_prefix.end = self.assertions.len();
+        if let Some(arrays) = array_updates {
+            let mut array_model: crate::ArrayModel = arrays.into_iter().collect();
+            array_model.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            self.array_model = (!array_model.is_empty()).then_some(array_model);
+        }
         Ok(Decision::of(Status::Sat, Some(by), Some(Tier::Model)))
     }
 
@@ -854,30 +908,32 @@ impl Solver {
     }
 
     /// Whether one slice's assertions hold together, what decided it, and its tier.
-    #[allow(clippy::too_many_arguments)]
     fn answer(
         &mut self,
         cx: &mut Context,
         es: &[Expr],
         open: &[(CoreItem, Expr)],
         checked_live: &mut bool,
-        old: Option<&[(crate::SymbolKey, BitVec)]>,
-        old_arrays: Option<&[(crate::SymbolKey, crate::ConcreteArray)]>,
         deadline: Option<Deadline<'_>>,
     ) -> Result<SliceAnswer, Error> {
         let has_arrays = es.iter().any(|&e| cx.has_arrays(e.index()));
-        if let Some(old_m) = old
-            && holds_with_arrays(cx, es, old_m, old_arrays.unwrap_or(&[]))?
+        let old = self
+            .model
+            .as_ref()
+            .map(|m| witness::project(cx, es, m))
+            .transpose()?;
+        if let Some(m) = old.as_ref()
+            && holds_with_arrays(cx, es, m, self.array_model.as_deref().unwrap_or(&[]))?
         {
-            let m = complete(cx, es, old_m)?;
             return Ok((
-                Ok(Some(m)),
+                Ok(old),
                 None, // The merged model already contains this slice's old arrays.
                 DecidedBy::LastModel,
                 Some(Tier::Model),
                 None,
             ));
         }
+        let old = old.as_deref();
         let caching = self.cfg.cache_entries > 0 && !has_arrays;
         let key = if caching {
             let mut k = es.to_vec();
@@ -982,6 +1038,83 @@ impl Solver {
         if passed(deadline) {
             return Ok((Err(Unknown::Deadline), None, DecidedBy::Cache, None, None));
         }
+        let mut own = self.cfg.prove;
+        if self.cfg.orders
+            && !has_arrays
+            && self.cfg.simplifier.is_none()
+            && !self.cfg.quick.is_some_and(|q| q.certificate)
+            && let Some(decided) = order::trial(cx, es, &mut own, deadline)?
+        {
+            if passed(deadline) {
+                return Ok((Err(Unknown::Deadline), None, DecidedBy::Order, None, None));
+            }
+            return self.finish_slice(
+                cx,
+                es,
+                caching,
+                key,
+                named,
+                decided,
+                None,
+                DecidedBy::Order,
+                Tier::Simplifier,
+            );
+        }
+        if self.cfg.congruence
+            && self.cfg.backend.is_none()
+            && self.cfg.simplifier.is_none()
+            && !self.cfg.quick.is_some_and(|q| q.certificate)
+            && let Some((decided, arrays)) =
+                equality::attempt(cx, es, &mut own, deadline, has_arrays)?
+        {
+            if passed(deadline) {
+                return Ok((
+                    Err(Unknown::Deadline),
+                    None,
+                    DecidedBy::Congruence,
+                    None,
+                    None,
+                ));
+            }
+            return self.finish_slice(
+                cx,
+                es,
+                caching,
+                key,
+                named,
+                decided,
+                arrays,
+                DecidedBy::Congruence,
+                Tier::Simplifier,
+            );
+        }
+        if self.cfg.backend.is_none()
+            && self.cfg.simplifier.is_none()
+            && !self.cfg.quick.is_some_and(|q| {
+                q.certificate
+                    || q.max_conflicts > own.max_conflicts
+                    || q.max_propagations > own.max_propagations
+            })
+            && let Some((decided, tier)) = clauses::attempt(cx, es, &own, deadline)?
+        {
+            if passed(deadline) {
+                return Ok((Err(Unknown::Deadline), None, DecidedBy::Clauses, None, None));
+            }
+            return self.finish_slice(
+                cx,
+                es,
+                caching,
+                key,
+                named,
+                decided,
+                None,
+                DecidedBy::Clauses,
+                tier,
+            );
+        }
+        if passed(deadline) {
+            return Ok((Err(Unknown::Deadline), None, DecidedBy::Probe, None, None));
+        }
         if !has_arrays && (self.cfg.probes > 0 || self.cfg.local_search > 0) {
             let start = old.unwrap_or(&[]);
             let mut best_seed: Option<Model> = None;
@@ -1042,7 +1175,6 @@ impl Solver {
                 None,
             ));
         }
-        let mut own = self.cfg.prove;
         let can_search = |quick: &prove::Config| {
             quick.max_nodes > 0 && quick.max_conflicts > 0 && quick.max_propagations > 0
         };
@@ -1094,8 +1226,19 @@ impl Solver {
             }
             if !*checked_live {
                 *checked_live = true;
-                if let Some(circuit) = &self.circuit {
-                    let all_open: Vec<Expr> = open.iter().map(|&(_, e)| e).collect();
+                if let Some(circuit) = &self.circuit
+                    && circuit.nodes() > KEPT_SLACK
+                {
+                    // Even when checking an independent suffix, count the whole
+                    // live stack before discarding the circuit.
+                    let all_open: Vec<Expr> = self
+                        .assertions
+                        .iter()
+                        .copied()
+                        .chain(open.iter().filter_map(|&(item, e)| {
+                            matches!(item, CoreItem::Assumption(_)).then_some(e)
+                        }))
+                        .collect();
                     let live = circuit.nodes_of(cx, &all_open)?;
                     if circuit.nodes() > live.saturating_mul(KEPT_DEAD).saturating_add(KEPT_SLACK) {
                         self.circuit = None;
@@ -1642,6 +1785,74 @@ impl Solver {
         })
     }
 
+    /// Store a direct decision on a numeric problem. Check
+    /// the reconstituted Boolean model against the original assertions
+    /// and assumptions, just as on the ordinary solver path.
+    #[cfg(feature = "smtlib")]
+    pub(crate) fn arithmetic_decision(
+        &mut self,
+        cx: &mut Context,
+        ps: &[Expr],
+        decision: Result<Model, Vec<usize>>,
+        by: DecidedBy,
+    ) -> Result<Option<Status>, Error> {
+        let (status, tier, core) = match decision {
+            Ok(mut m) => {
+                if !holds(cx, ps, &m)? {
+                    return Ok(None);
+                }
+                m.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                self.model = Some(m);
+                self.model_prefix = 0..0;
+                self.array_model = None;
+                (Status::Sat, Tier::Model, None)
+            }
+            Err(indices) => {
+                let n = self.assertions.len();
+                let items = indices
+                    .into_iter()
+                    .map(|i| {
+                        if i < n {
+                            CoreItem::Assertion(i)
+                        } else {
+                            CoreItem::Assumption(i - n)
+                        }
+                    })
+                    .collect();
+                (Status::Unsat, Tier::Simplifier, Some(items))
+            }
+        };
+        self.last = Some(Checked {
+            status: status.clone(),
+            by: Some(by),
+            tier: Some(tier),
+            asked: Vec::new(),
+            core,
+        });
+        Ok(Some(status))
+    }
+
+    /// Record the combined answer of an arithmetic session.
+    /// In particular a theory limit must hide the Boolean candidate.
+    #[cfg(feature = "smtlib")]
+    pub(crate) fn arithmetic_answer(&mut self, status: &Status, by: DecidedBy) {
+        if matches!(status, Status::Unknown(_)) {
+            self.last = Some(Checked {
+                status: status.clone(),
+                by: None,
+                tier: None,
+                asked: Vec::new(),
+                core: None,
+            });
+            return;
+        }
+        let last = self.last.as_mut().expect("checked Boolean assignment");
+        last.by = Some(by);
+        if matches!(status, Status::Unsat) {
+            last.tier = last.tier.max(Some(Tier::Simplifier));
+        }
+    }
+
     /// The answer of the last check, unless the assertions changed since.
     pub fn status(&self) -> Option<&Status> {
         self.last.as_ref().map(|c| &c.status)
@@ -1684,7 +1895,13 @@ impl Solver {
             return Ok(None);
         };
         let arrays = self.array_model.as_deref().unwrap_or(&[]);
-        Ok(Some(eval_in_with_arrays(cx, &[e], m, arrays)?.remove(0)))
+        if cx.any_declared() {
+            return Ok(Some(eval_in_with_arrays(cx, &[e], m, arrays)?.remove(0)));
+        }
+        let env = FnEnv(|key: &crate::SymbolKey, w| {
+            Some(witness::lookup(m, key).unwrap_or_else(|| BitVec::zero(w)))
+        });
+        Ok(Some(cx.eval_with_arrays(&[e], &env, arrays)?.remove(0)))
     }
 
     /// After [`Status::Sat`]: the concrete value of array expression `a` in the model (`None`
@@ -2577,6 +2794,8 @@ impl Solver {
         );
         let result = probe(self);
         (self.model, self.array_model, self.last) = saved;
+        // The probe may have solved a different stack or refreshed declarations.
+        self.model_prefix = 0..0;
         result
     }
 
@@ -6949,9 +7168,10 @@ mod tests {
     fn products_are_abstracted_and_refined() {
         let o = ParseOptions::width(Width::W64);
         let mut cx = Context::new();
-        // Whatever `a * b` is, it is not above and below `c` at once. (No circuit is kept,
-        // and the search has 50 conflicts: only the abstraction can answer.)
+        // Whatever `a * b` is, it is not above and below `c` at once.
+        // Leave the contradiction for the abstraction stage.
         let cfg = Config::default()
+            .with_orders(false)
             .with_probes(0)
             .with_incremental(false)
             .with_quick(Some(Config::quick_default().with_max_conflicts(50)))

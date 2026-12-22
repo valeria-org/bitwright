@@ -641,9 +641,8 @@ fn track4_lazy_qf_abv_arrays_extensionality_memory_and_smtlib() {
 fn track5_rtl_aiger_btor2_bmc_kinduction_sec_and_eqsat() {
     use bitwright::rtl::aiger::{Aiger, AndGate, Latch, Reset};
     use bitwright::rtl::btor2::{emit_btor2, parse_btor2};
-    use bitwright::rtl::optimize::{HardwareCost, OptimizeConfig, optimize_system};
     use bitwright::rtl::verify::{
-        BmcConfig, KIndConfig, VerifyResult, bmc, check_comb_equiv, check_seq_equiv, k_induction,
+        BmcConfig, KIndConfig, VerifyResult, bmc, check_seq_equiv, k_induction,
     };
     use bitwright::rtl::{StateVar, TransitionSystem};
 
@@ -887,7 +886,28 @@ round-trip test
         other => panic!("expected SEC mismatch at depth 4, got {other:?}"),
     }
 
-    // 6. Hardware EqSat (`optimize_system`) with area and latency cost models + fail-closed CEC!
+    // Silence unused imports check on AndGate / Latch by testing struct construction.
+    let _ = (
+        Latch {
+            lit: 2,
+            next: 3,
+            reset: Reset::Undef,
+        },
+        AndGate {
+            lhs: 4,
+            rhs0: 2,
+            rhs1: 2,
+        },
+    );
+}
+
+#[cfg(feature = "eqsat")]
+#[test]
+fn track5_rtl_eqsat_area_and_latency() {
+    use bitwright::rtl::TransitionSystem;
+    use bitwright::rtl::optimize::{HardwareCost, OptimizeConfig, optimize_system};
+    use bitwright::rtl::verify::check_comb_equiv;
+
     let mut cx_opt = Context::new();
     let o32 = ParseOptions::width(Width::W32);
     let a = cx_opt.symbol("a", Width::W32).unwrap();
@@ -939,20 +959,6 @@ round-trip test
     assert_eq!(rep_area.rejected_roots, 0);
     let want_fact = cx_opt.parse("a * (b + c)", &o32).unwrap();
     assert_eq!(ts_area.outputs[0].1, want_fact);
-
-    // Silence unused imports check on AndGate / Latch by testing struct construction.
-    let _ = (
-        Latch {
-            lit: 2,
-            next: 3,
-            reset: Reset::Undef,
-        },
-        AndGate {
-            lhs: 4,
-            rhs0: 2,
-            rhs1: 2,
-        },
-    );
 }
 
 #[test]

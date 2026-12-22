@@ -369,6 +369,21 @@ impl Solver {
         self.clauses.iter().filter(|c| !c.deleted).count()
     }
 
+    /// The normalized formula before a decision or unit assignment. A
+    /// structural pre-solver must see all constraints, including units
+    /// which would otherwise be represented only on the trail.
+    pub(crate) fn unassigned_clauses(&self) -> Option<impl Iterator<Item = &[Lit]> + Clone> {
+        if self.unsat || !self.trail.is_empty() {
+            return None;
+        }
+        Some(
+            self.clauses
+                .iter()
+                .filter(|c| !c.deleted)
+                .map(|c| &self.arena[c.start as usize..(c.start + c.len) as usize]),
+        )
+    }
+
     /// The number of learned clauses kept.
     pub fn num_learnts(&self) -> usize {
         self.learnts
@@ -378,6 +393,19 @@ impl Solver {
     /// units learned, whatever the search does next.
     pub fn num_fixed(&self) -> usize {
         self.trail_lim.first().copied().unwrap_or(self.trail.len())
+    }
+
+    /// Run bounded unit propagation before a theory solver's first
+    /// decision. Only root assignments can be used as unconditional facts.
+    pub(crate) fn root_units(&mut self, stop: u64) -> Option<&[Lit]> {
+        if self.unsat || !self.trail_lim.is_empty() {
+            return None;
+        }
+        if self.propagate_until(stop).is_some() {
+            self.unsat = true;
+            return None;
+        }
+        Some(&self.trail)
     }
 
     /// A new variable.
@@ -698,72 +726,68 @@ impl Solver {
                     }
                 }
             }
-            // Longer clauses watching ¬p (watched under the literal that became false).
+            // Skip the long-clause loop on a purely binary implication.
+            if self.watches[pi].is_empty() {
+                continue;
+            }
             let mut ws = core::mem::take(&mut self.watches[pi]);
             let false_lit = !p;
-            let mut i = 0;
-            let mut j = 0;
-            let mut conflict = None;
-            while i < ws.len() {
+            let mut out = 0;
+            for i in 0..ws.len() {
                 let w = ws[i];
-                i += 1;
                 if self.value(w.blocker) == Value::True {
-                    ws[j] = w;
-                    j += 1;
+                    ws[out] = w;
+                    out += 1;
                     continue;
                 }
-                let c = self.clauses[w.clause as usize];
+                let c = &self.clauses[w.clause as usize];
                 if c.deleted {
                     continue;
                 }
-                let (s, e) = (c.start as usize, (c.start + c.len) as usize);
-                // Make the second literal the false one.
-                if self.arena[s] == false_lit {
-                    self.arena.swap(s, s + 1);
+                let clause = &mut self.arena[c.start as usize..(c.start + c.len) as usize];
+                // Put the falsified watch second. The first is the implied
+                // literal if the search for a replacement fails.
+                let [a, b, others @ ..] = clause else {
+                    unreachable!("two watches")
+                };
+                if *a == false_lit {
+                    core::mem::swap(a, b);
                 }
-                let first = self.arena[s];
+                let first = *a;
                 let kept = Watch {
                     clause: w.clause,
                     blocker: first,
                 };
-                if first != w.blocker && self.value(first) == Value::True {
-                    ws[j] = kept;
-                    j += 1;
-                    continue;
-                }
-                // Look for a new literal to watch.
-                let mut found = false;
-                for k in s + 2..e {
-                    let l = self.arena[k];
-                    if self.value(l) != Value::False {
-                        self.arena.swap(s + 1, k);
-                        self.watches[(!l).0 as usize].push(kept);
-                        found = true;
-                        break;
+                let values = self.values.as_flattened();
+                let value = values[first.0 as usize];
+                if value != Value::True {
+                    if let Some(new) = others
+                        .iter_mut()
+                        .find(|l| values[l.0 as usize] != Value::False)
+                    {
+                        core::mem::swap(b, new);
+                        self.watches[(!*b).0 as usize].push(kept);
+                        continue;
                     }
-                }
-                if found {
-                    continue;
-                }
-                ws[j] = kept;
-                j += 1;
-                if self.value(first) == Value::False {
-                    conflict = Some(w.clause);
-                    self.qhead = self.trail.len();
-                    while i < ws.len() {
-                        ws[j] = ws[i];
-                        i += 1;
-                        j += 1;
+                    if value == Value::False {
+                        ws[out] = kept;
+                        // Preserve the unexamined suffix, including watches
+                        // after any that were moved to a different list.
+                        if i > out {
+                            ws.copy_within(i + 1.., out + 1);
+                            ws.truncate(ws.len() - (i - out));
+                        }
+                        self.watches[pi] = ws;
+                        self.qhead = self.trail.len();
+                        return Some(w.clause);
                     }
-                } else {
                     self.assign(first, w.clause);
                 }
+                ws[out] = kept;
+                out += 1;
             }
-            ws.truncate(j);
+            ws.truncate(out);
             self.watches[pi] = ws;
-            if conflict.is_some() {
-                return conflict;
-            }
         }
         None
     }
@@ -1134,45 +1158,157 @@ impl Solver {
     /// where it stopped: the next call goes on from there. A zero allowance pauses an
     /// undecided search without work; a contradiction already established is still returned.
     pub fn solve_within(&mut self, limits: Limits) -> Answer {
+        self.solve_with_theory(limits, |_, _, _, _| {
+            Ok::<_, core::convert::Infallible>(None)
+        })
+        .unwrap()
+    }
+
+    /// Check a theory on each propagated partial trail. The second argument
+    /// counts the prefix retained since the previous call, even if a suffix
+    /// was unwound and assigned again. A theory lemma must be valid and
+    /// all its literals false except possibly the first, which can be unset
+    /// to propagate an implication with that clause as reason. Such a solver
+    /// is private to the theory and cannot produce a propositional proof.
+    pub(crate) fn solve_with_theory<E>(
+        &mut self,
+        limits: Limits,
+        mut theory: impl FnMut(&[Lit], usize, u64, u64) -> Result<Option<Vec<Lit>>, E>,
+    ) -> Result<Answer, E> {
+        self.solve_guided(limits, |trail, keep, c, p, _| theory(trail, keep, c, p))
+    }
+
+    /// The theory can suggest an ordinary decision at a propagation
+    /// fixpoint. A hint cannot override an assignment or assert a fact.
+    /// Search without guidance keeps the usual phase and activity order.
+    pub(crate) fn solve_guided<E>(
+        &mut self,
+        limits: Limits,
+        mut theory: impl FnMut(&[Lit], usize, u64, u64, &mut Option<Lit>) -> Result<Option<Vec<Lit>>, E>,
+    ) -> Result<Answer, E> {
         if self.unsat {
-            return Answer::Unsat;
+            return Ok(Answer::Unsat);
         }
         if limits.conflicts == 0 || limits.propagations == 0 {
-            return Answer::Unknown;
+            return Ok(Answer::Unknown);
         }
         let (c0, p0) = (self.conflicts, self.propagations);
         let propagation_stop = p0.saturating_add(limits.propagations);
+        let mut retained = 0;
         loop {
-            if let Some(confl) = self.propagate_until(propagation_stop) {
-                if !self.learn(confl) {
-                    return Answer::Unsat;
-                }
-                if self.conflicts - c0 >= limits.conflicts
-                    || self.propagations - p0 >= limits.propagations
-                {
-                    return Answer::Unknown;
-                }
+            // Backjumping resets qhead to the exact surviving prefix,
+            // before the new asserting literal is propagated.
+            retained = retained.min(self.qhead);
+            let learned = if let Some(c) = self.propagate_until(propagation_stop) {
+                self.learn(c)
             } else {
                 if self.propagations - p0 >= limits.propagations {
-                    return Answer::Unknown;
+                    return Ok(Answer::Unknown);
                 }
-                if self.here >= luby(self.restarts) * 100 {
-                    self.restarts += 1;
-                    self.here = 0;
-                    let keep = self.reusable_levels();
-                    self.cancel_until(keep);
+                let mut hint = None;
+                let lemma = theory(
+                    &self.trail,
+                    retained,
+                    self.conflicts - c0,
+                    self.propagations - p0,
+                    &mut hint,
+                )?;
+                retained = self.trail.len();
+                if let Some(mut clause) = lemma {
+                    if clause
+                        .first()
+                        .is_some_and(|&l| self.value(l) == Value::Unset)
+                    {
+                        self.imply_theory(&mut clause);
+                        continue;
+                    }
+                    self.learn_theory(&clause)
+                } else {
+                    if self.here >= luby(self.restarts) * 100 {
+                        self.restarts += 1;
+                        self.here = 0;
+                        let keep = self.reusable_levels();
+                        self.cancel_until(keep);
+                        continue;
+                    }
+                    let preferred = hint.filter(|&l| self.value(l) == Value::Unset);
+                    let Some(d) = preferred.or_else(|| self.pick()) else {
+                        let model = self.values.iter().map(|v| v[0] == Value::True).collect();
+                        self.cancel_until(0);
+                        return Ok(Answer::Sat(model));
+                    };
+                    self.decisions += 1;
+                    self.trail_lim.push(self.trail.len());
+                    self.assign(d, NO_REASON);
                     continue;
                 }
-                let Some(d) = self.pick() else {
-                    let model = self.values.iter().map(|v| v[0] == Value::True).collect();
-                    self.cancel_until(0);
-                    return Answer::Sat(model);
-                };
-                self.decisions += 1;
-                self.trail_lim.push(self.trail.len());
-                self.assign(d, NO_REASON);
+            };
+            if !learned {
+                return Ok(Answer::Unsat);
+            }
+            if self.conflicts - c0 >= limits.conflicts
+                || self.propagations - p0 >= limits.propagations
+            {
+                return Ok(Answer::Unknown);
             }
         }
+    }
+
+    /// Enqueue a theory implication at the highest level of its
+    /// antecedents. Watch one of those literals so backtracking below
+    /// that level leaves both watches unassigned.
+    fn imply_theory(&mut self, clause: &mut [Lit]) {
+        debug_assert!(self.proof.is_none());
+        debug_assert!(clause[1..].iter().all(|&l| self.value(l) == Value::False));
+        let (level, at) = clause[1..]
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (self.level[l.var() as usize], i + 1))
+            .max()
+            .unwrap_or((0, 0));
+        self.cancel_until(level);
+        let reason = if level == 0 {
+            NO_REASON
+        } else {
+            clause.swap(1, at);
+            self.attach(clause, true, clause.len() as u32)
+        };
+        self.assign(clause[0], reason);
+    }
+
+    fn learn_theory(&mut self, clause: &[Lit]) -> bool {
+        debug_assert!(self.proof.is_none());
+        debug_assert!(clause.iter().all(|&l| self.value(l) == Value::False));
+        let level = clause
+            .iter()
+            .map(|l| self.level[l.var() as usize])
+            .max()
+            .unwrap_or(0);
+        self.cancel_until(level);
+        self.conflicts += 1;
+        self.here += 1;
+        if level == 0 {
+            self.unsat = true;
+            return false;
+        }
+        // Analyze a temporary conflict just like a watched one. Only the
+        // asserting clause needs to be attached after backjumping.
+        let start = self.arena.len();
+        let id = self.clauses.len() as u32;
+        self.arena.extend_from_slice(clause);
+        self.clauses.push(Clause {
+            start: start as u32,
+            len: clause.len() as u32,
+            lbd: 0,
+            activity: 0.0,
+            learnt: false,
+            deleted: false,
+        });
+        let (learnt, bt, lbd) = self.analyze(id);
+        self.clauses.pop();
+        self.arena.truncate(start);
+        self.record(learnt, bt, lbd);
+        true
     }
 
     /// Learns from the conflict `confl`: the first-UIP clause, logged, kept and asserted after
@@ -1189,6 +1325,11 @@ impl Solver {
             return false;
         }
         let (learnt, bt, lbd) = self.analyze(confl);
+        self.record(learnt, bt, lbd);
+        true
+    }
+
+    fn record(&mut self, learnt: Vec<Lit>, bt: u32, lbd: u32) {
         self.lemmas += 1;
         self.cancel_until(bt);
         if let Some(p) = &mut self.proof {
@@ -1205,10 +1346,12 @@ impl Solver {
         self.var_inc /= 0.95;
         self.cla_inc /= 0.999;
         if self.conflicts >= self.next_reduce {
-            self.next_reduce = self.conflicts + 2000 + 300 * (self.conflicts / 2000);
+            // Let the interval grow sublinearly. Linear growth leaves long
+            // searches propagating through increasingly many stale clauses.
+            let interval = 1500 + 100 * (self.conflicts / 2000).isqrt();
+            self.next_reduce = self.conflicts.saturating_add(interval);
             self.reduce();
         }
-        true
     }
 
     /// Solves under `assumptions`, decided first and in order, within `limits` counted from
@@ -1618,5 +1761,89 @@ mod restart_tests {
         let before = s.decisions;
         assert_eq!(s.solve(1), Answer::Sat(vec![true, true]));
         assert_eq!(s.decisions, before);
+    }
+}
+
+#[cfg(test)]
+mod theory_tests {
+    use super::*;
+    use crate::testutil::Rng;
+
+    #[test]
+    fn conflicts_on_partial_trails_agree_with_truth_tables() {
+        let mut rng = Rng(7076831);
+        let mut backtracks = 0;
+        let mut implications = 0;
+        let mut totals = [0; 2];
+        for _ in 0..800 {
+            let n = 5 + rng.below(5) as usize;
+            let mut s = Solver::new();
+            for _ in 0..n {
+                s.new_var();
+            }
+            let mut clauses = Vec::new();
+            for _ in 0..10 + rng.below(38) {
+                let mut clause = Vec::new();
+                let mut used = 0;
+                let width = 2 + rng.below(3) as usize;
+                while clause.len() < width {
+                    let i = rng.below(n as u64) as u32;
+                    if used & (1 << i) == 0 {
+                        used |= 1 << i;
+                        clause.push(Lit::new(i, rng.chance(1, 2)));
+                    }
+                }
+                clauses.push(clause);
+            }
+            let split = clauses.len() / 2;
+            for c in &clauses[..split] {
+                s.add_clause(c);
+            }
+            let mut previous = Vec::new();
+            let answer = s
+                .solve_with_theory(Limits::conflicts(10000), |trail, keep, _, _| {
+                    assert_eq!(&previous[..keep], &trail[..keep]);
+                    backtracks += usize::from(keep < previous.len());
+                    previous.clear();
+                    previous.extend_from_slice(trail);
+                    let lemma = clauses[split..].iter().find_map(|c| {
+                        if c.iter().any(|l| trail.contains(l)) {
+                            return None;
+                        }
+                        let mut unset =
+                            c.iter().enumerate().filter(|(_, l)| !trail.contains(&!**l));
+                        let mut reason = c.clone();
+                        if let Some((i, _)) = unset.next() {
+                            if unset.next().is_some() {
+                                return None;
+                            }
+                            implications += 1;
+                            reason.swap(i, 0);
+                        }
+                        Some(reason)
+                    });
+                    Ok::<_, ()>(lemma)
+                })
+                .unwrap();
+            let valid = |bits: usize| {
+                clauses
+                    .iter()
+                    .all(|c| c.iter().any(|l| (bits >> l.var() & 1 != 0) != l.is_neg()))
+            };
+            let feasible = (0..1 << n).any(valid);
+            match answer {
+                Answer::Sat(m) => {
+                    let bits = m
+                        .iter()
+                        .enumerate()
+                        .fold(0, |v, (i, &b)| v | (usize::from(b) << i));
+                    assert!(feasible && valid(bits));
+                }
+                Answer::Unsat => assert!(!feasible),
+                Answer::Unknown => panic!("small problem should be decided"),
+            }
+            totals[feasible as usize] += 1;
+        }
+        assert!(backtracks > 200 && implications > 500 && totals.into_iter().all(|k| k > 100));
     }
 }

@@ -1503,16 +1503,20 @@ fn arrays_import_as_memory() {
                 Some(BitVec::from_bool(true)),
                 "{k}"
             ),
-            _ => assert!(matches!(
-                crate::prove::valid(&mut cx, e, &crate::prove::Config::default()).unwrap(),
-                crate::prove::Outcome::Proved(_)
-            )),
+            _ => {
+                #[cfg(feature = "prove")]
+                assert!(matches!(
+                    crate::prove::valid(&mut cx, e, &crate::prove::Config::default()).unwrap(),
+                    crate::prove::Outcome::Proved(_)
+                ));
+            }
         }
     }
 }
 
 /// Arrays beyond declared ones: chosen by `ite`, constant, stored into, and compared
 /// (extensionality). The answers are z3's.
+#[cfg(feature = "prove")]
 #[test]
 fn arrays_are_compared_chosen_and_constant() {
     let header = "(set-logic QF_ABV)
@@ -1740,17 +1744,20 @@ fn a_float_bits_assertion_that_reads_its_constant_stays_an_assertion() {
         let s = import(&mut cx, script).unwrap();
         assert_eq!(s.assertions.len(), 2, "{script}");
         assert!(s.symbols.iter().any(|(n, _)| n == "c"), "{script}");
-        let mut all = s.assertions[0];
-        for &a in &s.assertions[1..] {
-            all = cx.bin(crate::BinOp::And, all, a).unwrap();
+        #[cfg(feature = "prove")]
+        {
+            let mut all = s.assertions[0];
+            for &a in &s.assertions[1..] {
+                all = cx.bin(crate::BinOp::And, all, a).unwrap();
+            }
+            assert!(
+                matches!(
+                    crate::prove::satisfy(&mut cx, all, &crate::prove::Config::default()),
+                    Ok(Ok(None))
+                ),
+                "{script}"
+            );
         }
-        assert!(
-            matches!(
-                crate::prove::satisfy(&mut cx, all, &crate::prove::Config::default()),
-                Ok(Ok(None))
-            ),
-            "{script}"
-        );
     }
     // The pattern as exported, `c` read by neither side, is still its definition.
     let mut cx = Context::new();
@@ -1820,6 +1827,7 @@ fn overflow_predicates_are_exact() {
     }
 }
 
+#[cfg(feature = "prove")]
 fn session(script: &str) -> String {
     let mut out = String::new();
     run(
@@ -1832,6 +1840,7 @@ fn session(script: &str) -> String {
     out
 }
 
+#[cfg(feature = "prove")]
 #[test]
 fn a_session_answers_checks_models_and_cores() {
     // Scopes: assertions and declarations go with them, and a name may come back wider.
@@ -1923,6 +1932,7 @@ fn a_session_answers_checks_models_and_cores() {
 
 /// What SMT-LIB leaves unspecified is open in a session (z3 answers each of these the same
 /// way), while every specified case keeps its value.
+#[cfg(feature = "prove")]
 #[test]
 fn a_session_leaves_unspecified_float_results_open() {
     let x = "(declare-const x Float32)";
@@ -2037,6 +2047,7 @@ fn a_session_leaves_unspecified_float_results_open() {
     );
 }
 
+#[cfg(feature = "prove")]
 #[test]
 fn a_session_fed_in_pieces_answers_each_command_once_complete() {
     let mut cx = Context::new();
@@ -2070,6 +2081,70 @@ fn a_session_fed_in_pieces_answers_each_command_once_complete() {
     assert!(s.pending());
 }
 
+#[cfg(feature = "prove")]
+#[test]
+fn function_model_and_new_reads_agree_on_the_whole_domain() {
+    let script = "(declare-fun f ((_ BitVec 2) Bool (_ BitVec 3)) (_ BitVec 5))
+        (assert (= (f #b01 true #b011) #b10011))
+        (assert (= (f #b01 false #b011) #b10010))
+        (assert (= (f #b10 false #b011) #b10110))
+        (assert (= (f #b01 false #b010) #b10001))
+        (check-sat)";
+    let mut terms = Vec::new();
+    for a in 0..4 {
+        for b in [true, false] {
+            for c in 0..8 {
+                terms.push(format!("(f #b{a:02b} {b} #b{c:03b})"));
+            }
+        }
+    }
+    let ask = format!("(get-value ({}))", terms.join(" "));
+    let out = session(&format!("{script}(get-model){ask}"));
+    let (_, after_open) = out.split_once("sat\n(\n").unwrap();
+    let (definition, values) = after_open.split_once("\n)\n").unwrap();
+    assert!(definition.trim_start().starts_with("(define-fun f "));
+    // Re-import the printed function independently of the original assertions.
+    let replay = session(&format!("{definition}(check-sat){ask}"));
+    assert_eq!(format!("sat\n{values}"), replay);
+    assert!(!replay.contains("(error"));
+}
+
+#[cfg(feature = "prove")]
+#[test]
+fn function_tables_preserve_scopes_sorts_and_congruence_proofs() {
+    let out = session(
+        "(declare-fun f ((_ BitVec 8)) (_ BitVec 8))
+         (declare-fun g ((_ BitVec 8)) (_ BitVec 8))
+         (declare-const x (_ BitVec 8))(declare-const y (_ BitVec 8))
+         (assert (= x y))
+         (push 1)
+         (assert (distinct (f (g x)) (f (g y))))
+         (check-sat)(get-proof)(pop 1)
+         (assert (distinct (f x) (g x)))(check-sat)
+         (push 1)(declare-fun p (Bool) Bool)(assert (p true))
+         (check-sat)(pop 1)
+         (declare-fun p (Bool) (_ BitVec 4))(assert (= (p true) #xa))
+         (check-sat)(get-value ((p true)))",
+    );
+    assert!(out.starts_with("unsat\n(lean "), "{out}");
+    assert!(out.contains("bv_decide"), "{out}");
+    assert!(out.ends_with("sat\nsat\nsat\n(((p true) #xa))\n"), "{out}");
+    // Tuples wider than a word still constrain equal applications.
+    for width in [511, 512] {
+        assert_eq!(
+            session(&format!(
+                "(declare-fun h ((_ BitVec {width}) Bool) Bool)
+                 (declare-const a (_ BitVec {width}))
+                 (declare-const b (_ BitVec {width}))
+                 (assert (= a b))(assert (h a false))(assert (not (h b false)))
+                 (check-sat)"
+            )),
+            "unsat\n"
+        );
+    }
+}
+
+#[cfg(feature = "prove")]
 #[test]
 fn uninterpreted_functions_are_functions_and_nothing_more() {
     let d = "(declare-fun f ((_ BitVec 8)) (_ BitVec 8))
@@ -2124,6 +2199,7 @@ fn uninterpreted_functions_are_functions_and_nothing_more() {
 
 /// A rounding-mode variable is one of the five modes, and a term reads it as whichever it is
 /// (z3 and Bitwuzla answer each of these the same way).
+#[cfg(feature = "prove")]
 #[test]
 fn a_rounding_mode_variable_is_one_of_five() {
     let d = "(declare-const a Float32)(declare-const b Float32)\
@@ -2194,6 +2270,7 @@ fn a_rounding_mode_variable_is_one_of_five() {
 
 /// Quantifiers: an asserted `exists` or a denied `forall` has a witness of any width, and
 /// one anywhere else is read once for each value of a small domain. The answers are z3's.
+#[cfg(feature = "prove")]
 #[test]
 fn quantifiers_are_witnessed_or_expanded() {
     let header = "(set-logic BV)
@@ -2288,10 +2365,12 @@ fn quantifiers_are_witnessed_or_expanded() {
 }
 
 /// What z3 prints for the divisions in `bit_vectors_above_512_bits_are_read_as_limbs`.
+#[cfg(feature = "prove")]
 const WIDE_DIVISIONS: &str = "sat (((bvurem a b) #x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000061d9)  ((bvsrem a b) #xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff28098)  ((bvsmod a b) #x000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001c2db)  ((bvudiv a (_ bv0 520)) #xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff)  (((_ extract 31 0) (bvudiv a b)) #x6fb6191a)  (((_ extract 31 0) (bvsdiv a b)) #xc8c55945))";
 
 /// Bit-vectors above 512 bits are read as limbs: the operators that are limb by limb, a chain
 /// of carries or a choice of limbs. The answers and the values are z3's.
+#[cfg(feature = "prove")]
 #[test]
 fn bit_vectors_above_512_bits_are_read_as_limbs() {
     let header = "(set-logic QF_BV)
@@ -2362,6 +2441,7 @@ fn bit_vectors_above_512_bits_are_read_as_limbs() {
 }
 
 /// A rounding mode chosen by a condition, as an operand and compared. The answers are z3's.
+#[cfg(feature = "prove")]
 #[test]
 fn rounding_modes_are_chosen_by_conditions() {
     let header = "(set-logic QF_BVFP)
@@ -2420,6 +2500,7 @@ fn rounding_modes_are_chosen_by_conditions() {
 /// Integers where bit-vectors bound them: `bv2nat`, numerals, arithmetic, quotients and
 /// remainders by constants, comparisons, `int2bv`. The answers and values are z3's (which
 /// does not answer the two identities within a minute; they are unsatisfiable).
+#[cfg(feature = "prove")]
 #[test]
 fn integers_are_read_where_bit_vectors_bound_them() {
     let header = "(set-logic ALL)
@@ -2611,6 +2692,7 @@ sat
     );
 }
 
+#[cfg(feature = "prove")]
 #[test]
 fn reset_assertions_preserves_rounding_mode_bounds_and_uf_congruence() {
     let cfg = crate::solve::Config::default();
@@ -2673,6 +2755,7 @@ fn reset_assertions_preserves_rounding_mode_bounds_and_uf_congruence() {
     assert_eq!(out, "unsat\nunsat\n");
 }
 
+#[cfg(feature = "prove")]
 #[test]
 fn failed_get_value_preserves_model_and_options_and_push_are_validated() {
     let cfg = crate::solve::Config::default();
@@ -2724,4 +2807,109 @@ fn failed_get_value_preserves_model_and_options_and_push_are_validated() {
         out,
         "sat\n(\n  (define-fun |let| () (_ BitVec 8) #x2a)\n)\n"
     );
+}
+
+#[test]
+fn scalar_distinct_folds_only_after_checking_every_operand() -> Result<(), crate::Error> {
+    for s in [
+        "(assert (distinct #b0 #b0 #b11))",
+        "(assert (distinct #x01 #x01 true))",
+        "(assert (distinct true false #b0))",
+    ] {
+        assert!(import(&mut Context::new(), s).is_err(), "{s}");
+    }
+    for (n, w, duplicate, result) in [
+        (257, 8, false, false),
+        (1200, 64, true, false),
+        (3, 1, false, false),
+    ] {
+        let mut s = String::new();
+        for i in 0..n {
+            s += &format!("(declare-const x{i} (_ BitVec {w}))");
+        }
+        s += "(assert (distinct";
+        for i in 0..n {
+            s += &format!(" x{i}");
+        }
+        if duplicate {
+            s += " x0";
+        }
+        s += "))";
+        let mut cx = Context::new();
+        let imp = import(&mut cx, &s)?;
+        assert_eq!(
+            cx.as_const(imp.assertions[0])?,
+            Some(BitVec::from_bool(result))
+        );
+        assert!(cx.len() <= n + 4);
+    }
+    let constants = (0..4096).map(|i| format!(" #x{i:04x}")).collect::<String>();
+    for (tail, result) in [("", true), (" (_ bv12 16)", false)] {
+        let mut cx = Context::new();
+        let imp = import(&mut cx, &format!("(assert (distinct{constants}{tail}))"))?;
+        assert_eq!(
+            cx.as_const(imp.assertions[0])?,
+            Some(BitVec::from_bool(result))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn chains_and_all_pairs_compare_exactly_the_intended_terms() -> Result<(), crate::Error> {
+    let mut cx = Context::new();
+    let mut source = String::new();
+    for x in ["a", "b", "c", "d"] {
+        source += &format!("(declare-const {x} (_ BitVec 2))");
+    }
+    source += "(assert (distinct a b c d))(assert (= a b c d)) (assert (distinct c b d))";
+    let imp = import(&mut cx, &source)?;
+    for assignment in 0..256 {
+        let mut values = [0; 4];
+        let mut env = BTreeMap::new();
+        for (i, name) in ["a", "b", "c", "d"].iter().enumerate() {
+            values[i] = (assignment >> (i * 2)) & 3u64;
+            env.insert(
+                SymbolKey::from(*name),
+                BitVec::wrapping_from_u64(Width::new(2)?, values[i]),
+            );
+        }
+        let [a, b, c, d] = values;
+        let triple = b != c && c != d && b != d;
+        let want = [
+            triple && a != b && a != c && a != d,
+            a == b && b == c && c == d,
+            triple,
+        ];
+        assert_eq!(cx.eval(&imp.assertions, &env)?, want.map(BitVec::from_bool));
+    }
+    Ok(())
+}
+
+#[test]
+fn boolean_spines_and_asserted_let_chains_import_iteratively() {
+    let n = 20_000;
+    let src = format!(
+        "(declare-const x Bool)
+        (define-fun y () Bool {}x{})
+        (assert {}{}y{}{})",
+        "(or false ".repeat(n),
+        ")".repeat(n),
+        "(let ((x true)) ".repeat(n),
+        "(and ".repeat(n),
+        " x)".repeat(n),
+        ")".repeat(n)
+    );
+    let out = import(&mut Context::new(), &src).unwrap();
+    assert_eq!(out.assertions.len(), 1);
+    for arg in ["(or x)", "(or)", "(or true #b1)"] {
+        let bad = format!("(declare-const x Bool) (assert (or false {arg}))");
+        assert!(import(&mut Context::new(), &bad).is_err());
+    }
+    let deep = format!(
+        "(assert {}true{})",
+        "(and true (or false ".repeat(n),
+        "))".repeat(n)
+    );
+    assert!(import(&mut Context::new(), &deep).is_err());
 }

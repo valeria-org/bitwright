@@ -997,6 +997,7 @@ fn a_coefficient_of_the_128_bit_sign_bit_has_a_size() {
 /// A byte sign mask of a 128-bit vector, lane by lane, equals the concatenation of the lanes'
 /// sign bits. The sweep's demanded bits pass an `extract` at bit 64 or above of the wide vector
 /// (a regression: the operand's mask was shifted by the offset, which overflowed).
+#[cfg(feature = "prove")]
 #[test]
 fn lanes_above_bit_64_of_a_wide_symbol() {
     let mut cx = Context::new();

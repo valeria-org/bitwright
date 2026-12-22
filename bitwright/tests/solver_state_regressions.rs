@@ -137,3 +137,100 @@ fn analysis_preserves_the_joint_witness() -> Result<(), Error> {
     assert_eq!(s.value(&mut cx, fixed)?.unwrap().to_u64(), Some(1));
     Ok(())
 }
+
+#[test]
+fn extending_a_model_rechecks_assumptions_and_keeps_original_core_indices() -> Result<(), Error> {
+    use bitwright::solve::{CoreItem, DecidedBy};
+    let mut cx = Context::new();
+    let mut solver = Solver::default();
+    let mut vars = Vec::new();
+    // Insert between old keys, then replace more than one binding at once.
+    for i in (0..32).rev() {
+        let v = cx.symbol(i as u64, Width::W1)?;
+        solver.assert(&cx, v)?;
+        assert_eq!(solver.check(&mut cx)?, Status::Sat);
+        vars.push(v);
+    }
+    let fresh = cx.symbol("fresh", Width::W1)?;
+    let neg = cx.un(UnOp::Not, fresh)?;
+    solver.push();
+    solver.assert(&cx, fresh)?;
+    assert_eq!(solver.check_assuming(&mut cx, &[neg])?, Status::Unsat);
+    assert_eq!(
+        solver.unsat_core(&mut cx)?.unwrap(),
+        [CoreItem::Assertion(32), CoreItem::Assumption(0)]
+    );
+    solver.pop(1)?;
+    assert_eq!(solver.check_assuming(&mut cx, &[neg])?, Status::Sat);
+    assert_eq!(solver.check_assuming(&mut cx, &[fresh])?, Status::Sat);
+    assert_eq!(solver.check(&mut cx)?, Status::Sat);
+    assert_eq!(solver.decided_by(), Some(DecidedBy::LastModel));
+    let model = solver.model().unwrap();
+    assert!(model.windows(2).all(|m| m[0].0 < m[1].0));
+    assert!(
+        cx.eval(&vars, model.as_slice())?
+            .iter()
+            .all(|v| !v.is_zero())
+    );
+    let clash = cx.un(UnOp::Not, vars[7])?;
+    assert_eq!(solver.check_assuming(&mut cx, &[clash])?, Status::Unsat);
+    assert_eq!(
+        solver.unsat_core(&mut cx)?.unwrap(),
+        [CoreItem::Assertion(7), CoreItem::Assumption(0)]
+    );
+    Ok(())
+}
+
+#[test]
+fn popping_and_replacing_the_tail_can_join_old_slices() -> Result<(), Error> {
+    let mut cx = Context::new();
+    let mut solver = Solver::default();
+    let x = cx.symbol("x", Width::W1)?;
+    let y = cx.symbol("y", Width::W1)?;
+    let z = cx.symbol("z", Width::W1)?;
+    let nx = cx.un(UnOp::Not, x)?;
+    let nz = cx.un(UnOp::Not, z)?;
+    solver.assert(&cx, x)?;
+    solver.assert(&cx, nz)?;
+    solver.push();
+    solver.assert(&cx, y)?;
+    assert_eq!(solver.check(&mut cx)?, Status::Sat);
+    solver.pop(1)?;
+    solver.push();
+    let yz = cx.eq(y, z)?;
+    solver.assert(&cx, yz)?;
+    assert_eq!(solver.check(&mut cx)?, Status::Sat);
+    assert!(solver.value(&mut cx, y)?.unwrap().is_zero());
+    let xy = cx.eq(x, y)?;
+    assert_eq!(solver.check_assuming(&mut cx, &[xy])?, Status::Unsat);
+    solver.pop(1)?;
+    solver.push();
+    solver.assert(&cx, nx)?;
+    assert_eq!(solver.check(&mut cx)?, Status::Unsat);
+    solver.reset();
+    solver.assert(&cx, nx)?;
+    assert_eq!(solver.check(&mut cx)?, Status::Sat);
+    Ok(())
+}
+
+#[test]
+fn a_default_array_cell_still_connects_the_old_and_new_constraints() -> Result<(), Error> {
+    let mut cx = Context::new();
+    let mut solver = Solver::default();
+    let a = cx.array_symbol("A", Width::W8, Width::W1)?;
+    let zero = cx.zero(Width::W8)?;
+    let read = cx.array_select(a, zero)?;
+    let neg = cx.un(UnOp::Not, read)?;
+    solver.assert(&cx, neg)?;
+    assert_eq!(solver.check(&mut cx)?, Status::Sat);
+    let i = cx.symbol("i", Width::W8)?;
+    let at_zero = cx.eq(i, zero)?;
+    let other = cx.array_select(a, i)?;
+    assert_eq!(
+        solver.check_assuming(&mut cx, &[at_zero, other])?,
+        Status::Unsat
+    );
+    assert_eq!(solver.check_assuming(&mut cx, &[other])?, Status::Sat);
+    assert!(solver.value(&mut cx, read)?.unwrap().is_zero());
+    Ok(())
+}

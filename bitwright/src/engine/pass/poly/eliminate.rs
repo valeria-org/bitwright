@@ -514,6 +514,39 @@ impl Trial {
     }
 }
 
+/// A short equality needs no system of premises. Expand both operands
+/// over the same leaves. An empty difference is identically zero. A
+/// nonzero difference alone says nothing about its value at a point.
+pub(crate) fn identical(cx: &Context, cmp: u32, allowance: &mut Allowance) -> bool {
+    let n = cx.node(cmp);
+    let arithmetic = |x| {
+        matches!(
+            cx.node(x).op,
+            OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Shl
+        )
+    };
+    if !matches!(
+        n.op,
+        OpCode::Eq | OpCode::Ne | OpCode::Ult | OpCode::Ule | OpCode::Slt | OpCode::Sle
+    ) || !arithmetic(n.a)
+        || !arithmetic(n.b)
+        || cx.meta[cmp as usize].ops & bit(OpCode::Mul) == 0
+    {
+        return false;
+    }
+    let limit = (allowance.remaining().pass_work / 8).min(MAX_WORK);
+    let mut trial = Trial {
+        leaves: LeafTables::default(),
+        left: limit,
+        exhausted: false,
+        goals: 0,
+        can_power: false,
+    };
+    let equal = trial.row(cx, cmp).is_some_and(|p| p.is_empty());
+    allowance.spend(&Budget::ZERO.with_pass_work(limit - trial.left));
+    equal
+}
+
 pub(crate) fn conflict(
     cx: &Context,
     units: &[u32],

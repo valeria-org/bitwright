@@ -50,30 +50,52 @@ says which:
 1. **Constants.** Construction already folds much of what obfuscation writes.
 2. **Slices.** The assertions that share no symbol with the others are answered on their own:
    smaller questions, remembered apart, and a core within one.
-3. **The last model.** A path condition that grows usually keeps its model.
+3. **The last model.** When a path condition grows, the solver remembers
+   how much of the assertion stack its model already satisfies. It checks
+   new assertions and the current assumptions. A pop shortens the saved
+   prefix, and changes to declared bits or the context invalidate it.
 4. **Memory.** The answers of slices seen before, and of unsatisfiable subsets of this one.
-5. **A few assignments** (`Config::probes`, four by default), before any circuit. First the
+5. **Finite orders** (`Config::orders`, enabled by default) collapse mutually
+   ordered terms, propagate signed or unsigned bounds, and follow definitions
+   whose inputs have a unique value. Modular offsets keep track of wraparound.
+   For up to 128 variables with at most 128 possible values each, a search
+   can remove values without a compatible partner and branch on the smallest
+   remaining domain.
+6. **Equality and arrays** (`Config::congruence`, enabled by default) combine
+   Boolean search with congruence closure. Equal arguments force equal
+   function results. When a branch violates this rule, its supporting
+   equalities explain the conflict. On conjunctions of array equalities
+   and disequalities the solver can enumerate possible equalities among
+   indices and compare the resulting cells.
+7. **Boolean clauses** in a large conjunction can go directly to the native
+   SAT solver. When positive clauses need one choice each and pairwise
+   exclusions group the choices into mutually exclusive sets, the solver can
+   assign each clause a distinct resource by bipartite matching.
+8. **A few assignments** (`Config::probes`, four by default), before any circuit. First the
    last model repaired at the level of words: a predicate that is false there is made true
    by solving it for one symbol through the operators that can be undone (an equality to
    either side, sums, exclusive ors, products by an odd constant, masks, shifts, extracts),
    the predicate with the fewest symbols still open first, so that a chain of definitions
    is followed like one. Then every symbol all ones, and values drawn from zero, one, small
    numbers and any number. What comes of it is evaluated: a hit is a model for microseconds.
-6. **2-adic Hensel lifting** (`Config::hensel`, on by default). When a slice is a causal
+9. **2-adic Hensel lifting** (`Config::hensel`, on by default). When a slice is a causal
    T-function system over `1..=512`-bit words, bit-by-bit root lifting from the low bit up
    either produces a model or proves unsatisfiability directly without bit-blasting
    (`DecidedBy::Hensel`).
-7. **A quick search** (1,000 conflicts by default) on a circuit the solver keeps: each
+10. **A quick search** (1,000 conflicts by default) on a circuit the solver keeps: each
    assertion is built once, and what one search learns the next ones use. Uninterpreted
    extension operations are handled natively through Ackermann functional-consistency axioms,
    declared injectivity, and lazy point-evaluation (`ExtOp::eval`) CEGAR refinement.
-8. **The prover**: definitions solved (`x == t` puts `t` for `x`, including invertible
+11. **The prover**: definitions solved (`x == t` puts `t` for `x`, including invertible
    extensions and split-register `concat` equations), the simplifier with its word-level
    procedures, then a circuit and a search of its own (with Wallace-tree 3:2 carry-save
    blasting for multi-operand sums and products).
 
-Most satisfiable path conditions end at 3, 5, 6 or 7, and most questions about obfuscated
-arithmetic at 8, in the simplifier.
+The solver evaluates candidate assignments against the original assertions.
+A failed candidate leaves the next stage available. The `DecidedBy` values
+`Order`, `Congruence` and `Clauses` identify the corresponding paths.
+[Arithmetic sessions](smtlib.md#arithmetic-sessions) report `Difference`
+for graph constraints and `Linear` for general linear arithmetic.
 
 For a product used only in a zero test, the native prover checks where the first
 set bits of the two operands can meet. In a word of width `W`, a nonzero product

@@ -1,0 +1,387 @@
+//! Search for disjunctive resources (at most one task at a time).
+//! Branch on a pair's order, propagating earliest starts and latest
+//! finishes in both directions. All pruning is on the relaxation. A
+//! refutation requires exhausting both subtrees of every split.
+
+use super::{Answer, Packing, Unknown, Work};
+
+const TASKS: usize = 128;
+const WIDTH: usize = 32;
+
+struct Search<'a> {
+    d: &'a Packing,
+    // The resources to revisit on changing a bound.
+    affected: Vec<u64>,
+}
+
+#[derive(Clone)]
+struct State {
+    // Earliest start and, symmetrically, distance from latest finish
+    // to the horizon. Reversing time just exchanges the two rows.
+    start: [[i32; TASKS]; 2],
+    // Transitive predecessors and successors of each task.
+    before: [[u128; TASKS]; 2],
+    dirty: u64,
+}
+
+impl State {
+    fn new(d: &Packing) -> Self {
+        let mut start = [[0; TASKS]; 2];
+        for (i, t) in d.tasks.iter().enumerate() {
+            start[0][i] = t.release;
+            start[1][i] = d.horizon - t.latest - t.duration;
+        }
+        // In a time-symmetric relaxation one of a schedule and its
+        // reversal starts the longest task in the first half of its range.
+        if d.links.is_empty() && start[0] == start[1] {
+            let (i, t) = d
+                .tasks
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, t)| t.duration)
+                .unwrap();
+            start[1][i] = (d.horizon - t.duration + 1) / 2;
+        }
+        Self {
+            start,
+            before: [[0; TASKS]; 2],
+            dirty: u64::MAX >> (64 - d.resources.len()),
+        }
+    }
+
+    fn precede(&mut self, a: usize, b: usize, affected: &[u64]) {
+        let prev = self.before[0][a] | 1 << a;
+        let next = self.before[1][b] | 1 << b;
+        debug_assert_eq!(prev & next, 0);
+        for (side, mut vertices, other) in [(0, next, prev), (1, prev, next)] {
+            while vertices != 0 {
+                let v = vertices.trailing_zeros() as usize;
+                vertices &= vertices - 1;
+                if self.before[side][v] & other != other {
+                    self.before[side][v] |= other;
+                    self.dirty |= affected[v];
+                }
+            }
+        }
+    }
+
+    fn raise(&mut self, s: &Search<'_>, v: usize, side: usize, time: i32) -> bool {
+        if self.start[side][v] < time {
+            if time + s.d.tasks[v].duration + self.start[1 - side][v] > s.d.horizon {
+                return false;
+            }
+            self.start[side][v] = time;
+            self.dirty |= s.affected[v];
+        }
+        true
+    }
+
+    fn filter(&mut self, s: &Search<'_>, tasks: &[usize], side: usize) -> bool {
+        let n = tasks.len();
+        let mut buffer = [0; WIDTH];
+        let ids = &mut buffer[..n];
+        ids.copy_from_slice(tasks);
+        ids.sort_unstable_by_key(|&i| self.start[side][i]);
+        let mut release = [0; WIDTH];
+        let mut due = [0; WIDTH];
+        let mut p = [0; WIDTH];
+        for (i, &v) in ids.iter().enumerate() {
+            release[i] = self.start[side][v];
+            due[i] = s.d.horizon - self.start[1 - side][v];
+            p[i] = s.d.tasks[v].duration;
+        }
+        // A task j precedes i if chosen so, or if i then j cannot
+        // meet j's deadline. Packing these predecessors in order of
+        // release minimizes their last completion without deadlines.
+        let mut lower = release;
+        for i in 0..n {
+            let prev = self.before[side][ids[i]];
+            let mut end = 0;
+            for j in 0..n {
+                if i != j && (prev >> ids[j] & 1 != 0 || release[i] + p[i] + p[j] > due[j]) {
+                    end = end.max(release[j]) + p[j];
+                }
+            }
+            lower[i] = lower[i].max(end);
+            if lower[i] + p[i] > due[i] {
+                return false;
+            }
+        }
+
+        for b in 0..n {
+            let deadline = due[b];
+            if due[..b].contains(&deadline) {
+                continue;
+            }
+            // S consists of tasks completing by this deadline. Keep
+            // the two earliest individual finishes to exclude i itself.
+            let (mut first, mut second) = (i32::MAX, i32::MAX);
+            let mut total = 0;
+            for j in 0..n {
+                if due[j] <= deadline {
+                    total += p[j];
+                    let finish = release[j] + p[j];
+                    if finish < first {
+                        second = first;
+                        first = finish;
+                    } else {
+                        second = second.min(finish);
+                    }
+                }
+            }
+            if total > deadline {
+                return false;
+            }
+            let mut remaining = total;
+            let mut end = 0;
+            let mut later = 0u32;
+            for i in 0..n {
+                let finish = release[i] + p[i];
+                let inside = due[i] <= deadline;
+                // If starting i first leaves too little room for S,
+                // some other member must be finished before i starts.
+                if release[i] + total + if inside { 0 } else { p[i] } > deadline {
+                    let earliest = if inside && finish == first {
+                        second
+                    } else {
+                        first
+                    };
+                    lower[i] = lower[i].max(earliest);
+                }
+                let adding = end.max(release[i]) + p[i];
+                if inside {
+                    end = adding;
+                    remaining -= p[i];
+                } else if adding + remaining > deadline {
+                    // Even allowing every later release to move earlier,
+                    // S plus i cannot finish by the deadline. If i came
+                    // before *any* member it would also have to finish by
+                    // then. It therefore follows the entire set.
+                    later |= 1 << i;
+                }
+            }
+            if end > deadline {
+                return false;
+            }
+            while later != 0 {
+                let i = later.trailing_zeros() as usize;
+                later &= later - 1;
+                lower[i] = lower[i].max(end);
+            }
+        }
+        ids.iter()
+            .enumerate()
+            .all(|(i, &v)| self.raise(s, v, side, lower[i]))
+    }
+
+    fn propagate(&mut self, s: &Search<'_>, work: &mut Work<'_>) -> Result<bool, Unknown> {
+        while self.dirty != 0 {
+            let r = self.dirty.trailing_zeros() as usize;
+            self.dirty &= self.dirty - 1;
+            let ids = &s.d.resources[r].tasks;
+            work.charge(ids.len() * ids.len())?;
+            if !self.filter(s, ids, 0) || !self.filter(s, ids, 1) {
+                return Ok(false);
+            }
+            if self.dirty == 0 {
+                for &(i, j, lag) in &s.d.links {
+                    work.step()?;
+                    let back = lag + s.d.tasks[j].duration - s.d.tasks[i].duration;
+                    if !self.raise(s, j, 0, self.start[0][i] + lag)
+                        || !self.raise(s, i, 1, self.start[1][j] + back)
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn choose(&self, d: &Packing, work: &mut Work<'_>) -> Result<Option<(usize, usize)>, Unknown> {
+        let mut best = None;
+        let mut rank = (i32::MAX, i32::MAX);
+        for r in &d.resources {
+            work.charge(r.tasks.len() * r.tasks.len())?;
+            for (at, &i) in r.tasks.iter().enumerate() {
+                let known = self.before[0][i] | self.before[1][i];
+                for &j in &r.tasks[..at] {
+                    if known >> j & 1 != 0 {
+                        continue;
+                    }
+                    // Prefer low slack per unit of processing time.
+                    let p = d.tasks[i].duration + d.tasks[j].duration;
+                    let a = d.horizon - self.start[0][i] - self.start[1][j] - p;
+                    let b = d.horizon - self.start[0][j] - self.start[1][i] - p;
+                    if a < 0 || b < 0 {
+                        continue;
+                    } // order already forced
+                    let score = ((a + b + a.max(b)) * 100 / p, a + b);
+                    if score < rank {
+                        rank = score;
+                        best = Some(if a > b { (i, j) } else { (j, i) });
+                    }
+                }
+            }
+        }
+        Ok(best)
+    }
+}
+
+pub(super) fn solve(
+    d: &Packing,
+    work: &mut Work<'_>,
+    max_conflicts: u64,
+) -> Result<Answer, Unknown> {
+    if d.tasks.len() > TASKS
+        || d.resources.len() > 64
+        || d.resources.is_empty()
+        || d.resources
+            .iter()
+            .any(|r| r.capacity != 1 || r.tasks.len() > WIDTH)
+        || d.tasks.iter().any(|t| t.resources.is_empty())
+    {
+        return Ok(Answer::Pass);
+    }
+    let affected = d
+        .tasks
+        .iter()
+        .map(|t| t.resources.iter().fold(0, |mask, r| mask | 1 << r))
+        .collect();
+    let s = Search { d, affected };
+    let mut stack = vec![State::new(d)];
+    for _ in 0..35_000 {
+        let Some(mut current) = stack.pop() else {
+            return Ok(Answer::Conflict);
+        };
+        if !current.propagate(&s, work)? {
+            if work.conflicts >= max_conflicts {
+                return Err(work.budget());
+            }
+            work.conflicts += 1;
+            continue;
+        }
+        let Some((a, b)) = current.choose(d, work)? else {
+            return Ok(Answer::Starts(current.start[0][..d.tasks.len()].to_vec()));
+        };
+        if stack.len() >= 1024 {
+            return Ok(Answer::Pass);
+        }
+        let mut other = current.clone();
+        other.precede(b, a, &s.affected);
+        current.precede(a, b, &s.affected);
+        stack.push(other);
+        stack.push(current);
+    }
+    Ok(Answer::Pass)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Resource, Task};
+    use super::*;
+    use crate::testutil::Rng;
+
+    fn valid(d: &Packing, times: &[i32]) -> bool {
+        d.tasks
+            .iter()
+            .zip(times)
+            .all(|(t, &s)| (t.release..=t.latest).contains(&s))
+            && d.links.iter().all(|&(i, j, g)| times[i] + g <= times[j])
+            && d.resources.iter().all(|r| {
+                r.tasks.iter().enumerate().all(|(k, &i)| {
+                    r.tasks[..k].iter().all(|&j| {
+                        times[i] + d.tasks[i].duration <= times[j]
+                            || times[j] + d.tasks[j].duration <= times[i]
+                    })
+                })
+            })
+    }
+
+    fn enumerate(d: &Packing, times: &mut Vec<i32>) -> bool {
+        let Some(t) = d.tasks.get(times.len()) else {
+            return valid(d, times);
+        };
+        for s in t.release..=t.latest {
+            times.push(s);
+            if enumerate(d, times) {
+                return true;
+            }
+            times.pop();
+        }
+        false
+    }
+
+    #[test]
+    fn search_agrees_with_enumeration_on_overlapping_cliques_and_links() {
+        let mut rng = Rng(1890765);
+        let mut counts = [0; 2];
+        for _ in 0..3500 {
+            let horizon = 3 + rng.below(4) as i32;
+            let n = 2 + rng.below(4) as usize;
+            let k = 1 + rng.below(3) as usize;
+            let symmetric = rng.chance(1, 3);
+            let mut d = Packing {
+                tasks: vec![],
+                resources: (0..k)
+                    .map(|_| Resource {
+                        tasks: vec![],
+                        machines: vec![],
+                        base: 0,
+                        capacity: 1,
+                    })
+                    .collect(),
+                epoch: 0,
+                horizon,
+                links: vec![],
+            };
+            for i in 0..n {
+                let duration = 1 + rng.below(3) as i32;
+                let mut release = 0;
+                let mut latest = horizon - duration;
+                if !symmetric && rng.chance(1, 2) {
+                    release = rng.below(latest as u64 + 1) as i32;
+                    latest -= rng.below((latest - release) as u64 + 1) as i32;
+                }
+                let mut resources = Vec::new();
+                let primary = rng.below(k as u64) as usize;
+                for (r, resource) in d.resources.iter_mut().enumerate() {
+                    if r == primary || rng.chance(1, 3) {
+                        resource.tasks.push(i);
+                        resources.push(r);
+                    }
+                }
+                d.tasks.push(Task {
+                    var: i,
+                    duration,
+                    release,
+                    latest,
+                    resources,
+                });
+            }
+            if !symmetric {
+                for _ in 0..rng.below(4) {
+                    let i = rng.below(n as u64) as usize;
+                    let j = rng.below(n as u64) as usize;
+                    if i != j {
+                        d.links.push((i, j, rng.below(5) as i32 - 2));
+                    }
+                }
+            }
+            let possible = enumerate(&d, &mut Vec::new());
+            let mut work = Work {
+                conflicts: 0,
+                propagations: 0,
+                limit: 10_000_000,
+                deadline: None,
+            };
+            match solve(&d, &mut work, 10000).unwrap() {
+                Answer::Conflict => assert!(!possible),
+                Answer::Starts(s) => assert!(possible && valid(&d, &s)),
+                Answer::Pass => panic!("small problem should be decided"),
+            }
+            counts[possible as usize] += 1;
+        }
+        assert!(counts.into_iter().all(|n| n > 700));
+    }
+}

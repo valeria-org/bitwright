@@ -1,0 +1,225 @@
+"""Generate small SMT-LIB workloads with known answers and time complete CLI runs.
+
+Run from the repository root. See compare/README.md for the two-build procedure.
+"""
+
+import argparse
+from dataclasses import dataclass
+from itertools import combinations
+import json
+from pathlib import Path
+from statistics import median
+import subprocess
+import tempfile
+import time
+
+
+@dataclass
+class Session:
+    name: str
+    logic: str
+    body: list[str]
+    answers: str = "s"
+
+    def text(self):
+        lines = [f"(set-logic {self.logic})", *self.body]
+        if "(check-sat)" not in lines:
+            lines.append("(check-sat)")
+        assert lines.count("(check-sat)") == len(self.answers)
+        return "\n".join(lines) + "\n"
+
+    def expected(self):
+        return ["sat" if x == "s" else "unsat" for x in self.answers]
+
+
+def declarations(count, sort):
+    return [f"(declare-const x{i} {sort})" for i in range(count)]
+
+
+def bv(value, width=32):
+    return f"(_ bv{value} {width})"
+
+
+def sessions():
+    n = 512
+    words = declarations(n, "(_ BitVec 32)")
+    growing = words.copy()
+    for i in range(n):
+        growing += [f"(assert (= x{i} {bv(i + 5)}))", "(check-sat)"]
+    yield Session("append512", "QF_BV", growing, "s" * n)
+
+    chain = [f"(assert (bvule x{i} x{i + 1}))" for i in range(n - 1)]
+    scoped = words + chain + ["(check-sat)"]
+    for i in range(12):
+        # The added strict edge closes a cycle.
+        scoped += ["(push 1)", f"(assert (bvult x511 x{i}))", "(check-sat)", "(pop 1)"]
+    yield Session("scopes512", "QF_BV", scoped, "s" + "u" * 12)
+    yield Session("repeat500", "QF_BV", words + chain + ["(check-sat)"] * 500, "s" * 500)
+
+    signed = declarations(36, "(_ BitVec 256)")
+    signed += [f"(assert (bvsle x{i} x{i + 1}))" for i in range(35)]
+    signed.append("(assert (bvslt x35 x0))")
+    yield Session("signed-cycle", "QF_BV", signed, "u")
+
+    definitions = declarations(600, "(_ BitVec 32)")
+    definitions += [
+        f"(assert (= x{i + 1} (bvxor (bvadd x{i} {bv(i + 11)}) {bv(i + 350)})))"
+        for i in range(599)
+    ]
+    definitions.append(f"(assert (= x0 {bv(1768)}))")
+    yield Session("definitions600", "QF_BV", definitions)
+
+    # No wrap is possible. Setting x_i = 2*i gives a packing.
+    board = declarations(40, "(_ BitVec 8)")
+    packing = board + [f"(assert (bvule x{i} #x50))" for i in range(40)]
+    packing += [
+        f"(assert (or (bvule (bvadd x{i} #x02) x{j}) (bvule (bvadd x{j} #x02) x{i})))"
+        for i, j in combinations(range(40), 2)
+    ]
+    yield Session("packing40", "QF_BV", packing)
+
+    # Row, column, and both diagonal projections of the 40-queens problem.
+    board += [f"(assert (bvult x{i} #x28))" for i in range(40)]
+    for op in [None, "bvadd", "bvsub"]:
+        terms = [f"({op} x{i} {bv(i, 8)})" if op else f"x{i}" for i in range(40)]
+        board.append("(assert (distinct " + " ".join(terms) + "))")
+    yield Session("queens40", "QF_BV", board)
+
+    # Ten choices of a distinct resource from nine resources.
+    seats = declarations(90, "Bool")
+    for row in range(10):
+        names = [f"x{9 * row + j}" for j in range(9)]
+        seats.append("(assert (or " + " ".join(names) + "))")
+    for i, j in combinations(range(10), 2):
+        for k in range(9):
+            seats.append(f"(assert (or (not x{9*i+k}) (not x{9*j+k})))")
+    yield Session("assignment10", "QF_BV", seats, "u")
+
+    calls = declarations(128, "(_ BitVec 16)")
+    calls.append("(declare-fun f ((_ BitVec 16)) (_ BitVec 16))")
+    calls += [f"(assert (= (f x{i}) {bv(i % 15 + 1, 16)}))" for i in range(128)]
+    yield Session("function128", "QF_UFBV", calls)
+
+    # The read position differs from every write position.
+    stores = declarations(129, "(_ BitVec 16)")
+    stores.append("(declare-const a (Array (_ BitVec 16) (_ BitVec 16)))")
+    term = "a"
+    for i in range(128):
+        stores.append(f"(assert (distinct x{i} x128))")
+        term = f"(store {term} x{i} {bv(i, 16)})"
+    stores.append(f"(assert (distinct (select {term} x128) (select a x128)))")
+    yield Session("stores128", "QF_ABV", stores, "u")
+
+    # Each pair of paths forces equality of the endpoints.
+    diamonds = ["(declare-sort U 0)"] + declarations(97, "U")
+    for i in range(0, 96, 3):
+        diamonds.append(
+            f"(assert (or (and (= x{i} x{i+1}) (= x{i+1} x{i+3}))"
+            f" (and (= x{i} x{i+2}) (= x{i+2} x{i+3}))))"
+        )
+    diamonds.append("(assert (distinct x0 x96))")
+    yield Session("diamonds32", "QF_UF", diamonds, "u")
+
+    # Swapping stores at distinct indices leaves the same array.
+    yield Session("swap", "QF_AX", [
+        "(declare-sort Index 0)", "(declare-sort Elem 0)",
+        "(declare-const a (Array Index Elem))",
+        "(declare-const i Index)", "(declare-const j Index)",
+        "(declare-const x Elem)", "(declare-const y Elem)",
+        "(assert (distinct i j))",
+        "(assert (distinct (store (store a i x) j y) (store (store a j y) i x)))",
+    ], "u")
+
+    # Integer separation and strict real bounds select different witnesses.
+    steps = declarations(2048, "Int")
+    steps += [f"(assert (< x{i} x{i+1}))" for i in range(2047)]
+    steps.append("(assert (<= x2047 x0))")
+    yield Session("integer-cycle", "QF_IDL", steps, "u")
+    yield Session("open-interval", "QF_RDL", [
+        "(declare-const x Real)", "(assert (< 0.0 x))",
+        "(assert (< x (/ 1.0 1000.0)))", "(check-sat)",
+        "(assert (>= x 0.001))", "(check-sat)",
+    ], "su")
+
+    yield Session("integrality", "QF_LIA", [
+        "(declare-const x Int)", "(declare-const y Int)",
+        "(assert (= (+ (* 2 x) (* 3 y)) 11))", "(assert (>= x 0))",
+        "(assert (>= y 0))", "(assert (= (mod x 2) 0))", "(check-sat)",
+        "(assert (> y 1))", "(check-sat)",
+    ], "su")
+    yield Session("strict-sum", "QF_LRA", [
+        "(declare-const x Real)", "(declare-const y Real)",
+        "(assert (> (+ x y) 4.0))", "(assert (< (* 2.0 x) 4.0))",
+        "(check-sat)", "(assert (<= y 2.0))", "(check-sat)",
+    ], "su")
+
+
+def trial(cmd, expected, timeout):
+    start = time.perf_counter_ns()
+    try:
+        proc = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {"result": "timeout"}
+    ms = (time.perf_counter_ns() - start) / 1e6
+    lines = proc.stdout.strip().splitlines()
+    if proc.returncode or any(line.startswith("(error") for line in lines):
+        return {"result": "error", "detail": (proc.stderr or proc.stdout)[:200]}
+    if "unknown" in lines:
+        return {"result": "unknown"}
+    if lines != expected:
+        return {"result": "mismatch", "detail": lines[:10]}
+    return {"result": "ok", "ms": ms}
+
+
+def measure(case, path, commands, repeats, timeout):
+    path.write_text(case.text(), encoding="utf-8")
+    runs = {key: [] for key in commands}
+    order = list(commands)
+    for _ in range(repeats):
+        for key in order:
+            previous = runs[key]
+            if not previous or previous[-1]["result"] == "ok":
+                previous.append(trial([*commands[key], path], case.expected(), timeout))
+        order.reverse()
+    for key, values in runs.items():
+        result = values[-1]["result"]
+        ms = median(v["ms"] for v in values) if result == "ok" else None
+        yield dict(case=case.name, logic=case.logic, checks=len(case.answers),
+                   solver=key, result=result, median_ms=ms, trials=values)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--candidate", required=True)
+    parser.add_argument("--baseline")
+    parser.add_argument("--z3", help="Optional reference executable")
+    parser.add_argument("--repeat", type=int, default=5)
+    parser.add_argument("--timeout", type=float, default=5)
+    parser.add_argument("--jsonl", type=Path)
+    args = parser.parse_args()
+    if args.repeat < 1 or args.timeout <= 0:
+        parser.error("repeat and timeout must be positive")
+    commands = {"candidate": [args.candidate, "solve"]}
+    if args.baseline:
+        commands["baseline"] = [args.baseline, "solve"]
+    if args.z3:
+        commands["z3"] = [args.z3]
+    failed = False
+    rows = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for case in sessions():
+            path = Path(tmp, case.name + ".smt2")
+            for row in measure(case, path, commands, args.repeat, args.timeout):
+                rows.append(row)
+                result = row["result"]
+                failed |= result == "mismatch" or row["solver"] == "candidate" and result != "ok"
+                ms = row["median_ms"]
+                text = result if ms is None else f"{ms:.2f} ms"
+                print(f"{case.name:18} {row['solver']:10} {text:>15}", flush=True)
+    if args.jsonl:
+        args.jsonl.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    raise SystemExit(int(failed))
+
+
+if __name__ == "__main__":
+    main()
