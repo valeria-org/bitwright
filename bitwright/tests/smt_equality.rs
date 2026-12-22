@@ -154,11 +154,24 @@ fn eager_congruence_preserves_sorts_when_a_tuple_exceeds_one_word() -> Result<()
         (declare-fun f (U (_ BitVec 512)) U)
         (assert (= (f x a) x)) (assert (distinct x y))
         (check-sat) (get-model)
+        (get-value ((= (f x a) x) (= (f (ite (= x y) y x) a) x)))
         (assert (distinct (f x a) (f (ite (= x y) y x) a)))
         (check-sat)")?;
+    // A nondefault row is printed as an ite. Either way, both the
+    // arguments and the result have to retain their original sorts.
+    let f = out
+        .lines()
+        .find_map(|s| {
+            s.trim()
+                .strip_prefix("(define-fun f ((x!0 U) (x!1 (_ BitVec 512))) U ")
+        })
+        .unwrap_or_else(|| panic!("{out}"));
     assert!(
-        out.contains("(define-fun f ((x!0 U) (x!1 (_ BitVec 512))) U (as @bw!")
-            && out.ends_with("unsat\n"),
+        f.ends_with("(as @bw!0!0 U))") || f.ends_with("(as @bw!0!0 U)))"),
+        "{out}"
+    );
+    assert!(
+        out.ends_with("(((= (f x a) x) true) ((= (f (ite (= x y) y x) a) x) true))\nunsat\n"),
         "{out}"
     );
     Ok(())

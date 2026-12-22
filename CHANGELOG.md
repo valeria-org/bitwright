@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.49.0
+
+- Solve more bounded floating-point problems before building a Boolean circuit. Track rounding error through sums, products and fused multiply-add operations. Check linear contradictions with exact weights and single-input ranges with software floating point. Replay every proposed assignment on the original constraints.
+- Support wide array indices and elements in SMT-LIB sessions, including arrays with both dimensions wider than 512 bits. Functions can take and return arrays and wide words. Preserve the same function model across queries, including previously unseen arguments.
+- Keep the model stable when querying unspecified floating-point conversions such as `fp.to_ubv` on NaN. Index literal arguments within a `get-value` command and check the remaining arguments against each candidate row.
+- Speed up literal table lookups and repeated symbolic stores. Extend the [CLI comparison](compare/README.md#smt-lib-session-comparison) with rounding, division and wide-memory workloads.
+
 ## 0.48.0
 
 - Support real multiplication and symbolic division in SMT-LIB sessions with `QF_NRA` and `QF_UFNRA`. Check rational witnesses exactly, including values of function applications and division by zero. Questions that require irrational witnesses return `unknown`.

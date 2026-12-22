@@ -67,11 +67,13 @@ impl<'a, 's> State<'a, 's> {
     fn wide_slice(&mut self, pieces: &[Expr], lo: u32, len: u32) -> Result<Wide, Error> {
         let mut limbs = Vec::with_capacity(len.div_ceil(LIMB) as usize);
         let (mut pos, end) = (lo, lo + len);
+        // Keep the first piece that may still overlap the next limb. In
+        // particular a quotient arrives as one piece per bit.
+        let (mut piece, mut base) = (0, 0u32);
         while pos < end {
             let take = LIMB.min(end - pos);
             let mut limb: Option<Expr> = None;
-            let mut base = 0u32;
-            for &p in pieces {
+            while let Some(&p) = pieces.get(piece) {
                 let pw = u32::from(self.cx.width(p)?.bits());
                 let (s, e) = (pos.max(base), (pos + take).min(base + pw));
                 if s < e {
@@ -81,8 +83,12 @@ impl<'a, 's> State<'a, 's> {
                         None => part,
                     });
                 }
+                if base + pw > pos + take {
+                    break;
+                }
                 base += pw;
-                if base >= pos + take {
+                piece += 1;
+                if base == pos + take {
                     break;
                 }
             }
@@ -181,7 +187,7 @@ impl<'a, 's> State<'a, 's> {
         self.wide_add(a, &nb, one)
     }
 
-    fn wide_eq(&mut self, a: &Wide, b: &Wide) -> Result<Expr, Error> {
+    pub(super) fn wide_eq(&mut self, a: &Wide, b: &Wide) -> Result<Expr, Error> {
         let mut acc = self.cx.bool(true)?;
         for (&x, &y) in a.limbs.iter().zip(&b.limbs) {
             let e = self.cx.cmp(CmpOpExt::Eq, x, y)?;
@@ -211,7 +217,7 @@ impl<'a, 's> State<'a, 's> {
         Ok(out)
     }
 
-    fn wide_ite(&mut self, c: Expr, a: &Wide, b: &Wide) -> Result<Wide, Error> {
+    pub(super) fn wide_ite(&mut self, c: Expr, a: &Wide, b: &Wide) -> Result<Wide, Error> {
         let mut limbs = Vec::with_capacity(a.limbs.len());
         for (&x, &y) in a.limbs.iter().zip(&b.limbs) {
             limbs.push(self.cx.select(c, x, y)?);
@@ -453,30 +459,69 @@ impl<'a, 's> State<'a, 's> {
         if let Some(cached) = self.env.wide_div_cache.get(&key) {
             return Ok(cached.clone());
         }
+        let result = if let Some(pair) = self.wide_power_divide(a, b)? {
+            pair
+        } else {
+            self.wide_long_divide(a, b)?
+        };
+        self.env.wide_div_cache.insert(key, result.clone());
+        Ok(result)
+    }
+
+    /// Division by a constant zero or a power of two only needs slices.
+    fn wide_power_divide(&mut self, a: &Wide, b: &Wide) -> Result<Option<(Wide, Wide)>, Error> {
+        use crate::facts::known;
+        let mut shift = None;
+        for (i, &limb) in b.limbs.iter().enumerate() {
+            let Some(c) = self.cx.as_const(limb)? else {
+                return Ok(None);
+            };
+            match known::count_ones(&c) {
+                0 => {}
+                1 if shift.is_none() => {
+                    shift = Some(i as u32 * LIMB + known::trailing_zeros(&c));
+                }
+                _ => return Ok(None),
+            }
+        }
+        let Some(k) = shift else {
+            return Ok(Some((self.wide_fill(true, a.bits)?, a.clone())));
+        };
+        let zero = self.wide_fill(false, a.bits)?;
+        if k == 0 {
+            return Ok(Some((a.clone(), zero)));
+        }
+        let quotient = self.wide_shift_by(a, k, false, &zero)?;
+        let low = self.wide_extract(a, 0, k)?;
+        let high = self.wide_fill(false, a.bits - k)?;
+        let remainder = self.wide_concat(&high, &low)?;
+        Ok(Some((quotient, remainder)))
+    }
+
+    fn wide_long_divide(&mut self, a: &Wide, b: &Wide) -> Result<(Wide, Wide), Error> {
         let n = a.bits;
-        // One bit more: the remainder shifted up by a bit may reach twice the divisor.
-        let zero = self.cx.bool(false)?;
-        let mut divisor = b.limbs.clone();
-        divisor.push(zero);
-        let divisor = self.wide_slice(&divisor, 0, n + 1)?;
-        let mut rest = self.wide_fill(false, n + 1)?;
+        // A remainder never exceeds the dividend prefix consumed so far.
+        // Bringing down another bit stays within n bits, even for b = 0.
+        let complement = self.wide_not(b)?;
+        let one = self.cx.bool(true)?;
+        let mut rest = self.wide_fill(false, n)?;
+        let mut pieces = Vec::with_capacity(rest.limbs.len() + 1);
         let mut quotient = Vec::with_capacity(n as usize);
         for i in (0..n).rev() {
-            let bit = self.wide_extract(a, i, 1)?.limbs[0];
-            let mut shifted = vec![bit];
-            shifted.extend(rest.limbs.iter().copied());
-            let shifted = self.wide_slice(&shifted, 0, n + 1)?;
-            let below = self.wide_ult(&shifted, &divisor)?;
-            let less = self.wide_sub(&shifted, &divisor)?;
-            rest = self.wide_ite(below, &shifted, &less)?;
-            quotient.push(self.cx.un(UnOp::Not, below)?);
+            let bit =
+                self.cx
+                    .extract(a.limbs[(i / LIMB) as usize], (i % LIMB) as u16, Width::W1)?;
+            pieces.clear();
+            pieces.push(bit);
+            pieces.extend_from_slice(&rest.limbs);
+            let shifted = self.wide_slice(&pieces, 0, n)?;
+            // shifted + !b + 1 carries out exactly when shifted >= b.
+            let (difference, fits) = self.wide_add_carry(&shifted, &complement, one)?;
+            rest = self.wide_ite(fits, &difference, &shifted)?;
+            quotient.push(fits);
         }
         quotient.reverse();
         let quotient = self.wide_slice(&quotient, 0, n)?;
-        let rest = self.wide_extract(&rest, 0, n)?;
-        self.env
-            .wide_div_cache
-            .insert(key, (quotient.clone(), rest.clone()));
         Ok((quotient, rest))
     }
 

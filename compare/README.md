@@ -317,7 +317,13 @@ Use `--suite real-products` for fourteen scripts with real multiplication,
 symbolic division, strict bounds, polynomial identities, scoped constraints
 and function applications. This suite requires v0.48.0 or later.
 
-`--suite all` runs all thirteen groups. Numeric sessions require v0.38.0 or
+Use `--suite numeric` for eighteen scripts with bounded floating-point
+arithmetic and arrays indexed by words of 513 to 1,024 bits. These cover
+rounding error, simultaneous inequalities, reciprocals, division chains,
+high address bits and array arguments to functions. The full suite needs
+v0.49.0 or later.
+
+`--suite all` runs all fourteen groups. Numeric sessions require v0.38.0 or
 later. Use v0.39.0 or later as a baseline for the function sessions and
 v0.40.0 or later for integer arrays. Mixed integer and real sessions
 require v0.41.0 or later.

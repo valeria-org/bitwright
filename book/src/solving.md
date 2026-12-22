@@ -58,13 +58,33 @@ says which:
    and can reuse a refutation for a larger slice. For slices with arrays,
    including functions stored as tables, this cache holds only refutations.
    Replaying a satisfying assignment would also require the array entries.
-5. **Finite orders** (`Config::orders`, enabled by default) collapse mutually
+5. **Floating-point bounds** (`DecidedBy::Roundoff`). For a conjunction
+   of comparisons, asserted lower and upper bounds can establish that an
+   input is finite. A negated comparison alone cannot exclude NaN.
+   For example, if `x`, `y` and `z` are binary32 values between −1 and 1,
+   how far apart can the two groupings of `x + y + z` be? Their real
+   polynomials cancel. The error bounds still include the rounding of
+   all four additions. The solver rounds these bounds outward using
+   integer arithmetic and accounts for subnormal spacing.
+
+   For linear combinations, the solver can search a relaxation of several
+   inequalities together. It checks a proposed contradiction with exact
+   integer weights and replays a proposed model on the original assertions.
+   For one bounded input, it can also split the interval of finite values
+   and evaluate each operation at the relevant endpoints. Every interval
+   must exclude a solution before that comparison proves a contradiction.
+   If a denominator may be zero, the solver subdivides or falls back.
+
+   These checks apply to formats of at most 64 bits with at most 15
+   exponent bits. They use the simplification budget and are skipped in
+   strict and certificate modes.
+6. **Finite orders** (`Config::orders`, enabled by default) collapse mutually
    ordered terms, propagate signed or unsigned bounds, and follow definitions
    whose inputs have a unique value. Modular offsets keep track of wraparound.
    For up to 128 variables with at most 128 possible values each, a search
    can remove values without a compatible partner and branch on the smallest
    remaining domain.
-6. **Equality and arrays** (`Config::congruence`, enabled by default) combine
+7. **Equality and arrays** (`Config::congruence`, enabled by default) combine
    Boolean search with congruence closure. Equal arguments force equal
    function results. When a branch violates this rule, its supporting
    equalities explain the conflict. On conjunctions of array equalities
@@ -99,26 +119,30 @@ says which:
    result. If no output can differ even with this extra freedom, the
    original disjunction is unsatisfiable. The individual checks share
    a SAT solver and retain the clauses learned on earlier outputs.
-7. **Boolean clauses** in a large conjunction can go directly to the native
+8. **Boolean clauses** in a large conjunction can go directly to the native
    SAT solver. When positive clauses need one choice each and pairwise
    exclusions group the choices into mutually exclusive sets, the solver can
    assign each clause a distinct resource by bipartite matching.
-8. **A few assignments** (`Config::probes`, four by default), before any circuit. First the
+9. **A few assignments** (`Config::probes`, four by default), before any circuit. First the
    last model repaired at the level of words: a predicate that is false there is made true
    by solving it for one symbol through the operators that can be undone (an equality to
    either side, sums, exclusive ors, products by an odd constant, masks, shifts, extracts),
    the predicate with the fewest symbols still open first, so that a chain of definitions
    is followed like one. Then every symbol all ones, and values drawn from zero, one, small
-   numbers and any number. What comes of it is evaluated: a hit is a model for microseconds.
-9. **2-adic Hensel lifting** (`Config::hensel`, on by default). When a slice is a causal
+   numbers and other values. On floating-point expressions, the probes
+   can sample adjacent values near a bound or balance powers of two in a
+   chain of products or quotients. For a table of constants, they can try
+   different indices in successive fields of the input. The solver
+   evaluates the original assertions before it accepts a model.
+10. **2-adic Hensel lifting** (`Config::hensel`, on by default). When a slice is a causal
    T-function system over `1..=512`-bit words, bit-by-bit root lifting from the low bit up
    either produces a model or proves unsatisfiability directly without bit-blasting
    (`DecidedBy::Hensel`).
-10. **A quick search** (1,000 conflicts by default) on a circuit the solver keeps: each
+11. **A quick search** (1,000 conflicts by default) on a circuit the solver keeps: each
    assertion is built once, and what one search learns the next ones use. Uninterpreted
    extension operations are handled natively through Ackermann functional-consistency axioms,
    declared injectivity, and lazy point-evaluation (`ExtOp::eval`) CEGAR refinement.
-11. **The prover**: definitions solved (`x == t` puts `t` for `x`, including invertible
+12. **The prover**: definitions solved (`x == t` puts `t` for `x`, including invertible
    extensions and split-register `concat` equations), the simplifier with its word-level
    procedures, then a circuit and a search of its own (with Wallace-tree 3:2 carry-save
    blasting for multi-operand sums and products).

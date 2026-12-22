@@ -4,6 +4,7 @@
 use core::fmt::{self, Write};
 
 use super::import::arithmetic::Work;
+use super::import::wide_arrays::{Part, Shape as WideShape, Validation};
 use super::import::{
     AppFunction, ArraySort, CellSort, Env, EnvMark, Sort, State, Sx, Tok, Val, check,
 };
@@ -351,14 +352,14 @@ impl<'a> Session<'a> {
             let env_mark = self.env.mark();
             let said = self.command(&sx, top);
             if said.is_ok()
-                && self.env.arithmetic.is_some()
+                && (self.env.arithmetic.is_some() || self.env.wide_arrays.query_read)
                 && sx
                     .list(top)
                     .and_then(|k| k.first())
                     .and_then(|&id| sx.sym(id))
                     == Some("get-value")
             {
-                // Arithmetic queries can simplify branches in the current
+                // Numeric conditionals and wide addresses may use the current
                 // model. Their temporary bindings must stay local.
                 self.env.forget(&env_mark);
             } else if said.is_ok() {
@@ -623,6 +624,15 @@ impl<'a> Session<'a> {
                         );
                     }
                 }
+                for (name, at, shape) in self.env.wide_arrays.symbols.clone() {
+                    let value = self.wide_array_text(at, shape)?;
+                    let _ = write!(
+                        text,
+                        "\n  (define-fun {} () {} {value})",
+                        Symbol(&name),
+                        SortText(Sort::WideArray(shape), &self.env.sort_journal)
+                    );
+                }
                 for name in self.env.uf_journal.clone() {
                     if let Some(defn) = self.uf_model_text(&name)? {
                         text.push_str("\n  ");
@@ -638,22 +648,21 @@ impl<'a> Session<'a> {
                     return Err(sx.err(args[0], "expected a list of terms"));
                 };
                 self.need(Status::Sat, "no model: the last check was not sat")?;
+                self.env.wide_arrays.query_read = false;
                 let mut vals = Vec::with_capacity(terms.len());
-                let mut wides: Vec<(usize, super::import::Wide)> = Vec::new();
+                // Never retain an index across commands or scope changes.
+                let index = std::cell::OnceCell::new();
+                let indexed = terms.len() >= 8 && self.env.apps.len() >= 8;
                 for &t in terms {
                     let mut state = State::new(self.cx, &mut self.env);
                     state.model = Some(&self.solver);
+                    state.query_rows = indexed.then_some(&index);
                     let val = state.term(sx, t)?;
-                    if let Val::Wide(at) = val {
-                        // Its limbs are read when the others are.
-                        wides.push((vals.len(), self.env.wides[at as usize].clone()));
-                        let zero = self.cx.bool(false)?;
-                        vals.push((t, val, zero));
-                        continue;
-                    }
                     if matches!(
                         val,
-                        Val::ArrNode(..)
+                        Val::Wide(..)
+                            | Val::ArrNode(..)
+                            | Val::WideArray(..)
                             | Val::Arithmetic(_)
                             | Val::Abstract(..)
                             | Val::IntArray(_)
@@ -670,6 +679,11 @@ impl<'a> Session<'a> {
                 // A term read here for the first time (an application of a function, an
                 // array read where arrays are compared) is tied to the others by what
                 // reading it asserted: the model has to satisfy that too.
+                if self.env.wide_arrays.query_read && !self.env.out.assertions.is_empty() {
+                    return Err(Error::Unsupported(
+                        "new side constraints in a model-dependent wide array query".into(),
+                    ));
+                }
                 if self.sides()? {
                     let assumptions = self.assumptions.clone();
                     if self.check(&assumptions)? != Status::Sat {
@@ -683,8 +697,27 @@ impl<'a> Session<'a> {
                         item.2 = e;
                     }
                 }
+                // Evaluate all scalar answers, including every limb of a
+                // wide answer, in one traversal of the final model. A shared
+                // subexpression then costs the same as a single reference.
+                let mut roots = Vec::with_capacity(vals.len());
+                for &(_, val, e) in &vals {
+                    if let Val::Wide(at) = val {
+                        roots.extend_from_slice(&self.env.wides[at as usize].limbs);
+                    } else if val.expr().is_some() {
+                        roots.push(e);
+                    }
+                }
+                let answers = if roots.is_empty() {
+                    Vec::new()
+                } else {
+                    self.solver
+                        .values(self.cx, &roots)?
+                        .ok_or_else(|| sx.err(args[0], "no model"))?
+                };
+                let mut values = answers.as_slice();
                 let mut parts = Vec::with_capacity(terms.len());
-                for (k, (t, val, e)) in vals.into_iter().enumerate() {
+                for (t, val, _) in vals {
                     if let Val::IntArray(i) = val {
                         let value = self
                             .env
@@ -715,11 +748,16 @@ impl<'a> Session<'a> {
                         parts.push(format!("({} {value})", sx.text(t)));
                         continue;
                     }
-                    if let Some((_, wide)) = wides.iter().find(|(at, _)| *at == k) {
-                        let wide = wide.clone();
-                        let Some(value) = self.wide_text(&wide)? else {
-                            return Err(sx.err(t, "no model"));
-                        };
+                    if let Val::Wide(at) = val {
+                        let count = self.env.wides[at as usize].limbs.len();
+                        let (limbs, tail) = values.split_at(count);
+                        values = tail;
+                        let value = Self::literal(limbs);
+                        parts.push(format!("({} {value})", sx.text(t)));
+                        continue;
+                    }
+                    if let Val::WideArray(at, shape) = val {
+                        let value = self.wide_array_text(at, shape)?;
                         parts.push(format!("({} {value})", sx.text(t)));
                         continue;
                     }
@@ -730,15 +768,17 @@ impl<'a> Session<'a> {
                         parts.push(format!("({} {value})", sx.text(t)));
                         continue;
                     }
-                    let Some(v) = self.solver.value(self.cx, e)? else {
+                    let Some((v, tail)) = values.split_first() else {
                         return Err(sx.err(t, "no model"));
                     };
+                    values = tail;
                     parts.push(format!(
                         "({} {})",
                         sx.text(t),
-                        Value(scalar_sort(val, v.width()), &v, &self.env.sort_journal)
+                        Value(scalar_sort(val, v.width()), v, &self.env.sort_journal)
                     ));
                 }
+                debug_assert!(values.is_empty());
                 Ok(Some(format!("({})", parts.join(" "))))
             }
             Some("get-unsat-core") => {
@@ -916,11 +956,15 @@ impl<'a> Session<'a> {
 
     /// The value of a wide bit-vector in the model, as a literal.
     fn wide_text(&mut self, wide: &super::import::Wide) -> Result<Option<String>, Error> {
-        let mut bits = Vec::with_capacity(wide.bits as usize);
-        for &limb in &wide.limbs {
-            let Some(v) = self.solver.value(self.cx, limb)? else {
-                return Ok(None);
-            };
+        Ok(self
+            .solver
+            .values(self.cx, &wide.limbs)?
+            .map(|values| Self::literal(&values)))
+    }
+
+    fn literal(values: &[BitVec]) -> String {
+        let mut bits = Vec::new();
+        for v in values {
             bits.extend((0..v.width().bits()).map(|i| v.bit(i) == Some(true)));
         }
         let mut text = String::with_capacity(bits.len() / 4 + 2);
@@ -937,7 +981,56 @@ impl<'a> Session<'a> {
             text.push_str("#b");
             text.extend(bits.iter().rev().map(|&b| if b { '1' } else { '0' }));
         }
-        Ok(Some(text))
+        text
+    }
+
+    fn wide_array_text(&mut self, at: u32, shape: WideShape) -> Result<String, Error> {
+        let mut arrays = Vec::new();
+        for &a in &self.env.wide_arrays.terms[at as usize] {
+            let value = self
+                .solver
+                .array_value(self.cx, a)?
+                .ok_or_else(|| Error::Unsupported("no array model".into()))?;
+            arrays.push(value);
+        }
+        let indices: std::collections::BTreeSet<_> = arrays
+            .iter()
+            .flat_map(|arr| {
+                arr.entries
+                    .iter()
+                    .filter_map(|(&k, &v)| (v != arr.default).then_some(k))
+            })
+            .collect();
+        let names = &self.env.sort_journal;
+        let element = |parts: &[BitVec]| match shape.element {
+            Part::Native(cell) => Value(cell.sort(), &parts[0], names).to_string(),
+            Part::Wide(_) => Self::literal(parts),
+        };
+        let default = arrays.iter().map(|a| a.default).collect::<Vec<_>>();
+        let mut term = "(store ".repeat(indices.len());
+        let _ = write!(
+            term,
+            "((as const {}) {})",
+            SortText(Sort::WideArray(shape), names),
+            element(&default)
+        );
+        for index in indices {
+            let key = match shape.index {
+                Part::Native(cell) => Value(cell.sort(), &index, names).to_string(),
+                Part::Wide(bits) => Self::literal(
+                    self.env
+                        .wide_arrays
+                        .coordinates(&self.solver, bits)?
+                        .key(&index)?,
+                ),
+            };
+            let parts = arrays
+                .iter()
+                .map(|a| *a.entries.get(&index).unwrap_or(&a.default))
+                .collect::<Vec<_>>();
+            let _ = write!(term, " {key} {})", element(&parts));
+        }
+        Ok(term)
     }
 
     fn check(&mut self, assumptions: &[Expr]) -> Result<Status, Error> {
@@ -945,6 +1038,57 @@ impl<'a> Session<'a> {
         let deadline = self
             .limit
             .map(|(clock, ticks)| Deadline::new(clock, clock.now_ticks().saturating_add(ticks)));
+        if !self.env.wide_arrays.begin_check() {
+            return self.solve_once(assumptions, deadline);
+        }
+        use crate::prove::Unknown;
+        for round in 0..32 {
+            self.last_objectives = None;
+            let status = if round == 0
+                && self.objectives.is_empty()
+                && self
+                    .env
+                    .wide_trial(self.cx, &mut self.solver, assumptions, deadline)?
+            {
+                self.last_objectives = Some(Vec::new());
+                Status::Sat
+            } else {
+                self.solve_once(assumptions, deadline)?
+            };
+            if status != Status::Sat {
+                return Ok(status);
+            }
+            match self
+                .env
+                .wide_arrays
+                .validate(self.cx, &self.solver, deadline)
+            {
+                Ok(Validation::Valid) => return Ok(Status::Sat),
+                Ok(Validation::Refine(lemmas)) => {
+                    for e in lemmas {
+                        self.assert_side(e)?;
+                    }
+                }
+                Ok(Validation::Expired) => {
+                    return Ok(self.solver.arithmetic_unknown(Unknown::Deadline));
+                }
+                Err(e) => {
+                    return Ok(self
+                        .solver
+                        .arithmetic_unknown(Unknown::Unsupported(e.to_string())));
+                }
+            }
+        }
+        Ok(self.solver.arithmetic_unknown(Unknown::Unsupported(
+            "wide array address refinement limit".into(),
+        )))
+    }
+
+    fn solve_once(
+        &mut self,
+        assumptions: &[Expr],
+        deadline: Option<Deadline<'_>>,
+    ) -> Result<Status, Error> {
         if self.objectives.is_empty() {
             let status = if let Some(theory) = &mut self.env.arithmetic {
                 let mut work = Work::new(self.solver.config().prove.max_propagations, deadline);
@@ -1058,6 +1202,7 @@ impl<'a> Session<'a> {
     /// An error unless the last check answered `want`.
     fn need(&self, want: Status, message: &str) -> Result<(), Error> {
         if self.solver.status() == Some(&want)
+            && (want != Status::Sat || self.env.wide_arrays.valid())
             && (want != Status::Sat || self.env.arithmetic.as_ref().is_none_or(|t| t.interpreted()))
         {
             Ok(())
@@ -1102,6 +1247,111 @@ impl<'a> Session<'a> {
         Ok(Some(term))
     }
 
+    /// Render a function whose rows contain arrays or wide values. All
+    /// ordinary words and limbs share one traversal. Materialize each
+    /// distinct native array expression once per declared sort.
+    fn composite_body(&mut self, name: &str, uf: &super::import::Uf) -> Result<String, Error> {
+        let apps: Vec<_> = self
+            .env
+            .apps
+            .iter()
+            .filter(|a| matches!(&a.function, AppFunction::Declared(n) if n == name))
+            .map(|a| (a.args.clone(), a.result))
+            .collect();
+        let mut roots = Vec::new();
+        for (args, value) in &apps {
+            for v in args.iter().chain([value]) {
+                if let Val::Wide(i) = *v {
+                    roots.extend_from_slice(&self.env.wides[i as usize].limbs);
+                } else if let Some(e) = v.expr() {
+                    roots.push(e);
+                }
+            }
+        }
+        let missing = || Error::Unsupported("no function model".into());
+        let values = self.solver.values(self.cx, &roots)?.ok_or_else(missing)?;
+        let mut rest = values.as_slice();
+        let names = &self.env.sort_journal;
+        let default = match uf.result {
+            Sort::WideArray(shape) => {
+                let zero = match shape.element {
+                    Part::Native(cell) => {
+                        Value(cell.sort(), &BitVec::zero(cell.width()), names).to_string()
+                    }
+                    Part::Wide(bits) => format!("(_ bv0 {bits})"),
+                };
+                format!("((as const {}) {zero})", SortText(uf.result, names))
+            }
+            Sort::Array(shape) => {
+                let zero = BitVec::zero(shape.element.width());
+                format!(
+                    "((as const {}) {})",
+                    SortText(uf.result, names),
+                    Value(shape.element.sort(), &zero, names)
+                )
+            }
+            Sort::Wide(bits) => format!("(_ bv0 {bits})"),
+            sort => {
+                let zero = match sort {
+                    Sort::Fp(f) => f.zero(false),
+                    _ => BitVec::zero(CellSort::of(sort).expect("checked function sort").width()),
+                };
+                Value(sort, &zero, names).to_string()
+            }
+        };
+        let mut arrays = std::collections::HashMap::new();
+        let mut text = |value: Val, sort| -> Result<String, Error> {
+            match value {
+                Val::WideArray(i, shape) => self.wide_array_text(i, shape),
+                Val::ArrNode(arr, shape) => {
+                    // The same native node can encode Bool and BV1 arrays.
+                    let entry = arrays.entry((arr, shape));
+                    let cached = match entry {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(self.array_text(arr, shape)?.ok_or_else(missing)?)
+                        }
+                    };
+                    Ok(cached.clone())
+                }
+                Val::Wide(i) => {
+                    let count = self.env.wides[i as usize].limbs.len();
+                    let (limbs, tail) = rest.split_at(count);
+                    rest = tail;
+                    Ok(Self::literal(limbs))
+                }
+                _ => {
+                    let (bv, tail) = rest.split_first().ok_or_else(missing)?;
+                    rest = tail;
+                    Ok(Value(sort, bv, &self.env.sort_journal).to_string())
+                }
+            }
+        };
+        let mut body = String::new();
+        let mut rows = std::collections::HashSet::new();
+        for (args, result) in apps {
+            let mut tests = Vec::with_capacity(args.len());
+            for (i, (&arg, &sort)) in args.iter().zip(&uf.params).enumerate() {
+                tests.push(format!("(= x!{i} {})", text(arg, sort)?));
+            }
+            let value = text(result, uf.result)?;
+            if value == default {
+                continue;
+            }
+            let guard = if tests.len() == 1 {
+                tests.remove(0)
+            } else {
+                format!("(and {})", tests.join(" "))
+            };
+            if rows.insert(guard.clone()) {
+                let _ = write!(body, "(ite {guard} {value} ");
+            }
+        }
+        body.push_str(&default);
+        body.extend(std::iter::repeat_n(')', rows.len()));
+        Ok(body)
+    }
+
     /// Formats a `define-fun` table for a declared uninterpreted function in the current model.
     fn uf_model_text(&mut self, name: &str) -> Result<Option<String>, Error> {
         let Some(uf) = self.env.ufs.get(name).cloned() else {
@@ -1120,7 +1370,7 @@ impl<'a> Session<'a> {
             }
             let _ = write!(params_str, "(x!{i} {})", sort_text(ps));
         }
-        let ret_str = sort_text(uf.result);
+        let ret_str = sort_text(uf.result).to_string();
 
         if let Some(theory) = &self.env.arithmetic {
             let body = theory.function_body(name, &uf, names);
@@ -1161,66 +1411,65 @@ impl<'a> Session<'a> {
             return Ok(Some(text));
         }
 
-        // Collect distinct evaluated application rows `(arg_conds_key, cond_str, result_str)`.
-        let apps: Vec<(Vec<Val>, Val)> = self
+        if uf
+            .params
+            .iter()
+            .chain([&uf.result])
+            .any(|s| matches!(s, Sort::Array(_) | Sort::Wide(_) | Sort::WideArray(_)))
+        {
+            let body = self.composite_body(name, &uf)?;
+            return Ok(Some(format!(
+                "(define-fun {} ({params_str}) {ret_str} {body})",
+                Symbol(name)
+            )));
+        }
+        // Congruence makes each tuple single-valued. Read all observed rows
+        // in one traversal and use the same zero default as apply_uf.
+        let roots: Vec<_> = self
             .env
             .apps
             .iter()
             .filter(|a| matches!(&a.function, AppFunction::Declared(n) if n == name))
-            .map(|a| (a.args.clone(), a.result))
+            .flat_map(|app| app.args.iter().chain([&app.result]))
+            .map(|v| v.expr().expect("scalar function application"))
             .collect();
-        let mut rows: Vec<(Vec<u128>, String, String)> = Vec::new();
-        let mut seen_keys: Vec<Vec<(Sort, BitVec)>> = Vec::new();
-        for (args, res) in apps {
-            let Some(re) = res.expr() else { continue };
-            let Some(rv) = self.solver.value(self.cx, re)? else {
+        let values = self
+            .solver
+            .values(self.cx, &roots)?
+            .ok_or_else(|| Error::Unsupported("no function model".into()))?;
+        let default = default_val(uf.result);
+        let mut body = String::new();
+        let mut seen = std::collections::HashSet::new();
+        for row in values.chunks_exact(uf.params.len() + 1) {
+            let (result, args) = row.split_last().expect("result follows arguments");
+            if *result == default {
                 continue;
-            };
-            let mut key: Vec<(Sort, BitVec)> = Vec::with_capacity(args.len());
-            let mut conds: Vec<String> = Vec::with_capacity(args.len());
-            let mut ok = true;
-            for (i, (&av, &ps)) in args.iter().zip(&uf.params).enumerate() {
-                let Some(ae) = av.expr() else {
-                    ok = false;
-                    break;
-                };
-                let Some(mut bv) = self.solver.value(self.cx, ae)? else {
-                    ok = false;
-                    break;
-                };
+            }
+            let mut key = Vec::with_capacity(args.len());
+            let mut conds = Vec::with_capacity(args.len());
+            for (i, (&bv, &ps)) in args.iter().zip(&uf.params).enumerate() {
                 if let Sort::Fp(f) = ps
                     && f.test(crate::fp::FpTest::Nan, &bv).unwrap_or(false)
                 {
-                    bv = f.nan();
+                    key.push(f.nan());
                     conds.push(format!("(fp.isNaN x!{i})"));
                 } else {
+                    key.push(bv);
                     conds.push(format!("(= x!{i} {})", Value(ps, &bv, names)));
                 }
-                key.push((ps, bv));
             }
-            if !ok || seen_keys.contains(&key) {
+            if !seen.insert(key) {
                 continue;
             }
-            seen_keys.push(key);
             let cond = if conds.len() == 1 {
                 conds.remove(0)
             } else {
                 format!("(and {})", conds.join(" "))
             };
-            let res_str = Value(uf.result, &rv, names).to_string();
-            rows.push((Vec::new(), cond, res_str));
+            let _ = write!(body, "(ite {cond} {} ", Value(uf.result, result, names));
         }
-        let body = if let Some((_, _, last_res)) = rows.pop() {
-            let mut acc = last_res;
-            for (_, cond, res_str) in rows.into_iter().rev() {
-                if res_str != acc {
-                    acc = format!("(ite {cond} {res_str} {acc})");
-                }
-            }
-            acc
-        } else {
-            Value(uf.result, &default_val(uf.result), names).to_string()
-        };
+        let _ = write!(body, "{}", Value(uf.result, &default, names));
+        body.extend(std::iter::repeat_n(')', seen.len()));
         Ok(Some(format!(
             "(define-fun {} ({params_str}) {ret_str} {body})",
             Symbol(name)
@@ -1315,6 +1564,12 @@ impl fmt::Display for SortText<'_> {
             Sort::Fp(format) => write!(f, "(_ FloatingPoint {} {})", format.eb(), format.sb()),
             Sort::Bv(w) => write!(f, "(_ BitVec {})", w.bits()),
             Sort::Wide(n) => write!(f, "(_ BitVec {n})"),
+            Sort::WideArray(shape) => write!(
+                f,
+                "(Array {} {})",
+                SortText(shape.index.sort(), self.1),
+                SortText(shape.element.sort(), self.1)
+            ),
             Sort::Array(shape) => write!(
                 f,
                 "(Array {} {})",

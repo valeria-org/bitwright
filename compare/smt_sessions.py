@@ -642,6 +642,74 @@ def nonlinear_sessions():
     ], "su" * 32)
 
 
+def numeric_sessions():
+    def fp(bits):
+        return f"((_ to_fp 8 24) #x{bits:08x})"
+
+    one, two = fp(0x3f800000), fp(0x40000000)
+    for mode in ("RNE", "RTP", "RTN"):
+        # The four additions incur at most one binary32 spacing apiece.
+        # With |x| <= 1, each spacing is at most 2^-22. A final subtraction
+        # of the rounded sums cannot produce a positive gap above 2^-18.
+        body = declarations(3, "Float32")
+        for i in range(3):
+            body.append(f"(assert (fp.leq (fp.neg {one}) x{i} {one}))")
+        lhs = f"(fp.add {mode} (fp.add {mode} x0 x1) x2)"
+        rhs = f"(fp.add {mode} x0 (fp.add {mode} x1 x2))"
+        body.append(f"(assert (fp.lt {fp(0x36800000)} (fp.sub {mode} {lhs} {rhs})))")
+        yield Session(f"rounding-{mode}", "QF_FP", body, "u")
+
+        # x=3.5, y=0 satisfies the first two lower bounds. Raising both
+        # to 6 is impossible because the sum stays close to 2*x <= 8.
+        body = declarations(2, "Float32")
+        for i in range(2):
+            body.append(f"(assert (fp.leq {fp(0xc0800000)} x{i} {fp(0x40800000)}))")
+        for lower in (fp(0x40400000), fp(0x40c00000)):
+            for op in ("add", "sub"):
+                body.append(f"(assert (fp.leq {lower} (fp.{op} {mode} x0 x1)))")
+            body.append("(check-sat)")
+            if lower == fp(0x40400000):
+                body.append("(push 1)")
+        body += ["(pop 1)", "(check-sat)"]
+        yield Session(f"linear-float-{mode}", "QF_FP", body, "sus")
+
+        # The exact real minimum is 2. On [0.5,2] each rounding error
+        # is below 2^-20, so a rounded result below 1.75 is impossible.
+        body = declarations(1, "Float32")
+        body += [f"(assert (fp.leq {fp(0x3f000000)} x0 {two}))",
+                 f"(assert (fp.lt (fp.add {mode} x0 (fp.div {mode} {one} x0)) {fp(0x3fe00000)}))"]
+        yield Session(f"reciprocal-{mode}", "QF_FP", body, "u")
+
+    for n in (6, 18, 36):
+        # x0 = 1.5 * 2^n, every divisor = 2.
+        body = declarations(n + 1, "Float32")
+        out = "x0"
+        for i in range(1, n + 1):
+            body.append(f"(assert (fp.lt {one} x{i}))")
+            out = f"(fp.div RNE {out} x{i})"
+        body.append(f"(assert (fp.eq {out} {fp(0x3fc00000)}))")
+        yield Session(f"reductions-{n}", "QF_FP", body)
+
+    for width in (513, 769, 1024):
+        # A wrong truncation at 512 bits would merge the two addresses.
+        word = f"(_ BitVec {width})"
+        array = f"(Array {word} (_ BitVec 8))"
+        low, high = bv(1, width), bv((1 << (width - 1)) + 1, width)
+        body = [f"(declare-const a {array})",
+                f"(assert (= (select a {low}) #x01))",
+                f"(assert (= (select a {high}) #x02))", "(check-sat)", "(push 1)",
+                f"(assert (= (select (store a {low} #x03) {high}) #x03))",
+                "(check-sat)", "(pop 1)", "(check-sat)"]
+        yield Session(f"wide-address-{width}", "QF_ABV", body, "sus")
+
+        # Store the already selected value. Extensional equality forces
+        # the two function results to agree at every index.
+        body = [f"(declare-const a {array})", f"(declare-const k {word})",
+                f"(declare-fun f ({array}) {array})",
+                "(assert (distinct (f a) (f (store a k (select a k)))))"]
+        yield Session(f"memory-function-{width}", "QF_AUFBV", body, "u")
+
+
 def real_product_sessions():
     """Solve exact real product, quotient, inequality and congruence problems."""
     xy = ["(declare-const x Real)", "(declare-const y Real)"]
@@ -843,7 +911,7 @@ def main():
     parser.add_argument("--z3", help="Optional reference executable")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=5)
-    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "scheduling", "discrete", "closure", "memory", "real-products", "all"], default="default")
+    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "scheduling", "discrete", "closure", "memory", "real-products", "numeric", "all"], default="default")
     parser.add_argument("--cpu", action="store_true", help="Use child process CPU seconds on Linux")
     parser.add_argument("--jsonl", type=Path)
     args = parser.parse_args()
@@ -878,6 +946,8 @@ def main():
         cases.extend(memory_sessions())
     if args.suite in ("real-products", "all"):
         cases.extend(real_product_sessions())
+    if args.suite in ("numeric", "all"):
+        cases.extend(numeric_sessions())
     commands = {"candidate": [args.candidate, "solve"]}
     if args.baseline:
         commands["baseline"] = [args.baseline, "solve"]

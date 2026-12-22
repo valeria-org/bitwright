@@ -6,6 +6,8 @@ use super::{Atom, Factors, Form, Number, Range, Unknown, Work};
 
 #[path = "bernstein.rs"]
 mod bernstein;
+#[path = "order.rs"]
+mod order;
 
 const COLUMNS: usize = 128;
 const FACTS: usize = 64;
@@ -232,9 +234,12 @@ pub(super) fn refutes(
             })
             .min_by_key(|&x| bounds[x].lo.is_some() && bounds[x].hi.is_some());
         if let Some(x) = pivot {
-            bounds[x] = initial[x];
-            return bernstein::refutes(facts, &bounds, rows, relaxation, work, cap, &mut room);
+            let previous = std::mem::replace(&mut bounds[x], initial[x]);
+            if bernstein::refutes(facts, &bounds, rows, relaxation, work, cap, &mut room)? {
+                return Ok(true);
+            }
+            bounds[x] = previous;
         }
     }
-    Ok(false)
+    order::refutes(facts, &bounds, rows, work)
 }

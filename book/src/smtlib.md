@@ -90,14 +90,19 @@ For bit-vector questions the session uses the stages described in
 [Solving](solving.md). It can reuse a circuit and earlier assignments between
 checks. An unsatisfiable core can contain redundant assertions.
 
-- **Uninterpreted functions and sorts** (`QF_UF` and `QF_UFBV`).
+- **Uninterpreted functions and sorts** (`QF_UF`, `QF_UFBV` and `QF_AUFBV`).
   Each `(declare-sort U 0)` introduces a distinct sort. Its elements have
   opaque 64-bit identifiers inside the solver. A `define-sort` alias keeps
   the identity of the original sort. Models print abstract values with
   their sort, including arguments and results of functions. Supported
   functions with a scalar result and an argument tuple of at most 512 bits
   can use a private read-only array. Other supported signatures use
-  pairwise consistency constraints.
+  pairwise consistency constraints. In word and array sessions a function
+  can also take or return a wide bit-vector or a supported array. For
+  example, if `f` takes an array, `(f a)` and
+  `(f (store a i (select a i)))` must agree. The solver compares arrays
+  by their contents and uses the same interpretation for `get-model`
+  and subsequent `get-value` calls on that model.
 
   A finite set of named values can sometimes suffice to prove a
   contradiction. Suppose `a`, `b`, `c` and `d` are distinct and the
@@ -109,7 +114,7 @@ checks. An unsatisfiable core can contain redundant assertions.
   names preserves every clause, including the assumptions. An unfinished
   search leaves the question to the ordinary equality solver.
 - **Arrays** (`QF_AX` and `QF_ABV`). Indices and elements may be Boolean,
-  native bit-vector or declared sorts. The session handles `select`, `store`,
+  bit-vector or declared sorts. The session handles `select`, `store`,
   equality, `distinct` and `ite`. Extensional equality requires agreement
   at every relevant index. Disequality needs a witness where the two
   arrays differ. A constant array written with `as const` needs a Boolean
@@ -133,10 +138,16 @@ checks. An unsatisfiable core can contain redundant assertions.
   (`bvadd`, `bvsub`, `bvneg`, the orders), a choice of limbs (shifts, rotations, `concat`,
   `extract`, the extensions, `repeat`), a sum of limb products (`bvmul`) or the schoolbook
   division (`bvudiv`, `bvurem`, `bvsdiv`, `bvsrem`, `bvsmod`: a circuit of as many steps as
-  bits, which answers at values and is slow to reason about). A function, an array or a
-  quantifier over them is refused. `get-model`
-  and `get-value` print them whole. (A value of the library still holds 512 bits at most,
-  so `smtlib::import` refuses them as before: it lists each name with one expression.)
+  bits, which answers at values and is slow to reason about). The session also handles
+  wide indices and elements in a single array. It stores each limb of a wide element
+  in a separate native array. For wide addresses, it assigns short tags to the addresses
+  in the problem and checks that two tags agree exactly when the original addresses
+  agree. A conflict adds a constraint and triggers another check. This keeps high address
+  bits significant even for addresses that agree in the low 512 bits.
+
+  `get-model` and `get-value` print wide values whole. Quantifiers over wide
+  words remain unsupported. A native value still holds at most 512 bits, so
+  standalone `smtlib::import` continues to require a native width for each name.
 
 A term that `get-value` or `check-sat-assuming` reads for the first time (an application, a
 read of a compared array) is tied to the others before it is answered.

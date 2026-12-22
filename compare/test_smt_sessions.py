@@ -11,7 +11,7 @@ from smt_sessions import (
     Session, arithmetic_sessions, array_sessions, capacity_sessions, closure_sessions,
     discrete_sessions, division_sessions,
     function_sessions, measure, memory_sessions, mixed_sessions, nonlinear_sessions,
-    real_product_sessions, scheduling_sessions, sessions, trial,
+    numeric_sessions, real_product_sessions, scheduling_sessions, sessions, trial,
 )
 
 
@@ -50,6 +50,23 @@ class SmtSessions(unittest.TestCase):
         for case in cases:
             self.assertEqual(case.text().count("(check-sat"), len(case.expected()))
             self.assertLessEqual(set(case.answers), {"s", "u"})
+
+    def test_numeric_workloads_include_wide_addresses_and_float_scopes(self):
+        new = list(numeric_sessions())
+        self.assertEqual(len(new), 18)
+        prior = [*sessions(), *arithmetic_sessions(), *function_sessions(), *array_sessions(),
+                 *mixed_sessions(), *capacity_sessions(), *nonlinear_sessions(), *division_sessions(),
+                 *scheduling_sessions(), *discrete_sessions(), *closure_sessions(), *memory_sessions(),
+                 *real_product_sessions()]
+        self.assertEqual(len({case.name for case in prior + new}), len(prior + new))
+        self.assertEqual(sum(len(case.answers) for case in new), 30)
+        for case in new:
+            text = case.text()
+            self.assertEqual(text.count("(check-sat"), len(case.expected()))
+            self.assertEqual(text.count("(push 1)"), text.count("(pop 1)"))
+            self.assertIn(case.logic, {"QF_FP", "QF_ABV", "QF_AUFBV"})
+            if case.name.startswith(("wide-address-", "linear-float-")):
+                self.assertEqual(case.expected(), ["sat", "unsat", "sat"])
 
     def test_real_product_workloads_have_matching_scopes_and_answers(self):
         new = list(real_product_sessions())

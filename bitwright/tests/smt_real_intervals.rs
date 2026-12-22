@@ -164,6 +164,27 @@ fn slack_retains_a_relation_after_interval_propagation() -> Result<(), Error> {
 }
 
 #[test]
+fn positive_orders_allow_strict_slack_but_preserve_boundary_and_negative_roots() -> Result<(), Error>
+{
+    // When x is nonnegative, the square inequality entails x >= m.
+    // The expanded p is (x - m)*(v - 3*u). Both factors may vanish.
+    let out = run("(set-logic QF_NRA)
+        (declare-const x Real)(declare-const u Real)(declare-const v Real)(declare-const t Real)
+        (define-fun m () Real (* 2 t t))
+        (define-fun p () Real (+ (* x v) (* 3 m u) (- (* m v)) (- (* 3 x u))))
+        (define-fun sq () Bool (>= (* x x) (+ (* m m) (* u u))))
+        (assert (>= t 0))(assert (>= u 0))(assert (>= v (* 3 u)))
+        (check-sat-assuming ((>= x 0) sq (< p 0)))
+        (check-sat-assuming ((>= x 0) sq (> t 0) (<= (+ p (* x t t)) 0)))
+        (check-sat-assuming ((>= x 0) (= (* x x x x) (* m m m m)) (< p 0)))
+        (check-sat-assuming ((>= x 0) sq (= x 0) (= u 0) (= v 1) (= t 0) (<= (+ p (* x t t)) 0)))
+        (check-sat-assuming (sq (= x (- 2)) (= u 0) (= v 1) (= t 1) (< p 0)))
+        (check-sat-assuming ((>= x 0) sq (= x 2) (= u 0) (= v 1) (= t 1) (<= p 0)))")?;
+    assert_eq!(out, "unsat\nunsat\nunsat\nsat\nsat\nsat\n");
+    Ok(())
+}
+
+#[test]
 fn inferred_product_bound_preserves_the_affine_relation() -> Result<(), Error> {
     // Substituting y = 2 + 3*z + t gives 3*x*z + (2+x)*t.
     // The product lower bound x*y >= 0 also gives y an upper

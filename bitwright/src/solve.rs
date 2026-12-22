@@ -48,9 +48,12 @@
 mod clauses;
 pub(crate) mod domains;
 mod equality;
+mod lookups;
 #[cfg(feature = "smtlib")]
 pub(crate) use equality::array_partition;
 mod order;
+mod roundoff;
+pub(crate) mod slacks;
 mod witness;
 
 use std::collections::{HashMap, HashSet};
@@ -346,6 +349,8 @@ pub enum DecidedBy {
     IntegerProducts,
     /// Real products via exact rational witnesses and linear relaxations.
     RealProducts,
+    /// Floating-point error bounds or a checked model of a linear relaxation.
+    Roundoff,
     /// Comparisons decided as a graph of finite word orders.
     Order,
     /// Boolean search with congruence closure on equality terms.
@@ -686,20 +691,7 @@ impl Solver {
                 return Err(Error::Unsupported("an assumption must be 1 bit".into()));
             }
         }
-        let arena = cx.arena_revision().0;
-        if self.arena != Some(arena) || self.declaration_revision != cx.declaration_revision {
-            if self.arena != Some(arena) {
-                self.circuit = None;
-                self.kept_conflicts = None;
-                self.arena = Some(arena);
-            }
-            self.declaration_revision = cx.declaration_revision;
-            self.model = None;
-            self.model_prefix = 0..0;
-            self.array_model = None;
-            self.last = None;
-            self.cache = Cache::default();
-        }
+        self.bind_query_arena(cx);
         let skip = match self.reuse(cx, assumptions, deadline)? {
             witness::Reuse::Holds => {
                 self.accept_last_model();
@@ -724,6 +716,59 @@ impl Solver {
             core: d.core,
         });
         Ok(d.status)
+    }
+
+    fn bind_query_arena(&mut self, cx: &Context) {
+        let arena = cx.arena_revision().0;
+        if self.arena != Some(arena) || self.declaration_revision != cx.declaration_revision {
+            if self.arena != Some(arena) {
+                self.circuit = None;
+                self.kept_conflicts = None;
+                self.arena = Some(arena);
+            }
+            self.declaration_revision = cx.declaration_revision;
+            self.model = None;
+            self.model_prefix = 0..0;
+            self.array_model = None;
+            self.last = None;
+            self.cache = Cache::default();
+        }
+    }
+
+    /// Accept a proposed array interpretation only after every assertion
+    /// and temporary assumption holds in it.
+    #[cfg(feature = "smtlib")]
+    pub(crate) fn try_array_model(
+        &mut self,
+        cx: &mut Context,
+        assumptions: &[Expr],
+        model: Model,
+        arrays: crate::ArrayModel,
+        deadline: Option<Deadline<'_>>,
+    ) -> Result<bool, Error> {
+        let mut roots = self.assertions.clone();
+        roots.extend_from_slice(assumptions);
+        // The retained model is sorted and binds every word in the prefix.
+        // Check the completed assignment that later queries will observe.
+        let mut saved = Vec::new();
+        witness::merge(&mut saved, model);
+        let bindings = witness::project(cx, &roots, &saved)?;
+        witness::merge(&mut saved, bindings);
+        if holds_with_arrays_until(cx, &roots, &saved, &arrays, deadline)? != Some(true) {
+            return Ok(false);
+        }
+        self.bind_query_arena(cx);
+        self.model = Some(saved);
+        self.model_prefix = 0..self.assertions.len();
+        self.array_model = Some(arrays);
+        self.last = Some(Checked {
+            status: Status::Sat,
+            by: Some(DecidedBy::Congruence),
+            tier: Some(Tier::Model),
+            asked: Vec::new(),
+            core: None,
+        });
+        Ok(true)
     }
 
     fn accept_last_model(&mut self) {
@@ -1072,6 +1117,33 @@ impl Solver {
             return Ok((Err(Unknown::Deadline), None, DecidedBy::Cache, None, None));
         }
         let mut own = self.cfg.prove;
+        if !has_arrays
+            && self.cfg.backend.is_none()
+            && self.cfg.simplifier.is_none()
+            && !self.cfg.quick.is_some_and(|q| q.certificate)
+            && let Some(answer) = roundoff::trial(cx, es, &mut own, deadline)?
+        {
+            if passed(deadline) {
+                return Ok((
+                    Err(Unknown::Deadline),
+                    None,
+                    DecidedBy::Roundoff,
+                    None,
+                    None,
+                ));
+            }
+            return self.finish_slice(
+                cx,
+                es,
+                caching,
+                key,
+                named,
+                answer,
+                None,
+                DecidedBy::Roundoff,
+                Tier::Simplifier,
+            );
+        }
         if self.cfg.orders
             && !has_arrays
             && self.cfg.simplifier.is_none()
@@ -1147,6 +1219,21 @@ impl Solver {
         }
         if passed(deadline) {
             return Ok((Err(Unknown::Deadline), None, DecidedBy::Probe, None, None));
+        }
+        if has_arrays && self.cfg.probes > 0 {
+            let probed = lookups::trial(cx, es, self.cfg.probes, deadline)?;
+            if passed(deadline) {
+                return Ok((Err(Unknown::Deadline), None, DecidedBy::Probe, None, None));
+            }
+            if let Some(model) = probed {
+                return Ok((
+                    Ok(Some(model)),
+                    None,
+                    DecidedBy::Probe,
+                    Some(Tier::Model),
+                    None,
+                ));
+            }
         }
         if !has_arrays && (self.cfg.probes > 0 || self.cfg.local_search > 0) {
             let start = old.unwrap_or(&[]);
@@ -1944,17 +2031,43 @@ impl Solver {
 
     /// After [`Status::Sat`]: the value of `e` in the model (`None` otherwise).
     pub fn value(&self, cx: &mut Context, e: Expr) -> Result<Option<BitVec>, Error> {
+        Ok(self.values(cx, &[e])?.and_then(|mut values| values.pop()))
+    }
+
+    /// Replay a list of model queries as one DAG, preserving input order.
+    pub(crate) fn values(
+        &self,
+        cx: &mut Context,
+        es: &[Expr],
+    ) -> Result<Option<Vec<BitVec>>, Error> {
         let Some(m) = self.model() else {
             return Ok(None);
         };
         let arrays = self.array_model.as_deref().unwrap_or(&[]);
         if cx.any_declared() {
-            return Ok(Some(eval_in_with_arrays(cx, &[e], m, arrays)?.remove(0)));
+            return Ok(Some(eval_in_with_arrays(cx, es, m, arrays)?));
         }
         let env = FnEnv(|key: &crate::SymbolKey, w| {
             Some(witness::lookup(m, key).unwrap_or_else(|| BitVec::zero(w)))
         });
-        Ok(Some(cx.eval_with_arrays(&[e], &env, arrays)?.remove(0)))
+        Ok(Some(cx.eval_with_arrays(es, &env, arrays)?))
+    }
+
+    /// Replay many address terms in a single traversal of a checked model.
+    #[cfg(feature = "smtlib")]
+    pub(crate) fn model_values_until(
+        &self,
+        cx: &mut Context,
+        es: &[Expr],
+        deadline: Option<crate::engine::Deadline<'_>>,
+    ) -> Result<Option<Vec<BitVec>>, Error> {
+        let Some(m) = self.model() else {
+            return Ok(None);
+        };
+        let map = m.iter().map(|(k, v)| (k, *v)).collect();
+        let env = model_env(cx, es, &map)?;
+        let arrays = self.array_model.as_deref().unwrap_or(&[]);
+        cx.eval_with_arrays_until(es, &env, arrays, deadline)
     }
 
     /// After [`Status::Sat`]: the concrete value of array expression `a` in the model (`None`
@@ -4999,6 +5112,8 @@ enum ProbeHit {
 fn probe_with_best(cx: &mut Context, es: &[Expr], tries: u32) -> Result<ProbeHit, Error> {
     let mut fp_formats: crate::hash::IdMap<crate::SymbolId, crate::fp::FpFormat> =
         Default::default();
+    let mut seeds = roundoff::Seeds::default();
+    let mut reduction = None;
     for e in cx.post_order(es)? {
         let id = e.index();
         if let Some(d) = cx.fp_desc(id)
@@ -5007,6 +5122,14 @@ fn probe_with_best(cx: &mut Context, es: &[Expr], tries: u32) -> Result<ProbeHit
                 crate::fp::FpOp::FromSInt(_) | crate::fp::FpOp::FromUInt(_)
             )
         {
+            if matches!(
+                d.op,
+                crate::fp::FpOp::Lt | crate::fp::FpOp::Le | crate::fp::FpOp::Eq
+            ) {
+                seeds.observe(cx, id, d.format);
+            } else if matches!(d.op, crate::fp::FpOp::Div(_) | crate::fp::FpOp::Mul(_)) {
+                reduction = Some((id, d.format));
+            }
             let fw = d.format.width().bits();
             for c in cx.node(id).children() {
                 let cn = cx.node(c);
@@ -5030,13 +5153,21 @@ fn probe_with_best(cx: &mut Context, es: &[Expr], tries: u32) -> Result<ProbeHit
         }
     }
     let mut symbols = Vec::new();
-    for sym in cx.symbols_in(es)? {
+    let ids = cx.symbols_in(es)?;
+    let balanced = if tries >= 4
+        && reduction.is_some_and(|(_, f)| ids.iter().all(|id| fp_formats.get(id) == Some(&f)))
+    {
+        roundoff::balanced(cx, reduction, &ids)
+    } else {
+        None
+    };
+    for sym in ids {
         if let (Some(k), Some(w)) = (cx.symbol_key(sym).cloned(), cx.symbol_width(sym)) {
             let specials = fp_formats
                 .get(&sym)
                 .copied()
                 .map(crate::fp::FpFormat::special_values);
-            symbols.push((k, w, specials));
+            symbols.push((k, w, specials, seeds.scale(sym)));
         }
     }
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -5050,9 +5181,15 @@ fn probe_with_best(cx: &mut Context, es: &[Expr], tries: u32) -> Result<ProbeHit
     let mut best: Option<(usize, Model)> = None;
     for t in 0..tries {
         let model: Model = (symbols.iter().enumerate())
-            .map(|(si, (k, w, specials))| {
+            .map(|(si, (k, w, specials, scale))| {
                 let r = next();
-                let v = if let Some(sp) = specials
+                let v = if t == 3
+                    && let Some((pos, start, two)) = balanced
+                {
+                    BitVec::wrapping_from_u64(*w, if pos == si { start } else { two })
+                } else if let Some(x) = seeds.sample(*scale, si, symbols.len(), t) {
+                    BitVec::wrapping_from_u64(*w, x)
+                } else if let Some(sp) = specials
                     && !sp.is_empty()
                     && (t > 0 && (t <= 2 * sp.len() as u32 || r.is_multiple_of(2)))
                 {

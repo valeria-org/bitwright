@@ -218,3 +218,83 @@ fn binary128_relative_error_includes_exact_endpoints() {
         }
     }
 }
+
+#[cfg(all(feature = "smtlib", feature = "prove"))]
+#[test]
+fn equivalent_fp_queries_do_not_change_the_checked_model() {
+    // The first conversion is specified only by its equality to a. A new
+    // solve to handle y could silently switch to a model with a and b swapped.
+    let x = "((_ fp.to_ubv 8) RTZ x)";
+    let y = "((_ fp.to_ubv 8) RTZ y)";
+    for query in [
+        format!("(get-value ({x} {y}))"),
+        format!("(get-value ({x}))(get-value ({y}))(get-value ({x}))"),
+    ] {
+        let out = answers(&format!(
+            "(set-logic ALL)
+             (declare-const x (_ FloatingPoint 5 11))
+             (declare-const y (_ FloatingPoint 5 11))
+             (declare-const a (_ BitVec 8))
+             (declare-const b (_ BitVec 8))
+             (assert (fp.isNaN x)) (assert (= x y))
+             (assert (distinct a b))
+             (assert (bvult a #x02)) (assert (bvult b #x02))
+             (assert (= {x} a))
+             (check-sat)(get-model){query}(get-model)"
+        ));
+        let body = out.strip_prefix("sat\n(\n").expect("model");
+        let (model, rest) = body.split_once("\n)\n").expect("definitions");
+        let values = rest
+            .strip_suffix(&format!("(\n{model}\n)\n"))
+            .unwrap_or_else(|| panic!("model changed\n{out}"));
+        let a = ["#x00", "#x01"]
+            .into_iter()
+            .find(|v| model.contains(&format!("(define-fun a () (_ BitVec 8) {v})")))
+            .expect("one-bit choice");
+        for term in [x, y] {
+            assert!(values.contains(&format!("({term} {a})")), "{out}");
+        }
+    }
+}
+
+#[cfg(all(feature = "smtlib", feature = "prove"))]
+#[test]
+fn unspecified_fp_conversion_queries_preserve_freshness_and_scopes() {
+    let x = "((_ fp.to_sbv 8) RNE x)";
+    let alias = "((_ fp.to_sbv 8) RNE (_ +oo 5 11))";
+    let out = answers(&format!(
+        "(declare-const x (_ FloatingPoint 5 11))
+         (assert (= x (_ +oo 5 11)))
+         (check-sat)(get-value ({x}))(get-value ({alias}))
+         (push 1)(assert (= {x} #x2a))(check-sat)(get-value ({alias}))(pop 1)
+         (assert (= {alias} #x75))(check-sat)(get-value ({x}))"
+    ));
+    let rows: Vec<_> = out.lines().collect();
+    assert_eq!(rows.len(), 7, "{out}");
+    assert_eq!(rows[0], "sat");
+    assert_eq!(rows[1], rows[2].replace(alias, x), "{out}");
+    assert_eq!(rows[3], "sat");
+    assert_eq!(rows[4], format!("(({alias} #x2a))"));
+    assert_eq!(rows[5], "sat");
+    assert_eq!(rows[6], format!("(({x} #x75))"));
+}
+
+#[cfg(all(feature = "smtlib", feature = "prove"))]
+#[test]
+fn fp_alias_and_wide_memory_reads_can_share_a_value_request() {
+    let out = answers(
+        "(set-logic ALL)
+         (declare-const x (_ FloatingPoint 5 11))
+         (declare-const y (_ FloatingPoint 5 11))
+         (declare-const m (Array (_ BitVec 513) (_ BitVec 8)))
+         (assert (= x y)) (assert (fp.isNaN x))
+         (assert (= ((_ fp.to_ubv 8) RTZ x) #x29))
+         (assert (= (select m (_ bv0 513)) #x2b))
+         (check-sat)
+         (get-value ((select m (_ bv0 513)) ((_ fp.to_ubv 8) RTZ y)))",
+    );
+    assert_eq!(
+        out,
+        "sat\n(((select m (_ bv0 513)) #x2b) (((_ fp.to_ubv 8) RTZ y) #x29))\n"
+    );
+}
