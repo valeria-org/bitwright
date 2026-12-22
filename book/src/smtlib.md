@@ -141,6 +141,7 @@ quantifier-free fragments. Use `reset` to change logic.
 | `QF_IDL` | `Int` | `(<= (- finish start) 8)` |
 | `QF_RDL` | `Real` | `(< (- finish start) (/ 1 3))` |
 | `QF_LIA` | `Int` | `(= (+ (* 2 x) (* 3 y)) 11)` |
+| `QF_NIA` | `Int` | `(= (* width height) 84)` |
 | `QF_LRA` | `Real` | `(< (+ x (* 1.5 y)) 10)` |
 | `QF_LIRA` | `Int`, `Real` | `(= (to_int price) units)` |
 | `QF_UFIDL` | `Int` | `(<= (- (finish task) start) 8)` |
@@ -342,6 +343,40 @@ fragment, an unrepresentable literal or an oversized intermediate can
 produce a command error or `unknown`. Integer search can also reach
 a work limit. A limit never proves infeasibility. Use
 `(get-info :reason-unknown)` after an inconclusive check.
+
+#### Integer products
+
+Use `QF_NIA` for products of integer expressions. For example, find the
+dimensions of a rectangle with area 84 and perimeter 38.
+
+```smt2
+(set-logic QF_NIA)
+(declare-const width Int)
+(declare-const height Int)
+(assert (and (> width 0) (< width height)))
+(assert (= (+ width height) 19))
+(assert (= (* width height) 84))
+(check-sat)
+(get-value (width height (* width height)))
+(check-sat-assuming ((> width 7)))
+```
+
+The first check returns `sat` with width 7 and height 12. Increasing
+the width while keeping it smaller than the height is `unsat`.
+
+The solver shares products between comparisons and derives ranges
+from the current assertions and assumptions. For example, a bound
+`(* x x) <= 20` implies `-4 <= x <= 4`. When all independent inputs
+have finite bounds, a bit-vector search covers the entire range.
+The widths account for signed values and intermediate products.
+
+For open ranges the solver can try small witnesses or replace products
+with fresh integers and add consequences of the multiplication laws.
+A contradiction in this relaxation proves `unsat`. A candidate must
+satisfy the original constraints. Exhausting a trial range without a
+witness yields `unknown`. General nonlinear integer search is incomplete.
+The same limits on `div`, `mod` and numeric representation apply as for
+linear integer arithmetic.
 
 #### Mixed integers and reals
 

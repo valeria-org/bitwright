@@ -41,10 +41,11 @@ pub struct Summary {
 /// a Lean 4 theorem for `lean` to prove again, in a string) and `exit`.
 ///
 /// An explicit `set-logic` before declarations selects integer or real difference
-/// constraints (`QF_IDL`, `QF_RDL`) or linear arithmetic (`QF_LIA`, `QF_LRA`).
-/// Add uninterpreted functions and sorts with `QF_UFIDL`, `QF_UFLIA` or
-/// `QF_UFLRA`. Use `QF_ALIA` for linear integer arithmetic with arrays of sort
-/// `(Array Int Int)` or `QF_AUFLIA` to include functions over those arrays.
+/// constraints (`QF_IDL`, `QF_RDL`), linear arithmetic (`QF_LIA`, `QF_LRA`,
+/// `QF_LIRA`), or integer products (`QF_NIA`, incomplete on open domains).
+/// Add uninterpreted functions and sorts with `QF_UFIDL`, `QF_UFLIA`,
+/// `QF_UFLRA` or `QF_UFLIRA`. Use `QF_ALIA` for linear integer arithmetic with
+/// arrays of sort `(Array Int Int)` or `QF_AUFLIA` to include functions over those arrays.
 /// These sessions allow Boolean combinations of constraints, scoped
 /// assertions, assumptions, models and cores. Numbers use checked 128-bit
 /// rational arithmetic. Scaled difference bounds must fit signed 89-bit
@@ -415,6 +416,7 @@ impl<'a> Session<'a> {
                             "QF_IDL"
                                 | "QF_RDL"
                                 | "QF_LIA"
+                                | "QF_NIA"
                                 | "QF_LRA"
                                 | "QF_LIRA"
                                 | "QF_UFLIRA"

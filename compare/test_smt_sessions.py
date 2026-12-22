@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from smt_sessions import (
     Session, arithmetic_sessions, array_sessions, capacity_sessions,
-    function_sessions, measure, mixed_sessions, sessions, trial,
+    function_sessions, measure, mixed_sessions, nonlinear_sessions, sessions, trial,
 )
 
 
@@ -48,6 +48,18 @@ class SmtSessions(unittest.TestCase):
         for case in cases:
             self.assertEqual(case.text().count("(check-sat"), len(case.expected()))
             self.assertLessEqual(set(case.answers), {"s", "u"})
+
+    def test_nonlinear_workloads_cover_integer_products(self):
+        new = list(nonlinear_sessions())
+        self.assertEqual(len(new), 8)
+        prior = [*sessions(), *arithmetic_sessions(), *function_sessions(), *array_sessions(),
+                 *mixed_sessions(), *capacity_sessions()]
+        self.assertEqual(len({case.name for case in prior + new}), len(prior + new))
+        for case in new:
+            self.assertEqual(case.logic, "QF_NIA")
+            self.assertIn("(* ", case.text())
+            self.assertEqual(case.text().count("(check-sat"), len(case.expected()))
+            self.assertEqual(set(case.answers), {"s", "u"})
 
     def test_mixed_and_capacity_workloads_have_complete_expectations(self):
         new = [*mixed_sessions(), *capacity_sessions()]

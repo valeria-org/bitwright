@@ -1,0 +1,608 @@
+//! Integer products. Keep the arguments as affine forms and give each
+//! product a column. Definitions are acyclic in creation order. On a
+//! check, lower only the live definitions into a private word context.
+//! Widths are exact within each interval. Exhausting a trial interval
+//! cannot refute an open domain.
+
+use super::equations::{Literal, Problem};
+use super::{
+    Atom, BinOp, Context, DecidedBy, Error, Expr, Form, HashMap, IdSet, Number, Rc, Solver, Status,
+    Theory, Unknown, Width, Work, evaluate, large,
+};
+use crate::{BitVec, CmpOpExt, SymbolKey};
+use std::borrow::Cow;
+#[path = "nonlinear/bounds.rs"]
+mod bounds;
+use bounds::Span;
+#[path = "nonlinear/plan.rs"]
+mod plan;
+#[path = "nonlinear/probe.rs"]
+mod probe;
+#[path = "nonlinear/relax.rs"]
+mod relax;
+use plan::{Definition, Plan};
+
+type Factors = (Form, Form);
+#[derive(Default)]
+pub(super) struct Products {
+    pairs: HashMap<Rc<Factors>, u32>,
+    rows: Vec<(u32, Rc<Factors>)>,
+}
+
+impl Products {
+    pub(super) fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub(super) fn forget(&mut self, n: usize) {
+        while self.rows.last().is_some_and(|(v, _)| *v as usize > n) {
+            let (_, key) = self.rows.pop().expect("last");
+            self.pairs.remove(&key);
+        }
+    }
+
+    fn live(&self, n: usize, columns: impl Iterator<Item = u32>) -> Vec<bool> {
+        let mut live = vec![false; n + 1];
+        for v in columns {
+            live[v as usize] = true;
+        }
+        for (v, key) in self.rows.iter().rev() {
+            if live[*v as usize] {
+                for f in [&key.0, &key.1] {
+                    for &(i, _) in f.row.iter() {
+                        live[i as usize] = true;
+                    }
+                }
+            }
+        }
+        live
+    }
+}
+
+impl Theory {
+    /// A named term may contain products that were absent from the last
+    /// check. Their columns were unconstrained in that model. Recompute
+    /// precisely the reachable products, including nested definitions.
+    /// Unrelated terms may overflow and must not prevent a value query.
+    pub(super) fn model_values(&self, row: &[(u32, Number)]) -> Result<Cow<'_, [Number]>, Error> {
+        let Some(p) = &self.products else {
+            return Ok(Cow::Borrowed(&self.values));
+        };
+        if !row
+            .iter()
+            .any(|&(v, _)| p.rows.binary_search_by_key(&v, |&(i, _)| i).is_ok())
+        {
+            return Ok(Cow::Borrowed(&self.values));
+        }
+        let live = p.live(self.variables.len(), row.iter().map(|&(i, _)| i));
+        let mut values = self.values.clone();
+        values.resize(live.len(), Number::ZERO);
+        for (i, key) in &p.rows {
+            if live[*i as usize] {
+                let term = |f: &Form| evaluate(&f.row, &values)?.plus(f.offset);
+                values[*i as usize] = term(&key.0)?.times(term(&key.1)?)?;
+            }
+        }
+        Ok(Cow::Owned(values))
+    }
+
+    pub(super) fn multiply(&mut self, terms: &[Form], read: bool) -> Result<Form, Error> {
+        let mut scalar = Number::ONE;
+        let mut vars = terms.iter().filter(|x| !x.row.is_empty());
+        for x in terms.iter().filter(|x| x.row.is_empty()) {
+            scalar = scalar.times(x.offset)?;
+        }
+        if read {
+            for x in vars {
+                scalar =
+                    scalar.times(evaluate(&x.row, &self.model_values(&x.row)?)?.plus(x.offset)?)?;
+            }
+            return Ok(Form::constant(scalar));
+        }
+        let Some(first) = vars.next() else {
+            return Ok(Form::constant(scalar));
+        };
+        if scalar == Number::ZERO {
+            return Ok(Form::default());
+        }
+        let mut acc = first.clone();
+        for next in vars {
+            let mut key = (acc, next.clone());
+            let map = &self.products.as_ref().expect("integer products").pairs;
+            let found = map.get(&key).or_else(|| {
+                std::mem::swap(&mut key.0, &mut key.1);
+                map.get(&key)
+            });
+            let column = if let Some(&v) = found {
+                v
+            } else {
+                self.fresh(None, false)?;
+                let v = self.variables.len() as u32;
+                let pairs = self.products.as_mut().expect("integer products");
+                let key = Rc::new(key);
+                pairs.pairs.insert(key.clone(), v);
+                pairs.rows.push((v, key));
+                v
+            };
+            acc = Form {
+                row: Rc::from([(column, Number::ONE)]),
+                offset: Number::ZERO,
+            };
+        }
+        acc.scaled(scalar)
+    }
+}
+
+impl Span {
+    fn width(self) -> Width {
+        let bits = |n: i128| {
+            129 - if n < 0 {
+                n.leading_ones()
+            } else {
+                n.leading_zeros()
+            }
+        };
+        Width::new(bits(self.lo).max(bits(self.hi)) as u16).expect("signed width")
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Word {
+    expr: Expr,
+    span: Span,
+}
+
+impl Word {
+    fn at(self, cx: &mut Context, width: Width) -> Result<Expr, Error> {
+        let w = cx.width(self.expr)?;
+        if w == width {
+            Ok(self.expr)
+        } else if w.bits() < width.bits() {
+            cx.sext(self.expr, width)
+        } else {
+            cx.trunc(self.expr, width)
+        }
+    }
+
+    fn times(self, cx: &mut Context, b: Self) -> Result<Self, Error> {
+        let span = self.span.times(b.span).ok_or_else(large)?;
+        let w = span.width();
+        let a = self.at(cx, w)?;
+        let b = b.at(cx, w)?;
+        Ok(Self {
+            expr: cx.bin(BinOp::Mul, a, b)?,
+            span,
+        })
+    }
+}
+
+struct Encoding {
+    cx: Context,
+    vars: Vec<Option<Word>>,
+    inputs: Vec<(SymbolKey, usize, i128)>,
+    tests: Vec<Expr>,
+}
+
+impl Encoding {
+    /// Represent a variable by its offset from the lower endpoint.
+    /// Use the full signed width for the sum, even when the offset is narrow.
+    fn variable(&mut self, v: usize, span: Span) -> Result<(), Error> {
+        let width = span.width();
+        let mut expr = self.cx.constant_i128(width, span.lo)?;
+        let max = span.lo.abs_diff(span.hi);
+        if max != 0 {
+            let bits = Width::new((128 - max.leading_zeros()) as u16)?;
+            let shift = self.cx.fresh_symbol(bits)?;
+            let id = self.cx.symbol_id(shift)?.expect("fresh variable");
+            self.inputs.push((
+                self.cx.symbol_key(id).expect("input key").clone(),
+                v,
+                span.lo,
+            ));
+            if !max.wrapping_add(1).is_power_of_two() && max != u128::MAX {
+                let bound = self.cx.constant_u128(bits, max)?;
+                self.tests.push(self.cx.cmp(CmpOpExt::Ule, shift, bound)?);
+            }
+            let delta = if bits == width {
+                shift
+            } else {
+                self.cx.zext(shift, width)?
+            };
+            expr = self.cx.bin(BinOp::Add, expr, delta)?;
+        }
+        self.vars[v] = Some(Word { expr, span });
+        Ok(())
+    }
+
+    fn form(&mut self, row: &[(u32, Number)], offset: Number) -> Result<Word, Error> {
+        let mut span = Span::point(offset.num);
+        let mut width = span.width();
+        for &(i, c) in row {
+            let x = self.vars[i as usize].expect("live column");
+            let coeff = Span::point(c.num);
+            let term = coeff.times(x.span).ok_or_else(large)?;
+            span = span.plus(term).ok_or_else(large)?;
+            width = width.max(coeff.width()).max(span.width());
+        }
+        let mut expr = self.cx.constant_i128(width, offset.num)?;
+        for &(i, c) in row {
+            let word = self.vars[i as usize].expect("live column");
+            let mut x = word.at(&mut self.cx, width)?;
+            if c != Number::ONE {
+                let coefficient = self.cx.constant_i128(width, c.num)?;
+                x = self.cx.bin(BinOp::Mul, x, coefficient)?;
+            }
+            expr = self.cx.bin(BinOp::Add, expr, x)?;
+        }
+        Ok(Word { expr, span })
+    }
+
+    fn compare(&mut self, a: &Atom) -> Result<Expr, Error> {
+        let sum = self.form(&a.row, Number::ZERO)?;
+        let w = sum.span.width().max(Span::point(a.bound.num).width());
+        let lhs = sum.at(&mut self.cx, w)?;
+        let rhs = self.cx.constant_i128(w, a.bound.num)?;
+        self.cx.cmp(
+            if a.lower {
+                CmpOpExt::Sge
+            } else {
+                CmpOpExt::Sle
+            },
+            lhs,
+            rhs,
+        )
+    }
+
+    fn product(&mut self, v: usize, f: &Factors) -> Result<(), Error> {
+        let x = self.form(&f.0.row, f.0.offset)?;
+        let y = if f.0 == f.1 {
+            x
+        } else {
+            self.form(&f.1.row, f.1.offset)?
+        };
+        self.vars[v] = Some(x.times(&mut self.cx, y)?);
+        Ok(())
+    }
+
+    fn values(&self, model: &[(SymbolKey, BitVec)], plan: &Plan) -> Result<Vec<Number>, Error> {
+        let assignment: HashMap<_, _> = model.iter().map(|(k, v)| (k, v)).collect();
+        let mut values: Vec<_> = self
+            .vars
+            .iter()
+            .map(|w| Number::integer(w.map_or(0, |x| x.span.lo)))
+            .collect();
+        for (k, v, lo) in &self.inputs {
+            if let Some(x) = assignment.get(k) {
+                values[*v] = Number::integer(
+                    lo.checked_add_unsigned(x.to_u128().ok_or_else(large)?)
+                        .ok_or_else(large)?,
+                );
+            }
+        }
+        for (i, def) in plan {
+            let term = |f: &Form| evaluate(&f.row, &values)?.plus(f.offset);
+            values[*i] = match def {
+                Definition::Input => continue,
+                Definition::Sum(f) => term(f)?,
+                Definition::Product(key) => term(&key.0)?.times(term(&key.1)?)?,
+            };
+        }
+        Ok(values)
+    }
+}
+
+type Assignment = Vec<(SymbolKey, BitVec)>;
+
+enum Trial {
+    Infeasible,
+    Point(Vec<Number>, Assignment),
+    Limit(Unknown),
+}
+
+struct Query<'a> {
+    roots: &'a [Expr],
+    active: Vec<(&'a Atom, Expr)>,
+    symbols: Vec<(SymbolKey, Width)>,
+    bounds: Vec<bounds::Bounds>,
+    plan: Plan,
+}
+
+impl Query<'_> {
+    /// Check all product definitions in integer arithmetic before mapping
+    /// the comparison keys back into the original Boolean problem.
+    fn validate(
+        &self,
+        cx: &Context,
+        values: &[Number],
+        assignment: &mut Assignment,
+    ) -> Result<bool, Error> {
+        let term = |f: &Form| evaluate(&f.row, values)?.plus(f.offset);
+        for (i, d) in &self.plan {
+            if let Definition::Product(pair) = d
+                && term(&pair.0)?.times(term(&pair.1)?)? != values[*i]
+            {
+                return Ok(false);
+            }
+        }
+        for &(a, e) in &self.active {
+            let k = cx
+                .symbol_key(cx.symbol_id(e)?.expect("comparison"))
+                .expect("key");
+            assignment.push((k.clone(), BitVec::from_bool(a.holds(values)?)));
+        }
+        Ok(true)
+    }
+
+    fn words(
+        &self,
+        cx: &Context,
+        bits: u32,
+        mut cfg: crate::solve::Config,
+        work: &mut Work<'_>,
+    ) -> Result<Trial, Error> {
+        let mut enc = Encoding {
+            cx: Context::new(),
+            vars: vec![None; self.bounds.len()],
+            inputs: Vec::new(),
+            tests: Vec::new(),
+        };
+        let mut keep = HashMap::new();
+        // Allocate all original non-arithmetic keys before creating any
+        // new ones. Only these keys return to the session's Boolean model.
+        for (k, w) in &self.symbols {
+            enc.cx.symbol(k.clone(), *w)?;
+            keep.insert(k.clone(), BitVec::zero(*w));
+        }
+        let cap = cfg.prove.max_nodes;
+        for (i, def) in &self.plan {
+            let effort = match def {
+                Definition::Input => 1,
+                Definition::Sum(f) => 1 + f.row.len(),
+                Definition::Product(pair) => 1 + pair.0.row.len() + pair.1.row.len(),
+            };
+            if let Err(why) = work.charge(effort) {
+                return Ok(Trial::Limit(why));
+            }
+            match def {
+                Definition::Input => enc.variable(*i, self.bounds[*i].trial(bits))?,
+                Definition::Sum(f) => enc.vars[*i] = Some(enc.form(&f.row, f.offset)?),
+                Definition::Product(pair) => enc.product(*i, pair)?,
+            }
+            if enc.cx.len() > cap {
+                return Ok(Trial::Limit(Unknown::TooLarge {
+                    nodes: enc.cx.len(),
+                }));
+            }
+        }
+        let mut map = Vec::with_capacity(self.active.len());
+        for &(a, sym) in &self.active {
+            if let Err(why) = work.charge(a.row.len() + 1) {
+                return Ok(Trial::Limit(why));
+            }
+            map.push((sym.index(), enc.compare(a)?.index()));
+            if enc.cx.len() > cap {
+                return Ok(Trial::Limit(Unknown::TooLarge {
+                    nodes: enc.cx.len(),
+                }));
+            }
+        }
+        enc.tests
+            .extend(enc.cx.import_mapped(cx, self.roots, &map)?);
+        if enc.cx.len() > cap {
+            return Ok(Trial::Limit(Unknown::TooLarge {
+                nodes: enc.cx.len(),
+            }));
+        }
+        if work.expired() {
+            return Ok(Trial::Limit(Unknown::Deadline));
+        }
+        cfg.prove.max_propagations = cfg
+            .prove
+            .max_propagations
+            .min(work.limit.saturating_sub(work.propagations));
+        let mut words = Solver::new(cfg);
+        for &e in &enc.tests {
+            words.assert(&enc.cx, e)?;
+        }
+        match words.check_within(&mut enc.cx, &[], work.deadline)? {
+            Status::Unsat => Ok(Trial::Infeasible),
+            Status::Unknown(why) => Ok(Trial::Limit(why)),
+            Status::Sat => {
+                let model = words.model().expect("SAT model");
+                let values = enc.values(model, &self.plan)?;
+                for (k, v) in model {
+                    if let Some(x) = keep.get_mut(k) {
+                        *x = *v;
+                    }
+                }
+                Ok(Trial::Point(values, keep.into_iter().collect()))
+            }
+        }
+    }
+
+    fn unbounded(&self) -> usize {
+        self.plan
+            .iter()
+            .filter(|(i, d)| matches!(d, Definition::Input) && self.bounds[*i].span().is_none())
+            .count()
+    }
+
+    fn search(
+        &self,
+        cx: &Context,
+        mut cfg: crate::solve::Config,
+        work: &mut Work<'_>,
+    ) -> Result<Trial, Error> {
+        let open = self.unbounded();
+        if open == 0 {
+            return self.words(cx, 0, cfg, work);
+        }
+        let explore = cfg.prove.max_conflicts >= 1024 && work.limit == u64::MAX;
+        let mut widths: &[u32] = if !explore {
+            &[5]
+        } else if open <= 8 {
+            &[2, 5, 9]
+        } else {
+            &[1, 2, 4]
+        };
+        if explore && self.plan.len() <= 512 {
+            // Try a small box before paying for general integer cuts.
+            // Reserve its conflict allowance even on an inconclusive trial.
+            if let Some(quick) = cfg.quick
+                && open >= 3
+                && self.plan.iter().all(|&(i, ref d)| {
+                    !matches!(d, Definition::Input) || self.bounds[i].nonnegative()
+                })
+            {
+                let mut small = cfg.clone();
+                small.quick = None;
+                small.prove = quick;
+                small.prove.max_nodes = quick.max_nodes.min(cfg.prove.max_nodes);
+                let conflicts = quick.max_conflicts.min(cfg.prove.max_conflicts / 8);
+                small.prove.max_conflicts = conflicts;
+                small.prove.max_propagations = quick.max_propagations.min(1_000_000);
+                cfg.prove.max_conflicts -= conflicts;
+                match self.words(cx, widths[0], small, work) {
+                    Ok(t @ Trial::Point(..)) => return Ok(t),
+                    Ok(Trial::Infeasible) => widths = &widths[1..],
+                    _ => {}
+                }
+            }
+            if work.expired() {
+                return Ok(Trial::Limit(Unknown::Deadline));
+            }
+            // The relaxation is optional. Restrict its propagation work
+            // and pass the remaining conflict budget to the word search.
+            let limit = work.limit;
+            work.limit = work.propagations.saturating_add(15_000_000);
+            let result = relax::attempt(
+                cx,
+                self.roots,
+                &self.active,
+                &self.plan,
+                &self.bounds,
+                work,
+                &cfg.prove,
+            );
+            work.limit = limit;
+            if let Some(t) = result {
+                return Ok(t);
+            }
+            cfg.prove.max_conflicts = cfg.prove.max_conflicts.saturating_sub(work.conflicts);
+        }
+        cfg.prove.max_conflicts /= widths.len() as u64;
+        for &bits in widths {
+            if work.expired() {
+                return Ok(Trial::Limit(Unknown::Deadline));
+            }
+            match self.words(cx, bits, cfg.clone(), work)? {
+                Trial::Infeasible => continue,
+                other => return Ok(other),
+            }
+        }
+        Ok(Trial::Limit(Unknown::Unsupported(
+            "incomplete integer product domains".into(),
+        )))
+    }
+}
+
+impl Theory {
+    pub(super) fn solve_products(
+        &mut self,
+        cx: &mut Context,
+        solver: &mut Solver,
+        ps: &[Expr],
+        work: &mut Work<'_>,
+    ) -> Result<Option<Status>, Error> {
+        let products = self.products.as_ref().expect("integer products");
+        let ids = cx.symbols_in(ps)?;
+        let active: Vec<_> = ids
+            .iter()
+            .filter_map(|id| {
+                let (atom, sym, _) = &self.atoms[*self.by_symbol.get(id)?];
+                Some((atom, *sym))
+            })
+            .collect();
+        let n = self.variables.len();
+        let live = products.live(
+            n,
+            active
+                .iter()
+                .flat_map(|(a, _)| a.row.iter().map(|&(i, _)| i)),
+        );
+        if !products.rows.iter().any(|(i, _)| live[*i as usize]) {
+            return Ok(None);
+        }
+        let cfg = solver.config().clone();
+        let problem = Problem { cx, t: self };
+        let by = DecidedBy::IntegerProducts;
+        let unsat = |cx: &mut Context, solver: &mut Solver| {
+            solver.arithmetic_decision(cx, ps, Err((0..ps.len()).collect()), by)
+        };
+        let bounds = match products.infer(&problem, ps, &live, work) {
+            Err(why) => return Ok(Some(solver.arithmetic_unknown(why))),
+            Ok(None) => return unsat(cx, solver),
+            Ok(Some(bounds)) => bounds,
+        };
+        let plan = match products.plan(&problem, ps, &live, work) {
+            Ok(p) => p,
+            Err(why) => return Ok(Some(solver.arithmetic_unknown(why))),
+        };
+        let mut symbols = Vec::new();
+        for id in ids {
+            if !self.by_symbol.contains_key(&id) {
+                symbols.push((
+                    cx.symbol_key(id).expect("live key").clone(),
+                    cx.symbol_width(id).expect("width"),
+                ));
+            }
+        }
+        let query = Query {
+            roots: ps,
+            active,
+            symbols,
+            bounds,
+            plan,
+        };
+        if cfg.probes > 0
+            && cfg.prove.simplify
+            && cfg.prove.max_conflicts >= 1024
+            && work.limit == u64::MAX
+            && query.symbols.is_empty()
+            && query.plan.len() <= 8192
+            && query.unbounded() > 0
+            && let Some(values) = probe::attempt(&problem, ps, &query.plan, &query.bounds, work)
+        {
+            if work.expired() {
+                return Ok(Some(solver.arithmetic_unknown(Unknown::Deadline)));
+            }
+            let mut m = Vec::new();
+            if query.validate(cx, &values, &mut m)?
+                && let Some(status) = solver.arithmetic_decision(cx, ps, Ok(m), by)?
+            {
+                self.values = values;
+                return Ok(Some(status));
+            }
+        }
+        let trial = query.search(cx, cfg, work)?;
+        if work.expired() {
+            return Ok(Some(solver.arithmetic_unknown(Unknown::Deadline)));
+        }
+        match trial {
+            Trial::Infeasible => unsat(cx, solver),
+            Trial::Limit(why) => Ok(Some(solver.arithmetic_unknown(why))),
+            Trial::Point(values, mut model) => {
+                if query.validate(cx, &values, &mut model)?
+                    && let Some(status) = solver.arithmetic_decision(cx, ps, Ok(model), by)?
+                {
+                    self.values = values;
+                    Ok(Some(status))
+                } else {
+                    Ok(Some(solver.arithmetic_unknown(Unknown::Unsupported(
+                        "invalid product model".into(),
+                    ))))
+                }
+            }
+        }
+    }
+}

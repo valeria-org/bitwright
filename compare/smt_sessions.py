@@ -376,6 +376,56 @@ def capacity_sessions():
     ], "sus")
 
 
+def nonlinear_sessions():
+    pair = ["(declare-const x Int)", "(declare-const y Int)"]
+    yield Session("integer-area", "QF_NIA", [
+        *pair, "(assert (and (> x 0) (< x y)))", "(assert (= (+ x y) 19))",
+        "(assert (= (* x y) 84))", "(check-sat)",
+        "(check-sat-assuming ((> x 7)))", "(check-sat)",
+    ], "sus")
+    yield Session("integer-squares", "QF_NIA", [
+        "(declare-const x Int)", "(define-fun y () Int (- x 1000000000))",
+        "(assert (<= (* y y) 1024))", "(check-sat-assuming ((= (* y y) 1024)))",
+        "(check-sat-assuming ((= (* y y) 1023)))",
+        "(check-sat-assuming ((< x 999999968)))", "(check-sat)",
+    ], "suus")
+    yield Session("integer-volume", "QF_NIA", [
+        *pair, "(declare-const z Int)",
+        "(assert (and (> x 0) (< x y) (< y z) (<= z 16)))",
+        "(assert (= (* x y z) 336))", "(check-sat)",
+        "(push 1)", "(assert (= (+ x y z) 21))", "(check-sat)",
+        "(assert (distinct x 6))", "(check-sat)", "(pop 1)", "(check-sat)",
+    ], "ssus")
+    yield Session("integer-signed", "QF_NIA", [
+        *pair, "(assert (and (>= x (- 32)) (<= x 31) (>= y (- 8)) (<= y 7)))",
+        "(assert (= (* x y) 256))", "(check-sat)",
+        "(check-sat-assuming ((>= x 0)))", "(check-sat-assuming ((= y (- 8))))",
+    ], "sus")
+    yield Session("integer-choice", "QF_NIA", [
+        *pair, "(declare-const b Bool)", "(assert (or (= x (- 400)) (= x 700)))",
+        "(assert (= y (ite b (- x 4) (+ x 2))))",
+        "(check-sat-assuming ((= (* x y) 161600)))",
+        "(check-sat-assuming ((= (* x y) 161601)))",
+        "(check-sat-assuming ((= (* x y) 491400)))",
+    ], "sus")
+    yield Session("integer-zero", "QF_NIA", [
+        *pair, "(assert (= (* x y) 0))",
+        "(check-sat-assuming ((distinct x 0) (distinct y 0)))",
+        "(check-sat-assuming ((> x 0)))", "(check-sat)",
+    ], "uss")
+    yield Session("integer-positive", "QF_NIA", [
+        *pair, "(assert (and (> x 0) (> y 0)))",
+        "(check-sat-assuming ((< (* x y) x)))",
+        "(check-sat-assuming ((= (* x y) (+ x y))))", "(check-sat)",
+    ], "uss")
+    yield Session("integer-alternate", "QF_NIA", [
+        *pair, "(assert (and (>= x 0) (<= x 24) (>= y 0) (<= y 24)))",
+        "(assert (= (+ x y) 24))",
+        *["(check-sat-assuming ((= (* x y) 144)))",
+          "(check-sat-assuming ((= (* x y) 145)))"] * 32,
+    ], "su" * 32)
+
+
 def child_seconds():
     import resource
 
@@ -446,7 +496,7 @@ def main():
     parser.add_argument("--z3", help="Optional reference executable")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=5)
-    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "all"], default="default")
+    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "all"], default="default")
     parser.add_argument("--cpu", action="store_true", help="Use child process CPU seconds on Linux")
     parser.add_argument("--jsonl", type=Path)
     args = parser.parse_args()
@@ -467,6 +517,8 @@ def main():
         cases.extend(mixed_sessions())
     if args.suite in ("capacity", "all"):
         cases.extend(capacity_sessions())
+    if args.suite in ("nonlinear", "all"):
+        cases.extend(nonlinear_sessions())
     commands = {"candidate": [args.candidate, "solve"]}
     if args.baseline:
         commands["baseline"] = [args.baseline, "solve"]

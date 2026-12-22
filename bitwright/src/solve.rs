@@ -341,6 +341,8 @@ pub enum DecidedBy {
     Difference,
     /// Linear arithmetic via exact simplex and integer splits.
     Linear,
+    /// Integer products via range propagation and finite word constraints.
+    IntegerProducts,
     /// Comparisons decided as a graph of finite word orders.
     Order,
     /// Boolean search with congruence closure on equality terms.

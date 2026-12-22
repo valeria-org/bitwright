@@ -286,7 +286,11 @@ strict bounds, negative floors, integrality predicates and ground
 functions. Use `--suite capacity` for four integer scripts with weighted
 sums over two-point domains.
 
-`--suite all` runs all six groups. Numeric sessions require v0.38.0 or
+Use `--suite nonlinear` for eight scripts with integer products, including
+signed ranges, nested multiplication, finite choices, shifted squares
+and repeated queries. These require v0.42.0 or later.
+
+`--suite all` runs all seven groups. Numeric sessions require v0.38.0 or
 later. Use v0.39.0 or later as a baseline for the function sessions and
 v0.40.0 or later for integer arrays. Mixed integer and real sessions
 require v0.41.0 or later.

@@ -30,6 +30,8 @@ mod idl;
 mod linear;
 #[path = "mixed.rs"]
 mod mixed;
+#[path = "nonlinear.rs"]
+mod nonlinear;
 #[path = "number.rs"]
 mod number;
 
@@ -257,6 +259,7 @@ pub(crate) struct Theory {
     /// session only the designated variables require integral values.
     real: bool,
     mixed: Option<Box<mixed::Mixed>>,
+    products: Option<Box<nonlinear::Products>>,
     linear: bool,
     functions: Option<functions::Functions>,
     arrays: Option<Box<arrays::Arrays>>,
@@ -277,6 +280,7 @@ impl Theory {
             functions: functions.then(Default::default),
             arrays: arrays.then(Default::default),
             mixed: mixed.then(Default::default),
+            products: (logic == "QF_NIA").then(Default::default),
             ..Self::default()
         }
     }
@@ -302,6 +306,9 @@ impl Theory {
         }
         if let Some(m) = &mut self.mixed {
             m.forget(mark);
+        }
+        if let Some(p) = &mut self.products {
+            p.forget(mark.variables);
         }
         self.variables.truncate(mark.variables);
         self.terms.truncate(mark.terms);
@@ -388,7 +395,7 @@ impl Theory {
 
     pub(crate) fn value(&self, id: u32) -> Result<String, Error> {
         let f = &self.terms[id as usize];
-        Ok(evaluate(&f.row, &self.values)?
+        Ok(evaluate(&f.row, &self.model_values(&f.row)?)?
             .plus(f.offset)?
             .text(self.real_term(id)))
     }
@@ -400,7 +407,7 @@ impl Theory {
         for sym in cx.symbols_in(roots)? {
             if let Some(&i) = self.by_symbol.get(&sym) {
                 let (atom, v, _) = &self.atoms[i];
-                replacements.push((*v, cx.bool(atom.holds(&self.values)?)?));
+                replacements.push((*v, cx.bool(atom.holds(&self.model_values(&atom.row)?)?)?));
             }
         }
         cx.substitute(roots, &replacements)
@@ -640,6 +647,14 @@ impl<'s> State<'_, 's> {
             {
                 terms[0].scaled(Number::ONE.divide(terms[1].offset)?)?
             }
+            "*" if theory.products.is_some() => {
+                let read = self.model.is_some();
+                self.env
+                    .arithmetic
+                    .as_mut()
+                    .expect("arithmetic")
+                    .multiply(&terms, read)?
+            }
             "*" if linear => {
                 let mut factor = Number::ONE;
                 let mut arg = None;
@@ -714,10 +729,15 @@ impl Theory {
         }
         self.conflict = None;
         if !self.values.is_empty()
+            && (self.products.as_ref().is_none_or(|p| p.is_empty())
+                || (work.limit == u64::MAX && work.deadline.is_none()))
             && match solver.replay_arithmetic(cx, assumptions, |id| {
                 self.by_symbol
                     .get(&id)
-                    .map(|&i| self.atoms[i].0.holds(&self.values))
+                    .map(|&i| {
+                        let a = &self.atoms[i].0;
+                        a.holds(&self.model_values(&a.row)?)
+                    })
                     .transpose()
             }) {
                 // A failed probe of the previous witness says nothing
@@ -753,6 +773,12 @@ impl Theory {
         let mut ps = solver.assertions().to_vec();
         ps.extend_from_slice(assumptions);
         let cfg = solver.config().prove;
+        if let Some(p) = &self.products
+            && !p.is_empty()
+            && let Some(status) = self.solve_products(cx, solver, &ps, work)?
+        {
+            return Ok(status);
+        }
         if self.has_arrays()
             && let Some(status) = self.try_partition(cx, solver, &ps, work)?
         {

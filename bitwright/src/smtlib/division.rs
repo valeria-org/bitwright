@@ -53,7 +53,9 @@ impl State<'_, '_> {
             // get-value cannot introduce side constraints or replace the
             // model being read. It can evaluate even a fresh term directly.
             let theory = self.env.arithmetic.as_ref().expect("arithmetic");
-            let x = evaluate(&f.row, &theory.values)?.plus(f.offset)?.num;
+            let x = evaluate(&f.row, &theory.model_values(&f.row)?)?
+                .plus(f.offset)?
+                .num;
             let value = if remainder {
                 x.rem_euclid(d)
             } else {

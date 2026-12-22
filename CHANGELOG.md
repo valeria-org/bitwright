@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.42.0
+
+- Solve products of integer terms in `QF_NIA` sessions. Keep product definitions scoped, share reversed factors and evaluate products in model queries.
+- Infer integer bounds through inequalities, squares, sign constraints and finite choices. Use exact signed widths to encode bounded products and check candidate models on the original assertions and assumptions.
+- For unbounded products, try small witnesses and refine a linear relaxation with sign, magnitude and order constraints. Exhausting a partial range returns `unknown`.
+- Add a nonlinear integer suite to the [CLI comparison](compare/README.md#smt-lib-session-comparison).
+
 ## 0.41.0
 
 - Solve linear constraints over integers and reals in one session with `QF_LIRA` and `QF_UFLIRA`. Support `to_real`, `to_int` and `is_int`, including floors of negative numbers. Project equalities onto integer variables to rule out fractional solutions.

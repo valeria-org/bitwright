@@ -133,7 +133,7 @@ fn difference_logic_limits_do_not_publish_a_boolean_candidate() -> Result<(), Er
 fn reject_unsupported_integer_theories_and_proofs() {
     for s in [
         "(declare-const x Int)",
-        "(set-logic QF_NIA)(declare-const x Int)",
+        "(set-logic QF_NRA)(declare-const x Real)(assert (< (* x x) 9.0))",
         "(set-logic QF_IDL)(declare-const x Int)(assert (< (* x x) 9))",
         "(set-logic QF_IDL)(declare-const x Int)(declare-const y Int)(assert (<= (+ x y) 9))",
         "(set-logic QF_IDL)(declare-const x Int)(assert (< x 10000000000000000000000000000000000))",
