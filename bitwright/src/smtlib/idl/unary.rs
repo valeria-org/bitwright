@@ -3,7 +3,7 @@
 //! finishes in both directions. All pruning is on the relaxation. A
 //! refutation requires exhausting both subtrees of every split.
 
-use super::{Answer, Packing, Unknown, Work};
+use super::{Answer, Packing, Unknown, Work, jobs};
 
 #[path = "loads.rs"]
 mod loads;
@@ -27,6 +27,13 @@ struct State {
     // Transitive predecessors and successors of each task.
     before: [[u128; TASKS]; 2],
     dirty: u64,
+}
+
+#[derive(Clone, Copy)]
+enum Priority {
+    Duration,
+    Product,
+    Freedom,
 }
 
 impl State {
@@ -205,12 +212,19 @@ impl State {
 
     fn propagate(&mut self, s: &Search<'_>, work: &mut Work<'_>) -> Result<bool, Unknown> {
         while self.dirty != 0 {
-            let r = self.dirty.trailing_zeros() as usize;
-            self.dirty &= self.dirty - 1;
-            let ids = &s.d.resources[r].tasks;
-            work.charge(ids.len() * ids.len())?;
-            if !self.filter(s, r, 0) || !self.filter(s, r, 1) {
-                return Ok(false);
+            // Process all currently dirty resources before revisiting
+            // any of them. A low-index resource otherwise gets scanned
+            // again after almost every individual change of a bound.
+            let mut batch = self.dirty;
+            while batch != 0 {
+                let r = batch.trailing_zeros() as usize;
+                batch &= batch - 1;
+                self.dirty &= !(1u64 << r);
+                let ids = &s.d.resources[r].tasks;
+                work.charge(ids.len() * ids.len())?;
+                if !self.filter(s, r, 0) || !self.filter(s, r, 1) {
+                    return Ok(false);
+                }
             }
             if self.dirty == 0 {
                 for &(i, j, lag) in &s.d.links {
@@ -227,9 +241,14 @@ impl State {
         Ok(true)
     }
 
-    fn choose(&self, d: &Packing, work: &mut Work<'_>) -> Result<Option<(usize, usize)>, Unknown> {
+    fn choose(
+        &self,
+        d: &Packing,
+        priority: Priority,
+        work: &mut Work<'_>,
+    ) -> Result<Option<(usize, usize)>, Unknown> {
         let mut best = None;
-        let mut rank = (i32::MAX, i32::MAX);
+        let mut rank = (i64::MAX, i32::MAX);
         for r in &d.resources {
             work.charge(r.tasks.len() * r.tasks.len())?;
             for (at, &i) in r.tasks.iter().enumerate() {
@@ -238,23 +257,50 @@ impl State {
                     if known >> j & 1 != 0 {
                         continue;
                     }
-                    // Prefer low slack per unit of processing time.
+                    // Both orders must still be possible.
                     let p = d.tasks[i].duration + d.tasks[j].duration;
                     let a = d.horizon - self.start[0][i] - self.start[1][j] - p;
                     let b = d.horizon - self.start[0][j] - self.start[1][i] - p;
                     if a < 0 || b < 0 {
                         continue;
                     } // order already forced
-                    // Weight the shorter task twice: both possible orders
-                    // then displace substantial work. Break ties in favor
-                    // of pairs already overlapping at their earliest starts.
+                    // Break ties in favor of pairs already overlapping at
+                    // their earliest starts.
                     let short = d.tasks[i].duration.min(d.tasks[j].duration);
                     let delta = self.start[0][i] - self.start[0][j];
                     let overlap = (d.tasks[i].duration + delta).min(d.tasks[j].duration - delta);
-                    let score = ((a + b) * 100 / (p + short), -overlap);
+                    let pi = d.tasks[i].duration;
+                    let pj = d.tasks[j].duration;
+                    // a and b are the remaining slack in each direction.
+                    // Packing::extract bounds times and positive durations
+                    // by 1,000,000. Only the products need a wider type.
+                    let (cost, forward) = match priority {
+                        Priority::Duration => (i64::from((a + b) * 100 / (p + short)), a > b),
+                        Priority::Product => {
+                            // A tight alternative deserves attention even
+                            // if the opposite order has a lot of slack.
+                            let score = i64::from(a + 1) * i64::from(b + 1) * 100_000
+                                / (i64::from(pi) * i64::from(pj));
+                            (score, a > b)
+                        }
+                        Priority::Freedom => {
+                            // Scale by the wider of the two start windows.
+                            // Prefer the direction with the larger gap
+                            // from earliest start to latest opposing start.
+                            let width = |v: usize| {
+                                d.horizon
+                                    - self.start[0][v]
+                                    - self.start[1][v]
+                                    - d.tasks[v].duration
+                            };
+                            let score = (a + b + 1) * 1000 / (1 + width(i).max(width(j)));
+                            (i64::from(score), a + pi > b + pj)
+                        }
+                    };
+                    let score = (cost, -overlap);
                     if score < rank {
                         rank = score;
-                        best = Some(if a > b { (i, j) } else { (j, i) });
+                        best = Some(if forward { (i, j) } else { (j, i) });
                     }
                 }
             }
@@ -263,57 +309,155 @@ impl State {
     }
 }
 
+fn available(d: &Packing) -> bool {
+    (1..=TASKS).contains(&d.tasks.len())
+        && (1..=64).contains(&d.resources.len())
+        && d.resources
+            .iter()
+            .all(|r| r.capacity == 1 && r.tasks.len() <= WIDTH)
+        && d.tasks.iter().all(|t| !t.resources.is_empty())
+}
+
+impl<'a> Search<'a> {
+    fn new(d: &'a Packing, work: &mut Work<'_>) -> Result<Self, Unknown> {
+        let affected = d
+            .tasks
+            .iter()
+            .map(|t| t.resources.iter().fold(0, |mask, r| mask | 1 << r))
+            .collect();
+        let loads = d
+            .resources
+            .iter()
+            .map(|r| Loads::build(d, &r.tasks, work))
+            .collect::<Result<_, _>>()?;
+        Ok(Self { d, affected, loads })
+    }
+
+    fn visit(
+        &self,
+        stack: &mut Vec<State>,
+        priority: Priority,
+        steps: usize,
+        limit: usize,
+        work: &mut Work<'_>,
+        max_conflicts: u64,
+    ) -> Result<Answer, Unknown> {
+        let d = self.d;
+        for _ in 0..steps {
+            // Check before popping. A later pass may resume this
+            // exact stack, so no unsearched state can be discarded.
+            if stack.len() >= limit {
+                return Ok(Answer::Pass);
+            }
+            let Some(mut current) = stack.pop() else {
+                return Ok(Answer::Conflict);
+            };
+            if !current.propagate(self, work)? {
+                if work.conflicts >= max_conflicts {
+                    return Err(work.budget());
+                }
+                work.conflicts += 1;
+                continue;
+            }
+            let Some((a, b)) = current.choose(d, priority, work)? else {
+                return Ok(Answer::Starts(current.start[0][..d.tasks.len()].to_vec()));
+            };
+            let mut other = current.clone();
+            other.precede(b, a, &self.affected);
+            current.precede(a, b, &self.affected);
+            stack.push(other);
+            stack.push(current);
+        }
+        Ok(if stack.is_empty() {
+            Answer::Conflict
+        } else {
+            Answer::Pass
+        })
+    }
+}
+
 pub(super) fn solve(
     d: &Packing,
     work: &mut Work<'_>,
     max_conflicts: u64,
 ) -> Result<Answer, Unknown> {
-    if d.tasks.len() > TASKS
-        || d.resources.len() > 64
-        || d.resources.is_empty()
-        || d.resources
-            .iter()
-            .any(|r| r.capacity != 1 || r.tasks.len() > WIDTH)
-        || d.tasks.iter().any(|t| t.resources.is_empty())
-    {
-        return Ok(Answer::Pass);
+    if !available(d) {
+        return jobs::solve(d, work, jobs::Stage::Both);
     }
-    let affected = d
-        .tasks
-        .iter()
-        .map(|t| t.resources.iter().fold(0, |mask, r| mask | 1 << r))
-        .collect();
-    let loads = d
-        .resources
-        .iter()
-        .map(|r| Loads::build(d, &r.tasks, work))
-        .collect::<Result<_, _>>()?;
-    let s = Search { d, affected, loads };
+    let s = Search::new(d, work)?;
     let mut stack = vec![State::new(d)];
-    for _ in 0..35_000 {
-        let Some(mut current) = stack.pop() else {
-            return Ok(Answer::Conflict);
-        };
-        if !current.propagate(&s, work)? {
-            if work.conflicts >= max_conflicts {
-                return Err(work.budget());
-            }
-            work.conflicts += 1;
-            continue;
+    // Preserve the main search frontier while trying another order.
+    // Exhausting the node allowance can only return Pass. Refutation
+    // requires an empty stack after exploring both sides of each split.
+    let linked = !d.links.is_empty();
+    let first = if linked {
+        // A short propagation search often settles tight chains before
+        // constructing or improving a single candidate schedule.
+        match s.visit(
+            &mut stack,
+            Priority::Duration,
+            128,
+            1024,
+            work,
+            max_conflicts,
+        )? {
+            Answer::Pass => {}
+            other => return Ok(other),
         }
-        let Some((a, b)) = current.choose(d, work)? else {
-            return Ok(Answer::Starts(current.start[0][..d.tasks.len()].to_vec()));
-        };
-        if stack.len() >= 1024 {
-            return Ok(Answer::Pass);
+        match jobs::solve(d, work, jobs::Stage::Initial)? {
+            Answer::Pass => {}
+            other => return Ok(other),
         }
-        let mut other = current.clone();
-        other.precede(b, a, &s.affected);
-        current.precede(a, b, &s.affected);
-        stack.push(other);
-        stack.push(current);
+        8192
+    } else {
+        4096
+    };
+    match s.visit(
+        &mut stack,
+        Priority::Duration,
+        first,
+        1024,
+        work,
+        max_conflicts,
+    )? {
+        Answer::Pass => {}
+        other => return Ok(other),
     }
-    Ok(Answer::Pass)
+    let mut remaining = 65_536 - first - if linked { 128 } else { 0 };
+    let attempt = if linked {
+        jobs::solve(d, work, jobs::Stage::Retry)?
+    } else {
+        // Equal loads on every resource can leave many near ties on
+        // duration alone. Try normalizing by window width for a while.
+        let load = |r: &super::Resource| r.tasks.iter().map(|&v| d.tasks[v].duration).sum::<i32>();
+        let target = load(&d.resources[0]);
+        let balanced = d.resources.iter().all(|r| load(r) == target);
+        let (priority, steps) = if balanced {
+            (Priority::Freedom, 16_384)
+        } else {
+            (Priority::Product, 4096)
+        };
+        remaining -= steps;
+        s.visit(
+            &mut vec![State::new(d)],
+            priority,
+            steps,
+            1024,
+            work,
+            max_conflicts,
+        )?
+    };
+    match attempt {
+        Answer::Pass => s.visit(
+            &mut stack,
+            Priority::Duration,
+            remaining,
+            1024,
+            work,
+            max_conflicts,
+        ),
+        other => Ok(other),
+    }
 }
 
 #[cfg(test)]
@@ -350,6 +494,62 @@ mod tests {
             times.pop();
         }
         false
+    }
+
+    #[test]
+    fn a_paused_search_preserves_both_branches() {
+        let d = Packing {
+            tasks: (0..4)
+                .map(|var| Task {
+                    var,
+                    duration: 1,
+                    release: 0,
+                    latest: 7,
+                    resources: vec![0],
+                })
+                .collect(),
+            resources: vec![Resource {
+                tasks: vec![0, 1, 2, 3],
+                capacity: 1,
+                base: 0,
+                machines: Vec::new(),
+            }],
+            epoch: 0,
+            horizon: 8,
+            links: vec![],
+        };
+        let mut work = Work::new(u64::MAX, None);
+        let s = Search::new(&d, &mut work).unwrap();
+        let mut stack = vec![State::new(&d)];
+        assert!(matches!(
+            s.visit(&mut stack, Priority::Duration, 1, 8, &mut work, 100)
+                .unwrap(),
+            Answer::Pass
+        ));
+        assert_eq!(stack.len(), 2);
+        for priority in [Priority::Freedom, Priority::Product] {
+            assert!(matches!(
+                s.visit(&mut stack, priority, 100, 2, &mut work, 100)
+                    .unwrap(),
+                Answer::Pass
+            ));
+            assert_eq!(stack.len(), 2);
+            let mut probe = vec![State::new(&d)];
+            let Answer::Starts(t) = s
+                .visit(&mut probe, priority, 100, 8, &mut work, 100)
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert!(valid(&d, &t));
+        }
+        let Answer::Starts(t) = s
+            .visit(&mut stack, Priority::Duration, 100, 8, &mut work, 100)
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(valid(&d, &t));
     }
 
     #[test]
@@ -414,6 +614,18 @@ mod tests {
                 Answer::Conflict => assert!(!possible),
                 Answer::Starts(s) => assert!(possible && valid(&d, &s)),
                 Answer::Pass => panic!("small problem should be decided"),
+            }
+            let search = Search::new(&d, &mut work).unwrap();
+            for priority in [Priority::Product, Priority::Freedom] {
+                let mut stack = vec![State::new(&d)];
+                match search
+                    .visit(&mut stack, priority, 10_000, 256, &mut work, 10000)
+                    .unwrap()
+                {
+                    Answer::Conflict => assert!(!possible),
+                    Answer::Starts(s) => assert!(possible && valid(&d, &s)),
+                    Answer::Pass => panic!("small problem should be decided"),
+                }
             }
             counts[possible as usize] += 1;
         }

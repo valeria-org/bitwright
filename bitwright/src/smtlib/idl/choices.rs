@@ -17,6 +17,8 @@ use std::collections::BinaryHeap;
 mod domains;
 #[path = "incremental.rs"]
 mod incremental;
+#[path = "profile.rs"]
+mod profile;
 #[path = "resources.rs"]
 mod resources;
 
@@ -327,7 +329,8 @@ impl Problem {
     }
 }
 
-type Decision = Result<(ResultOfCheck, crate::prove::Model), Unknown>;
+type Outcome = (ResultOfCheck, crate::prove::Model);
+type Decision = Result<Outcome, Unknown>;
 
 pub(super) fn trial(
     cx: &mut Context,
@@ -345,6 +348,13 @@ pub(super) fn trial(
                 .map(|r| (r, Vec::new())),
         )
     } else {
+        if !work.incremental {
+            match profile::trial(cx, ps, active, n, work, cap, max_conflicts) {
+                Err(why) => return Some(Err(why)),
+                Ok(Some(outcome)) => return Some(Ok(outcome)),
+                Ok(None) => {}
+            }
+        }
         incremental::mixed(cx, ps, active, n, work, cap, max_conflicts)
     }
 }

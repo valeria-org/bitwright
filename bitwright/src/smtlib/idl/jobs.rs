@@ -7,6 +7,22 @@ use super::{Answer, Packing, Rng, Unknown, Work};
 const MAX_DISPLACEMENT: usize = 24;
 const MAX_TASKS: usize = 768;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Moves {
+    // Stay on the critical block.
+    Local,
+    // Move a job past the far end of a block.
+    Across,
+    // Move the first job of a block farther down its resource list.
+    First,
+}
+
+struct Iteration {
+    moves: Moves,
+    step: u32,
+    diversify: bool,
+}
+
 struct Jobs {
     // The task durations, delays, edges and distances have a sentinel at n. Its duration
     // and both distances are zero, so a missing dependency costs nothing.
@@ -181,19 +197,23 @@ impl Jobs {
         }
     }
 
-    /// Move a task across a contiguous block on a longest path.
+    /// Move a task across part of a critical block, possibly beyond it.
     /// Estimate the resulting length using distances at the block
     /// boundaries. The next iteration recomputes the exact distances.
     fn move_task(
         &mut self,
         span: i32,
         record: i32,
-        step: u32,
+        iteration: Iteration,
         rng: &mut Rng,
         work: &mut Work<'_>,
     ) -> Result<bool, Unknown> {
         let n = self.degree.len();
-        let diversify = rng.pick(100) < 7;
+        let Iteration {
+            moves,
+            step,
+            diversify,
+        } = iteration;
         let mut best = (true, i32::MAX, u64::MAX);
         let mut choose = None;
         let mut visits = 0;
@@ -210,12 +230,26 @@ impl Jobs {
                 let mut lower = 0;
                 let mut up = u;
                 let mut blocked = false;
+                let mut inside = true;
+                let mut passed = false;
                 for offset in 0..MAX_DISPLACEMENT {
                     visits += 1;
                     let v = self.machine[up][tail];
-                    if v == n || self.dist[up][head] + self.dist[v][tail] != span {
+                    if v == n {
                         break;
                     }
+                    inside &= self.dist[up][head] + self.dist[v][tail] == span;
+                    if !inside {
+                        let extend = match moves {
+                            Moves::Local => false,
+                            Moves::Across => passed,
+                            Moves::First => start,
+                        };
+                        if offset == 0 || !extend {
+                            break;
+                        }
+                    }
+
                     let successor = self.job[u][tail];
                     if successor == v || self.dist[successor][tail] > self.dist[v][tail] {
                         break;
@@ -234,7 +268,8 @@ impl Jobs {
                     if offset == 0 && head == 1 {
                         continue;
                     }
-                    if !start && !end {
+                    passed = end || (passed && moves != Moves::Local);
+                    if !start && !passed {
                         continue;
                     }
                     let score = (
@@ -255,7 +290,11 @@ impl Jobs {
         };
         let tail = 1 - head;
         let mut x = u;
-        let until = step + 7 + rng.pick(9) as u32;
+        let until = if moves == Moves::First {
+            step + 12 + rng.pick(8) as u32
+        } else {
+            step + 7 + rng.pick(9) as u32
+        };
         while x != v {
             x = self.machine[x][tail];
             let idx = if head == 0 { u * n + x } else { x * n + u };
@@ -271,16 +310,23 @@ impl Jobs {
     }
 }
 
-pub(super) fn solve(d: &Packing, work: &mut Work<'_>) -> Result<Answer, Unknown> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Stage {
+    Initial,
+    Retry,
+    Both,
+}
+
+pub(super) fn solve(d: &Packing, work: &mut Work<'_>, stage: Stage) -> Result<Answer, Unknown> {
     let n = d.tasks.len();
     // Reserve most of a finite budget for exact search. Seeding clears
     // n² tabu entries then scans at most n open tasks twice per task.
     // A move examines at most MAX_DISPLACEMENT tasks in both directions.
-    if !(32..=MAX_TASKS).contains(&n) {
+    if d.links.is_empty() || !(32..=MAX_TASKS).contains(&n) {
         return Ok(Answer::Pass);
     }
     let seed_cost = (3 * n * n) as u64;
-    let step_cost = ((4 + 2 * MAX_DISPLACEMENT) * n) as u64;
+    let step_cost = ((6 + 2 * MAX_DISPLACEMENT) * n) as u64;
     let allowance = work.limit.saturating_sub(work.propagations) / 4;
     if allowance < seed_cost + step_cost {
         return Ok(Answer::Pass);
@@ -289,47 +335,183 @@ pub(super) fn solve(d: &Packing, work: &mut Work<'_>) -> Result<Answer, Unknown>
     let Some(mut jobs) = Jobs::new(d) else {
         return Ok(Answer::Pass);
     };
-    let mut rng = Rng(3789);
-    let mut remaining = 0;
-    let mut record = i32::MAX;
-    let mut runs = 0;
-    // The limit on n also bounds sums of two paths and a 24-task
-    // displacement in i32 (each duration is at most 1,000,000).
-    for step in 0..42_000 {
-        if stop.saturating_sub(work.propagations) < step_cost {
+    // Pause before the expensive retries if exact search is available.
+    // Otherwise retry near misses (within an eighth of the horizon).
+    // Bound the extra moves by the number of tasks visited per iteration.
+    let extra = 72_000_000 / n;
+    let mut closest = i32::MAX;
+    let mut saved = Vec::new();
+    for (moves, steps) in [
+        (Moves::Local, 42_000),
+        (Moves::Across, extra.min(100_000)),
+        (Moves::First, extra.saturating_sub(100_000).min(120_000)),
+    ] {
+        if stage == Stage::Retry && moves == Moves::Local {
+            continue;
+        }
+        if moves != Moves::Local
+            && (stage == Stage::Initial
+                || (stage == Stage::Both && closest > d.horizon + d.horizon / 8))
+        {
             break;
         }
-        if remaining == 0 {
-            // A chain with no legal move may request a restart at every step.
-            if runs == 32 || stop.saturating_sub(work.propagations) < seed_cost + step_cost {
-                break;
+        let mut rng = Rng(3789);
+        let mut remaining = 0;
+        let mut record = i32::MAX;
+        let mut best = i32::MAX;
+        let mut runs = 0;
+        let mut attempts = 0;
+        let mut perturb_until = 0;
+        let patience = if moves == Moves::First { 4200 } else { 5200 };
+        // The limit on n also bounds sums of two paths and a 24-task
+        // displacement in i32 (each duration is at most 1,000,000).
+        for step in 0..steps as u32 {
+            if stop.saturating_sub(work.propagations) < step_cost {
+                return Ok(Answer::Pass);
             }
-            let how = if runs < 6 { runs } else { rng.pick(8) };
-            runs += 1;
-            if !jobs.seed(d, how, &mut rng, work)? {
-                break;
+            if remaining == 0 {
+                if runs == 32 || stop.saturating_sub(work.propagations) < seed_cost + step_cost {
+                    break;
+                }
+                if moves == Moves::First && best < i32::MAX && attempts < 3 {
+                    // Resume at the incumbent with a few random legal moves
+                    // before switching back to cost minimization.
+                    work.charge(jobs.machine.len() + jobs.tabu.len())?;
+                    jobs.machine.clone_from(&saved);
+                    jobs.tabu.fill(0);
+                    record = best;
+                    attempts += 1;
+                    perturb_until = step + 18;
+                } else {
+                    let how = if runs < 6 { runs } else { rng.pick(8) };
+                    runs += 1;
+                    if !jobs.seed(d, how, &mut rng, work)? {
+                        return Ok(Answer::Pass);
+                    }
+                    record = i32::MAX;
+                    attempts = 0;
+                }
+                remaining = patience;
             }
-            record = i32::MAX;
-            remaining = 5200;
-        }
-        work.charge(4 * n)?;
-        let Some(span) = jobs.paths() else {
-            remaining = 0;
-            continue;
-        };
-        if span <= d.horizon {
-            return Ok(Answer::Starts(
-                (0..n).map(|v| jobs.dist[v][0] - jobs.duration[v]).collect(),
-            ));
-        }
-        if span < record {
-            record = span;
-            remaining = 5200;
-        }
-        remaining -= 1;
-        if !jobs.move_task(span, record, step, &mut rng, work)? {
-            remaining = 0;
+            work.charge(4 * n)?;
+            let Some(span) = jobs.paths() else {
+                remaining = 0;
+                continue;
+            };
+            if span <= d.horizon {
+                return Ok(Answer::Starts(
+                    (0..n).map(|v| jobs.dist[v][0] - jobs.duration[v]).collect(),
+                ));
+            }
+            if span < best {
+                best = span;
+                closest = closest.min(span);
+                if moves == Moves::First {
+                    work.charge(jobs.machine.len())?;
+                    saved.clone_from(&jobs.machine);
+                    attempts = 0;
+                }
+            }
+            if span < record {
+                record = span;
+                remaining = patience;
+            }
+            remaining -= 1;
+            let odds = if step < perturb_until {
+                100
+            } else if moves == Moves::Local {
+                7
+            } else {
+                4
+            };
+            let iteration = Iteration {
+                moves,
+                step,
+                diversify: rng.pick(100) < odds,
+            };
+            if !jobs.move_task(span, record, iteration, &mut rng, work)? {
+                remaining = 0;
+            }
         }
     }
     Ok(Answer::Pass)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Resource, Task};
+    use super::*;
+
+    #[test]
+    fn longer_moves_preserve_chains_and_resource_orders() {
+        let mut rng = Rng(44081);
+        let mut d = Packing {
+            tasks: Vec::new(),
+            links: Vec::new(),
+            epoch: 0,
+            horizon: 2000,
+            resources: (0..8)
+                .map(|_| Resource {
+                    tasks: Vec::new(),
+                    machines: Vec::new(),
+                    base: 0,
+                    capacity: 1,
+                })
+                .collect(),
+        };
+        for _ in 0..10 {
+            let mut machines: Vec<_> = (0..8).collect();
+            for op in 0..8 {
+                let m = machines.swap_remove(rng.pick(machines.len()));
+                let i = d.tasks.len();
+                let duration = 1 + rng.pick(20) as i32;
+                d.tasks.push(Task {
+                    var: i,
+                    duration,
+                    release: 0,
+                    latest: d.horizon - duration,
+                    resources: vec![m],
+                });
+                d.resources[m].tasks.push(i);
+                if op > 0 {
+                    d.links.push((i - 1, i, d.tasks[i - 1].duration));
+                }
+            }
+        }
+        let mut jobs = Jobs::new(&d).unwrap();
+        let mut work = Work::new(u64::MAX, None);
+        for moves in [Moves::Local, Moves::Across, Moves::First] {
+            assert!(jobs.seed(&d, 0, &mut rng, &mut work).unwrap());
+            let mut best = i32::MAX;
+            for step in 0..200 {
+                let span = jobs.paths().expect("acyclic order");
+                best = best.min(span);
+                let start = |i: usize| jobs.dist[i][0] - jobs.duration[i];
+                for &(a, b, delay) in &d.links {
+                    assert!(start(a) + delay <= start(b));
+                }
+                for resource in &d.resources {
+                    let mut ordered = resource.tasks.clone();
+                    ordered.sort_unstable_by_key(|&i| start(i));
+                    for pair in ordered.windows(2) {
+                        let (a, b) = (pair[0], pair[1]);
+                        assert!(jobs.dist[a][0] <= start(b));
+                        assert_eq!(jobs.machine[a][1], b);
+                        assert_eq!(jobs.machine[b][0], a);
+                    }
+                }
+                let iter = Iteration {
+                    moves,
+                    step,
+                    diversify: step % 9 == 0,
+                };
+                if !jobs
+                    .move_task(span, best, iter, &mut rng, &mut work)
+                    .unwrap()
+                {
+                    assert!(jobs.seed(&d, rng.pick(8), &mut rng, &mut work).unwrap());
+                }
+            }
+        }
+    }
 }

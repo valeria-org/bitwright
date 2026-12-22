@@ -294,7 +294,11 @@ Use `--suite division` for nine scripts with symbolic integer divisors,
 signed quotients, remainders, zero divisors and functions of products.
 These require v0.43.0 or later.
 
-`--suite all` runs all eight groups. Numeric sessions require v0.38.0 or
+Use `--suite scheduling` for seven scripts that assign jobs to lanes or
+to pairs of resources. Each script tightens a deadline until the schedule
+is impossible, then restores it. Both integer and real start times occur.
+
+`--suite all` runs all nine groups. Numeric sessions require v0.38.0 or
 later. Use v0.39.0 or later as a baseline for the function sessions and
 v0.40.0 or later for integer arrays. Mixed integer and real sessions
 require v0.41.0 or later.

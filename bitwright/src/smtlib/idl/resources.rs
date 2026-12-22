@@ -433,10 +433,7 @@ pub(super) fn trial(
     }
     let answer = match slots::solve(&d, work)? {
         Answer::Pass => match insert::solve(&d, work)? {
-            Answer::Pass => match jobs::solve(&d, work)? {
-                Answer::Pass => unary::solve(&d, work, max_conflicts)?,
-                candidate => candidate,
-            },
+            Answer::Pass => unary::solve(&d, work, max_conflicts)?,
             other => other,
         },
         other => other,
@@ -553,7 +550,7 @@ mod tests {
     fn chains_on_unit_resources_respect_time_windows_and_search_budgets() {
         let mut d = chains();
         let mut w = work();
-        let Answer::Starts(s) = jobs::solve(&d, &mut w).unwrap() else {
+        let Answer::Starts(s) = jobs::solve(&d, &mut w, jobs::Stage::Both).unwrap() else {
             panic!()
         };
         assert_eq!(s, (0..36).map(|i| i % 6).collect::<Vec<_>>());
@@ -563,13 +560,22 @@ mod tests {
             limit: 500,
             ..work()
         };
-        assert!(matches!(jobs::solve(&d, &mut tiny), Ok(Answer::Pass)));
+        assert!(matches!(
+            jobs::solve(&d, &mut tiny, jobs::Stage::Both),
+            Ok(Answer::Pass)
+        ));
         assert_eq!(tiny.propagations, 0);
         d.links[0].2 += 1;
-        assert!(matches!(jobs::solve(&d, &mut work()), Ok(Answer::Pass)));
+        assert!(matches!(
+            jobs::solve(&d, &mut work(), jobs::Stage::Both),
+            Ok(Answer::Pass)
+        ));
         d.links[0].2 -= 1;
         d.resources[0].capacity = 2;
-        assert!(matches!(jobs::solve(&d, &mut work()), Ok(Answer::Pass)));
+        assert!(matches!(
+            jobs::solve(&d, &mut work(), jobs::Stage::Both),
+            Ok(Answer::Pass)
+        ));
     }
 
     #[test]
@@ -583,7 +589,10 @@ mod tests {
             limit: 100_000,
             ..work()
         };
-        assert!(matches!(jobs::solve(&d, &mut w), Ok(Answer::Pass)));
+        assert!(matches!(
+            jobs::solve(&d, &mut w, jobs::Stage::Both),
+            Ok(Answer::Pass)
+        ));
         assert!(w.propagations > 10000 && w.propagations <= w.limit / 4);
     }
 

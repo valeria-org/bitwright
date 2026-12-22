@@ -376,6 +376,42 @@ def capacity_sessions():
     ], "sus")
 
 
+def scheduling_sessions():
+    # Evenly spaced batches witness the loose horizon. Reducing the
+    # last start by one removes one whole slot on every lane.
+    for n, lanes in ((5, 2), (7, 2), (7, 3), (9, 3)):
+        length = 4
+        latest = (n - 1) // lanes * length
+        body = declarations(n, "Int")
+        for i in range(n):
+            body.append(f"(assert (and (>= x{i} 0) (<= x{i} {latest})))")
+            names = [f"lane_{i}_{k}" for k in range(lanes)]
+            body.extend(f"(declare-const {name} Bool)" for name in names)
+            body.append(f"(assert (or {' '.join(names)}))")
+            for j in range(i):
+                for k, name in enumerate(names):
+                    body.append(f"(assert (or (not {name}) (not lane_{j}_{k}) "
+                                f"(<= (+ x{i} {length}) x{j}) (<= (+ x{j} {length}) x{i})))")
+        body.extend(["(check-sat)", "(push 1)"])
+        body.extend(f"(assert (< x{i} {latest}))" for i in range(n))
+        body.extend(["(check-sat)", "(pop 1)", "(check-sat)"])
+        yield Session(f"lanes-{n}-{lanes}", "QF_IDL", body, "sus")
+
+    # Each row and column occupies one unit at a time. Starting (i,j)
+    # at (i+j) mod n fits in n units. A single row needs at least n.
+    for n, real in ((3, False), (4, False), (4, True)):
+        body = declarations(n * n, "Real" if real else "Int")
+        for i in range(n * n):
+            body.append(f"(assert (and (>= x{i} 0) (<= x{i} {n-1})))")
+            for j in range(i):
+                if i // n == j // n or i % n == j % n:
+                    body.append(f"(assert (or (<= (+ x{i} 1) x{j}) (<= (+ x{j} 1) x{i})))")
+        body.extend(["(check-sat)", "(push 1)"])
+        body.extend(f"(assert (< x{i} {n-1}))" for i in range(n))
+        body.extend(["(check-sat)", "(pop 1)", "(check-sat)"])
+        yield Session(f"grid-{n}-{'real' if real else 'int'}", "QF_RDL" if real else "QF_IDL", body, "sus")
+
+
 def nonlinear_sessions():
     pair = ["(declare-const x Int)", "(declare-const y Int)"]
     yield Session("integer-area", "QF_NIA", [
@@ -561,7 +597,7 @@ def main():
     parser.add_argument("--z3", help="Optional reference executable")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=5)
-    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "all"], default="default")
+    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "scheduling", "all"], default="default")
     parser.add_argument("--cpu", action="store_true", help="Use child process CPU seconds on Linux")
     parser.add_argument("--jsonl", type=Path)
     args = parser.parse_args()
@@ -586,6 +622,8 @@ def main():
         cases.extend(nonlinear_sessions())
     if args.suite in ("division", "all"):
         cases.extend(division_sessions())
+    if args.suite in ("scheduling", "all"):
+        cases.extend(scheduling_sessions())
     commands = {"candidate": [args.candidate, "solve"]}
     if args.baseline:
         commands["baseline"] = [args.baseline, "solve"]

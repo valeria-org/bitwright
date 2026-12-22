@@ -341,3 +341,63 @@ fn conflicting_assumptions_do_not_replace_the_last_arithmetic_witness() -> Resul
     }
     Ok(())
 }
+
+// Each task must choose a lane. A pair choosing the same lane must
+// have disjoint intervals of length two, except as specified by last.
+fn lanes(last: &str) -> String {
+    format!(
+        "(set-logic QF_IDL)
+        (declare-const x Int) (declare-const y Int) (declare-const z Int)
+        (declare-const a Bool) (declare-const b Bool) (declare-const c Bool)
+        (declare-const d Bool) (declare-const e Bool) (declare-const f Bool)
+        (declare-const p Bool)
+        (assert (and (>= x 0) (>= y 0) (>= z 0) (<= x 4) (<= y 4) (<= z 4)))
+        (assert (or a d)) (assert (or e b)) (assert (or c f))
+        (assert (or (not a) (not b) (<= (+ x 2) y) (<= (+ y 2) x)))
+        (assert (or (<= (+ x 2) y) (not e) (not d) (<= (+ y 2) x)))
+        (assert (or (not a) (not c) (<= (+ x 2) z) (<= (+ z 2) x)))
+        (assert (or (not d) (not f) (<= (+ x 2) z) (<= (+ z 2) x)))
+        (assert (or (not b) (not c) (<= (+ y 2) z) (<= (+ z 2) y)))
+        {last}"
+    )
+}
+
+const LAST_PAIR: &str = "(assert (or (not e) (not f) (<= (+ y 2) z) (<= (+ z 2) y)))";
+const TIGHT: &str = "(assert (and (< x 2) (< y 2) (< z 2)))";
+
+#[test]
+fn shared_lanes_respect_scopes_and_unrelated_conditions() -> Result<(), Error> {
+    let source = format!(
+        "{} (check-sat)
+        (push) {TIGHT} (check-sat) (pop)
+        (assert (and a b c)) (check-sat)
+        (push) (assert (and (< x y) (< y z))) (check-sat)
+        (get-value (x y z a b c))
+        (pop) (check-sat-assuming ((not a))) (check-sat)",
+        lanes(LAST_PAIR)
+    );
+    assert_eq!(
+        run(&source)?,
+        "sat\nunsat\nsat\nsat\n((x 0) (y 2) (z 4) (a true) (b true) (c true))\nunsat\nsat\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn every_lane_requires_the_exact_guarded_pair() -> Result<(), Error> {
+    for clause in [
+        "",
+        "(assert (or (not e) (not f) (<= (+ y 2) z) (<= (+ z 2) y) p))",
+        "(assert (or e (not f) (<= (+ y 2) z) (<= (+ z 2) y)))",
+        "(assert (or (not e) (not c) (<= (+ y 2) z) (<= (+ z 2) y)))",
+        "(assert (or (not e) (not f) (<= (+ y 1) z) (<= (+ z 2) y)))",
+        "(assert (or (not e) (not f) (<= (+ y 2) z) (<= (+ z 2) y))) (reset-assertions)",
+    ] {
+        let source = format!(
+            "{} {TIGHT} (assert (and p a e f)) (check-sat)",
+            lanes(clause)
+        );
+        assert_eq!(run(&source)?, "sat\n", "{clause}");
+    }
+    Ok(())
+}

@@ -284,6 +284,30 @@ cycle containing a strict inequality as a contradiction. Dividing a
 witness by the scale gives a rational model. The resulting integer
 weights in both difference logics must fit in `[-2^88, 2^88 - 1]`.
 
+#### Resource constraints
+
+A pair of jobs sharing a machine can require either `x + 3 <= y` or
+`y + 4 <= x`. If a job can choose a lane, the exclusion can depend on
+two Boolean choices. For example, the following assertion says that
+jobs `x` and `y` cannot overlap if both use the first lane.
+
+```smt2
+(assert (or (not x_first) (not y_first)
+            (<= (+ x 3) y) (<= (+ y 4) x)))
+```
+
+For small integer schedules, Bitwright can combine these exclusions with
+a clause requiring each job to pick at least one lane. It checks every
+pair on every lane before deriving a capacity bound. That bound can
+ignore extra constraints, so a schedule that fits the available capacity
+still needs to satisfy the original formula. If even the relaxed problem
+is infeasible, the original one is infeasible too.
+
+When the solver improves a schedule by moving jobs along a critical path,
+an unsuccessful attempt leaves the question open. A search that pauses
+to try a different ordering keeps its pending branches. Running out of
+search budget cannot establish infeasibility.
+
 #### Linear constraints
 
 `QF_LIA` and `QF_LRA` allow sums of variables, multiplication by constants

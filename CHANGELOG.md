@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.44.0
+
+- Solve more scheduling constraints in `QF_IDL` and `QF_RDL`. Recognize Boolean lane choices, check every pairwise exclusion and search a bounded model of resource use. A proposed schedule must also satisfy the original assertions and assumptions.
+- Revisit affected resources in batches. Try another ordering of tight decisions without discarding the unfinished search. For longer schedules, compare more critical tasks per step and try moves beyond a critical block when the initial schedule is close.
+- Add a [scheduling comparison suite](compare/README.md#smt-lib-session-comparison) covering lane choices, shared resources and changing deadlines.
+
 ## 0.43.0
 
 - Combine integer products with uninterpreted functions, predicates and abstract sorts in `QF_UFNIA` sessions. Evaluate shared product arguments once per model where possible.

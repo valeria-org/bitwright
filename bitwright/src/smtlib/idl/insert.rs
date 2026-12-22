@@ -178,7 +178,10 @@ impl Plan {
         let nil = self.prev.len();
         let mut best = None;
         let count = self.critical.len();
-        for k in 0..count.min(8) {
+        // Long critical paths benefit from a wider sample. The search
+        // trades iterations for candidates at a fixed worst-case cost.
+        let sample = if d.tasks.len() <= 80 { 8 } else { 16 };
+        for k in 0..count.min(sample) {
             work.charge(d.tasks.len() * 2)?;
             self.critical.swap(k, k + rng.pick(count - k));
             let q = self.critical[k];
@@ -276,7 +279,7 @@ pub(super) fn solve(d: &Packing, work: &mut Work<'_>) -> Result<Answer, Unknown>
     let limit = if n <= 80 {
         1200
     } else {
-        40_000.min(12_000_000 / n)
+        20_000.min(6_000_000 / n)
     };
     for step in 0..limit {
         if life == 0 {
