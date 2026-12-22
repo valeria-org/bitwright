@@ -308,6 +308,33 @@ an unsuccessful attempt leaves the question open. A search that pauses
 to try a different ordering keeps its pending branches. Running out of
 search budget cannot establish infeasibility.
 
+#### Finite integer choices
+
+Suppose each site can ship zero or three units from a stock of five.
+A truck can take at most six units in total, and the sites can store at
+most fourteen units between them. With four sites, two have to ship.
+A site only affects the others through the two totals.
+
+Bitwright can split a formula at shared bounds like these and build a
+graph for each component. A path assigns the local variables and
+records the contribution to each bound. Partial assignments that agree
+on every value needed later can share the rest of the path. The solver
+combines paths across components and checks all shared bounds. If the
+graphs or the search would exceed their limits, it falls back to the
+general solver when the remaining budget allows.
+
+When several machines can do the same work, their assignments may be
+interchangeable. Names such as `use_4_2` and `use_4_3` suggest a swap of
+machines 2 and 3. Bitwright checks that the swap preserves all clauses,
+including arithmetic comparisons and temporary assumptions. It can
+then prefer the earlier machine on first use. A new check repeats the
+test, since an assumption could require machine 3 specifically.
+
+For bounded integers, the solver can also try assigning an endpoint of
+a range and propagating its consequences. It checks a complete assignment
+before accepting it. Failure to find a model this way leaves the question
+open because an interior point may still work.
+
 #### Linear constraints
 
 `QF_LIA` and `QF_LRA` allow sums of variables, multiplication by constants

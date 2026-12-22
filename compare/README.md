@@ -298,7 +298,11 @@ Use `--suite scheduling` for seven scripts that assign jobs to lanes or
 to pairs of resources. Each script tightens a deadline until the schedule
 is impossible, then restores it. Both integer and real start times occur.
 
-`--suite all` runs all nine groups. Numeric sessions require v0.38.0 or
+Use `--suite discrete` for nine integer workloads covering inventory
+limits, large packing coefficients and interchangeable machines. Each
+adds an infeasible constraint in a temporary scope and then pops it.
+
+`--suite all` runs all ten groups. Numeric sessions require v0.38.0 or
 later. Use v0.39.0 or later as a baseline for the function sessions and
 v0.40.0 or later for integer arrays. Mixed integer and real sessions
 require v0.41.0 or later.

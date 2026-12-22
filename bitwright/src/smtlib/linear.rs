@@ -6,6 +6,7 @@
 use super::{Atom, Context, Error, Expr, HashMap, Number, Unknown, Work, boolean};
 use crate::{
     BitVec, SymbolKey,
+    expr::OpCode,
     prove::{Limits, sat},
 };
 #[path = "linear/binary.rs"]
@@ -18,11 +19,38 @@ mod integers;
 mod interval;
 #[path = "linear/lattice.rs"]
 mod lattice;
+#[path = "linear/layers.rs"]
+mod layers;
 #[path = "linear/projection.rs"]
 mod projection;
+#[path = "linear/symmetry.rs"]
+mod symmetry;
 #[path = "linear/tableau.rs"]
 mod tableau;
 use tableau::{Bound, Tableau};
+
+fn flatten(
+    cx: &Context,
+    mut todo: Vec<(u32, bool)>,
+    and: bool,
+    budget: &mut usize,
+    work: &mut Work<'_>,
+) -> Option<Vec<(u32, bool)>> {
+    let mut leaves = Vec::new();
+    while let Some((id, positive)) = todo.pop() {
+        *budget = budget.checked_sub(1)?;
+        work.step().ok()?;
+        let node = cx.node(id);
+        match node.op {
+            OpCode::Not => todo.push((node.a, !positive)),
+            OpCode::And | OpCode::Or if (node.op == OpCode::And) == (and == positive) => {
+                todo.extend([(node.a, positive), (node.b, positive)]);
+            }
+            _ => leaves.push((id, positive)),
+        }
+    }
+    Some(leaves)
+}
 
 #[derive(Debug)]
 struct Stop(Unknown);
@@ -57,15 +85,18 @@ pub(super) fn solve(
     active: &[(&Atom, Expr)],
     n: usize,
     domain: Domain<'_>,
+    names: Option<&[Option<String>]>,
     work: &mut Work<'_>,
     cap: usize,
     max_conflicts: u64,
 ) -> std::result::Result<Option<Model>, Unknown> {
     if matches!(domain, Domain::Integer) {
-        match binary::attempt(cx, ps, active, n, work, cap, max_conflicts)? {
-            integers::Outcome::Infeasible => return Ok(None),
-            integers::Outcome::Point(values) => return Ok(Some((values, Vec::new()))),
-            integers::Outcome::Open => {}
+        for attempt in [binary::attempt, layers::attempt] {
+            match attempt(cx, ps, active, n, work, cap, max_conflicts)? {
+                integers::Outcome::Infeasible => return Ok(None),
+                integers::Outcome::Point(values) => return Ok(Some((values, Vec::new()))),
+                integers::Outcome::Open => {}
+            }
         }
     }
     let mut limits = SearchLimits {
@@ -90,6 +121,12 @@ pub(super) fn solve(
                 "unsupported Boolean structure in arithmetic".into(),
             ));
         };
+        if let Some(names) = names
+            && matches!(domain, Domain::Integer)
+            && !symmetry::reduce(cx, ps, active, names, &mut encoding, cap, work)?
+        {
+            return Ok(None);
+        }
         let expanded: Vec<_>;
         let (atoms, n) = if let Some(plan) = plan {
             limits.controls = plan.bind(&mut encoding, active.len());

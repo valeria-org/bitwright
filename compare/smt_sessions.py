@@ -412,6 +412,59 @@ def scheduling_sessions():
         yield Session(f"grid-{n}-{'real' if real else 'int'}", "QF_RDL" if real else "QF_IDL", body, "sus")
 
 
+def discrete_sessions():
+    # One component per pair. Every component uses five units in total.
+    # An even split of x=3 and x=0 attains both bounds with equality.
+    for n in (8, 12, 16):
+        body = declarations(2 * n, "Int")
+        for i in range(n):
+            body.append(f"(assert (or (= x{i} 0) (= x{i} 3)))")
+            body.append(f"(assert (= x{n+i} (- 5 x{i})))")
+        left = " ".join(f"x{i}" for i in range(n))
+        right = " ".join(f"x{i}" for i in range(n, 2 * n))
+        body += [f"(assert (<= (+ {left}) {3*n//2}))",
+                 f"(assert (<= (+ {right}) {7*n//2}))",
+                 "(check-sat)", "(push 1)", f"(assert (< (+ {right}) {7*n//2}))",
+                 "(check-sat)", "(pop 1)", "(check-sat)"]
+        yield Session(f"inventory-{n}", "QF_LIA", body, "sus")
+
+    # A packed integer w = u + base * v. The asserted bound on w0
+    # forces its high part to 1, even for bases outside signed 64 bits.
+    for bits in (32, 64, 80):
+        base = 1 << bits
+        n = 6
+        body = []
+        for i in range(n):
+            for name, limit in (("u", base), ("v", 2), ("w", 2 * base)):
+                body += [f"(declare-const {name}{i} Int)",
+                         f"(assert (and (>= {name}{i} 0) (< {name}{i} {limit})))"]
+            body.append(f"(assert (= w{i} (+ u{i} (* {base} v{i}))))")
+            if i:
+                body.append(f"(assert (or (< w{i-1} w{i}) (= w{i-1} w{i})))")
+        body += [f"(assert (>= w0 {base}))", "(check-sat)", "(push 1)",
+                 "(assert (= v0 0))", "(check-sat)", "(pop 1)", "(check-sat)"]
+        yield Session(f"packing-{bits}", "QF_LIA", body, "sus")
+
+    # n rows can each pick their own machine. Making one more row
+    # mandatory forces two rows to use the same machine.
+    for n in (5, 6, 7):
+        body = [f"(declare-const load0_{j} Int)" for j in range(n)]
+        loads = " ".join(f"load0_{j}" for j in range(n))
+        body.append(f"(assert (= (+ {loads}) {n*(n+1)//2}))")
+        for i in range(n + 1):
+            names = [f"active{i}_{j}" for j in range(n)]
+            body += [f"(declare-const {name} Bool)" for name in names]
+            for j, name in enumerate(names):
+                body.append(f"(assert (or (not {name}) (= load0_{j} {i+1})))")
+                for k in range(i):
+                    body.append(f"(assert (or (not {name}) (not active{k}_{j})))")
+            if i == n:
+                body += ["(check-sat)", "(push 1)"]
+            body.append(f"(assert (or {' '.join(names)}))")
+        body += ["(check-sat)", "(pop 1)", "(check-sat)"]
+        yield Session(f"assignments-{n}", "QF_LIA", body, "sus")
+
+
 def nonlinear_sessions():
     pair = ["(declare-const x Int)", "(declare-const y Int)"]
     yield Session("integer-area", "QF_NIA", [
@@ -597,7 +650,7 @@ def main():
     parser.add_argument("--z3", help="Optional reference executable")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=5)
-    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "scheduling", "all"], default="default")
+    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "scheduling", "discrete", "all"], default="default")
     parser.add_argument("--cpu", action="store_true", help="Use child process CPU seconds on Linux")
     parser.add_argument("--jsonl", type=Path)
     args = parser.parse_args()
@@ -624,6 +677,8 @@ def main():
         cases.extend(division_sessions())
     if args.suite in ("scheduling", "all"):
         cases.extend(scheduling_sessions())
+    if args.suite in ("discrete", "all"):
+        cases.extend(discrete_sessions())
     commands = {"candidate": [args.candidate, "solve"]}
     if args.baseline:
         commands["baseline"] = [args.baseline, "solve"]

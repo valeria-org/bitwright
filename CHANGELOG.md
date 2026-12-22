@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.45.0
+
+- Solve more `QF_LIA` problems with independent finite choices. Bitwright groups choices connected by shared bounds, merges equivalent partial assignments and uses minimum remaining costs to prune infeasible combinations.
+- Handle larger coefficients in integer bound propagation. Try completing a partial model at interval endpoints and recheck all constraints before accepting the result.
+- Reduce redundant search over interchangeable Boolean and integer variables. Indexed names suggest candidate swaps. Each swap must preserve the entire formula, including assumptions.
+- Add a [discrete comparison suite](compare/README.md#smt-lib-session-comparison) covering inventory limits, packing and machine assignment.
+
 ## 0.44.0
 
 - Solve more scheduling constraints in `QF_IDL` and `QF_RDL`. Recognize Boolean lane choices, check every pairwise exclusion and search a bounded model of resource use. A proposed schedule must also satisfy the original assertions and assumptions.

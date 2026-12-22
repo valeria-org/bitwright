@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from smt_sessions import (
-    Session, arithmetic_sessions, array_sessions, capacity_sessions, division_sessions,
+    Session, arithmetic_sessions, array_sessions, capacity_sessions, discrete_sessions, division_sessions,
     function_sessions, measure, mixed_sessions, nonlinear_sessions, scheduling_sessions, sessions, trial,
 )
 
@@ -48,6 +48,18 @@ class SmtSessions(unittest.TestCase):
         for case in cases:
             self.assertEqual(case.text().count("(check-sat"), len(case.expected()))
             self.assertLessEqual(set(case.answers), {"s", "u"})
+
+    def test_discrete_workloads_restore_a_feasible_assignment(self):
+        new = list(discrete_sessions())
+        self.assertEqual(len(new), 9)
+        prior = [*sessions(), *arithmetic_sessions(), *function_sessions(), *array_sessions(),
+                 *mixed_sessions(), *capacity_sessions(), *nonlinear_sessions(), *division_sessions(),
+                 *scheduling_sessions()]
+        self.assertEqual(len({case.name for case in prior + new}), len(prior + new))
+        for case in new:
+            self.assertEqual(case.logic, "QF_LIA")
+            self.assertEqual(case.text().count("(check-sat)"), 3)
+            self.assertEqual(case.expected(), ["sat", "unsat", "sat"])
 
     def test_scheduling_workloads_tighten_and_restore_a_horizon(self):
         new = list(scheduling_sessions())

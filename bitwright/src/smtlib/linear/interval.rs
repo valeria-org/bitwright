@@ -4,6 +4,8 @@
 //! An incomplete or expensive propagation run falls back to the tableau.
 use super::{Atom, Expr, Number, Unknown, Work, sat::Lit};
 use std::{cmp::Reverse, collections::VecDeque};
+#[path = "completion.rs"]
+mod completion;
 
 const PROPAGATION_SLICE: usize = 2_000_000;
 const EXTRA_SLICE: usize = PROPAGATION_SLICE / 2;
@@ -11,14 +13,14 @@ const GUIDED_SLICE: usize = EXTRA_SLICE / 2;
 
 struct Row {
     /// Each coefficient is positive. 2*x denotes x and 2*x+1 denotes -x.
-    terms: Vec<(usize, i64)>,
-    rhs: i64,
+    terms: Vec<(usize, i128)>,
+    rhs: i128,
 }
 
 struct Update {
     at: usize,
     side: usize,
-    value: i64,
+    value: i128,
     old: Option<usize>,
     literal: Lit,
     start: usize,
@@ -77,9 +79,7 @@ impl Domains {
             if atom.strict || atom.bound.den != 1 || atom.row.len() > 64 {
                 return Ok(None);
             }
-            let Ok(rhs) = i64::try_from(atom.bound.num) else {
-                return Ok(None);
-            };
+            let rhs = atom.bound.num;
             let Some(rhs) = (if atom.lower {
                 rhs.checked_neg()
             } else {
@@ -92,7 +92,7 @@ impl Domains {
                 if c.den != 1 || c.num == 0 {
                     return Ok(None);
                 }
-                let Ok(mag) = i64::try_from(c.num.unsigned_abs()) else {
+                let Ok(mag) = i128::try_from(c.num.unsigned_abs()) else {
                     return Ok(None);
                 };
                 let side = v as usize * 2 + usize::from((c.num < 0) != atom.lower);
@@ -149,7 +149,7 @@ impl Domains {
         }
     }
 
-    fn bound(&self, side: usize) -> Option<i64> {
+    fn bound(&self, side: usize) -> Option<i128> {
         self.lower[side].map(|i| self.updates[i].value)
     }
 
@@ -316,15 +316,28 @@ impl Domains {
     }
 
     pub(super) fn point(&self, work: &mut Work<'_>) -> Result<Option<Vec<Number>>, Unknown> {
-        let values: Vec<_> = (0..self.lower.len())
-            .step_by(2)
-            .map(|s| {
-                let x = self
-                    .bound(s)
-                    .map_or_else(|| -i128::from(self.bound(s + 1).unwrap_or(0)), i128::from);
-                Number::integer(x)
-            })
-            .collect();
+        let mut values = Vec::with_capacity(self.lower.len() / 2);
+        for s in (0..self.lower.len()).step_by(2) {
+            let Some(x) = self
+                .bound(s)
+                .or_else(|| self.bound(s + 1).unwrap_or(0).checked_neg())
+            else {
+                return Ok(None);
+            };
+            values.push(Number::integer(x));
+        }
+        if self.satisfies(&values, work)? {
+            return Ok(Some(values));
+        }
+        if let Some(point) = self.complete(work)?
+            && self.satisfies(&point, work)?
+        {
+            return Ok(Some(point));
+        }
+        Ok(None)
+    }
+
+    fn satisfies(&self, values: &[Number], work: &mut Work<'_>) -> Result<bool, Unknown> {
         for l in &self.trail {
             let Some(row) = &self.rows[l.0 as usize] else {
                 continue;
@@ -333,17 +346,22 @@ impl Domains {
             let mut sum = 0i128;
             for &(s, c) in &row.terms {
                 let v = values[s / 2].num;
-                let Some(next) = sum.checked_add(i128::from(c) * if s & 1 == 0 { v } else { -v })
-                else {
-                    return Ok(None);
+                let Some(next) = c.checked_mul(v).and_then(|p| {
+                    if s & 1 == 0 {
+                        sum.checked_add(p)
+                    } else {
+                        sum.checked_sub(p)
+                    }
+                }) else {
+                    return Ok(false);
                 };
                 sum = next;
             }
-            if sum > i128::from(row.rhs) {
-                return Ok(None);
+            if sum > row.rhs {
+                return Ok(false);
             }
         }
-        Ok(Some(values))
+        Ok(true)
     }
 }
 
@@ -470,7 +488,7 @@ mod tests {
                     let mut code = allowed.trailing_zeros();
                     allowed &= allowed - 1;
                     for v in 1..=3 {
-                        let x = i64::from(code % 5) - 2;
+                        let x = i128::from(code % 5) - 2;
                         code /= 5;
                         assert!(domains.bound(2 * v).is_none_or(|b| b <= x));
                         assert!(domains.bound(2 * v + 1).is_none_or(|b| b <= -x));
