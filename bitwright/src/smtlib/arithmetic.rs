@@ -3,8 +3,9 @@
 //! even in a linear session whose current checks need nothing stronger.
 
 use super::{BinOp, Context, Error, Expr, HashMap, State, Sx, Val, Width};
+use crate::SymbolId;
 use crate::engine::Deadline;
-use crate::hash::IdSet;
+use crate::hash::{IdMap, IdSet};
 use crate::prove::Unknown;
 use crate::solve::{DecidedBy, Solver, Status};
 use std::rc::Rc;
@@ -208,11 +209,17 @@ pub(crate) struct Mark {
 pub(crate) struct Theory {
     variables: Vec<Option<String>>,
     terms: Vec<Form>,
-    atoms: Vec<(Atom, Expr)>,
+    atoms: Vec<(Atom, Expr, SymbolId)>,
+    by_symbol: IdMap<SymbolId, usize>,
+    /// The assumptions of the last refutation, in core index order.
+    conflict: Option<Vec<Expr>>,
     by_atom: HashMap<Atom, Expr>,
     quotients: HashMap<(Form, i128), u32>,
     pub(crate) real: bool,
     linear: bool,
+    /// Nonempty only for a verified numeric witness, including position
+    /// zero for the origin. Direct refutations leave both halves of the
+    /// last model intact. Clear this before any Boolean-only search.
     values: Vec<Number>,
 }
 
@@ -240,7 +247,8 @@ impl Theory {
         if self.quotients.len() > mark.quotients {
             self.quotients.retain(|_, id| (*id as usize) < mark.terms);
         }
-        for (atom, _) in self.atoms.drain(mark.atoms..) {
+        for (atom, _, id) in self.atoms.drain(mark.atoms..) {
+            self.by_symbol.remove(&id);
             self.by_atom.remove(&atom);
         }
         // Rollback of a failed command preserves the preceding model.
@@ -290,9 +298,12 @@ impl Theory {
     /// Interpret comparisons introduced in get-value, including terms
     /// which the search never saw, at the same assignment.
     pub(crate) fn instantiate(&self, cx: &mut Context, roots: &[Expr]) -> Result<Vec<Expr>, Error> {
-        let mut replacements = Vec::with_capacity(self.atoms.len());
-        for (atom, v) in &self.atoms {
-            replacements.push((*v, cx.bool(atom.holds(&self.values)?)?));
+        let mut replacements = Vec::new();
+        for sym in cx.symbols_in(roots)? {
+            if let Some(&i) = self.by_symbol.get(&sym) {
+                let (atom, v, _) = &self.atoms[i];
+                replacements.push((*v, cx.bool(atom.holds(&self.values)?)?));
+            }
         }
         cx.substitute(roots, &replacements)
     }
@@ -357,7 +368,9 @@ impl<'s> State<'_, 's> {
         let v = self.private_symbol(Width::W1)?;
         let theory = self.env.arithmetic.as_mut().expect("arithmetic");
         theory.by_atom.insert(atom.clone(), v);
-        theory.atoms.push((atom, v));
+        let id = self.cx.symbol_id(v)?.expect("comparison");
+        theory.by_symbol.insert(id, theory.atoms.len());
+        theory.atoms.push((atom, v, id));
         Ok(v)
     }
 
@@ -519,17 +532,56 @@ impl Theory {
         assumptions: &[Expr],
         deadline: Option<Deadline<'_>>,
     ) -> Result<Status, Error> {
-        self.values.clear();
+        let expired = || deadline.is_some_and(|d| d.clock.now_ticks() >= d.at);
+        if expired() {
+            return Ok(solver.arithmetic_unknown(Unknown::Deadline));
+        }
+        // Assertions, pop and reset invalidate the solver's last outcome.
+        // Reusing a refutation also requires identical ordered assumptions.
+        if solver.status() == Some(&Status::Unsat) && self.conflict.as_deref() == Some(assumptions)
+        {
+            return Ok(Status::Unsat);
+        }
+        self.conflict = None;
+        if !self.values.is_empty()
+            && solver.replay_arithmetic(cx, assumptions, |id| {
+                self.by_symbol
+                    .get(&id)
+                    .map(|&i| self.atoms[i].0.holds(&self.values))
+                    .transpose()
+            })?
+        {
+            return Ok(if expired() {
+                solver.arithmetic_unknown(Unknown::Deadline)
+            } else {
+                Status::Sat
+            });
+        }
+        let status = self.search(cx, solver, assumptions, deadline)?;
+        if status == Status::Unsat {
+            self.conflict = Some(assumptions.to_vec());
+        }
+        Ok(status)
+    }
+
+    fn search(
+        &mut self,
+        cx: &mut Context,
+        solver: &mut Solver,
+        assumptions: &[Expr],
+        deadline: Option<Deadline<'_>>,
+    ) -> Result<Status, Error> {
         let mut ps = solver.assertions().to_vec();
         ps.extend_from_slice(assumptions);
         let symbols: IdSet<_> = cx.symbols_in(&ps)?.into_iter().collect();
         let mut active = Vec::new();
-        for (atom, var) in &self.atoms {
-            if cx.symbol_id(*var)?.is_some_and(|id| symbols.contains(&id)) {
+        for (atom, var, id) in &self.atoms {
+            if symbols.contains(id) {
                 active.push((atom, *var));
             }
         }
         if active.is_empty() {
+            self.values.clear();
             return solver.check_within(cx, assumptions, deadline);
         }
         match idl::edges(&active, self.real, self.variables.len()) {
@@ -570,6 +622,7 @@ impl Theory {
             }
             Err(why) => Status::Unknown(why),
             Ok(result) => {
+                let mut witness = None;
                 let decision = if let Some((values, mut assignment)) = result {
                     assignment.reserve(active.len());
                     for (atom, symbol) in active {
@@ -579,7 +632,7 @@ impl Theory {
                         assignment
                             .push((key.clone(), crate::BitVec::from_bool(atom.holds(&values)?)));
                     }
-                    self.values = values;
+                    witness = Some(values);
                     Ok(assignment)
                 } else {
                     Err((0..ps.len()).collect())
@@ -587,9 +640,11 @@ impl Theory {
                 if let Some(status) =
                     solver.arithmetic_decision(cx, &ps, decision, DecidedBy::Linear)?
                 {
+                    if let Some(values) = witness {
+                        self.values = values;
+                    }
                     return Ok(status);
                 }
-                self.values.clear();
                 Status::Unknown(Unknown::Unsupported("invalid linear model".into()))
             }
         };

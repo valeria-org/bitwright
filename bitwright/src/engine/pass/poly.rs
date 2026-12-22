@@ -283,22 +283,35 @@ fn reduce_2adic(cx: &Context, tables: &LeafTables, mod_w: Width, p: &mut Poly) {
     }
 }
 
+/// Insert one term in sorted order. Products can generate many equal
+/// monomials, so combine them without cloning the accumulator each time.
+fn accumulate(out: &mut Poly, m: Mono, c: BitVec) {
+    if c.is_zero() {
+        return;
+    }
+    match out.binary_search_by(|(k, _)| k.cmp(&m)) {
+        Ok(i) => {
+            let sum = BitVec::bin_unchecked(BinOp::Add, &out[i].1, &c);
+            if sum.is_zero() {
+                out.remove(i);
+            } else {
+                out[i].1 = sum;
+            }
+        }
+        Err(i) => out.insert(i, (m, c)),
+    }
+}
+
 fn add(a: &Poly, b: &Poly, sub: bool) -> Poly {
-    let mut out: Poly = a.clone();
+    let mut out: Poly = a.iter().copied().filter(|(_, c)| !c.is_zero()).collect();
     for (m, c) in b {
         let c = if sub {
             BitVec::apply_un(crate::UnOp::Neg, c).unwrap_or(*c)
         } else {
             *c
         };
-        match out.binary_search_by(|(k, _)| k.cmp(m)) {
-            Ok(i) => {
-                out[i].1 = BitVec::apply_bin(BinOp::Add, &out[i].1, &c).unwrap_or(c);
-            }
-            Err(i) => out.insert(i, (*m, c)),
-        }
+        accumulate(&mut out, *m, c);
     }
-    out.retain(|(_, c)| !c.is_zero());
     out
 }
 
@@ -311,7 +324,7 @@ fn mul(a: &Poly, b: &Poly) -> Option<Poly> {
                 m[i] = ma[i].checked_add(mb[i]).filter(|&d| d <= MAX_DEGREE)?;
             }
             let c = BitVec::apply_bin(BinOp::Mul, ca, cb).ok()?;
-            out = add(&out, &vec![(m, c)], false);
+            accumulate(&mut out, m, c);
             if out.len() > MAX_TERMS {
                 return None;
             }
@@ -1252,31 +1265,107 @@ fn refine_equal(
         }
     }
 
-    let eval_subst = |p: &Poly| -> Option<Poly> {
-        let mut out: Poly = Vec::new();
-        for (mono, coef) in p {
-            let mut term: Poly = vec![([0u8; MAX_LEAVES], *coef)];
-            for (i, &exp) in mono.iter().enumerate() {
-                if exp == 0 {
-                    continue;
-                }
-                let base = subst.get(i)?;
-                for _ in 0..exp {
-                    term = mul(&term, base)?;
-                }
+    let mut ra = substitute(pa, &subst)?;
+    let mut rb = substitute(pb, &subst)?;
+    reduce_2adic(cx, &new_tables, mod_w, &mut ra);
+    reduce_2adic(cx, &new_tables, mod_w, &mut rb);
+    Some(ra == rb)
+}
+
+fn substitute(p: &Poly, subst: &[Poly]) -> Option<Poly> {
+    let mut out: Poly = Vec::new();
+    for (mono, coef) in p {
+        let mut term: Poly = vec![([0u8; MAX_LEAVES], *coef)];
+        for (i, &exp) in mono.iter().enumerate() {
+            if exp == 0 {
+                continue;
             }
-            out = add(&out, &term, false);
-            if out.len() > MAX_TERMS {
-                return None;
+            let base = subst.get(i)?;
+            for _ in 0..exp {
+                term = mul(&term, base)?;
             }
         }
-        reduce_2adic(cx, &new_tables, mod_w, &mut out);
-        Some(out)
-    };
+        out = add(&out, &term, false);
+        if out.len() > MAX_TERMS {
+            return None;
+        }
+    }
+    Some(out)
+}
 
-    let ra = eval_subst(pa)?;
-    let rb = eval_subst(pb)?;
-    Some(ra == rb)
+/// Compare small quadratic expressions over bitwise operations. Each
+/// truth-table row stands for the word of positions with that input.
+/// A leaf equals the sum of its true rows since the masks are disjoint.
+/// Polynomial equality for arbitrary row values is sufficient for equality
+/// on those masks. A mismatch here cannot refute equality.
+fn bitwise_products(
+    r: &mut Runner<'_, '_>,
+    cx: &Context,
+    w: Width,
+    tables: &LeafTables,
+    a: &Poly,
+    b: &Poly,
+) -> Result<bool, Stop> {
+    let Some((_, keys)) = tables.by_width.iter().find(|(width, _)| *width == w.bits()) else {
+        return Ok(false);
+    };
+    if a.len() + b.len() > 12 || keys.len() > 12 {
+        return Ok(false);
+    }
+    let mut has_product = false;
+    for (m, _) in a.iter().chain(b) {
+        match m.iter().copied().sum::<u8>() {
+            0 | 1 => {}
+            2 => has_product = true,
+            _ => return Ok(false),
+        }
+    }
+    if !has_product {
+        return Ok(false);
+    }
+    let mut roots = Vec::with_capacity(keys.len());
+    for key in keys {
+        let LeafKey::Node(x) = *key else {
+            return Ok(false);
+        };
+        if cx.wid(x) < w.bits() {
+            return Ok(false);
+        }
+        roots.push(x);
+    }
+    let Some((rows, truth)) = super::bitwise::joint_tables(r, cx, &roots)? else {
+        return Ok(false);
+    };
+    r.meter.charge(
+        Counter::PassWork,
+        ((a.len() + b.len()) * rows * rows) as u64,
+    )?;
+    let mut basis = Vec::with_capacity(truth.len());
+    for t in truth {
+        // Eliminate row zero using the sum of all rows, which is all ones.
+        let complement = t & 1 != 0;
+        let coefficient = if complement {
+            BitVec::ones(w)
+        } else {
+            BitVec::one(w)
+        };
+        let mut p = Vec::new();
+        if complement {
+            p.push(([0; MAX_LEAVES], coefficient));
+        }
+        // Higher-indexed variables come first in lexicographic monomial order.
+        for row in (1..rows).rev() {
+            if (t & (1 << row) != 0) != complement {
+                let mut m = [0; MAX_LEAVES];
+                m[row] = 1;
+                p.push((m, coefficient));
+            }
+        }
+        basis.push(p);
+    }
+    Ok(
+        matches!((substitute(a,&basis),substitute(b,&basis)),(Some(left), Some(right)) if left==right),
+    )
 }
 
 /// Whether `a` and `b` expand to the same polynomial modulo `2^bits` (and at least one has a
@@ -1453,9 +1542,11 @@ fn compare_mod(
     }
     if let Some(eq) = refine_equal(cx, w, &tables, &pa, &pb) {
         r.meter.charge(Counter::PassWork, 16)?;
-        return Ok(eq.then_some(true));
+        if eq {
+            return Ok(Some(true));
+        }
     }
-    Ok(None)
+    Ok(bitwise_products(r, cx, w, &tables, &pa, &pb)?.then_some(true))
 }
 
 /// Whether `a` and `b` expand to the same polynomial (and at least one has a product, which is
@@ -1678,8 +1769,12 @@ mod tests {
     use crate::{Context, ParseOptions, Width};
 
     fn simplifies_to_true(expr: &str) -> bool {
+        simplifies_at_width(expr, Width::W64)
+    }
+
+    fn simplifies_at_width(expr: &str, width: Width) -> bool {
         let mut cx = Context::new();
-        let e = cx.parse(expr, &ParseOptions::width(Width::W64)).unwrap();
+        let e = cx.parse(expr, &ParseOptions::width(width)).unwrap();
         let eng = Engine::builder()
             .builtin()
             .strategy(Strategy::deobfuscate())
@@ -1687,6 +1782,29 @@ mod tests {
             .unwrap();
         let out = eng.run(&mut cx, &[e], Run::default()).unwrap().roots[0].expr;
         cx.as_const(out).unwrap().is_some_and(|v| !v.is_zero())
+    }
+
+    #[test]
+    fn quadratic_bitwise_identities() {
+        for bits in [2, 3, 8, 31, 64, 127, 256, 512] {
+            let width = Width::new(bits).unwrap();
+            for expr in [
+                "(a & b) * (a | b) + (a & ~b) * (~a & b) == a * b",
+                "((a & b) + (a | b)) * ~c == (a + b) * ~c",
+                "((~a | ~b) + (~a & ~b)) * c == (~a + ~b) * c",
+            ] {
+                assert!(simplifies_at_width(expr, width), "{bits} bits: {expr}");
+            }
+            // At a=1, b=2 the missing cross term is 2. Treating a
+            // product of disjoint masks as a bitwise AND would lose it.
+            for expr in [
+                "(a & b) * (a | b) == a * b",
+                "(a & ~b) * (~a & b) == 0",
+                "(a & ~b) * (~a & b) + (a | b) * (a & b) == a * c",
+            ] {
+                assert!(!simplifies_at_width(expr, width), "{bits} bits: {expr}");
+            }
+        }
     }
 
     #[test]

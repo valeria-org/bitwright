@@ -7,6 +7,7 @@
 
 mod arrays;
 mod closure;
+mod images;
 mod projection;
 mod symmetry;
 
@@ -224,6 +225,16 @@ impl Formula {
         (cnf, facts)
     }
 
+    fn instance(&self, symmetry: &[Vec<L>]) -> (sat::Solver, Cnf, Vec<Vec<Fact>>) {
+        let mut solver = sat::Solver::new();
+        let (cnf, facts) = self.encode(&mut solver);
+        for c in symmetry {
+            let clause: Vec<_> = c.iter().map(|&l| cnf.lit(l)).collect();
+            solver.add_clause(&clause);
+        }
+        (solver, cnf, facts)
+    }
+
     /// Assign distinct fresh words to unfixed classes, respecting all
     /// literals of that width. If a finite domain runs out, leave it to
     /// the bit-vector solver. Compute actual packed keys for table entries.
@@ -359,32 +370,59 @@ pub(super) fn attempt(
         if f.g.len() > cfg.max_nodes {
             return None;
         }
-        let mut sat = sat::Solver::new();
-        let (cnf, facts) = f.encode(&mut sat);
-        for c in symmetry {
-            let clause: Vec<_> = c.into_iter().map(|l| cnf.lit(l)).collect();
-            sat.add_clause(&clause);
+        let large = f.applications.len() >= 32 && f.equalities.len() >= 8;
+        let eager = large && !f.guards.is_empty();
+        let mut allowance = cfg.limits();
+        if eager && f.refute_images(&symmetry, cfg.max_nodes, &mut allowance, &mut meter) {
+            return Some((
+                prove::IncrementalAnswer::Unsat((0..es.len()).collect()),
+                None,
+            ));
         }
+        let (mut sat, cnf, facts) = f.instance(&symmetry);
         let _ = f.project(
             &mut sat,
             &cnf,
             &facts,
             &mut meter,
-            cfg.max_propagations,
+            allowance.propagations,
             cfg.max_nodes,
         );
         let mut classes = Closure::new(&f.constants, &f.applications);
         if !f.applications.is_empty() {
             classes.observe(&facts);
         }
-        let mut limits = cfg.limits();
-        limits.propagations = limits.propagations.saturating_sub(sat.propagations);
-        limits.conflicts = limits.conflicts.min(50_000);
-        let result = sat
-            .solve_with_theory(limits, |trail, keep, _, _| {
-                classes.check(trail, keep, &facts, &mut meter)
-            })
-            .ok()?;
+        // Give the ordinary congruence solver the first decisions for
+        // word-valued applications. Boolean tables already expose result
+        // bits, making the propositional attempt cheaper to try first.
+        let mut staged = large && !eager;
+        let result = loop {
+            let mut limits = allowance;
+            limits.propagations = limits.propagations.saturating_sub(sat.propagations);
+            limits.conflicts = limits.conflicts.min(50_000).saturating_sub(sat.conflicts);
+            if staged {
+                limits.conflicts = limits.conflicts.min(4096);
+                limits.propagations = limits.propagations.min(400_000);
+            }
+            let answer = sat
+                .solve_with_theory(limits, |trail, keep, _, _| {
+                    classes.check(trail, keep, &facts, &mut meter)
+                })
+                .ok()?;
+            if !staged || !matches!(answer, sat::Answer::Unknown) {
+                break answer;
+            }
+            staged = false;
+            let mut spare = sat::Limits {
+                conflicts: allowance.conflicts.saturating_sub(sat.conflicts),
+                propagations: allowance.propagations.saturating_sub(sat.propagations),
+            };
+            if f.refute_images(&symmetry, cfg.max_nodes, &mut spare, &mut meter) {
+                break sat::Answer::Unsat;
+            }
+            allowance.conflicts = spare.conflicts.saturating_add(sat.conflicts);
+            allowance.propagations = spare.propagations.saturating_add(sat.propagations);
+        };
         match result {
             sat::Answer::Sat(bits) => {
                 let (model, arrays) = f.model(cx, &order, &classes, &cnf, &bits)?;

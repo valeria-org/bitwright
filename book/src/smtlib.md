@@ -227,8 +227,22 @@ The solver uses the graph procedure when the active constraints are
 differences. Otherwise it maintains a sparse simplex tableau during
 Boolean search. It compares strict real bounds symbolically, solves
 integer equations, propagates integer ranges and can split fractional
-solutions into complementary integer bounds. Every proposed assignment
-must satisfy the original assertions.
+solutions into complementary integer bounds. If an integer cut relies
+on a bound selected by Boolean search, its clause also records that
+premise. Backtracking can therefore disable the cut.
+
+Repeated checks can reuse an existing numeric model. An extension
+checks new assertions and assumptions at that assignment, including
+any comparisons introduced since the last check. A failed replay
+triggers another search. After a refutation, the solver can reuse its
+core while the assertion stack and ordered assumptions stay the same.
+
+For disjunctions that prevent task overlap, the solver can derive
+capacity constraints. On one shared resource a task must start after
+some subset of the other tasks, with at most the total idle time to
+spare. This can rule out a range of starts at once. Heuristic schedules
+must pass all original constraints. Failure to find a schedule leaves
+the question open for exact search.
 
 Variables have no fixed word width. Arithmetic uses checked signed
 128-bit numerators and denominators. A term outside the supported

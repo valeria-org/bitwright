@@ -85,3 +85,47 @@ impl Solver {
         Ok(Reuse::Full)
     }
 }
+
+#[cfg(feature = "smtlib")]
+impl Solver {
+    /// New comparisons may refer to old numeric variables via *fresh*
+    /// Boolean symbols. Set their bits from the retained numeric model.
+    /// No new binding is committed unless the whole suffix holds.
+    pub(crate) fn replay_arithmetic(
+        &mut self,
+        cx: &mut Context,
+        assumptions: &[Expr],
+        mut comparison: impl FnMut(crate::SymbolId) -> Result<Option<bool>, Error>,
+    ) -> Result<bool, Error> {
+        let Some(model) = self.model.as_mut() else {
+            return Ok(false);
+        };
+        let suffix = &self.assertions[self.model_prefix.end..];
+        if !suffix.is_empty() || !assumptions.is_empty() {
+            let added: Vec<_> = suffix.iter().chain(assumptions).copied().collect();
+            let mut values = Vec::new();
+            for id in cx.symbols_in(&added)? {
+                let key = cx.symbol_key(id).expect("live symbol");
+                let old = lookup(model, key);
+                let value = match comparison(id) {
+                    Ok(Some(b)) => BitVec::from_bool(b),
+                    Ok(None) => old.unwrap_or_else(|| BitVec::from_bool(false)),
+                    // A candidate may exceed the numeric representation
+                    // while a different satisfying model fits.
+                    Err(_) => return Ok(false),
+                };
+                if old.is_some_and(|v| v != value) {
+                    return Ok(false);
+                }
+                values.push((key.clone(), value));
+            }
+            if !super::holds(cx, &added, &values)? {
+                return Ok(false);
+            }
+            values.retain(|(key, _)| lookup(model, key).is_none());
+            merge(model, values);
+        }
+        self.accept_last_model();
+        Ok(true)
+    }
+}

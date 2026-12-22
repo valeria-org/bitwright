@@ -694,14 +694,7 @@ impl Solver {
         }
         let skip = match self.reuse(cx, assumptions)? {
             witness::Reuse::Holds => {
-                self.model_prefix.end = self.assertions.len();
-                self.last = Some(Checked {
-                    asked: Vec::new(),
-                    status: Status::Sat,
-                    by: Some(DecidedBy::LastModel),
-                    tier: Some(Tier::Model),
-                    core: None,
-                });
+                self.accept_last_model();
                 return Ok(Status::Sat);
             }
             witness::Reuse::Independent => self.model_prefix.end,
@@ -723,6 +716,17 @@ impl Solver {
             core: d.core,
         });
         Ok(d.status)
+    }
+
+    fn accept_last_model(&mut self) {
+        self.model_prefix.end = self.assertions.len();
+        self.last = Some(Checked {
+            asked: Vec::new(),
+            status: Status::Sat,
+            by: Some(DecidedBy::LastModel),
+            tier: Some(Tier::Model),
+            core: None,
+        });
     }
 
     fn decide(
@@ -1803,7 +1807,7 @@ impl Solver {
                 }
                 m.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 self.model = Some(m);
-                self.model_prefix = 0..0;
+                self.model_prefix = 0..self.assertions.len();
                 self.array_model = None;
                 (Status::Sat, Tier::Model, None)
             }
@@ -1832,18 +1836,25 @@ impl Solver {
         Ok(Some(status))
     }
 
+    /// A theory limit must hide any intermediate Boolean candidate.
+    #[cfg(feature = "smtlib")]
+    pub(crate) fn arithmetic_unknown(&mut self, why: prove::Unknown) -> Status {
+        let status = Status::Unknown(why);
+        self.last = Some(Checked {
+            status: status.clone(),
+            by: None,
+            tier: None,
+            asked: Vec::new(),
+            core: None,
+        });
+        status
+    }
+
     /// Record the combined answer of an arithmetic session.
-    /// In particular a theory limit must hide the Boolean candidate.
     #[cfg(feature = "smtlib")]
     pub(crate) fn arithmetic_answer(&mut self, status: &Status, by: DecidedBy) {
-        if matches!(status, Status::Unknown(_)) {
-            self.last = Some(Checked {
-                status: status.clone(),
-                by: None,
-                tier: None,
-                asked: Vec::new(),
-                core: None,
-            });
+        if let Status::Unknown(why) = status {
+            self.arithmetic_unknown(why.clone());
             return;
         }
         let last = self.last.as_mut().expect("checked Boolean assignment");

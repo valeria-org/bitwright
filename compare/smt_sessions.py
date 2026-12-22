@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 from statistics import median
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -23,9 +24,11 @@ class Session:
 
     def text(self):
         lines = [f"(set-logic {self.logic})", *self.body]
-        if "(check-sat)" not in lines:
+        checks = sum(line.startswith("(check-sat") for line in lines)
+        if not checks:
             lines.append("(check-sat)")
-        assert lines.count("(check-sat)") == len(self.answers)
+            checks = 1
+        assert checks == len(self.answers)
         return "\n".join(lines) + "\n"
 
     def expected(self):
@@ -154,13 +157,74 @@ def sessions():
     ], "su")
 
 
-def trial(cmd, expected, timeout):
+def arithmetic_sessions():
+    # The first assertion fixes x0 and each next equation forces xi = 1.
+    # Only the temporary assumptions and the final conflict contradict this.
+    n = 144
+    for logic in ("QF_IDL", "QF_RDL", "QF_LIA", "QF_LRA"):
+        tag = logic[3:].lower()
+        linear = logic in ("QF_LIA", "QF_LRA")
+        sort = "Real" if logic in ("QF_RDL", "QF_LRA") else "Int"
+        base = declarations(n, sort) + ["(assert (= x0 1))"]
+        for i in range(1, n):
+            op, rhs = ("+", 2) if linear else ("-", 0)
+            base.append(f"(assert (= ({op} x{i} x{i - 1}) {rhs}))")
+
+        checks = ["(check-sat)"] * 150
+        yield Session(f"{tag}-repeat", logic, base + checks, "s" * len(checks))
+        conflict = base + [f"(assert (> x{n - 1} 2))"]
+        yield Session(f"{tag}-conflict", logic, conflict + checks, "u" * len(checks))
+
+        extend = base + ["(check-sat)"]
+        scoped = base + ["(check-sat)"]
+        for i in range(n):
+            bound = f"(assert (<= x{i} {i + 1}))"
+            extend += [bound, "(check-sat)"]
+            scoped += ["(push 1)", bound, f"(check-sat-assuming ((> x{i} 0)))", "(pop 1)"]
+        yield Session(f"{tag}-extend", logic, extend, "s" * (n + 1))
+        yield Session(f"{tag}-scope", logic, scoped, "s" * (n + 1))
+
+        alternate = base + ["(check-sat)"]
+        for i in range(45):
+            alternate += [f"(check-sat-assuming ((< x{i} 1)))", "(check-sat)"]
+        yield Session(f"{tag}-alternate", logic, alternate, "s" + "us" * 45)
+
+
+def child_seconds():
+    import resource
+
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
+
+
+def trial(cmd, expected, timeout, cpu=False):
+    options = {}
+    if cpu:
+        import resource
+        import signal
+
+        def limit_child():
+            signal.setitimer(signal.ITIMER_PROF, timeout)
+            # Backstop if the executable resets the timer on startup.
+            seconds = int(timeout) + 2
+            _, hard = resource.getrlimit(resource.RLIMIT_CPU)
+            if hard != resource.RLIM_INFINITY:
+                seconds = min(seconds, hard)
+            resource.setrlimit(resource.RLIMIT_CPU, (seconds, hard))
+
+        options["preexec_fn"] = limit_child
+    before = child_seconds() if cpu else None
     start = time.perf_counter_ns()
     try:
-        proc = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+        # Keep a wall-clock safety limit even when time is measured in CPU seconds.
+        wall_limit = max(120, timeout * 4) if cpu else timeout
+        proc = subprocess.run(cmd, text=True, capture_output=True, timeout=wall_limit, **options)
     except subprocess.TimeoutExpired:
+        return {"result": "wall-limit" if cpu else "timeout"}
+    wall_ms = (time.perf_counter_ns() - start) / 1e6
+    ms = (child_seconds() - before) * 1000 if cpu else wall_ms
+    if cpu and proc.returncode in (-signal.SIGPROF, -signal.SIGXCPU):
         return {"result": "timeout"}
-    ms = (time.perf_counter_ns() - start) / 1e6
     lines = proc.stdout.strip().splitlines()
     if proc.returncode or any(line.startswith("(error") for line in lines):
         return {"result": "error", "detail": (proc.stderr or proc.stdout)[:200]}
@@ -168,10 +232,10 @@ def trial(cmd, expected, timeout):
         return {"result": "unknown"}
     if lines != expected:
         return {"result": "mismatch", "detail": lines[:10]}
-    return {"result": "ok", "ms": ms}
+    return {"result": "ok", "ms": ms, "wall_ms": wall_ms}
 
 
-def measure(case, path, commands, repeats, timeout):
+def measure(case, path, commands, repeats, timeout, cpu=False):
     path.write_text(case.text(), encoding="utf-8")
     runs = {key: [] for key in commands}
     order = list(commands)
@@ -179,13 +243,14 @@ def measure(case, path, commands, repeats, timeout):
         for key in order:
             previous = runs[key]
             if not previous or previous[-1]["result"] == "ok":
-                previous.append(trial([*commands[key], path], case.expected(), timeout))
+                previous.append(trial([*commands[key], path], case.expected(), timeout, cpu))
         order.reverse()
     for key, values in runs.items():
         result = values[-1]["result"]
         ms = median(v["ms"] for v in values) if result == "ok" else None
         yield dict(case=case.name, logic=case.logic, checks=len(case.answers),
-                   solver=key, result=result, median_ms=ms, trials=values)
+                   solver=key, clock="cpu" if cpu else "wall", result=result,
+                   median_ms=ms, trials=values)
 
 
 def main():
@@ -195,10 +260,19 @@ def main():
     parser.add_argument("--z3", help="Optional reference executable")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=5)
+    parser.add_argument("--suite", choices=["default", "arithmetic", "all"], default="default")
+    parser.add_argument("--cpu", action="store_true", help="Use child process CPU seconds on Linux")
     parser.add_argument("--jsonl", type=Path)
     args = parser.parse_args()
     if args.repeat < 1 or args.timeout <= 0:
         parser.error("repeat and timeout must be positive")
+    if args.cpu and not sys.platform.startswith("linux"):
+        parser.error("--cpu requires Linux")
+    cases = []
+    if args.suite != "arithmetic":
+        cases.extend(sessions())
+    if args.suite != "default":
+        cases.extend(arithmetic_sessions())
     commands = {"candidate": [args.candidate, "solve"]}
     if args.baseline:
         commands["baseline"] = [args.baseline, "solve"]
@@ -207,9 +281,9 @@ def main():
     failed = False
     rows = []
     with tempfile.TemporaryDirectory() as tmp:
-        for case in sessions():
+        for case in cases:
             path = Path(tmp, case.name + ".smt2")
-            for row in measure(case, path, commands, args.repeat, args.timeout):
+            for row in measure(case, path, commands, args.repeat, args.timeout, args.cpu):
                 rows.append(row)
                 result = row["result"]
                 failed |= result == "mismatch" or row["solver"] == "candidate" and result != "ok"

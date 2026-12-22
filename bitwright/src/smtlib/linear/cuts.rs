@@ -1,11 +1,13 @@
-//! Integer rounding cuts from the current tableau. Only root-level
-//! bounds may be used. The result is a permanent constraint for this
-//! SAT instance, never carried across checks or assumptions.
+//! Integer rounding cuts from a feasible tableau. Record the literals
+//! whose bounds justify each cut. The implication is local to one
+//! SAT instance and survives backtracking over its premises.
 
 use super::super::super::number::gcd;
 use super::{Bound, Number, Result, Row, Tableau, Value, Work};
+use crate::prove::sat::Lit;
 
 struct Cut {
+    reasons: Vec<Lit>,
     terms: Vec<(u32, Number)>,
     rhs: i128,
     current: i128,
@@ -39,6 +41,7 @@ impl Tableau {
             }
         }
         let k = d - v.num.rem_euclid(v.den) * (d / v.den);
+        let mut reasons = Vec::new();
         let mut weights = Vec::new();
         let mut g = 0;
         for &(x, c) in &row.terms {
@@ -49,7 +52,18 @@ impl Tableau {
             if c.den == 1 {
                 continue;
             }
-            let [upper, lower] = self.bounds[x].map(|b| b.is_some_and(|l| l.value == value));
+            // Dropping a fixed term from the sum uses BOTH bounds.
+            // A one-sided term uses the sign supplied by its tight bound.
+            let [upper, lower] = self.bounds[x].map(|b| {
+                if let Some(l) = b
+                    && l.value == value
+                {
+                    reasons.push(l.reason);
+                    true
+                } else {
+                    false
+                }
+            });
             let sign = match (lower, upper) {
                 (true, true) => continue,
                 (true, false) => 1,
@@ -74,6 +88,7 @@ impl Tableau {
             terms.push((u32::try_from(x).ok()?, Number::integer(w)));
         }
         Some(Cut {
+            reasons,
             terms,
             current,
             rhs: current.checked_add(depth)?,
@@ -82,7 +97,10 @@ impl Tableau {
         })
     }
 
-    pub(in super::super) fn strengthen(&mut self, work: &mut Work<'_>) -> Result<Option<Bound>> {
+    pub(in super::super) fn strengthen(
+        &mut self,
+        work: &mut Work<'_>,
+    ) -> Result<Option<(Bound, Vec<Lit>)>> {
         let mut best: Option<Cut> = None;
         for row in &self.rows {
             work.charge(row.terms.len())?;
@@ -102,7 +120,10 @@ impl Tableau {
             a: Number::integer(cut.current),
             b: Number::ZERO,
         };
-        Ok(Some(Bound::new(v, true, Number::integer(cut.rhs), false)))
+        Ok(Some((
+            Bound::new(v, true, Number::integer(cut.rhs), false),
+            cut.reasons,
+        )))
     }
 }
 
@@ -110,7 +131,7 @@ impl Tableau {
 mod tests {
     use super::super::Limit;
     use super::*;
-    use crate::{prove::sat::Lit, testutil::Rng};
+    use crate::testutil::Rng;
 
     #[test]
     fn integer_cuts_keep_all_grid_points_and_remove_the_fractional_origin() {
@@ -133,15 +154,19 @@ mod tests {
                 };
                 tab.values[i] = value;
                 let dir = rng.below(3) as i128 - 1;
-                let limit = Some(Limit {
+                let upper = Some(Limit {
                     value,
-                    reason: Lit::pos(i as u32),
+                    reason: Lit::pos(2 * i as u32),
+                });
+                let lower = Some(Limit {
+                    value,
+                    reason: Lit::neg(2 * i as u32 + 1),
                 });
                 if dir <= 0 {
-                    tab.bounds[i][0] = limit;
+                    tab.bounds[i][0] = upper;
                 }
                 if dir >= 0 {
-                    tab.bounds[i][1] = limit;
+                    tab.bounds[i][1] = lower;
                 }
                 terms.push((i, Number::new(c, d)));
                 num += c * x;
@@ -168,6 +193,27 @@ mod tests {
                 if (0..3).map(|i| x[i] * coeffs[i]).sum::<i128>() % d == 0 {
                     assert!(holds(x));
                 }
+            }
+            // Independently vary all three coordinates in both
+            // directions. Only the recorded premises may limit them.
+            for k in 0..125 {
+                let x: [i128; 3] =
+                    std::array::from_fn(|i| origin[i] + (k / 5i128.pow(i as u32) % 5) - 2);
+                if (0..3).map(|i| x[i] * coeffs[i]).sum::<i128>() % d != 0 {
+                    continue;
+                }
+                let active = cut.reasons.iter().all(|l| {
+                    let i = (l.var() / 2) as usize;
+                    let side = (l.var() % 2) as usize;
+                    assert_eq!(l.is_neg(), side == 1);
+                    assert_eq!(tab.bounds[i][side].unwrap().reason, *l);
+                    if side == 1 {
+                        x[i] >= origin[i]
+                    } else {
+                        x[i] <= origin[i]
+                    }
+                });
+                assert!(!active || holds(x));
             }
             checked += 1;
         }

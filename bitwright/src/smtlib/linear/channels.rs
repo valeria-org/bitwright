@@ -350,7 +350,7 @@ mod tests {
                 State::new(&mut cx, &mut env).command(&sx, top).unwrap();
             }
             let t = env.arithmetic.as_ref().unwrap();
-            let atoms: Vec<_> = t.atoms.iter().map(|(a, v)| (a, *v)).collect();
+            let atoms: Vec<_> = t.atoms.iter().map(|(a, v, _)| (a, *v)).collect();
             let mut work = Work {
                 conflicts: 0,
                 propagations: 0,

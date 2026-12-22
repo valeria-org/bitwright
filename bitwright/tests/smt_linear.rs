@@ -201,3 +201,44 @@ fn unbounded_linear_equations_are_solved_over_integers() -> Result<(), Error> {
     assert_eq!(out, "unsat\nsat\n((x 4) (y 4) (z 32))\nunsat\n");
     Ok(())
 }
+
+#[test]
+fn integer_search_escapes_unbounded_fractional_branches() -> Result<(), Error> {
+    let mut cfg = Config::default();
+    cfg.prove.max_propagations = 25_000;
+    cfg.prove.max_conflicts = 100;
+    for predicate in [
+        "(ite p (= (- 7) (- (* 3 x) (* 2 y))) (<= 2 (div y 3)))",
+        "(= (<= (- 5) (ite p (div z 2) (mod x 2))) (>= 5 (- (* 3 z) (* 2 y))))",
+        "(and (= 74 (- (* (- 8) x) (* (- 7) y)))
+              (= (- 59) (- (* 9 z) (* (- 7) y))) (>= (div y 9) (- 1)))",
+    ] {
+        let script = format!(
+            "(set-logic QF_LIA)
+            (declare-const x Int) (declare-const y Int) (declare-const z Int)
+            (declare-const p Bool) (assert {predicate}) (check-sat)"
+        );
+        let mut out = String::new();
+        smtlib::run(&mut Context::new(), &script, &cfg, &mut out)?;
+        assert_eq!(out, "sat\n", "{predicate}");
+    }
+    Ok(())
+}
+
+#[test]
+fn integer_cuts_are_conditional_on_their_boolean_branch() -> Result<(), Error> {
+    for guard in ["p", "(not p)"] {
+        let script = format!(
+            "(set-logic QF_LIA)
+            (declare-const x Int) (declare-const y Int) (declare-const p Bool)
+            (assert (= (- x y) 0))
+            (assert (ite {guard} (= (+ x y) 1) (= (+ x y) 6)))
+            (check-sat) (get-value (x y))
+            (check-sat-assuming ({guard}))
+            (check-sat) (get-value (x y))"
+        );
+        let out = run(&script)?;
+        assert_eq!(out, "sat\n((x 3) (y 3))\nunsat\nsat\n((x 3) (y 3))\n");
+    }
+    Ok(())
+}

@@ -12,6 +12,8 @@ use super::{Edge, IdMap, Problem, ResultOfCheck, Unknown, Work};
 
 #[path = "insert.rs"]
 mod insert;
+#[path = "jobs.rs"]
+mod jobs;
 #[path = "slots.rs"]
 mod slots;
 #[path = "unary.rs"]
@@ -343,7 +345,7 @@ impl Packing {
         }))
     }
 
-    fn model(&self, ps: &Problem, first: &[i128], starts: &[i32]) -> Option<Vec<i128>> {
+    fn candidate(&self, first: &[i128], starts: &[i32]) -> Option<Vec<i128>> {
         let mut m = first.to_vec();
         for (t, &s) in self.tasks.iter().zip(starts) {
             m[t.var] = self.epoch + i128::from(s);
@@ -363,7 +365,39 @@ impl Packing {
                 m[r.machines[i]] = r.base + k as i128;
             }
         }
-        ps.checked(m)
+        Some(m)
+    }
+
+    fn finish(
+        &self,
+        ps: &Problem,
+        first: &[i128],
+        starts: &[i32],
+        work: &mut Work<'_>,
+    ) -> Result<Option<Vec<i128>>, Unknown> {
+        let Some(m) = self.candidate(first, starts) else {
+            return Ok(None);
+        };
+        work.charge(ps.fixed.len())?;
+        if ps.fixed.iter().all(|e| e.holds(&m)) {
+            return Ok(ps.checked(m));
+        }
+        // Unscheduled variables (e.g. a common completion time) still
+        // carry their original values. Keep a satisfied alternative per
+        // disjunction, then let the graph adjust all times together.
+        let mut edges = ps.fixed.clone();
+        for clause in &ps.choices {
+            work.charge(clause.len())?;
+            let Some(&e) = clause.iter().find(|e| e.holds(&m)) else {
+                return Ok(None);
+            };
+            edges.push(e);
+        }
+        Ok(match super::graph::check(first.len(), &edges, work)? {
+            ResultOfCheck::Model(values) => ps.checked(values),
+            // These particular choices failed. Others may still work.
+            ResultOfCheck::Conflict(_) => None,
+        })
     }
 }
 
@@ -399,14 +433,17 @@ pub(super) fn trial(
     }
     let answer = match slots::solve(&d, work)? {
         Answer::Pass => match insert::solve(&d, work)? {
-            Answer::Pass => unary::solve(&d, work, max_conflicts)?,
+            Answer::Pass => match jobs::solve(&d, work)? {
+                Answer::Pass => unary::solve(&d, work, max_conflicts)?,
+                candidate => candidate,
+            },
             other => other,
         },
         other => other,
     };
     Ok(match answer {
         Answer::Conflict => Some(ps.all()),
-        Answer::Starts(s) => d.model(ps, first, &s).map(ResultOfCheck::Model),
+        Answer::Starts(s) => d.finish(ps, first, &s, work)?.map(ResultOfCheck::Model),
         Answer::Pass => None,
     })
 }
@@ -431,6 +468,128 @@ mod tests {
             limit: 10_000_000,
             deadline: None,
         }
+    }
+
+    #[test]
+    fn finish_allows_the_completion_time_to_follow_the_chosen_order() {
+        let fixed = vec![
+            edge(0, 1, 0),
+            edge(0, 2, 0),
+            edge(1, 3, -2),
+            edge(2, 3, -2),
+            edge(3, 0, 4),
+        ];
+        let mut ps = Problem {
+            source: (0..fixed.len()).collect(),
+            roots: fixed.len() + 1,
+            fixed,
+            choices: vec![Box::new([edge(1, 2, -2), edge(2, 1, -2)])],
+        };
+        let d = Packing {
+            tasks: (1..=2)
+                .map(|var| Task {
+                    var,
+                    duration: 2,
+                    release: 0,
+                    latest: 2,
+                    resources: vec![0],
+                })
+                .collect(),
+            resources: vec![Resource {
+                tasks: vec![0, 1],
+                machines: vec![],
+                base: 0,
+                capacity: 1,
+            }],
+            links: vec![],
+            epoch: 0,
+            horizon: 4,
+        };
+        let original = [0, 0, 0, 2];
+        let finish =
+            |p: &Problem, starts: &[i32]| d.finish(p, &original, starts, &mut work()).unwrap();
+        assert_eq!(finish(&ps, &[0, 2]), Some(vec![0, 0, 2, 4]));
+        assert_eq!(finish(&ps, &[1, 2]), None);
+
+        // A conflict under one guessed order must leave the other available.
+        ps.source.push(ps.fixed.len());
+        ps.roots += 1;
+        ps.fixed.push(edge(2, 0, 0));
+        assert_eq!(finish(&ps, &[0, 2]), None);
+        assert_eq!(finish(&ps, &[2, 0]), Some(vec![0, 2, 0, 4]));
+    }
+
+    fn chains() -> Packing {
+        let mut d = Packing {
+            tasks: vec![],
+            resources: (0..6)
+                .map(|_| Resource {
+                    tasks: vec![],
+                    machines: vec![],
+                    base: 0,
+                    capacity: 1,
+                })
+                .collect(),
+            links: vec![],
+            epoch: 0,
+            horizon: 6,
+        };
+        for job in 0..6 {
+            for op in 0..6 {
+                let v = d.tasks.len();
+                let resource = (job + op) % 6;
+                d.tasks.push(Task {
+                    var: v + 1,
+                    duration: 1,
+                    release: op as i32,
+                    latest: op as i32,
+                    resources: vec![resource],
+                });
+                d.resources[resource].tasks.push(v);
+                if op > 0 {
+                    d.links.push((v - 1, v, 1));
+                }
+            }
+        }
+        d
+    }
+
+    #[test]
+    fn chains_on_unit_resources_respect_time_windows_and_search_budgets() {
+        let mut d = chains();
+        let mut w = work();
+        let Answer::Starts(s) = jobs::solve(&d, &mut w).unwrap() else {
+            panic!()
+        };
+        assert_eq!(s, (0..36).map(|i| i % 6).collect::<Vec<_>>());
+        assert!(w.propagations > 0 && w.propagations <= w.limit / 4);
+
+        let mut tiny = Work {
+            limit: 500,
+            ..work()
+        };
+        assert!(matches!(jobs::solve(&d, &mut tiny), Ok(Answer::Pass)));
+        assert_eq!(tiny.propagations, 0);
+        d.links[0].2 += 1;
+        assert!(matches!(jobs::solve(&d, &mut work()), Ok(Answer::Pass)));
+        d.links[0].2 -= 1;
+        d.resources[0].capacity = 2;
+        assert!(matches!(jobs::solve(&d, &mut work()), Ok(Answer::Pass)));
+    }
+
+    #[test]
+    fn a_failed_schedule_is_never_an_infeasibility_proof() {
+        let mut d = chains();
+        // Force two tasks starting at zero to use the same resource.
+        d.tasks[6].resources[0] = 0;
+        d.resources[0].tasks.push(6);
+        d.resources[1].tasks.retain(|&v| v != 6);
+        let mut w = Work {
+            limit: 100_000,
+            ..work()
+        };
+        assert!(matches!(jobs::solve(&d, &mut w), Ok(Answer::Pass)));
+        assert!(w.propagations > 10000 && w.propagations <= w.limit / 4);
     }
 
     #[test]

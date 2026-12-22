@@ -3,7 +3,11 @@
 //! on its other terms. Expanding that DAG gives a clause over SAT literals.
 //! An incomplete or expensive propagation run falls back to the tableau.
 use super::{Atom, Expr, Number, Unknown, Work, sat::Lit};
-use std::collections::VecDeque;
+use std::{cmp::Reverse, collections::VecDeque};
+
+const PROPAGATION_SLICE: usize = 2_000_000;
+const EXTRA_SLICE: usize = PROPAGATION_SLICE / 2;
+const GUIDED_SLICE: usize = EXTRA_SLICE / 2;
 
 struct Row {
     /// Each coefficient is positive. 2*x denotes x and 2*x+1 denotes -x.
@@ -31,6 +35,7 @@ pub(super) struct Domains {
     queue: VecDeque<usize>,
     queued: Vec<bool>,
     remaining: usize,
+    preferred: Vec<Lit>,
 }
 
 pub(super) enum Progress {
@@ -110,7 +115,8 @@ impl Domains {
             links: vec![],
             queue: VecDeque::new(),
             queued: vec![false; atoms.len()],
-            remaining: 2_000_000,
+            remaining: PROPAGATION_SLICE,
+            preferred: vec![],
         }))
     }
 
@@ -232,6 +238,53 @@ impl Domains {
         Some(Progress::Stable)
     }
 
+    /// On a large network of guarded inequalities, let bounds propagation
+    /// try one different branching order before switching to simplex.
+    /// Positive lower bounds often rule out a zero alternative immediately.
+    /// Visit later columns first, trying the strongest such bound first.
+    /// These literals only suggest decisions to SAT and cannot justify a lemma.
+    fn extend(&mut self, work: &mut Work<'_>) -> Result<bool, Unknown> {
+        if !self.preferred.is_empty()
+            || self.rows.len() > 32_768
+            || self.lower.len() < 128
+            || work.limit.saturating_sub(work.propagations) < 2 * EXTRA_SLICE as u64
+        {
+            return Ok(false);
+        }
+        work.charge(self.rows.len())?;
+        let mut order = Vec::new();
+        for (i, row) in self.rows.iter().enumerate() {
+            if let Some(row) = row
+                && let [(side, 1)] = row.terms[..]
+                && side & 1 != 0
+                && row.rhs < 0
+            {
+                order.push((Reverse(side), row.rhs, Lit(i as u32)));
+            }
+        }
+        if !(8..=4096).contains(&order.len()) {
+            return Ok(false);
+        }
+        work.charge(order.len() * order.len().ilog2() as usize)?;
+        order.sort_unstable();
+        self.preferred = order.into_iter().map(|(_, _, l)| l).collect();
+        self.remaining += EXTRA_SLICE;
+        Ok(true)
+    }
+
+    pub(super) fn decision(&self, work: &mut Work<'_>) -> Result<Option<Lit>, Unknown> {
+        if self.remaining > EXTRA_SLICE - GUIDED_SLICE {
+            for (i, &lit) in self.preferred.iter().enumerate() {
+                if !self.assigned[lit.0 as usize] && !self.assigned[(!lit).0 as usize] {
+                    work.charge(i + 1)?;
+                    return Ok(Some(lit));
+                }
+            }
+            work.charge(self.preferred.len())?;
+        }
+        Ok(None)
+    }
+
     pub(super) fn check(
         &mut self,
         trail: &[Lit],
@@ -246,7 +299,10 @@ impl Domains {
                 continue;
             }
             let cost = self.rows[i].as_ref().unwrap().terms.len() + 1;
-            if self.remaining < cost || self.links.len() > 200_000 || self.updates.len() > 100_000 {
+            if self.links.len() > 200_000
+                || self.updates.len() > 100_000
+                || (self.remaining < cost && !self.extend(work)?)
+            {
                 return Ok(Progress::Fallback);
             }
             self.remaining -= cost;
@@ -295,6 +351,54 @@ impl Domains {
 mod tests {
     use super::*;
     use crate::{Context, Width, testutil::Rng};
+
+    #[test]
+    fn extended_search_only_suggests_unassigned_literals_within_its_slice() {
+        let expr = Context::new().one(Width::W1).unwrap();
+        let rows: Vec<_> = (1..=32)
+            .map(|i| Atom {
+                row: vec![(i, Number::ONE)].into(),
+                bound: Number::integer(i.into()),
+                lower: true,
+                strict: false,
+            })
+            .collect();
+        let active: Vec<_> = rows.iter().map(|a| (a, expr)).collect();
+        let atoms: Vec<_> = (0..64).map(|i| Some((i / 2, i % 2 == 1))).collect();
+        let mut work = Work {
+            conflicts: 0,
+            propagations: 0,
+            limit: u64::MAX,
+            deadline: None,
+        };
+        let mut d = Domains::compile(&atoms, &active, 64, &mut work)
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.decision(&mut work).unwrap(), None);
+        d.remaining = 0;
+        assert!(
+            !d.extend(&mut Work {
+                limit: 1000,
+                propagations: 0,
+                ..work
+            })
+            .unwrap()
+        );
+        assert!(matches!(
+            d.check(&[Lit(62), Lit(61)], 0, &mut work),
+            Ok(Progress::Stable)
+        ));
+        assert_eq!(d.decision(&mut work).unwrap(), Some(Lit(58)));
+        assert!(matches!(d.check(&[], 0, &mut work), Ok(Progress::Stable)));
+        assert_eq!(d.decision(&mut work).unwrap(), Some(Lit(62)));
+        d.remaining = EXTRA_SLICE - GUIDED_SLICE;
+        assert_eq!(d.decision(&mut work).unwrap(), None);
+        d.remaining = 0;
+        assert!(matches!(
+            d.check(&[Lit(0)], 0, &mut work),
+            Ok(Progress::Fallback)
+        ));
+    }
 
     #[test]
     fn integer_propagation_and_explanations_survive_backjumps() {

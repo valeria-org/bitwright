@@ -130,6 +130,7 @@ impl Theory {
             } else {
                 result
             };
+            let mut witness = None;
             let decision = match result {
                 Err(why) => {
                     let status = Status::Unknown(why);
@@ -144,7 +145,7 @@ impl Theory {
                             .expect("active atom");
                         assignment.push((key.clone(), crate::BitVec::from_bool(e.holds(&model))));
                     }
-                    self.values = model.into_iter().map(|n| Number::new(n, scale)).collect();
+                    witness = Some(model);
                     Ok(assignment)
                 }
                 Ok((graph::ResultOfCheck::Conflict(core), _)) => Err(core),
@@ -152,10 +153,15 @@ impl Theory {
             if let Some(status) =
                 solver.arithmetic_decision(cx, ps, decision, DecidedBy::Difference)?
             {
+                if let Some(model) = witness {
+                    self.values = model.into_iter().map(|n| Number::new(n, scale)).collect();
+                }
                 return Ok(status);
             }
-            self.values.clear();
         }
+        // A Boolean candidate can replace solver.model before we know
+        // whether it admits any numeric interpretation.
+        self.values.clear();
         let mut pinned = assumptions.to_vec();
         let mut edges = Vec::with_capacity(active.len());
         let status = loop {

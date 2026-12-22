@@ -457,6 +457,8 @@ default). If a proof remains undecided, `synth::synthesize_report` puts the cand
 reason in `Report::unproved`. Only proved improvements appear in `Report::found`.
 
 ```rust
+# #[cfg(feature = "prove")]
+# {
 use bitwright::engine::Engine;
 use bitwright::synth::{Config, synthesize};
 use bitwright::{Context, ParseOptions, Width};
@@ -467,6 +469,7 @@ let s = synthesize(&mut cx, e, &Config::default())?.unwrap();
 assert_eq!(cx.display(s).to_string(), "y & 1");
 // At bit zero, addition is XOR. The standard simplifier cancels the two x terms too.
 assert_eq!(Engine::standard().simplify(&mut cx, e)?.expr, s);
+# }
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -491,6 +494,8 @@ weights](eqsat.md) as equality saturation. The extra cast below pays for itself 
 reducing the multiply from 64 bits to 16. The score counts each shared node once.
 
 ```rust
+# #[cfg(feature = "prove")]
+# {
 use bitwright::{Context, ParseOptions, Width};
 use bitwright::synth::{Config, CostFn, synthesize};
 
@@ -503,5 +508,6 @@ assert_eq!(result, want);
 let cost = CostFn::bit_work();
 assert_eq!(cost.dag_cost(&mut cx, input)?, 4100);
 assert_eq!(cost.dag_cost(&mut cx, result)?, 261);
+# }
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```

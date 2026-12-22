@@ -2,11 +2,12 @@
 
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from smt_sessions import Session, measure, sessions, trial
+from smt_sessions import Session, arithmetic_sessions, measure, sessions, trial
 
 
 class SmtSessions(unittest.TestCase):
@@ -17,6 +18,25 @@ class SmtSessions(unittest.TestCase):
         for case in cases:
             self.assertLessEqual(set(case.answers), {"s", "u"})
             self.assertEqual(case.text().count("(check-sat)"), len(case.expected()))
+
+    def test_numeric_workloads_include_every_assumption(self):
+        cases = list(arithmetic_sessions())
+        self.assertEqual(len(cases), 20)
+        self.assertEqual(len({case.name for case in cases}), len(cases))
+        for case in cases:
+            self.assertEqual(case.text().count("(check-sat"), len(case.expected()))
+        one = Session("assuming", "QF_LIA", ["(check-sat-assuming (true))"])
+        self.assertNotIn("(check-sat)", one.text())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses the Linux process timer")
+    def test_cpu_timeout_and_complete_answer(self):
+        cmd = [sys.executable, "-c"]
+        done = trial([*cmd, "print('sat')"], ["sat"], 5, cpu=True)
+        self.assertEqual(done["result"], "ok")
+        self.assertGreater(done["ms"], 0)
+        self.assertGreater(done["wall_ms"], 0)
+        limit = trial([*cmd, "while True: pass"], ["sat"], 0.05, cpu=True)
+        self.assertEqual(limit, {"result": "timeout"})
 
     @patch("smt_sessions.subprocess.run")
     def test_only_complete_answers_get_times(self, run):

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.38.1
+
+- Emit an ordinary addition for a single full-width lane, keeping carry chains compact even when the optional MBA solver is disabled.
+- Prove quadratic identities involving bitwise operations on up to three inputs even in a proof-only build. Combine product terms in place to reduce allocation during polynomial comparison.
+- Reuse numeric witnesses across incremental checks, including scoped assertions and changed assumptions. Reuse an UNSAT core when both the assertions and the ordered assumptions still match.
+- Avoid repeatedly rounding away from zero on an unbounded integer branch. Integer cuts can depend on conditional bounds and carry their premises through backtracking. Large networks of guarded inequalities get a bounded second search using positive lower bounds.
+- Tighten scheduling windows with the attainable sums of task durations. Search operation chains on shared resources and repair dependent completion times. Every candidate must pass all original constraints.
+- Rule out inconsistent assignments to function results and array reads by tracking which known, distinct values they can take. The solver allows values outside that set.
+- Extend the [CLI comparison](compare/README.md#smt-lib-session-comparison) with 20 incremental arithmetic sessions and Linux CPU timing.
+
 ## 0.38.0
 
 - SMT-LIB solver sessions now support integer and real difference constraints and linear arithmetic. Select `QF_IDL`, `QF_RDL`, `QF_LIA` or `QF_LRA` before declarations. Arithmetic uses checked 128-bit rational numbers. The [session guide](book/src/smtlib.md#arithmetic-sessions) covers supported terms, limits and model queries.

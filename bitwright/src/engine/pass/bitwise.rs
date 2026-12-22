@@ -431,6 +431,36 @@ fn info_of(r: &mut Runner<'_, '_>, cx: &Context, root: u32) -> Result<Info, Stop
     Ok(r.bitwise.info[&root].clone())
 }
 
+/// Read several words over the same (at most three) atoms. The roots
+/// already processed keep their atom indices when a later root adds an
+/// atom, since unused truth-table dimensions repeat.
+pub(super) fn joint_tables(
+    r: &mut Runner<'_, '_>,
+    cx: &Context,
+    roots: &[u32],
+) -> Result<Option<(usize, Vec<u8>)>, Stop> {
+    if !roots.iter().any(|&x| bitwise_op(cx.node(x).op)) {
+        return Ok(None);
+    }
+    let mut atoms = Vec::new();
+    let mut tables = Vec::with_capacity(roots.len());
+    for &root in roots {
+        let Some((vars, tt)) = info_of(r, cx, root)? else {
+            return Ok(None);
+        };
+        for &v in &vars {
+            if !atoms.contains(&v) {
+                if atoms.len() == 3 {
+                    return Ok(None);
+                }
+                atoms.push(v);
+            }
+        }
+        tables.push(remap(tt, &vars, &atoms));
+    }
+    Ok(Some((1 << atoms.len(), tables)))
+}
+
 /// Table `tt` with its variables `a < b` exchanged (a delta swap of the entries that differ).
 fn swap_vars(tt: u64, a: usize, b: usize) -> u64 {
     let d = (1u32 << b) - (1u32 << a);
@@ -7317,8 +7347,13 @@ pub(super) fn emit_swar_from_anchor(
             };
             (u, uh_src)
         };
-        let ml = cx.mk_const_u64(w, mask_l)?;
         let kl = cx.mk_const_u64(w, emit_konst)?;
+        // A single lane spanning the whole word needs no carry barrier.
+        // Restoring its high bit by XOR is addition modulo 2^w.
+        if u == uh_src && mask_h == 1u64 << (w - 1) && mask_l == mask_h - 1 {
+            return cx.c_bin(BinOp::Add, u, kl);
+        }
+        let ml = cx.mk_const_u64(w, mask_l)?;
         let mh = cx.mk_const_u64(w, mask_h)?;
         let ul = cx.c_bin(BinOp::And, u, ml)?;
         let sum_l = cx.c_bin(BinOp::Add, ul, kl)?;

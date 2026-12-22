@@ -5,6 +5,10 @@
 
 use super::{Answer, Packing, Unknown, Work};
 
+#[path = "loads.rs"]
+mod loads;
+use loads::Loads;
+
 const TASKS: usize = 128;
 const WIDTH: usize = 32;
 
@@ -12,6 +16,7 @@ struct Search<'a> {
     d: &'a Packing,
     // The resources to revisit on changing a bound.
     affected: Vec<u64>,
+    loads: Vec<Option<Loads>>,
 }
 
 #[derive(Clone)]
@@ -76,7 +81,9 @@ impl State {
         true
     }
 
-    fn filter(&mut self, s: &Search<'_>, tasks: &[usize], side: usize) -> bool {
+    fn filter(&mut self, s: &Search<'_>, r: usize, side: usize) -> bool {
+        let tasks = &s.d.resources[r].tasks;
+        let loads = s.loads[r].as_ref();
         let n = tasks.len();
         let mut buffer = [0; WIDTH];
         let ids = &mut buffer[..n];
@@ -94,12 +101,23 @@ impl State {
         // meet j's deadline. Packing these predecessors in order of
         // release minimizes their last completion without deadlines.
         let mut lower = release;
+        let mut required = [0; WIDTH];
+        let mut optional = [0; WIDTH];
         for i in 0..n {
             let prev = self.before[side][ids[i]];
             let mut end = 0;
             for j in 0..n {
-                if i != j && (prev >> ids[j] & 1 != 0 || release[i] + p[i] + p[j] > due[j]) {
+                if i == j {
+                    continue;
+                }
+                if prev >> ids[j] & 1 != 0 || release[i] + p[i] + p[j] > due[j] {
                     end = end.max(release[j]) + p[j];
+                    required[i] += p[j];
+                } else if let Some(table) = loads
+                    && self.before[1 - side][ids[i]] >> ids[j] & 1 == 0
+                    && release[j] + p[j] + p[i] <= due[i]
+                {
+                    optional[i] |= table.bit(ids[j]);
                 }
             }
             lower[i] = lower[i].max(end);
@@ -169,9 +187,20 @@ impl State {
                 lower[i] = lower[i].max(end);
             }
         }
-        ids.iter()
-            .enumerate()
-            .all(|(i, &v)| self.raise(s, v, side, lower[i]))
+        for (i, &v) in ids.iter().enumerate() {
+            let time = if let Some(table) = loads {
+                let Some(t) = table.earliest(lower[i], required[i], optional[i]) else {
+                    return false;
+                };
+                t
+            } else {
+                lower[i]
+            };
+            if !self.raise(s, v, side, time) {
+                return false;
+            }
+        }
+        true
     }
 
     fn propagate(&mut self, s: &Search<'_>, work: &mut Work<'_>) -> Result<bool, Unknown> {
@@ -180,7 +209,7 @@ impl State {
             self.dirty &= self.dirty - 1;
             let ids = &s.d.resources[r].tasks;
             work.charge(ids.len() * ids.len())?;
-            if !self.filter(s, ids, 0) || !self.filter(s, ids, 1) {
+            if !self.filter(s, r, 0) || !self.filter(s, r, 1) {
                 return Ok(false);
             }
             if self.dirty == 0 {
@@ -216,7 +245,13 @@ impl State {
                     if a < 0 || b < 0 {
                         continue;
                     } // order already forced
-                    let score = ((a + b + a.max(b)) * 100 / p, a + b);
+                    // Weight the shorter task twice: both possible orders
+                    // then displace substantial work. Break ties in favor
+                    // of pairs already overlapping at their earliest starts.
+                    let short = d.tasks[i].duration.min(d.tasks[j].duration);
+                    let delta = self.start[0][i] - self.start[0][j];
+                    let overlap = (d.tasks[i].duration + delta).min(d.tasks[j].duration - delta);
+                    let score = ((a + b) * 100 / (p + short), -overlap);
                     if score < rank {
                         rank = score;
                         best = Some(if a > b { (i, j) } else { (j, i) });
@@ -248,7 +283,12 @@ pub(super) fn solve(
         .iter()
         .map(|t| t.resources.iter().fold(0, |mask, r| mask | 1 << r))
         .collect();
-    let s = Search { d, affected };
+    let loads = d
+        .resources
+        .iter()
+        .map(|r| Loads::build(d, &r.tasks, work))
+        .collect::<Result<_, _>>()?;
+    let s = Search { d, affected, loads };
     let mut stack = vec![State::new(d)];
     for _ in 0..35_000 {
         let Some(mut current) = stack.pop() else {

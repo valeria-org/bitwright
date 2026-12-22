@@ -181,7 +181,10 @@ fn search(
             previous = p;
             if let Some(d) = &mut domains {
                 match d.check(trail, keep, work)? {
-                    interval::Progress::Stable => return Ok(None),
+                    interval::Progress::Stable => {
+                        *hint = d.decision(work)?;
+                        return Ok(None);
+                    }
                     interval::Progress::Lemma(reason) => return Ok(Some(reason)),
                     interval::Progress::Fallback => domains = None,
                 }
@@ -212,24 +215,31 @@ fn search(
             if sat.num_vars() as usize >= limits.cap {
                 return Err(work.budget().into());
             }
-            // With a fully forced SAT trail every bound on which the
-            // cut relies is permanent for the duration of this check.
+            // The new bound is required only when all premises hold.
+            // If SAT flips a premise, the cut may become inactive.
             if limits.cuts > 0
-                && sat.num_fixed() == sat.num_vars() as usize
-                && let Some(bound) = tab.strengthen(work)?
+                && let Some((bound, mut causes)) = tab.strengthen(work)?
             {
-                let l = sat::Lit::pos(sat.new_var());
-                sat.add_clause(&[l]);
+                work.charge(causes.len())?;
+                for lit in &mut causes {
+                    *lit = !*lit;
+                }
+                causes.push(sat::Lit::pos(sat.new_var()));
+                sat.add_clause(&causes);
                 bounds.push(Some(bound));
                 bounds.push(None);
                 limits.cuts -= 1;
                 continue;
             }
             let floor = x.floor();
-            // The initially preferred negative SAT literal rounds down.
+            // The initially preferred negative SAT literal rounds toward
+            // zero. Always rounding down can follow an unbounded negative
+            // ray without encountering a single conflicting assignment.
             sat.new_var();
-            bounds.push(Some(Bound::new(v, true, Number::integer(floor + 1), false)));
-            bounds.push(Some(Bound::new(v, false, Number::integer(floor), false)));
+            let up = Bound::new(v, true, Number::integer(floor + 1), false);
+            let down = Bound::new(v, false, Number::integer(floor), false);
+            let split = if x.num < 0 { [down, up] } else { [up, down] };
+            bounds.extend(split.map(Some));
             continue;
         }
         let mut values = tab.model(n, real)?;

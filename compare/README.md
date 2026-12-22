@@ -239,7 +239,7 @@ path from the text to the answer, bitwright's reading of the text included.
 
 ## SMT-LIB session comparison
 
-`smt_sessions.py` generates 16 small workloads with known answers. They cover
+`smt_sessions.py` generates 16 workloads with known answers by default. They cover
 incremental checks, ordering, placement, Boolean assignment, uninterpreted
 functions, arrays and numeric constraints. The only required tools are Python
 3.10 or later and the Bitwright CLI. To compare the current checkout to the
@@ -265,6 +265,19 @@ fails on any wrong answer or any incomplete candidate run. Add `--z3 z3`
 for another comparison, or omit `--baseline` to check a single build.
 On Linux, prefix the Python command with `taskset -c N` to run all solvers
 on the same available logical CPU.
+
+Use `--suite arithmetic` for 20 additional scripts covering the four
+numeric logics. Each script fixes all 144 variables to one. The scripts
+repeat a SAT or UNSAT check, extend the assertion stack, use push and pop,
+or alternate a contradictory assumption with a satisfiable check.
+`--suite all` runs both groups. Use v0.38.0 or later as the baseline
+when timing numeric sessions.
+
+On Linux, `--cpu` measures user and system CPU time for the solver
+process and applies `--timeout` in CPU seconds. A separate wall limit
+of at least 120 seconds guards against a stalled process. JSON lines
+identify the clock used for the median and include elapsed wall time
+for every successful trial.
 
 These examples each exercise a particular kind of reasoning. Use a separate,
 representative corpus to estimate performance for an application.

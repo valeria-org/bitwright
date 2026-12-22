@@ -234,3 +234,110 @@ fn real_and_integer_syntax_stay_separate() -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[test]
+fn arithmetic_replay_checks_each_new_predicate_and_each_assumption() -> Result<(), Error> {
+    for (logic, sort) in [
+        ("QF_IDL", "Int"),
+        ("QF_RDL", "Real"),
+        ("QF_LIA", "Int"),
+        ("QF_LRA", "Real"),
+    ] {
+        let out = run(&format!(
+            "(set-logic {logic})
+            (declare-const x {sort})(declare-const p Bool)
+            (assert (! (= x 4) :named value))(assert p)
+            (check-sat)(check-sat)(get-info :decided-by)
+            (assert (or (< x 3) (and p (< x 5))))(check-sat)(get-info :decided-by)
+            (push)(declare-const y {sort})
+            (assert (= (- x y) 4))(check-sat)(get-info :decided-by)
+            (get-value ((= y 0) p (< x 1)))
+            (pop)(check-sat-assuming ((> x 3)))(get-info :decided-by)
+            (check-sat-assuming ((> x 7)))(get-unsat-assumptions)
+            (check-sat-assuming ((> x 7)))(get-unsat-assumptions)
+            (check-sat-assuming ((> x 2)))(check-sat-assuming ((not p)))
+            (check-sat)(reset-assertions)(assert (= x 9))(check-sat)
+            (get-value ((= x 9)))"
+        ))?;
+        assert_eq!(
+            out,
+            concat!(
+                "sat\nsat\n(:decided-by \"LastModel\")\nsat\n(:decided-by \"LastModel\")\n",
+                "sat\n(:decided-by \"LastModel\")\n(((= y 0) true) (p true) ((< x 1) false))\n",
+                "sat\n(:decided-by \"LastModel\")\nunsat\n((> x 7))\nunsat\n((> x 7))\n",
+                "sat\nunsat\nsat\nsat\n(((= x 9) true))\n"
+            ),
+            "{logic}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_discards_popped_bindings_and_recognizes_new_definitions() -> Result<(), Error> {
+    let out = run("(set-logic QF_LIA)
+        (declare-const x Int)
+        (assert (= x 10))(check-sat)
+        (push)(declare-const u Int)(assert (= u 33))(check-sat)
+        (pop)(declare-const u Int)(assert (= u 0))(check-sat)
+        (get-value (u x))
+        (push)(assert (= (div x 3) 2))(check-sat)(check-sat)
+        (pop)(assert (= (mod x 3) 1))(check-sat)
+        (declare-const p Bool)(assert (= (ite p (* u 2) x) 0))(check-sat)
+        (get-value (u p (div x 3)))
+        (check-sat-assuming ((not p)))
+        (check-sat-assuming (p))(get-value (p x))")?;
+    assert_eq!(
+        out,
+        concat!(
+            "sat\nsat\nsat\n((u 0) (x 10))\nunsat\nunsat\nsat\nsat\n",
+            "((u 0) (p true) ((div x 3) 3))\nunsat\nsat\n((p true) (x 10))\n"
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn an_expired_check_hides_a_previously_satisfying_numeric_model() -> Result<(), Error> {
+    struct ClockAtZero;
+    impl Clock for ClockAtZero {
+        fn now_ticks(&self) -> u64 {
+            0
+        }
+    }
+    let mut cx = Context::new();
+    let mut out = String::new();
+    let mut session = Session::new(&mut cx, &Config::default());
+    session.feed(
+        "(set-logic QF_IDL)(declare-const x Int)(assert (= x 2))(check-sat)",
+        &mut out,
+    )?;
+    session
+        .with_time_limit(&ClockAtZero, 0)
+        .feed("(check-sat)(get-value (x))", &mut out)?;
+    assert!(out.starts_with("sat\nunknown\n(error "), "{out}");
+    Ok(())
+}
+
+#[test]
+fn conflicting_assumptions_do_not_replace_the_last_arithmetic_witness() -> Result<(), Error> {
+    for (logic, extra) in [("QF_IDL", ""), ("QF_LIA", "(assert (= (+ x y) 4))")] {
+        let out = run(&format!(
+            "(set-logic {logic})(declare-const x Int)(declare-const y Int)
+            (assert (= x 3))(assert (= y 1)){extra}
+            (check-sat)(check-sat-assuming ((> x 3)))(get-unsat-assumptions)
+            (check-sat)(get-info :decided-by)
+            (push)(assert (< y 1))(check-sat)(check-sat)
+            (pop)(check-sat)(get-info :decided-by)(get-value (x y))"
+        ))?;
+        assert_eq!(
+            out,
+            concat!(
+                "sat\nunsat\n((> x 3))\nsat\n(:decided-by \"LastModel\")\n",
+                "unsat\nunsat\nsat\n(:decided-by \"LastModel\")\n((x 3) (y 1))\n"
+            ),
+            "{logic}"
+        );
+    }
+    Ok(())
+}
