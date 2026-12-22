@@ -1,6 +1,9 @@
 //! An SMT-LIB 2 solver session: a script's commands run in order against a
 //! [`Solver`](crate::solve::Solver), their responses written as the standard prescribes.
 
+#[path = "datatype.rs"]
+mod datatype;
+
 use core::fmt::{self, Write};
 
 use super::import::arithmetic::Work;
@@ -95,7 +98,9 @@ pub fn run(
     out: &mut dyn Write,
 ) -> Result<Summary, Error> {
     let mut s = Session::new(cx, cfg);
-    s.script(script, out)?;
+    let result = s.script(script, out);
+    s.end_datatypes()?;
+    result?;
     Ok(s.summary())
 }
 
@@ -110,7 +115,9 @@ pub fn run_within(
     out: &mut dyn Write,
 ) -> Result<Summary, Error> {
     let mut s = Session::new(cx, cfg).with_time_limit(clock, ticks);
-    s.script(script, out)?;
+    let result = s.script(script, out);
+    s.end_datatypes()?;
+    result?;
     Ok(s.summary())
 }
 
@@ -134,6 +141,7 @@ pub fn run_within(
 pub struct Session<'a> {
     cx: &'a mut Context,
     env: Env,
+    datatypes: Option<Box<datatype::Theory>>,
     solver: Solver,
     /// Each assertion's `:named` name and its text as written, by its index in the solver
     /// (a constraint the session added itself has neither).
@@ -202,6 +210,7 @@ impl<'a> Session<'a> {
         Session {
             cx,
             env: Env::new(true),
+            datatypes: None,
             solver: Solver::new(cfg.clone()),
             names: Vec::new(),
             texts: Vec::new(),
@@ -415,6 +424,9 @@ impl<'a> Session<'a> {
                 Err(sx.err(id, "wrong number of arguments"))
             }
         };
+        if let Some(answer) = self.datatype_command(sx, id, head, args) {
+            return answer;
+        }
         match sx.sym(head) {
             Some("set-logic")
                 if args.len() == 1

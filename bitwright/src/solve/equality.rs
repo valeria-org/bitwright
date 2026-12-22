@@ -494,9 +494,16 @@ pub(super) fn attempt(
         {
             if writes::refute(cx, es, &mut meter)?
                 || prove::cells::refute(cx, es, &order, cfg, &mut meter)
-                || prove::payload::refute(cx, es, &order, cfg, &mut meter)
-                || prove::read_eq::refute(cx, es, &order, cfg, &mut meter)
             {
+                return Some((
+                    prove::IncrementalAnswer::Unsat((0..es.len()).collect()),
+                    None,
+                ));
+            }
+            if let Some(answer) = prove::payload::attempt(cx, es, &order, cfg, &mut meter) {
+                return Some(answer);
+            }
+            if prove::read_eq::refute(cx, es, &order, cfg, &mut meter) {
                 return Some((
                     prove::IncrementalAnswer::Unsat((0..es.len()).collect()),
                     None,

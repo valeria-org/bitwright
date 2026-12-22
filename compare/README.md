@@ -328,7 +328,12 @@ opposite signs of irrational roots, shifted coordinates, narrow intervals,
 affine links and quadratic inequalities on a cone. The suite needs
 v0.50.0 or later.
 
-`--suite all` runs all fifteen groups. Numeric sessions require v0.38.0 or
+Use `--suite datatypes` for sixteen scripts with 44 checks. They exercise
+finite domains, recursive lists, mutual recursion, exhaustive pattern
+matching and selectors applied to other constructors. The suite needs
+v0.51.0 or later.
+
+`--suite all` runs all sixteen groups. Numeric sessions require v0.38.0 or
 later. Use v0.39.0 or later as a baseline for the function sessions and
 v0.40.0 or later for integer arrays. Mixed integer and real sessions
 require v0.41.0 or later.

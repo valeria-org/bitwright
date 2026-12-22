@@ -710,6 +710,67 @@ def numeric_sessions():
         yield Session(f"memory-function-{width}", "QF_AUFBV", body, "u")
 
 
+def datatype_sessions():
+    """Finite choices, acyclic constructor terms and total selectors."""
+    for size in (8, 32, 128, 512):
+        constructors = " ".join(f"(tag{i})" for i in range(size))
+        names = " ".join(f"x{i}" for i in range(size))
+        yield Session(f"datatype-enum-{size}", "QF_DT", [
+            f"(declare-datatype Tag ({constructors}))",
+            *declarations(size, "Tag"), f"(assert (distinct {names}))",
+            "(check-sat)", "(push 1)", "(assert (= x0 x1))", "(check-sat)",
+            "(pop 1)", "(check-sat)"
+        ], "sus")
+    for size in (3, 5, 6):
+        constructors = " ".join(f"(c{i})" for i in range(size))
+        names = " ".join(f"x{i}" for i in range(size))
+        yield Session(f"datatype-capacity-{size}", "QF_DT", [
+            f"(declare-datatype Tag ({constructors}))",
+            *declarations(size + 1, "Tag"), "(push 1)",
+            f"(assert (distinct {names} x{size}))", "(check-sat)", "(pop 1)",
+            f"(assert (distinct {names}))", "(check-sat)",
+        ], "us")
+    chain = "(declare-datatype Chain ((end) (link (bit Bool) (rest Chain))))"
+    for size in (4, 16, 64):
+        edges = [f"(assert (= x{i} (link {'true' if i % 2 else 'false'} x{i+1})))"
+                 for i in range(size)]
+        yield Session(f"datatype-cycle-{size}", "QF_DT", [
+            chain, *declarations(size + 1, "Chain"), *edges,
+            "(check-sat)", "(push 1)", f"(assert (= x{size} x0))", "(check-sat)",
+            "(pop 1)", f"(assert (= x{size} end))", "(check-sat)",
+        ], "sus")
+    for size in (4, 16, 64):
+        edges = [f"(assert (= x{i} (rest x{i-1})))" for i in range(1, size)]
+        yield Session(f"datatype-selector-{size}", "QF_DT", [
+            chain, *declarations(size, "Chain"), *edges, "(assert (= x0 end))",
+            "(assert (= (rest end) end))", "(assert (bit end))", "(check-sat)",
+            "(push 1)", f"(assert (not (bit x{size-1})))", "(check-sat)",
+            "(pop 1)", "(check-sat)",
+        ], "sus")
+    yield Session("datatype-mutual", "QF_DT", [
+        "(declare-datatypes ((Tree 0) (Forest 0))"
+        " (((leaf) (branch (nodes Forest))) ((nil) (join (first Tree) (more Forest)))))",
+        "(declare-const t Tree)", "(declare-const f Forest)",
+        "(assert (= t (branch f)))", "(push 1)",
+        "(assert (= f (join t nil)))", "(check-sat)", "(pop 1)",
+        "(assert (= f (join leaf nil)))", "(check-sat)",
+    ], "us")
+    yield Session("datatype-match", "QF_DT", [
+        chain, "(declare-const x Chain)",
+        "(define-fun front ((v Chain)) Bool (match v ((end false) ((link b tail) b))))",
+        "(assert (front x))", "(check-sat)", "(push 1)",
+        "(assert (not (bit x)))", "(check-sat)", "(pop 1)", "(check-sat)",
+    ], "sus")
+    yield Session("datatype-shared", "QF_DT", [
+        "(declare-datatype Tree ((leaf (flag Bool)) (node (left Tree) (right Tree))))",
+        "(declare-const t Tree)", "(declare-const b Bool)",
+        "(assert (= t (let ((x (leaf b))) (node x x))))", "(check-sat)",
+        "(push 1)", "(assert (distinct (left t) (right t)))", "(check-sat)",
+        "(pop 1)", "(assert ((_ is node) t))", "(check-sat)"
+    ], "sus")
+
+
+
 def quadratic_sessions():
     """Exercise exact root isolation, correlated roots and boundary proofs."""
     xy = ["(declare-const x Real)", "(declare-const y Real)"]
@@ -963,7 +1024,7 @@ def main():
     parser.add_argument("--z3", help="Optional reference executable")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=5)
-    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "scheduling", "discrete", "closure", "memory", "real-products", "numeric", "quadratic", "all"], default="default")
+    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "scheduling", "discrete", "closure", "memory", "real-products", "numeric", "quadratic", "datatypes", "all"], default="default")
     parser.add_argument("--cpu", action="store_true", help="Use child process CPU seconds on Linux")
     parser.add_argument("--jsonl", type=Path)
     args = parser.parse_args()
@@ -1002,6 +1063,8 @@ def main():
         cases.extend(numeric_sessions())
     if args.suite in ("quadratic", "all"):
         cases.extend(quadratic_sessions())
+    if args.suite in ("datatypes", "all"):
+        cases.extend(datatype_sessions())
     commands = {"candidate": [args.candidate, "solve"]}
     if args.baseline:
         commands["baseline"] = [args.baseline, "solve"]

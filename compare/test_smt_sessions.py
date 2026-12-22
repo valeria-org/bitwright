@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from smt_sessions import (
-    Session, arithmetic_sessions, array_sessions, capacity_sessions, closure_sessions,
+    Session, arithmetic_sessions, array_sessions, capacity_sessions, closure_sessions, datatype_sessions,
     discrete_sessions, division_sessions,
     function_sessions, measure, memory_sessions, mixed_sessions, nonlinear_sessions,
     numeric_sessions, quadratic_sessions, real_product_sessions, scheduling_sessions, sessions, trial,
@@ -50,6 +50,20 @@ class SmtSessions(unittest.TestCase):
         for case in cases:
             self.assertEqual(case.text().count("(check-sat"), len(case.expected()))
             self.assertLessEqual(set(case.answers), {"s", "u"})
+
+    def test_datatype_workloads_cover_recursion_selectors_and_cardinality(self):
+        new = list(datatype_sessions())
+        self.assertEqual(len(new), 16)
+        self.assertEqual(len({case.name for case in new}), len(new))
+        self.assertEqual(sum(len(case.answers) for case in new), 44)
+        for case in new:
+            text = case.text()
+            self.assertTrue(case.name.startswith("datatype-"))
+            self.assertEqual(case.logic, "QF_DT")
+            self.assertEqual(text.count("(check-sat"), len(case.expected()))
+            self.assertEqual(text.count("(push 1)"), text.count("(pop 1)"))
+            self.assertEqual(set(case.expected()), {"sat", "unsat"})
+
 
     def test_quadratic_workloads_cover_both_signs_and_boundaries(self):
         new = list(quadratic_sessions())

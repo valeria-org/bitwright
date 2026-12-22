@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.51.0
+
+- Support [free datatypes](book/src/smtlib.md#free-datatypes) in SMT-LIB sessions that select `QF_DT`. Declare enumerations and mutually recursive types, match on constructors and query concrete terms. Check each proposed model against the original assertions and assumptions.
+- Propagate equalities through selectors before Boolean search. Keep selectors consistent on values from other constructors. Detect cycles, enforce finite cardinalities and solve some all-different constraints directly.
+- Reduce branching when propagating watched literals in the SAT solver. Store clause activity and quality scores separately to keep the clause records small.
+- Speed up small word arrays by projecting data onto one bit while retaining addresses and control conditions. Check candidate assignments at full width. Only use a projected contradiction when a single bit suffices to preserve every required comparison.
+- Add a [CLI comparison suite](compare/README.md#smt-lib-session-comparison) for datatype constructors, selectors and finite domains.
+
 ## 0.50.0
 
 - Solve real equations that require one square root, including related roots and coordinates linked by affine equations. Check both signs before ruling out a quadratic. Verify each satisfying assignment against the original assertions.

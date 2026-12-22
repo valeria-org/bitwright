@@ -145,6 +145,14 @@ checks. An unsatisfiable core can contain redundant assertions.
   agree. A conflict adds a constraint and triggers another check. This keeps high address
   bits significant even for addresses that agree in the low 512 bits.
 
+  For small arrays with bitwise operations on data, the solver can
+  keep all address and control bits while projecting each element onto
+  one common bit. It checks any resulting model on the original words
+  and arrays. A projected contradiction can rule out the original script
+  only if a single bit can witness every required difference. For instance,
+  two different word comparisons may need separate bits, in which case
+  a failed projection leaves the problem open for other methods.
+
   `get-model` and `get-value` print wide values whole. Quantifiers over wide
   words remain unsupported. A native value still holds at most 512 bits, so
   standalone `smtlib::import` continues to require a native width for each name.
@@ -160,6 +168,51 @@ read of a compared array) is tied to the others before it is answered.
 
 A command outside the supported language produces an `(error "…")` response.
 The session continues with the next command.
+
+### Free datatypes
+
+Select `QF_DT` before declarations, assertions or scopes. A datatype
+value is a finite tree of constructors. Constructor names distinguish
+alternatives and each field has a selector. This script checks whether a
+list can contain itself as a proper tail.
+
+```smt2
+(set-logic QF_DT)
+(declare-datatype List ((nil) (cons (head Bool) (tail List))))
+(declare-const xs List)
+(assert ((_ is cons) xs))
+(push 1)
+(assert (= xs (tail xs)))
+(check-sat)
+(pop 1)
+(assert (= xs (cons true nil)))
+(check-sat)
+(get-value (xs (head xs) (tail xs)))
+```
+
+The answers are `unsat` and `sat`. The three values are `(cons true nil)`,
+`true` and `nil`. Use an indexed tester like `((_ is cons) xs)` to check
+the constructor, or an exhaustive `match` to branch on it. A selector
+such as `(head nil)` is legal. The solver can choose a result of the
+right sort, and must return the same result for equal inputs in that
+model.
+
+Use `declare-datatype` for a single type or `declare-datatypes` for
+mutually recursive types. Fields can refer to `Bool` or declared
+datatypes. Each type needs a finite inhabitant. Definitions with
+`define-fun` must be nonrecursive. Type parameters, uninterpreted
+functions of positive arity and combinations with other theories
+are unsupported. Use `reset` before switching to another logic.
+
+The solver shares codes for terms known to be equal, tracks constructor
+tags and orders observed recursive fields below their parents. It checks
+finite domain sizes and can assign distinct values directly. When a
+proposed model gives inconsistent selector values, it adds constraints and
+tries again. Each reported model has passed evaluation of the original
+assertions and assumptions. Resource limits, including a limit on
+refinement rounds, can leave a check `unknown`. Datatype sessions do
+not emit proofs. Cores and unsatisfiable assumptions can include
+redundant entries.
 
 ### Arithmetic sessions
 

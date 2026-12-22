@@ -210,6 +210,10 @@ struct Clause {
     /// Only clauses of length at least two are attached. A length of
     /// zero marks a deleted clause until its arena space is collected.
     len: u32,
+}
+
+#[derive(Copy, Clone, Default)]
+struct ClauseScore {
     /// Original and temporary clauses have zero LBD. Every learned
     /// clause contains its asserting literal, so its LBD is positive.
     lbd: u32,
@@ -219,10 +223,6 @@ struct Clause {
 impl Clause {
     fn deleted(self) -> bool {
         self.len == 0
-    }
-
-    fn learnt(self) -> bool {
-        self.lbd != 0
     }
 }
 
@@ -241,6 +241,13 @@ struct Watch {
 #[derive(Clone)]
 pub struct Solver {
     clauses: Vec<Clause>,
+    /// Propagation only reads clause ranges. Keep activity and LBD in
+    /// a separate array so each hot entry takes eight bytes.
+    scores: Vec<ClauseScore>,
+    /// Premises before the first learned clause have no scores and are
+    /// never removed. Every later clause, including a new premise, has
+    /// an entry at its ID minus this offset.
+    score_base: usize,
     /// Every clause's literals, one after another.
     arena: Vec<Lit>,
     /// Reused while normalizing incoming clauses; never retained as a clause's storage.
@@ -322,6 +329,8 @@ impl Solver {
     pub fn new() -> Solver {
         Solver {
             clauses: Vec::new(),
+            scores: Vec::new(),
+            score_base: 0,
             arena: Vec::new(),
             clause_buffer: Vec::new(),
             wasted: 0,
@@ -682,9 +691,12 @@ impl Solver {
         self.clauses.push(Clause {
             start: self.arena.len() as u32,
             len: lits.len() as u32,
-            lbd,
-            activity: 0.0,
         });
+        if !learnt && self.scores.is_empty() {
+            self.score_base += 1;
+        } else {
+            self.scores.push(ClauseScore { lbd, activity: 0.0 });
+        }
         self.arena.extend_from_slice(lits);
         if learnt {
             self.learnts += 1;
@@ -767,10 +779,12 @@ impl Solver {
                 let [a, b, others @ ..] = clause else {
                     unreachable!("two watches")
                 };
-                if *a == false_lit {
-                    core::mem::swap(a, b);
-                }
-                let first = *a;
+                // Each live watch belongs to the first two slots. Cancel
+                // the known literal to recover the other without branching.
+                debug_assert!(*a == false_lit || *b == false_lit);
+                let first = Lit(a.0 ^ b.0 ^ false_lit.0);
+                *a = first;
+                *b = false_lit;
                 let kept = Watch {
                     clause: w.clause,
                     blocker: first,
@@ -822,11 +836,11 @@ impl Solver {
     }
 
     fn bump_clause(&mut self, c: u32) {
-        let cl = &mut self.clauses[c as usize];
+        let cl = &mut self.scores[c as usize - self.score_base];
         cl.activity += self.cla_inc;
         if cl.activity > 1e20 {
             for &i in &self.learnt_ids {
-                self.clauses[i as usize].activity *= 1e-20;
+                self.scores[i as usize - self.score_base].activity *= 1e-20;
             }
             self.cla_inc *= 1e-20;
         }
@@ -892,12 +906,15 @@ impl Solver {
             debug_assert_ne!(confl, NO_REASON, "a reason for every implied literal");
             let c = confl;
             let cl = self.clauses[c as usize];
-            if cl.learnt() {
+            if let Some(score) = (c as usize).checked_sub(self.score_base)
+                && self.scores[score].lbd > 0
+            {
                 self.bump_clause(c);
-                if cl.lbd > 2 {
+                let lbd = self.scores[score].lbd;
+                if lbd > 2 {
                     let new_lbd = self.compute_clause_lbd(cl.start, cl.len);
-                    if new_lbd < cl.lbd {
-                        self.clauses[c as usize].lbd = new_lbd;
+                    if new_lbd < lbd {
+                        self.scores[score].lbd = new_lbd;
                     }
                 }
             }
@@ -1093,11 +1110,14 @@ impl Solver {
             .copied()
             .filter(|&i| {
                 let c = &self.clauses[i as usize];
-                !c.deleted() && c.lbd > 2 && c.len > 2
+                !c.deleted() && self.scores[i as usize - self.score_base].lbd > 2 && c.len > 2
             })
             .collect();
         idx.sort_by(|&a, &b| {
-            let (ca, cb) = (&self.clauses[a as usize], &self.clauses[b as usize]);
+            let (ca, cb) = (
+                &self.scores[a as usize - self.score_base],
+                &self.scores[b as usize - self.score_base],
+            );
             cb.lbd.cmp(&ca.lbd).then(
                 ca.activity
                     .partial_cmp(&cb.activity)
@@ -1132,21 +1152,27 @@ impl Solver {
     /// Drops the deleted clauses: the arena is compacted, the clauses renumbered, and every
     /// watch and reason follows.
     fn collect(&mut self) {
+        debug_assert_eq!(self.score_base + self.scores.len(), self.clauses.len());
         let mut map = vec![u32::MAX; self.clauses.len()];
         let mut arena = Vec::with_capacity(self.arena.len() - self.wasted);
         let mut kept = 0usize;
         for (i, m) in map.iter_mut().enumerate() {
             let c = self.clauses[i];
             if c.deleted() {
+                debug_assert!(i >= self.score_base);
                 continue;
             }
             *m = kept as u32;
             let start = arena.len() as u32;
             arena.extend_from_slice(&self.arena[c.start as usize..(c.start + c.len) as usize]);
             self.clauses[kept] = Clause { start, ..c };
+            if i >= self.score_base {
+                self.scores[kept - self.score_base] = self.scores[i - self.score_base];
+            }
             kept += 1;
         }
         self.clauses.truncate(kept);
+        self.scores.truncate(kept - self.score_base);
         self.arena = arena;
         self.wasted = 0;
         self.learnt_ids.retain_mut(|i| {
@@ -1316,11 +1342,11 @@ impl Solver {
         self.clauses.push(Clause {
             start: start as u32,
             len: clause.len() as u32,
-            lbd: 0,
-            activity: 0.0,
         });
+        self.scores.push(ClauseScore::default());
         let (learnt, bt, lbd) = self.analyze(id);
         self.clauses.pop();
+        self.scores.pop();
         self.arena.truncate(start);
         self.record(learnt, bt, lbd);
         true
@@ -1649,6 +1675,29 @@ mod lemma_tests {
     use super::*;
 
     #[test]
+    fn either_falsified_watch_preserves_the_other_across_backtracking() {
+        let clause = [Lit::pos(0), Lit::neg(1), Lit::pos(2), Lit::neg(3)];
+        for watches in [[clause[0], clause[1]], [clause[1], clause[0]]] {
+            let mut s = Solver::new();
+            assert!(s.add_clause_watching(&clause, watches));
+            let mut assumptions = clause.map(|l| !l);
+            for _ in 0..clause.len() {
+                let Answer::Sat(model) = s.solve_assuming(&assumptions[..3], Limits::conflicts(10))
+                else {
+                    panic!("the remaining literal can satisfy the clause");
+                };
+                let forced = !assumptions[3];
+                assert_ne!(model[forced.var() as usize], forced.is_neg());
+                assert_eq!(
+                    s.solve_assuming(&assumptions, Limits::conflicts(10)),
+                    Answer::Unsat
+                );
+                assumptions.rotate_left(1);
+            }
+        }
+    }
+
+    #[test]
     fn deletion_keeps_proof_literals_until_collection() {
         let mut s = Solver::new();
         for _ in 0..6 {
@@ -1657,6 +1706,8 @@ mod lemma_tests {
         let [a, b, c, d, e, f] = [0, 1, 2, 3, 4, 5].map(Lit::pos);
         s.proof = Some(Vec::new());
         s.add_clause(&[a, b, c]);
+        assert_eq!(s.score_base, 1);
+        assert!(s.scores.is_empty());
         s.attach(&[!a, !b, !c], true, 3);
         s.attach(&[!d, !e, !f], true, 4);
         s.add_clause(&[d, e, f]);
@@ -1667,6 +1718,11 @@ mod lemma_tests {
         s.collect();
         assert_eq!(s.clauses.len(), 3);
         assert_eq!(s.arena.len(), 9);
+        // The last premise moved past a deleted learned clause. It
+        // still has a zero score and the surviving lemma retains its LBD.
+        assert_eq!(s.scores.len(), 2);
+        assert_eq!(s.scores[0].lbd, 3);
+        assert_eq!(s.scores[1].lbd, 0);
         for unit in [d, e, f] {
             assert!(s.add_clause(&[unit]));
         }

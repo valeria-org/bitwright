@@ -845,6 +845,14 @@ impl Env {
         }
     }
 
+    #[cfg(feature = "prove")]
+    pub(super) fn has_declarations(&self) -> bool {
+        !self.journal.is_empty()
+            || !self.fun_journal.is_empty()
+            || !self.uf_journal.is_empty()
+            || !self.sort_journal.is_empty()
+    }
+
     /// Reserves the read prefixes [`check`] found in a piece of the script.
     pub(super) fn reserve(&mut self, prefixes: HashSet<&str>) {
         (self.reserved_read_prefixes).extend(prefixes.into_iter().map(str::to_string));
