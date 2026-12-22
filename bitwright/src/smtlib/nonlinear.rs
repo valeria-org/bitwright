@@ -20,21 +20,80 @@ mod plan;
 mod probe;
 #[path = "nonlinear/relax.rs"]
 mod relax;
+#[path = "nonlinear/residue.rs"]
+mod residue;
 use plan::{Definition, Plan};
 
 type Factors = (Form, Form);
+
+/// q and r are consecutive fresh integer columns. The definitions
+/// live as long as their side conditions, including across nested scopes.
+struct Division {
+    n: Form,
+    d: Form,
+    q: usize,
+    r: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Products {
+    residues: residue::Residues,
+    divisions: Vec<Division>,
+    // Sticky. Losing this optimization on pop is safe. Re-enabling
+    // it must never constrain a visible div-by-zero application.
+    pub(super) quotient_observed: bool,
     pairs: HashMap<Rc<Factors>, u32>,
     rows: Vec<(u32, Rc<Factors>)>,
+    /// Product columns through this index have been evaluated in
+    /// the current model. A different candidate invalidates the prefix.
+    pub(super) ready: usize,
 }
 
 impl Products {
+    pub(super) fn freeze(
+        &self,
+        freeze: &mut impl FnMut(&[(u32, Number)]) -> Result<(), Unknown>,
+    ) -> Result<(), Unknown> {
+        for (i, pair) in &self.rows {
+            freeze(&[(*i, Number::ONE)])?;
+            freeze(&pair.0.row)?;
+            freeze(&pair.1.row)?;
+        }
+        Ok(())
+    }
+
+    /// Forward evaluation in definition order makes repeated argument
+    /// lookups linear in the total table size. An unrelated overflow
+    /// only ends the fast path. Later rows can still be read on demand.
+    pub(super) fn prepare(
+        &mut self,
+        values: &mut [Number],
+        work: &mut Work<'_>,
+    ) -> Result<(), Unknown> {
+        let start = self
+            .rows
+            .partition_point(|(v, _)| *v as usize <= self.ready);
+        for (i, key) in &self.rows[start..] {
+            work.charge(1 + key.0.row.len() + key.1.row.len())?;
+            let Ok(value) = product(key, values) else {
+                break;
+            };
+            values[*i as usize] = value;
+            self.ready = *i as usize;
+        }
+        Ok(())
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
 
     pub(super) fn forget(&mut self, n: usize) {
+        self.ready = self.ready.min(n);
+        self.residues.forget(n);
+        while self.divisions.last().is_some_and(|x| x.r > n) {
+            self.divisions.pop();
+        }
         while self.rows.last().is_some_and(|(v, _)| *v as usize > n) {
             let (_, key) = self.rows.pop().expect("last");
             self.pairs.remove(&key);
@@ -59,6 +118,11 @@ impl Products {
     }
 }
 
+fn product(key: &Factors, values: &[Number]) -> Result<Number, Error> {
+    let term = |f: &Form| evaluate(&f.row, values)?.plus(f.offset);
+    term(&key.0)?.times(term(&key.1)?)
+}
+
 impl Theory {
     /// A named term may contain products that were absent from the last
     /// check. Their columns were unconstrained in that model. Recompute
@@ -68,10 +132,9 @@ impl Theory {
         let Some(p) = &self.products else {
             return Ok(Cow::Borrowed(&self.values));
         };
-        if !row
-            .iter()
-            .any(|&(v, _)| p.rows.binary_search_by_key(&v, |&(i, _)| i).is_ok())
-        {
+        if !row.iter().any(|&(v, _)| {
+            v as usize > p.ready && p.rows.binary_search_by_key(&v, |&(i, _)| i).is_ok()
+        }) {
             return Ok(Cow::Borrowed(&self.values));
         }
         let live = p.live(self.variables.len(), row.iter().map(|&(i, _)| i));
@@ -79,8 +142,7 @@ impl Theory {
         values.resize(live.len(), Number::ZERO);
         for (i, key) in &p.rows {
             if live[*i as usize] {
-                let term = |f: &Form| evaluate(&f.row, &values)?.plus(f.offset);
-                values[*i as usize] = term(&key.0)?.times(term(&key.1)?)?;
+                values[*i as usize] = product(key, &values)?;
             }
         }
         Ok(Cow::Owned(values))
@@ -301,6 +363,7 @@ enum Trial {
 
 struct Query<'a> {
     roots: &'a [Expr],
+    divisions: &'a [Division],
     active: Vec<(&'a Atom, Expr)>,
     symbols: Vec<(SymbolKey, Width)>,
     bounds: Vec<bounds::Bounds>,
@@ -420,6 +483,12 @@ impl Query<'_> {
         }
     }
 
+    fn nonnegative_inputs(&self) -> bool {
+        self.plan
+            .iter()
+            .all(|&(i, ref d)| !matches!(d, Definition::Input) || self.bounds[i].nonnegative())
+    }
+
     fn unbounded(&self) -> usize {
         self.plan
             .iter()
@@ -449,10 +518,7 @@ impl Query<'_> {
             // Try a small box before paying for general integer cuts.
             // Reserve its conflict allowance even on an inconclusive trial.
             if let Some(quick) = cfg.quick
-                && open >= 3
-                && self.plan.iter().all(|&(i, ref d)| {
-                    !matches!(d, Definition::Input) || self.bounds[i].nonnegative()
-                })
+                && (!self.divisions.is_empty() || open >= 3 && self.nonnegative_inputs())
             {
                 let mut small = cfg.clone();
                 small.quick = None;
@@ -462,9 +528,16 @@ impl Query<'_> {
                 small.prove.max_conflicts = conflicts;
                 small.prove.max_propagations = quick.max_propagations.min(1_000_000);
                 cfg.prove.max_conflicts -= conflicts;
-                match self.words(cx, widths[0], small, work) {
+                let bits = if self.divisions.is_empty() {
+                    widths[0]
+                } else {
+                    3
+                };
+                match self.words(cx, bits, small, work) {
                     Ok(t @ Trial::Point(..)) => return Ok(t),
-                    Ok(Trial::Infeasible) => widths = &widths[1..],
+                    Ok(Trial::Infeasible) => {
+                        widths = &widths[widths.partition_point(|&w| w <= bits)..]
+                    }
                     _ => {}
                 }
             }
@@ -473,22 +546,18 @@ impl Query<'_> {
             }
             // The relaxation is optional. Restrict its propagation work
             // and pass the remaining conflict budget to the word search.
+            let prior = work.conflicts;
             let limit = work.limit;
             work.limit = work.propagations.saturating_add(15_000_000);
-            let result = relax::attempt(
-                cx,
-                self.roots,
-                &self.active,
-                &self.plan,
-                &self.bounds,
-                work,
-                &cfg.prove,
-            );
+            let result = relax::attempt(cx, self, work, &cfg.prove);
             work.limit = limit;
             if let Some(t) = result {
                 return Ok(t);
             }
-            cfg.prove.max_conflicts = cfg.prove.max_conflicts.saturating_sub(work.conflicts);
+            cfg.prove.max_conflicts = cfg
+                .prove
+                .max_conflicts
+                .saturating_sub(work.conflicts.saturating_sub(prior));
         }
         cfg.prove.max_conflicts /= widths.len() as u64;
         for &bits in widths {
@@ -533,7 +602,8 @@ impl Theory {
         if !products.rows.iter().any(|(i, _)| live[*i as usize]) {
             return Ok(None);
         }
-        let cfg = solver.config().clone();
+        let mut cfg = solver.config().clone();
+        cfg.prove.max_conflicts = cfg.prove.max_conflicts.saturating_sub(work.conflicts);
         let problem = Problem { cx, t: self };
         let by = DecidedBy::IntegerProducts;
         let unsat = |cx: &mut Context, solver: &mut Solver| {
@@ -559,6 +629,7 @@ impl Theory {
         }
         let query = Query {
             roots: ps,
+            divisions: &products.divisions,
             active,
             symbols,
             bounds,

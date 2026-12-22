@@ -8,7 +8,7 @@
 //! exhausted work leave the question to the general solver.
 
 use super::super::{Atom, DecidedBy, Error, Solver, Status, Unknown, Work};
-use super::{Argument, Call, Context, Expr, HashMap, Number, Rc, Theory, Val};
+use super::{Argument, Call, Context, Expr, HashMap, Name, Number, Theory, Val};
 use crate::expr::OpCode;
 
 type Values = [Option<Number>];
@@ -275,7 +275,7 @@ impl Problem<'_> {
 }
 
 struct Rows<'a> {
-    tables: HashMap<Rc<str>, HashMap<Vec<Number>, Number>>,
+    tables: HashMap<Name, HashMap<Vec<Number>, Number>>,
     pending: Vec<(&'a Call, usize)>,
 }
 
@@ -301,7 +301,7 @@ impl Problem<'_> {
                 pending: Vec::new(),
             });
         };
-        let mut tables: HashMap<Rc<str>, HashMap<Vec<Number>, Number>> = HashMap::new();
+        let mut tables: HashMap<Name, HashMap<Vec<Number>, Number>> = HashMap::new();
         let mut pending = Vec::new();
         for (call, result) in &f.calls {
             work.charge(call.args.len() + 1).map_err(|_| ())?;

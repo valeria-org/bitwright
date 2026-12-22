@@ -142,6 +142,7 @@ quantifier-free fragments. Use `reset` to change logic.
 | `QF_RDL` | `Real` | `(< (- finish start) (/ 1 3))` |
 | `QF_LIA` | `Int` | `(= (+ (* 2 x) (* 3 y)) 11)` |
 | `QF_NIA` | `Int` | `(= (* width height) 84)` |
+| `QF_UFNIA` | `Int` | `(= (price (* width height)) 50)` |
 | `QF_LRA` | `Real` | `(< (+ x (* 1.5 y)) 10)` |
 | `QF_LIRA` | `Int`, `Real` | `(= (to_int price) units)` |
 | `QF_UFIDL` | `Int` | `(<= (- (finish task) start) 8)` |
@@ -161,7 +162,7 @@ bit-vector expressions.
 
 #### Functions over numbers
 
-Choose `QF_UFIDL`, `QF_UFLIA`, `QF_UFLRA` or `QF_UFLIRA` to add uninterpreted
+Choose `QF_UFIDL`, `QF_UFLIA`, `QF_UFLRA`, `QF_UFLIRA` or `QF_UFNIA` to add uninterpreted
 functions, predicates and abstract sorts. Function arguments and results
 can use `Bool`, the logic's numeric sorts and declared sorts of arity zero.
 
@@ -344,7 +345,7 @@ produce a command error or `unknown`. Integer search can also reach
 a work limit. A limit never proves infeasibility. Use
 `(get-info :reason-unknown)` after an inconclusive check.
 
-#### Integer products
+#### Integer products and symbolic divisors
 
 Use `QF_NIA` for products of integer expressions. For example, find the
 dimensions of a rectangle with area 84 and perimeter 38.
@@ -375,8 +376,30 @@ with fresh integers and add consequences of the multiplication laws.
 A contradiction in this relaxation proves `unsat`. A candidate must
 satisfy the original constraints. Exhausting a trial range without a
 witness yields `unknown`. General nonlinear integer search is incomplete.
-The same limits on `div`, `mod` and numeric representation apply as for
-linear integer arithmetic.
+The same numeric representation limits apply as for linear integer arithmetic.
+
+Use `QF_UFNIA` for functions over integer products. Both nonlinear
+logics allow symbolic divisors in `div` and `mod`. For a nonzero
+divisor `d`, the quotient `q` and remainder `r` are the unique integers
+satisfying `x = d*q + r` and `0 <= r < abs(d)`.
+
+```smt2
+(set-logic QF_UFNIA)
+(declare-fun capacity (Int) Int)
+(declare-const d Int)
+(assert (= d (capacity (* 3 4))))
+(assert (= (capacity 12) (- 5)))
+(check-sat)
+(get-value ((div (- 17) d) (mod (- 17) d)))
+(check-sat-assuming ((= (mod (- 17) d) (- 2))))
+```
+
+The quotient is 4 and the remainder is 3. The second check returns
+`unsat`. With a zero divisor both operations have unspecified results.
+Each operation must give the same answer on equal arguments. For
+example, after asserting `(= (div x 0) 7)`, a check with `x = 3` and
+`(distinct (div 3 0) 7)` is unsatisfiable. The value of `(mod x 0)`
+is independent. Use `get-value` to query those terms in a model.
 
 #### Mixed integers and reals
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.43.0
+
+- Combine integer products with uninterpreted functions, predicates and abstract sorts in `QF_UFNIA` sessions. Evaluate shared product arguments once per model where possible.
+- Allow symbolic integer divisors in `QF_NIA` and `QF_UFNIA`. For nonzero divisors, solve for the Euclidean quotient and remainder together. At zero, maintain separate, consistent interpretations of `div` and `mod`.
+- Share identical arithmetic conditionals across repeated expansions. Propagate bounds separately for each possible sign of a divisor. Infer equal remainders for congruent polynomial expressions under a nonzero guard.
+- Strengthen the integer relaxation with order constraints on signed multiples and quotients. Check every candidate and keep returning `unknown` when open domains exceed the search limits.
+- Add a [comparison suite](compare/README.md#smt-lib-session-comparison) for signed division, remainders and functions of nonlinear expressions.
+
 ## 0.42.0
 
 - Solve products of integer terms in `QF_NIA` sessions. Keep product definitions scoped, share reversed factors and evaluate products in model queries.

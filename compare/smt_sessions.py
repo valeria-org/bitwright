@@ -426,6 +426,71 @@ def nonlinear_sessions():
     ], "su" * 32)
 
 
+def division_sessions():
+    pair = ["(declare-const x Int)", "(declare-const d Int)"]
+    terms = ["(define-fun q () Int (div x d))", "(define-fun r () Int (mod x d))"]
+    yield Session("quotient-signs", "QF_NIA", [
+        *pair, *terms, "(assert (= x (- 17)))",
+        "(check-sat-assuming ((= d 5) (= q (- 4)) (= r 3)))",
+        "(check-sat-assuming ((= d (- 5)) (= q (- 4))))",
+        "(check-sat-assuming ((= d (- 5)) (= q 4) (= r 3)))",
+        "(check-sat-assuming ((= d 5) (= r (- 2))))",
+    ], "susu")
+    yield Session("quotient-zero", "QF_NIA", [
+        *pair, *terms, "(assert (= d 0))", "(assert (= q 3))", "(assert (= r 4))",
+        "(check-sat)", "(push 1)", "(assert (= x 5))",
+        "(check-sat-assuming ((distinct (div 5 d) 3)))",
+        "(check-sat-assuming ((distinct (mod 5 0) 4)))", "(pop 1)",
+        "(check-sat-assuming ((distinct (div 5 d) 3)))",
+    ], "suus")
+    yield Session("quotient-order", "QF_NIA", [
+        *pair, *terms, "(declare-const y Int)", "(assert (< x y))",
+        "(check-sat-assuming ((> d 0) (> q (div y d))))",
+        "(check-sat-assuming ((< d 0) (< q (div y d))))",
+        "(check-sat-assuming ((> d 1) (= q (div y d))))",
+    ], "uus")
+    yield Session("quotient-alternate", "QF_NIA", [
+        *pair, *terms, "(assert (and (>= x 0) (<= x 120)))",
+        "(assert (and (>= d 3) (<= d 7)))", "(assert (= r 5))",
+        *["(check-sat-assuming ((= q 19)))", "(check-sat-assuming ((= q 20)))"] * 16,
+    ], "su" * 16)
+    yield Session("remainder-range", "QF_NIA", [
+        *pair, *terms, "(assert (and (>= d (- 5)) (<= d 7)))",
+        "(assert (and (>= x (- 20)) (<= x 20)))",
+        "(check-sat-assuming ((distinct d 0) (>= r (abs d))))",
+        "(check-sat-assuming ((= d 0) (= r (- 2))))",
+        "(check-sat-assuming ((< d 0) (= r 5)))",
+    ], "usu")
+    yield Session("remainder-shift", "QF_NIA", [
+        *pair, *terms, "(declare-const t Int)", "(assert (> d 0))",
+        "(assert (= t (+ x (* 7 d))))",
+        "(check-sat-assuming ((= x 12) (= d 5)))",
+        "(check-sat-assuming ((distinct (mod (+ x (* 7 d)) d) r)))",
+        "(check-sat-assuming ((= t 0)))",
+    ], "sus")
+    function = ["(declare-fun f (Int) Int)", "(declare-const y Int)"]
+    yield Session("functions-product", "QF_UFNIA", [
+        *pair, *function, "(assert (= x 7))", "(assert (= y 9))",
+        "(assert (= (f (* x y)) 11))", "(check-sat)",
+        "(check-sat-assuming ((= (f 63) 12)))",
+        "(check-sat-assuming ((distinct (f (* y x)) 11)))",
+        "(check-sat-assuming ((= (f 64) 12)))",
+    ], "suus")
+    yield Session("functions-factors", "QF_UFNIA", [
+        *pair, *function, "(assert (= (* (f x) (f y)) 36))",
+        "(assert (= x y))", "(check-sat)",
+        "(check-sat-assuming ((= (f x) 4)))",
+        "(check-sat-assuming ((= (f y) (- 6))))",
+    ], "sus")
+    yield Session("functions-quotient", "QF_UFNIA", [
+        *pair, *function, *terms, "(assert (= x (- 17)))",
+        "(assert (= d (f y)))", "(assert (= (f 0) 3))",
+        "(check-sat-assuming ((= y 0) (= r 1)))",
+        "(check-sat-assuming ((= y 0) (= q 6)))",
+        "(check-sat-assuming ((= y 1) (= q 6)))",
+    ], "sus")
+
+
 def child_seconds():
     import resource
 
@@ -496,7 +561,7 @@ def main():
     parser.add_argument("--z3", help="Optional reference executable")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=5)
-    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "all"], default="default")
+    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "all"], default="default")
     parser.add_argument("--cpu", action="store_true", help="Use child process CPU seconds on Linux")
     parser.add_argument("--jsonl", type=Path)
     args = parser.parse_args()
@@ -519,6 +584,8 @@ def main():
         cases.extend(capacity_sessions())
     if args.suite in ("nonlinear", "all"):
         cases.extend(nonlinear_sessions())
+    if args.suite in ("division", "all"):
+        cases.extend(division_sessions())
     commands = {"candidate": [args.candidate, "solve"]}
     if args.baseline:
         commands["baseline"] = [args.baseline, "solve"]

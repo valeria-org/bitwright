@@ -237,6 +237,7 @@ pub(crate) struct Mark {
     terms: usize,
     atoms: usize,
     quotients: usize,
+    choices: usize,
     floors: usize,
     applications: usize,
     arrays: arrays::Mark,
@@ -255,6 +256,9 @@ pub(crate) struct Theory {
     atom_hash: RandomState,
     by_atom: HashTable<(u64, usize)>,
     quotients: HashMap<(Form, i128), u32>,
+    // Repeated macro expansions often contain the same arithmetic
+    // conditional. One definition suffices. The sort is part of the key.
+    choices: HashMap<(Expr, Form, Form, bool), u32>,
     /// Real normalization keeps strict bounds symbolic. In a mixed
     /// session only the designated variables require integral values.
     real: bool,
@@ -280,7 +284,7 @@ impl Theory {
             functions: functions.then(Default::default),
             arrays: arrays.then(Default::default),
             mixed: mixed.then(Default::default),
-            products: (logic == "QF_NIA").then(Default::default),
+            products: matches!(logic, "QF_NIA" | "QF_UFNIA").then(Default::default),
             ..Self::default()
         }
     }
@@ -291,6 +295,7 @@ impl Theory {
             terms: self.terms.len(),
             atoms: self.atoms.len(),
             quotients: self.quotients.len(),
+            choices: self.choices.len(),
             floors: self.mixed.as_deref().map_or(0, mixed::Mixed::floors),
             applications: self.applications(),
             arrays: self.arrays.as_ref().map(|a| a.mark()).unwrap_or_default(),
@@ -312,6 +317,9 @@ impl Theory {
         }
         self.variables.truncate(mark.variables);
         self.terms.truncate(mark.terms);
+        if self.choices.len() > mark.choices {
+            self.choices.retain(|_, id| (*id as usize) < mark.terms);
+        }
         if self.quotients.len() > mark.quotients {
             self.quotients.retain(|_, id| (*id as usize) < mark.terms);
         }
@@ -339,6 +347,7 @@ impl Theory {
         if self.functions.is_none()
             && self.arrays.is_none()
             && self.mixed.is_none()
+            && self.choices.len() == mark.choices
             && self.quotients.len() == mark.quotients
         {
             self.terms.truncate(mark.terms);
@@ -446,7 +455,9 @@ impl<'a> Work<'a> {
     }
 
     pub(in crate::smtlib) fn refine(&mut self, t: &Theory) {
-        self.incremental = !t.real;
+        // A nonlinear relaxation can replace its entire private context.
+        // Boolean clauses from it cannot be reused in another iteration.
+        self.incremental = !t.real && t.products.is_none();
         self.spread_indices = self.incremental && t.has_arrays();
     }
 
@@ -563,12 +574,22 @@ impl<'s> State<'_, 's> {
                 .ok_or_else(|| sx.err(at, "no model"))?;
             return Ok(if value.is_zero() { f } else { t });
         }
-        let v = self
-            .env
-            .arithmetic
-            .as_mut()
-            .expect("arithmetic")
-            .fresh(None, real)?;
+        let (Val::Arithmetic(left), Val::Arithmetic(right)) = (t, f) else {
+            unreachable!()
+        };
+        let key = (
+            c,
+            theory.terms[left as usize].clone(),
+            theory.terms[right as usize].clone(),
+            real,
+        );
+        if key.1 == key.2 {
+            return Ok(t);
+        }
+        if let Some(&v) = theory.choices.get(&key) {
+            return Ok(Val::Arithmetic(v));
+        }
+        let v = theory.fresh(None, real)?;
         let mut equality = |arm| {
             let Val::Bool(e) = self.apply_arithmetic(sx, id, "=", &[(id, v), (id, arm)])? else {
                 unreachable!()
@@ -577,6 +598,14 @@ impl<'s> State<'_, 's> {
         };
         let (a, b) = (equality(t)?, equality(f)?);
         self.env.out.assertions.push(self.cx.select(c, a, b)?);
+        let t = self.env.arithmetic.as_mut().expect("arithmetic");
+        let Val::Arithmetic(result) = v else {
+            unreachable!()
+        };
+        if let Some(p) = &mut t.products {
+            p.guarded(c, &key.2, &t.terms[result as usize]);
+        }
+        t.choices.insert(key, result);
         Ok(v)
     }
 
@@ -751,6 +780,9 @@ impl Theory {
             } else {
                 Status::Sat
             });
+        }
+        if let Some(p) = &mut self.products {
+            p.ready = 0;
         }
         let status = match self.search(cx, solver, assumptions, work) {
             Err(Error::Unsupported(msg)) => solver.arithmetic_unknown(Unknown::Unsupported(msg)),

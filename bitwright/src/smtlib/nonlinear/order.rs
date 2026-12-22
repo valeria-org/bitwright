@@ -43,6 +43,166 @@ fn residual(mut a: &[u32], mut b: &[u32]) -> Option<(Vec<u32>, Vec<u32>)> {
 }
 
 impl Relaxation {
+    /// Suppose two products y = b*t and x = b*a are present.
+    /// If t = a mod m and 0 <= x < m then y mod m is exactly x.
+    /// Keep all the conditions in the lemma. In particular nothing
+    /// about division by zero is needed or assumed.
+    pub(super) fn reduce_products(
+        &mut self,
+        plan: &Plan,
+        divisions: &[super::super::Division],
+        work: &mut Work<'_>,
+    ) -> Option<()> {
+        let mut products = HashMap::<&Form, Vec<(&Form, usize)>>::new();
+        let mut pairs = HashMap::new();
+        for (i, d) in plan {
+            if let Definition::Product(pair) = d {
+                work.charge(1 + pair.0.row.len() + pair.1.row.len()).ok()?;
+                pairs.insert(*i, pair);
+                products.entry(&pair.0).or_default().push((&pair.1, *i));
+                if pair.0 != pair.1 {
+                    products.entry(&pair.1).or_default().push((&pair.0, *i));
+                }
+            }
+        }
+        let mut room = 512;
+        for outer in divisions {
+            let Some(y) = outer.n.variable().and_then(|i| pairs.get(&i)) else {
+                continue;
+            };
+            for inner in divisions {
+                if room == 0 {
+                    return Some(());
+                }
+                room -= 1;
+                work.charge(
+                    1 + inner.d.row.len() + inner.n.row.len() + y.0.row.len() + y.1.row.len(),
+                )
+                .ok()?;
+                if outer.d != inner.d {
+                    continue;
+                }
+                for (b, t) in [(&y.0, &y.1), (&y.1, &y.0)] {
+                    let Some(others) = products.get(b) else {
+                        continue;
+                    };
+                    for &(a, v) in others {
+                        if room == 0 {
+                            return Some(());
+                        }
+                        room -= 1;
+                        if outer.n.variable() == Some(v) {
+                            continue;
+                        }
+                        work.charge(
+                            1 + a.row.len() + inner.n.row.len() + outer.d.row.len() + t.row.len(),
+                        )
+                        .ok()?;
+                        let x = column(v as u32);
+                        let eq = self.equal(t, &column(inner.r as u32)).ok()?;
+                        let lo = self.le(&Form::default(), &x).ok()?;
+                        let ge = self.le(&outer.d, &x).ok()?;
+                        let hi = self.cx.not(ge).ok()?;
+                        let range = self.cx.bin(super::BinOp::And, lo, hi).ok()?;
+                        let factor = self.equal(a, &inner.n).ok()?;
+                        let same = self.cx.bin(super::BinOp::And, eq, factor).ok()?;
+                        let guard = self.cx.bin(super::BinOp::And, same, range).ok()?;
+                        let result = self.equal(&column(outer.r as u32), &x).ok()?;
+                        self.imply(guard, result).ok()?;
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// Positive integers a,b satisfy b <= div(n,a) exactly when
+    /// a*b <= n, which is symmetric. For n >= 0 the quotient is
+    /// nonincreasing in its positive divisor as well.
+    pub(super) fn reciprocal(
+        &mut self,
+        divisions: &[super::super::Division],
+        work: &mut Work<'_>,
+    ) -> Option<()> {
+        let mut groups = HashMap::<&Form, Vec<&super::super::Division>>::new();
+        let mut room = 128;
+        for x in divisions {
+            work.charge(1 + x.n.row.len()).ok()?;
+            let group = groups.entry(&x.n).or_default();
+            for y in group.iter().copied() {
+                work.charge(1 + x.d.row.len() + y.d.row.len()).ok()?;
+                let one = Form::constant(Number::ONE);
+                let a = self.le(&one, &x.d).ok()?;
+                let b = self.le(&one, &y.d).ok()?;
+                let both = self.cx.bin(super::BinOp::And, a, b).ok()?;
+                let left = self.le(&x.d, &column(y.q as u32)).ok()?;
+                let right = self.le(&y.d, &column(x.q as u32)).ok()?;
+                let iff = self.cx.cmp(crate::CmpOpExt::Eq, left, right).ok()?;
+                self.imply(both, iff).ok()?;
+                let pos = self.le(&Form::default(), &x.n).ok()?;
+                let valid = self.cx.bin(super::BinOp::And, both, pos).ok()?;
+                for (u, v) in [(x, y), (y, x)] {
+                    let order = self.le(&u.d, &v.d).ok()?;
+                    let guard = self.cx.bin(super::BinOp::And, valid, order).ok()?;
+                    let reverse = self.le(&column(v.q as u32), &column(u.q as u32)).ok()?;
+                    self.imply(guard, reverse).ok()?;
+                }
+                room -= 1;
+                if room == 0 {
+                    return Some(());
+                }
+            }
+            group.push(x);
+        }
+        Some(())
+    }
+
+    /// Two products sharing a factor obey the same order as their
+    /// other factors when the common factor is positive. Consecutive
+    /// distinct multiples are separated by at least the common factor.
+    pub(super) fn multiples(&mut self, plan: &Plan, work: &mut Work<'_>) -> Option<()> {
+        let mut prior = HashMap::<Form, Vec<(Form, Form)>>::new();
+        let mut room = 256;
+        for (i, d) in plan {
+            let Definition::Product(pair) = d else {
+                continue;
+            };
+            let p = column(*i as u32);
+            for (x, y) in [(&pair.0, &pair.1), (&pair.1, &pair.0)] {
+                work.charge(x.row.len() + y.row.len() + 1).ok()?;
+                let list = prior.entry(x.clone()).or_default();
+                for (z, q) in list.iter() {
+                    work.charge(1 + x.row.len() + y.row.len() + z.row.len())
+                        .ok()?;
+                    let same = self.equal(y, z).ok()?;
+                    let equal = self.equal(&p, q).ok()?;
+                    self.imply(same, equal).ok()?;
+                    for sign in [Number::ONE, Number::MINUS_ONE] {
+                        let h = x.scaled(sign).ok()?;
+                        let pos = self.le(&Form::constant(Number::ONE), &h).ok()?;
+                        for (a, b, u, v) in [(y, z, &p, q), (z, y, q, &p)] {
+                            let ge = self.le(b, a).ok()?;
+                            let lt = self.cx.not(ge).ok()?;
+                            let guard = self.cx.bin(super::BinOp::And, pos, lt).ok()?;
+                            let min = Form::sum(&[u.scaled(sign).ok()?, h.clone()], false).ok()?;
+                            let cut = self.le(&min, &v.scaled(sign).ok()?).ok()?;
+                            self.imply(guard, cut).ok()?;
+                        }
+                    }
+                    room -= 1;
+                    if room == 0 {
+                        return Some(());
+                    }
+                }
+                list.push((y.clone(), p.clone()));
+                if x == y {
+                    break;
+                }
+            }
+        }
+        Some(())
+    }
+
     pub(super) fn order(
         &mut self,
         plan: &Plan,

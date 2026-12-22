@@ -178,17 +178,23 @@ impl Relaxation {
 
 pub(super) fn attempt(
     cx: &Context,
-    ps: &[Expr],
-    active: &[(&Atom, Expr)],
-    plan: &Plan,
-    bounds: &[super::bounds::Bounds],
+    query: &super::Query<'_>,
     work: &mut Work<'_>,
     limits: &crate::prove::Config,
 ) -> Option<Trial> {
+    let (plan, bounds) = (&query.plan, &query.bounds);
     let n = bounds.len();
-    let mut r = Relaxation::new(cx, ps, active).ok()?;
+    let mut r = Relaxation::new(cx, query.roots, &query.active).ok()?;
     let cap = limits.max_nodes;
     let conflicts = (limits.max_conflicts / 4).min(4096);
+    // Quotient identities and positive products often benefit from
+    // ordering consecutive multiples. Give other problems cheaper
+    // separation rounds before introducing the extra comparisons.
+    let multiples_at = if !query.divisions.is_empty() || query.nonnegative_inputs() {
+        1
+    } else {
+        4
+    };
     for pass in 0..12 {
         if r.cx.len() > cap || work.expired() {
             return None;
@@ -226,8 +232,15 @@ pub(super) fn attempt(
                 return None;
             }
         }
+        if pass == 0 && !valid && query.divisions.len() >= 2 {
+            r.reciprocal(query.divisions, work)?;
+            r.reduce_products(plan, query.divisions, work)?;
+        }
         if pass == 1 && !valid {
             r.order(plan, bounds, work)?;
+        }
+        if !valid && pass == multiples_at {
+            r.multiples(plan, work)?;
         }
         if valid {
             return Some(trial);

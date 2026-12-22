@@ -188,10 +188,11 @@ impl Alternatives {
         Ok((branches.len() > 1).then_some(Self(branches)))
     }
 
-    fn propagate(&self, vars: &mut [Bounds], work: &mut Work<'_>) -> Result<bool, Unknown> {
+    fn propagate(&self, vars: &mut [Bounds], work: &mut Work<'_>) -> Result<Option<bool>, Unknown> {
         let mut common = super::HashMap::<u32, Bounds>::new();
         let mut here = super::HashMap::<u32, Bounds>::new();
-        for (index, arm) in self.0.iter().enumerate() {
+        let mut first = true;
+        for arm in &self.0 {
             here.clear();
             for a in arm {
                 work.charge(a.row.len() * a.row.len() + 1)?;
@@ -201,7 +202,19 @@ impl Alternatives {
                     }
                 }
             }
-            if index == 0 {
+            // An arm incompatible with an unconditional bound cannot
+            // widen the union. This also handles a known nonzero divisor
+            // in the guarded definition of a quotient or remainder.
+            if here.iter().any(|(&i, b)| {
+                let prior = vars[i as usize];
+                b.empty()
+                    || b.lo.zip(prior.hi).is_some_and(|(lo, hi)| lo > hi)
+                    || b.hi.zip(prior.lo).is_some_and(|(hi, lo)| hi < lo)
+            }) {
+                continue;
+            }
+            if first {
+                first = false;
                 std::mem::swap(&mut common, &mut here);
             } else {
                 common.retain(|i, b| {
@@ -214,7 +227,7 @@ impl Alternatives {
                 });
             }
             if common.is_empty() {
-                return Ok(false);
+                return Ok(Some(false));
             }
         }
         let mut changed = false;
@@ -227,7 +240,7 @@ impl Alternatives {
                 changed |= target.tighten(false, hi);
             }
         }
-        Ok(changed)
+        Ok((!first).then_some(changed))
     }
 }
 
@@ -344,6 +357,46 @@ impl Bounds {
     }
 }
 
+impl super::Division {
+    /// For h > 0, floor(n/h) is between n and zero, and strictly
+    /// negative if n < 0. Negating the divisor negates the quotient.
+    /// No bound holds for the unspecified values at zero.
+    fn propagate(&self, vars: &mut [Bounds], observed: bool) -> bool {
+        let d = Bounds::form(&self.d, vars);
+        // When only mod is requested, all hidden quotients for a
+        // divisor of zero can be chosen to be zero together. Their
+        // only uses are in products with the zero divisor and in
+        // congruence with other hidden quotients.
+        if !observed && d.lo == Some(0) && d.hi == Some(0) {
+            let q = &mut vars[self.q];
+            let lo = q.tighten(true, 0);
+            return q.tighten(false, 0) || lo;
+        }
+        if !d.excludes_zero() {
+            return false;
+        }
+        let negative = d.hi.is_some_and(|v| v < 0);
+        let h = if negative { d.negated() } else { d };
+        let n = Bounds::form(&self.n, vars);
+        let q = Bounds {
+            lo: n.lo.map(|v| v.min(0)),
+            hi: n.hi.map(|v| if v < 0 { -1 } else { v }),
+        };
+        let q = if negative { q.negated() } else { q };
+        let mut changed = vars[self.r].tighten(true, 0);
+        if let Some(top) = h.hi.and_then(|m| m.checked_sub(1)) {
+            changed |= vars[self.r].tighten(false, top);
+        }
+        if let Some(lo) = q.lo {
+            changed |= vars[self.q].tighten(true, lo);
+        }
+        if let Some(hi) = q.hi {
+            changed |= vars[self.q].tighten(false, hi);
+        }
+        changed
+    }
+}
+
 impl Products {
     pub(super) fn infer(
         &self,
@@ -352,7 +405,7 @@ impl Products {
         live: &[bool],
         work: &mut Work<'_>,
     ) -> Result<Option<Vec<Bounds>>, Unknown> {
-        let mut vars = vec![Bounds::default(); live.len()];
+        let vars = vec![Bounds::default(); live.len()];
         let mut facts = Vec::new();
         let mut choices = Vec::new();
         let mut seen = IdSet::default();
@@ -372,11 +425,74 @@ impl Products {
                 choices.push(arms);
             }
         }
+        let propagate =
+            |vars, work: &mut Work<'_>| self.propagate(vars, live, &facts, &choices, work);
+        let Some(mut vars) = propagate(vars, work)? else {
+            return Ok(None);
+        };
+        // A finite divisor interval crossing zero gives no single
+        // monotonic quotient bound. Propagate its three signs apart
+        // and keep the interval hull of all surviving cases. Only
+        // one split per check, independent of the number of divisions.
+        if vars.len() <= 1024 {
+            for div in &self.divisions {
+                if !live[div.q] && !live[div.r] {
+                    continue;
+                }
+                let Some(&(i, c)) = div.d.row.first() else {
+                    continue;
+                };
+                if div.d.row.len() != 1 || c.num.unsigned_abs() != 1 || div.d.offset != Number::ZERO
+                {
+                    continue;
+                }
+                let col = i as usize;
+                let b = vars[col];
+                if b.excludes_zero() || b.span().is_none() || b.hi == b.lo {
+                    continue;
+                }
+                let mut hull: Option<Vec<Bounds>> = None;
+                for (lo, hi) in [(b.lo, Some(-1)), (Some(0), Some(0)), (Some(1), b.hi)] {
+                    let span = Bounds { lo, hi };
+                    if span.empty() {
+                        continue;
+                    }
+                    work.charge(vars.len())?;
+                    let mut branch = vars.clone();
+                    branch[col] = span;
+                    let Some(case) = propagate(branch, work)? else {
+                        continue;
+                    };
+                    if let Some(prior) = &mut hull {
+                        for (a, b) in prior.iter_mut().zip(case) {
+                            a.lo = a.lo.zip(b.lo).map(|(x, y)| x.min(y));
+                            a.hi = a.hi.zip(b.hi).map(|(x, y)| x.max(y));
+                        }
+                    } else {
+                        hull = Some(case);
+                    }
+                }
+                let Some(all) = hull else { return Ok(None) };
+                vars = all;
+                break;
+            }
+        }
+        Ok(Some(vars))
+    }
+
+    fn propagate(
+        &self,
+        mut vars: Vec<Bounds>,
+        live: &[bool],
+        facts: &[Atom],
+        choices: &[Alternatives],
+        work: &mut Work<'_>,
+    ) -> Result<Option<Vec<Bounds>>, Unknown> {
         for _ in 0..16 {
             let mut changed = false;
             for Atom {
                 row, bound, lower, ..
-            } in &facts
+            } in facts
             {
                 work.charge(1 + row.len() * row.len())?;
                 changed |= tighten(row, bound.num, *lower, &mut vars);
@@ -410,8 +526,17 @@ impl Products {
                     changed |= y.contract(p, x).apply(a, &mut vars, work)?;
                 }
             }
-            for choice in &choices {
-                changed |= choice.propagate(&mut vars, work)?;
+            for div in &self.divisions {
+                if live[div.q] || live[div.r] {
+                    work.charge(1 + div.n.row.len() + div.d.row.len())?;
+                    changed |= div.propagate(&mut vars, self.quotient_observed);
+                }
+            }
+            for choice in choices {
+                let Some(tighter) = choice.propagate(&mut vars, work)? else {
+                    return Ok(None);
+                };
+                changed |= tighter;
             }
             if vars.iter().any(Bounds::empty) {
                 return Ok(None);
@@ -449,6 +574,43 @@ mod tests {
 
     fn includes(b: Bounds, v: i128) -> bool {
         b.lo.is_none_or(|x| x <= v) && b.hi.is_none_or(|x| x >= v)
+    }
+
+    #[test]
+    fn division_bounds_preserve_signed_witnesses_including_zero() {
+        let term = |v| Form {
+            row: std::rc::Rc::from([(v, Number::ONE)]),
+            offset: Number::ZERO,
+        };
+        let div = super::super::Division {
+            n: term(1),
+            d: term(2),
+            q: 3,
+            r: 4,
+        };
+        let samples = [i128::MIN, i128::MIN + 1, -9, -2, -1, 0, 1, 2, 9, i128::MAX];
+        for n in samples {
+            for d in samples {
+                let (q, r) = if d == 0 {
+                    (71, -11)
+                } else {
+                    let Some(q) = n.checked_div_euclid(d) else {
+                        continue;
+                    };
+                    (q, n.rem_euclid(d))
+                };
+                for a in intervals(n) {
+                    for b in intervals(d) {
+                        let mut vars = [Bounds::default(); 5];
+                        vars[1] = a;
+                        vars[2] = b;
+                        div.propagate(&mut vars, true);
+                        assert!(includes(vars[3], q), "lost div({n}, {d}) = {q}");
+                        assert!(includes(vars[4], r), "lost mod({n}, {d}) = {r}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

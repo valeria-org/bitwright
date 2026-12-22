@@ -46,7 +46,7 @@ impl Argument {
                 Ok(Value::Boolean(!bit.is_zero()))
             }
             Self::Numeric(f) => Ok(Value::Numeric(
-                super::evaluate(&f.row, &theory.values)?.plus(f.offset)?,
+                super::evaluate(&f.row, &theory.model_values(&f.row)?)?.plus(f.offset)?,
             )),
         }
     }
@@ -103,8 +103,15 @@ impl Value {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
+enum Name {
+    User(Rc<str>),
+    Div,
+    Mod,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Call {
-    name: Rc<str>,
+    name: Name,
     args: Rc<[Argument]>,
 }
 impl Call {
@@ -120,9 +127,10 @@ type Table = HashMap<Vec<Value>, (Value, usize)>;
 
 #[derive(Default)]
 pub(super) struct Functions {
+    builtins_only: bool,
     calls: Vec<(Call, Val)>,
     by_call: HashMap<Call, Val>,
-    model: HashMap<Rc<str>, Table>,
+    model: HashMap<Name, Table>,
     /// Only a complete interpretation may be read. A new definition can
     /// create a fresh application even when it adds no assertions.
     interpreted: usize,
@@ -166,6 +174,11 @@ impl Theory {
         for (atom, _, _) in &self.atoms {
             freeze(&atom.row)?;
         }
+        // The variables of a product are live even if the comparison
+        // or function argument refers only to the resulting column.
+        if let Some(products) = &self.products {
+            products.freeze(&mut freeze)?;
+        }
         for (call, _) in &f.calls {
             for arg in call.args.iter() {
                 if let Argument::Numeric(a) = arg
@@ -183,6 +196,11 @@ impl Theory {
                     self.values[v] = Number::new(v as i128, 1);
                 }
             }
+        }
+        if let Some(products) = &mut self.products {
+            // Every product column and its factors were frozen above.
+            // Completing free results cannot change any of these values.
+            products.prepare(&mut self.values, work)?;
         }
         Ok(free)
     }
@@ -258,8 +276,55 @@ impl Functions {
 }
 
 impl Theory {
+    /// On a zero divisor both operations are unspecified, but still
+    /// functions. Use the same congruence checks as for user functions.
+    /// The distinct keys cannot collide with any declared symbols.
+    pub(super) fn div_pair(&mut self, n: &Form, d: &Form) -> Result<(Form, Form, bool), Error> {
+        let args: Rc<[Argument]> =
+            Rc::from([Argument::Numeric(n.clone()), Argument::Numeric(d.clone())]);
+        let mut first = false;
+        let mut term = |name| -> Result<Form, Error> {
+            let call = Call {
+                name,
+                args: args.clone(),
+            };
+            let tables = self.functions.get_or_insert_with(|| Functions {
+                builtins_only: true,
+                ..Functions::default()
+            });
+            let result = if let Some(&v) = tables.by_call.get(&call) {
+                v
+            } else {
+                first = true;
+                let v = self.fresh(None, false)?;
+                let f = self.functions.as_mut().expect("division functions");
+                f.by_call.insert(call.clone(), v);
+                f.calls.push((call, v));
+                v
+            };
+            let Val::Arithmetic(i) = result else {
+                unreachable!()
+            };
+            Ok(self.terms[i as usize].clone())
+        };
+        Ok((term(Name::Div)?, term(Name::Mod)?, first))
+    }
+
+    pub(super) fn divide_by_zero(&self, n: Number, rem: bool) -> Number {
+        let name = if rem { Name::Mod } else { Name::Div };
+        let args = [Value::Numeric(n), Value::Numeric(Number::ZERO)];
+        match self
+            .functions
+            .as_ref()
+            .and_then(|f| f.model.get(&name)?.get(args.as_slice()))
+        {
+            Some((Value::Numeric(v), _)) => *v,
+            _ => Number::ZERO,
+        }
+    }
+
     pub(crate) fn with_functions(&self) -> bool {
-        self.functions.is_some()
+        self.functions.as_ref().is_some_and(|f| !f.builtins_only)
     }
 
     pub(crate) fn interpreted(&self) -> bool {
@@ -289,7 +354,7 @@ impl Theory {
         let f = self.functions.as_ref().expect("functions");
         let default = Value::default_for(uf.result);
         let mut rows = Vec::new();
-        if let Some(table) = f.model.get(name) {
+        if let Some(table) = f.model.get(&Name::User(Rc::from(name))) {
             rows.extend(table.iter().filter(|(_, (result, _))| *result != default));
             rows.sort_unstable_by_key(|(_, (_, index))| *index);
         }
@@ -353,7 +418,7 @@ impl<'s> State<'_, 's> {
     ) -> Result<Val, Error> {
         let t = self.env.arithmetic.as_mut().expect("arithmetic");
         let call = Call {
-            name: Rc::from(name),
+            name: Name::User(Rc::from(name)),
             args: args.iter().map(|&(_, v)| Argument::new(t, v)).collect(),
         };
         let f = t.functions.as_ref().expect("functions");
@@ -366,7 +431,7 @@ impl<'s> State<'_, 's> {
             let args = call.tuple(self.cx, solver, t)?;
             let value = f
                 .model
-                .get(name)
+                .get(&call.name)
                 .and_then(|table| table.get(&args))
                 .map_or_else(|| Value::default_for(uf.result), |(v, _)| v.clone());
             return match value {
@@ -410,7 +475,7 @@ impl<'s> State<'_, 's> {
             t.free_arguments(work)?
         };
         let f = t.functions.as_ref().expect("functions");
-        let mut model: HashMap<Rc<str>, Table> = HashMap::new();
+        let mut model: HashMap<Name, Table> = HashMap::new();
         let mut conflicts = Vec::new();
         for (i, (call, v)) in f.calls.iter().enumerate() {
             work.step()?;
