@@ -866,11 +866,13 @@ impl Theory {
             &active,
             self.variables.len() + 1,
             domain,
-            (self.functions.is_none()
-                && self.products.is_none()
-                && self.arrays.is_none()
-                && self.mixed.is_none())
-            .then_some(self.variables.as_slice()),
+            linear::Input::Assertions(
+                (self.functions.is_none()
+                    && self.products.is_none()
+                    && self.arrays.is_none()
+                    && self.mixed.is_none())
+                .then_some(self.variables.as_slice()),
+            ),
             work,
             cfg.max_nodes,
             cfg.max_conflicts,

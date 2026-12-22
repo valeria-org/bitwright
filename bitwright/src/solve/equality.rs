@@ -10,6 +10,7 @@ mod closure;
 mod images;
 mod projection;
 mod symmetry;
+mod tables;
 
 use super::{BitVec, Context, Deadline, Error, Expr, Model, holds_with_arrays, prove};
 use crate::engine::budget::{Counter, Meter};
@@ -32,6 +33,8 @@ struct Application {
 struct Formula {
     g: Aig,
     assertions: Vec<L>,
+    /// Model outputs that may be unreachable after eliminating a name.
+    definitions: Vec<L>,
     equalities: IdMap<[usize; 2], L>,
     triangles: Vec<[L; 3]>,
     bools: IdMap<u32, L>,
@@ -48,6 +51,7 @@ impl Formula {
         Self {
             g: Aig::new(),
             assertions: Vec::new(),
+            definitions: Vec::new(),
             equalities: IdMap::default(),
             triangles: Vec::new(),
             bools: IdMap::default(),
@@ -77,6 +81,44 @@ impl Formula {
             self.guards.push((v, l));
         }
         v
+    }
+
+    /// Reuse a gate for a Boolean name when its first use defines it.
+    /// The equality must itself be asserted. Postorder guarantees that
+    /// the right side is already available and cannot depend on the name
+    /// if we have not seen it as a child. Other equations, including
+    /// repeated or cyclic definitions, are checked normally.
+    fn load(cx: &Context, roots: &[u32], order: &[u32]) -> Option<Self> {
+        let mut f = Formula::new();
+        let bindings = if roots.len() >= 64 {
+            roots.iter().copied().collect::<IdSet<_>>()
+        } else {
+            IdSet::default()
+        };
+        let mut used = IdSet::default();
+        for &id in order {
+            if !bindings.is_empty() {
+                let n = cx.node(id);
+                if n.op == OpCode::Eq && cx.node(n.a).width == 1 && bindings.contains(&id) {
+                    for (left, right) in [(n.a, n.b), (n.b, n.a)] {
+                        if cx.node(left).op == OpCode::Sym && !used.contains(&left) {
+                            let l = f.bools[&right];
+                            f.bools.insert(left, l);
+                            f.definitions.push(l);
+                            break;
+                        }
+                    }
+                }
+                for v in n.children() {
+                    if cx.node(v).op == OpCode::Sym && cx.node(v).width == 1 {
+                        used.insert(v);
+                    }
+                }
+            }
+            f.read(cx, id)?;
+        }
+        f.assertions.extend(roots.iter().map(|id| f.bools[id]));
+        Some(f)
     }
 
     /// Translate the Boolean skeleton. Concat is used to pack arguments
@@ -126,6 +168,17 @@ impl Formula {
                 self.applications.push(Application {
                     op: n.a,
                     args: [arg, arg],
+                    result,
+                });
+            }
+            // Concat(false, x) folds to zext(x). Restore the
+            // Boolean argument so f(false, x) also equals f(b, y)
+            // when the trail forces b = false and x = y.
+            OpCode::Zext if n.width == cx.node(n.a).width + 1 => {
+                let arg = self.term(n.a, false);
+                self.applications.push(Application {
+                    op: u32::MAX,
+                    args: [0, arg],
                     result,
                 });
             }
@@ -190,6 +243,7 @@ impl Formula {
 
     fn encode(&self, sat: &mut sat::Solver) -> (Cnf, Vec<Vec<Fact>>) {
         let mut roots = self.assertions.clone();
+        roots.extend(self.definitions.iter().copied());
         roots.extend(self.equalities.values().copied());
         roots.extend(self.guards.iter().map(|&(_, l)| l));
         let mut cnf = Cnf::encode(&self.g, &roots, sat, false);
@@ -273,6 +327,8 @@ impl Formula {
             }
             let v = if n.width == 1 {
                 BitVec::from_bool(cnf.value(self.bools[&id], bits))
+            } else if n.op == OpCode::Zext {
+                BitVec::zext(&values[&n.a], cx.width_of(id)).ok()?
             } else if n.op == OpCode::Concat {
                 BitVec::concat(&values[&n.a], &values[&n.b]).ok()?
             } else {
@@ -381,14 +437,17 @@ pub(super) fn attempt(
         {
             return arrays::attempt(cx, es, &order, &mut meter);
         }
-        let mut f = Formula::new();
-        for &id in &order {
-            f.read(cx, id)?;
-        }
+        let mut f = Formula::load(cx, &roots, &order)?;
         if f.applications.is_empty() && f.equalities.is_empty() {
             return None;
         }
-        f.assertions.extend(roots.iter().map(|id| f.bools[id]));
+        let mut allowance = cfg.limits();
+        if tables::refute(&f, cfg.max_nodes, &mut allowance, &mut meter) {
+            return Some((
+                prove::IncrementalAnswer::Unsat((0..es.len()).collect()),
+                None,
+            ));
+        }
         let symmetry = f.symmetry(&mut meter).unwrap_or_default();
         f.triangulate();
         if f.g.len() > cfg.max_nodes {
@@ -396,7 +455,6 @@ pub(super) fn attempt(
         }
         let large = f.applications.len() >= 32 && f.equalities.len() >= 8;
         let eager = large && !f.guards.is_empty();
-        let mut allowance = cfg.limits();
         if eager && f.refute_images(&symmetry, cfg.max_nodes, &mut allowance, &mut meter) {
             return Some((
                 prove::IncrementalAnswer::Unsat((0..es.len()).collect()),
@@ -517,6 +575,85 @@ mod tests {
         s.pop(1)?;
         let nb = cx.un(UnOp::Not, b)?;
         assert_eq!(s.check_assuming(&mut cx, &[nb])?, Status::Sat);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_extended_index_is_the_same_packed_boolean_key() -> Result<(), Error> {
+        let mut cx = Context::new();
+        let x = cx.symbol("x", Width::W64)?;
+        let y = cx.symbol("y", Width::W64)?;
+        let b = cx.symbol("b", Width::W1)?;
+        let zero = cx.bool(false)?;
+        let table = cx.array_symbol("t", Width::new(65).unwrap(), Width::W8)?;
+        let i = cx.concat(zero, x)?;
+        let j = cx.concat(b, y)?;
+        assert_eq!(cx.node(i.index()).op, OpCode::Zext);
+        let u = cx.array_select(table, i)?;
+        let v = cx.array_select(table, j)?;
+        let ne = cx.cmp(CmpOp::Ne, u, v)?;
+        let eq = cx.eq(x, y)?;
+        let nb = cx.un(UnOp::Not, b)?;
+        let mut s = Solver::new(Config::default());
+        s.assert(&cx, ne)?;
+        s.assert(&cx, eq)?;
+        assert_eq!(s.check_assuming(&mut cx, &[nb])?, Status::Unsat);
+        assert_eq!(s.decided_by(), Some(DecidedBy::Congruence));
+        assert_eq!(s.check_assuming(&mut cx, &[b])?, Status::Sat);
+        assert_eq!(s.decided_by(), Some(DecidedBy::Congruence));
+        assert_ne!(s.value(&mut cx, u)?, s.value(&mut cx, v)?);
+        Ok(())
+    }
+
+    #[test]
+    fn named_boolean_gates_have_values_even_when_unused_or_defined_twice() -> Result<(), Error> {
+        let mut cx = Context::new();
+        let a = cx.symbol("a", Width::W32)?;
+        let b = cx.symbol("b", Width::W32)?;
+        let equal = cx.eq(a, b)?;
+        let guard = cx.symbol("guard", Width::W1)?;
+        let mut definitions = vec![];
+        let mut previous = equal;
+        for i in 0..96u64 {
+            let name = cx.symbol(i, Width::W1)?;
+            let body = cx.bin(BinOp::Xor, previous, guard)?;
+            definitions.push(cx.eq(name, body)?);
+            previous = name;
+        }
+        let spare = cx.symbol("spare", Width::W1)?;
+        let value = cx.bin(BinOp::And, previous, guard)?;
+        definitions.push(cx.eq(spare, value)?);
+        definitions.extend([guard, equal]);
+        // Only positive, asserted definitions can replace a symbol.
+        let other = cx.symbol("other", Width::W1)?;
+        let sub = cx.eq(other, guard)?;
+        let choice = cx.bin(BinOp::Or, sub, guard)?;
+        definitions.push(choice);
+        let neg = cx.un(UnOp::Not, other)?;
+        definitions.push(neg);
+        let answer = attempt(
+            &mut cx,
+            &definitions,
+            &mut prove::Config::default(),
+            None,
+            false,
+        )?;
+        let Some((prove::IncrementalAnswer::Sat(model), _)) = answer else {
+            panic!("definitions should have a checked model")
+        };
+        assert!(holds_with_arrays(&mut cx, &definitions, &model, &[])?);
+        let mismatch = cx.eq(other, previous)?;
+        definitions.push(mismatch);
+        assert!(matches!(
+            attempt(
+                &mut cx,
+                &definitions,
+                &mut prove::Config::default(),
+                None,
+                false
+            )?,
+            Some((prove::IncrementalAnswer::Unsat(_), _))
+        ));
         Ok(())
     }
 

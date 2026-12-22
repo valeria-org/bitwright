@@ -164,7 +164,7 @@ impl Relaxation {
             &active,
             n,
             linear::Domain::Integer,
-            None,
+            linear::Input::Relaxation,
             work,
             cap,
             conflicts,

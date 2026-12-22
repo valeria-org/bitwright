@@ -190,7 +190,8 @@ impl Domains {
         let mut missing = None;
         for &(s, c) in &row.terms {
             if let Some(min) = self.bound(s) {
-                residual = residual.checked_sub(min.checked_mul(c)?)?;
+                let product = if c == 1 { min } else { min.checked_mul(c)? };
+                residual = residual.checked_sub(product)?;
             } else if missing.replace(s).is_some() {
                 return Some(Progress::Stable);
             }
@@ -205,9 +206,12 @@ impl Domains {
             if missing.is_some_and(|u| u != s) {
                 continue;
             }
-            let upper = residual
-                .div_euclid(c)
-                .checked_add(self.bound(s).unwrap_or(0))?;
+            let slack = if c == 1 {
+                residual
+            } else {
+                residual.div_euclid(c)
+            };
+            let upper = slack.checked_add(self.bound(s).unwrap_or(0))?;
             let side = s ^ 1;
             let value = upper.checked_neg()?;
             if self.bound(side).is_some_and(|old| old >= value) {

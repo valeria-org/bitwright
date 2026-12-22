@@ -290,7 +290,7 @@ pub(super) fn trial(
         mut sat,
         bounds,
         symbols,
-    }) = boolean::encode(cx, ps, active, work, cap, false)?
+    }) = boolean::encode(cx, ps, active, work, cap, boolean::Mode::Check)?
     else {
         return Ok(None);
     };

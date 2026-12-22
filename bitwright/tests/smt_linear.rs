@@ -336,3 +336,28 @@ fn assertion_temporaries_do_not_replace_quotients_or_declarations() -> Result<()
     );
     Ok(())
 }
+
+#[test]
+fn guarded_bounds_apply_to_an_entire_linear_form() -> Result<(), Error> {
+    for (logic, sort) in [("QF_LIA", "Int"), ("QF_LRA", "Real")] {
+        let mut s = format!(
+            "(set-logic {logic})(declare-const x0 {sort})(declare-const y {sort})
+            (assert (= x0 0))(assert (= y 0))"
+        );
+        for i in 0..32 {
+            let j = i + 1;
+            s += &format!(
+                "(declare-const x{j} {sort})(declare-const b{i} Bool)
+                (assert (or b{i} (= x{j} (+ y x{i} 1))))
+                (assert (or (not b{i}) (= x{j} (+ y x{i} 3))))"
+            );
+        }
+        s += "(assert (>= x32 94))
+            (check-sat)
+            (check-sat-assuming ((not b1) (not b2)))
+            (check-sat-assuming ((not b2)))
+            (check-sat-assuming ((> x32 96)))";
+        assert_eq!(run(&s)?, "sat\nunsat\nsat\nunsat\n");
+    }
+    Ok(())
+}

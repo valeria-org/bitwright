@@ -20,7 +20,7 @@ struct Problem<'a> {
 impl Formula {
     // A positive AND is a conjunction. Within a clause only a complemented
     // AND can be decomposed. Decline other shapes without distributing.
-    fn clauses(&self, meter: &mut Meter<'_>) -> Option<IdSet<Vec<L>>> {
+    pub(super) fn clauses(&self, meter: &mut Meter<'_>) -> Option<IdSet<Vec<L>>> {
         let mut clauses = IdSet::default();
         let mut pending = self.assertions.clone();
         let mut seen = IdSet::default();
@@ -28,7 +28,8 @@ impl Formula {
         let mut stack = Vec::new();
         let mut remain = 1_000_000usize;
         while let Some(l) = pending.pop() {
-            if !seen.insert(l) {
+            // Defining a Boolean alias can leave a true assertion behind.
+            if l == super::TRUE || !seen.insert(l) {
                 continue;
             }
             if l & 1 == 0
@@ -59,6 +60,40 @@ impl Formula {
             clauses.insert(clause);
         }
         Some(clauses)
+    }
+
+    /// Adjacent transpositions generate all permutations of this list.
+    /// This caller admits only free anchors, no Boolean-valued arguments
+    /// and a formula consisting solely of signed word equalities.
+    pub(super) fn interchangeable(
+        &self,
+        anchors: &[usize],
+        clauses: IdSet<Vec<L>>,
+        meter: &mut Meter<'_>,
+    ) -> Option<()> {
+        if !self.guards.is_empty() || anchors.iter().any(|&v| self.constants[v]) {
+            return None;
+        }
+        let mut applications = IdMap::default();
+        for app in &self.applications {
+            if anchors.contains(&app.result) {
+                return None;
+            }
+            applications.insert((app.op, app.args), app.result);
+        }
+        let cost =
+            self.constants.len() + self.g.len() + clauses.iter().map(|c| c.len()).sum::<usize>();
+        let problem = Problem {
+            formula: self,
+            clauses,
+            applications,
+            guards: IdMap::default(),
+        };
+        for w in anchors.windows(2) {
+            meter.charge(Counter::PassWork, cost as u64).ok()?;
+            problem.swap(w[0], w[1])?;
+        }
+        Some(())
     }
 
     pub(super) fn symmetry(&self, meter: &mut Meter<'_>) -> Option<Vec<Vec<L>>> {

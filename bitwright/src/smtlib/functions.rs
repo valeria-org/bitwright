@@ -155,6 +155,129 @@ impl Argument {
 }
 
 impl Theory {
+    /// Two unrelated chains of applications can be forced through the
+    /// same function row simply because their arguments start at zero.
+    /// Translate independent sets of differences into disjoint ranges.
+    /// Integer offsets preserve integrality and every strict inequality.
+    /// This is a trial model only. The ordinary row check still follows.
+    fn spread_components(&mut self, work: &mut Work<'_>) -> Result<(), Unknown> {
+        let f = self.functions.as_ref().expect("functions");
+        let n = self.values.len();
+        if self.products.is_some() || f.calls.len() < 8 || self.atoms.len() < 2 {
+            return Ok(());
+        }
+        // Keep the origin fixed. Join each pair that must move together.
+        // Leave absolute bounds and more general forms at their old values.
+        work.charge(n)?;
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn root(p: &mut [usize], mut i: usize) -> usize {
+            while p[i] != i {
+                p[i] = p[p[i]];
+                i = p[i];
+            }
+            i
+        }
+        let mut join = |a: u32, b: u32| {
+            let x = root(&mut parent, a as usize);
+            let y = root(&mut parent, b as usize);
+            parent[x.max(y)] = x.min(y);
+        };
+        for (atom, _, _) in &self.atoms {
+            work.charge(1 + atom.row.len())?;
+            if let [(a, Number::ONE), (b, Number::MINUS_ONE)] = &*atom.row {
+                join(*a, *b);
+            } else {
+                for &(v, _) in &*atom.row {
+                    join(v, 0);
+                }
+            }
+        }
+        // A compound argument stays fixed, so reserve its actual
+        // value as well as the variables needed to evaluate it.
+        let mut fixed = Vec::new();
+        for (call, _) in &f.calls {
+            work.charge(1 + call.args.len())?;
+            for a in &*call.args {
+                if let Argument::Numeric(form) = a
+                    && form.variable().is_none()
+                {
+                    work.charge(2 * form.row.len())?;
+                    for &(v, _) in &*form.row {
+                        join(v, 0);
+                    }
+                    let Ok(y) =
+                        super::evaluate(&form.row, &self.values).and_then(|v| v.plus(form.offset))
+                    else {
+                        return Ok(());
+                    };
+                    let x = y.floor();
+                    if x > 0 {
+                        fixed.push(x);
+                    }
+                }
+            }
+        }
+        work.charge(n)?;
+        let mut ranges = vec![(i128::MAX, i128::MIN); n];
+        for (v, value) in self.values.iter().enumerate() {
+            let component = root(&mut parent, v);
+            let x = value.floor();
+            if component == 0 {
+                if x > 0 {
+                    fixed.push(x);
+                }
+            } else {
+                let (lo, hi) = &mut ranges[component];
+                *lo = (*lo).min(x);
+                *hi = (*hi).max(x);
+            }
+        }
+        // Pack into gaps above zero. Starting above the largest fixed
+        // variable can make an unrelated later argument such as 2*x
+        // exceed the exact numeric range when replaying this model.
+        if fixed.len() > 1 {
+            work.charge(fixed.len().saturating_mul(fixed.len().ilog2() as usize))?;
+            fixed.sort_unstable_by(|a, b| b.cmp(a));
+        }
+        let mut end = 0i128;
+        for (lo, hi) in &mut ranges[1..] {
+            if *lo > *hi {
+                continue;
+            }
+            loop {
+                let Some(delta) = end.checked_add(1).and_then(|n| n.checked_sub(*lo)) else {
+                    return Ok(());
+                };
+                let Some(last) = hi.checked_add(delta) else {
+                    return Ok(());
+                };
+                if let Some(&x) = fixed.last()
+                    && x <= last
+                {
+                    fixed.pop();
+                    end = x;
+                    continue;
+                }
+                *lo = delta;
+                end = last;
+                break;
+            }
+        }
+        work.charge(n)?;
+        let mut trial = self.values.clone();
+        for (v, value) in trial.iter_mut().enumerate().skip(1) {
+            let component = root(&mut parent, v);
+            if component != 0 {
+                let Ok(moved) = value.plus(Number::integer(ranges[component].0)) else {
+                    return Ok(());
+                };
+                *value = moved;
+            }
+        }
+        self.values = trial;
+        Ok(())
+    }
+
     /// An unconstrained variable need not alias every other unconstrained
     /// variable at zero. Give simple arguments distinct trial values. Keep
     /// every variable in a comparison or compound argument fixed so that
@@ -202,6 +325,7 @@ impl Theory {
             // Completing free results cannot change any of these values.
             products.prepare(&mut self.values, work)?;
         }
+        self.spread_components(work)?;
         Ok(free)
     }
 

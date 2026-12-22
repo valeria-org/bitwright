@@ -207,11 +207,23 @@ enum Value {
 #[derive(Copy, Clone)]
 struct Clause {
     start: u32,
+    /// Only clauses of length at least two are attached. A length of
+    /// zero marks a deleted clause until its arena space is collected.
     len: u32,
+    /// Original and temporary clauses have zero LBD. Every learned
+    /// clause contains its asserting literal, so its LBD is positive.
     lbd: u32,
     activity: f32,
-    learnt: bool,
-    deleted: bool,
+}
+
+impl Clause {
+    fn deleted(self) -> bool {
+        self.len == 0
+    }
+
+    fn learnt(self) -> bool {
+        self.lbd != 0
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -366,7 +378,7 @@ impl Solver {
     /// The number of clauses kept, learned ones included (units are assignments, not
     /// clauses).
     pub fn num_clauses(&self) -> usize {
-        self.clauses.iter().filter(|c| !c.deleted).count()
+        self.clauses.iter().filter(|c| !c.deleted()).count()
     }
 
     /// The normalized formula before a decision or unit assignment. A
@@ -379,9 +391,15 @@ impl Solver {
         Some(
             self.clauses
                 .iter()
-                .filter(|c| !c.deleted)
+                .filter(|c| !c.deleted())
                 .map(|c| &self.arena[c.start as usize..(c.start + c.len) as usize]),
         )
+    }
+
+    /// The immediate consequences of a literal through binary clauses.
+    #[cfg(feature = "smtlib")]
+    pub(crate) fn binary_implications(&self, l: Lit) -> impl Iterator<Item = Lit> + '_ {
+        self.bins[l.0 as usize].iter().map(|w| w.blocker)
     }
 
     /// The number of learned clauses kept.
@@ -646,6 +664,7 @@ impl Solver {
     }
 
     fn attach(&mut self, lits: &[Lit], learnt: bool, lbd: u32) -> u32 {
+        debug_assert_eq!(learnt, lbd > 0);
         let idx = self.clauses.len() as u32;
         let list = if lits.len() == 2 {
             &mut self.bins
@@ -665,8 +684,6 @@ impl Solver {
             len: lits.len() as u32,
             lbd,
             activity: 0.0,
-            learnt,
-            deleted: false,
         });
         self.arena.extend_from_slice(lits);
         if learnt {
@@ -741,7 +758,7 @@ impl Solver {
                     continue;
                 }
                 let c = &self.clauses[w.clause as usize];
-                if c.deleted {
+                if c.deleted() {
                     continue;
                 }
                 let clause = &mut self.arena[c.start as usize..(c.start + c.len) as usize];
@@ -875,7 +892,7 @@ impl Solver {
             debug_assert_ne!(confl, NO_REASON, "a reason for every implied literal");
             let c = confl;
             let cl = self.clauses[c as usize];
-            if cl.learnt {
+            if cl.learnt() {
                 self.bump_clause(c);
                 if cl.lbd > 2 {
                     let new_lbd = self.compute_clause_lbd(cl.start, cl.len);
@@ -1076,7 +1093,7 @@ impl Solver {
             .copied()
             .filter(|&i| {
                 let c = &self.clauses[i as usize];
-                !c.deleted && c.lbd > 2 && c.len > 2
+                !c.deleted() && c.lbd > 2 && c.len > 2
             })
             .collect();
         idx.sort_by(|&a, &b| {
@@ -1095,7 +1112,6 @@ impl Solver {
             if locked(self, c) {
                 continue;
             }
-            self.clauses[c as usize].deleted = true;
             self.learnts -= 1;
             self.wasted += self.clauses[c as usize].len as usize;
             if self.proof.is_some() {
@@ -1104,9 +1120,10 @@ impl Solver {
                     p.push(Step::Delete(lits));
                 }
             }
+            self.clauses[c as usize].len = 0;
         }
         self.learnt_ids
-            .retain(|&i| !self.clauses[i as usize].deleted);
+            .retain(|&i| !self.clauses[i as usize].deleted());
         if self.wasted * 4 > self.arena.len() {
             self.collect();
         }
@@ -1120,7 +1137,7 @@ impl Solver {
         let mut kept = 0usize;
         for (i, m) in map.iter_mut().enumerate() {
             let c = self.clauses[i];
-            if c.deleted {
+            if c.deleted() {
                 continue;
             }
             *m = kept as u32;
@@ -1301,8 +1318,6 @@ impl Solver {
             len: clause.len() as u32,
             lbd: 0,
             activity: 0.0,
-            learnt: false,
-            deleted: false,
         });
         let (learnt, bt, lbd) = self.analyze(id);
         self.clauses.pop();
@@ -1632,6 +1647,31 @@ impl Heap {
 #[cfg(test)]
 mod lemma_tests {
     use super::*;
+
+    #[test]
+    fn deletion_keeps_proof_literals_until_collection() {
+        let mut s = Solver::new();
+        for _ in 0..6 {
+            s.new_var();
+        }
+        let [a, b, c, d, e, f] = [0, 1, 2, 3, 4, 5].map(Lit::pos);
+        s.proof = Some(Vec::new());
+        s.add_clause(&[a, b, c]);
+        s.attach(&[!a, !b, !c], true, 3);
+        s.attach(&[!d, !e, !f], true, 4);
+        s.add_clause(&[d, e, f]);
+        s.reduce();
+        assert_eq!(s.num_learnts(), 1);
+        assert_eq!(s.num_clauses(), 3);
+        assert!(matches!(s.proof.as_deref(),Some([Step::Delete(lits)]) if lits==&[!d,!e,!f]));
+        s.collect();
+        assert_eq!(s.clauses.len(), 3);
+        assert_eq!(s.arena.len(), 9);
+        for unit in [d, e, f] {
+            assert!(s.add_clause(&[unit]));
+        }
+        assert!(matches!(s.solve(100), Answer::Sat(_)));
+    }
 
     #[test]
     fn a_lemma_is_added_only_when_propagation_confirms_it() {

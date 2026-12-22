@@ -78,6 +78,12 @@ pub(super) enum Domain<'a> {
     Mixed(&'a [bool]),
 }
 
+pub(super) enum Input<'a> {
+    /// Variable names are available for symmetry detection on pure arithmetic.
+    Assertions(Option<&'a [Option<String>]>),
+    Relaxation,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn solve(
     cx: &mut Context,
@@ -85,7 +91,7 @@ pub(super) fn solve(
     active: &[(&Atom, Expr)],
     n: usize,
     domain: Domain<'_>,
-    names: Option<&[Option<String>]>,
+    input: Input<'_>,
     work: &mut Work<'_>,
     cap: usize,
     max_conflicts: u64,
@@ -99,6 +105,10 @@ pub(super) fn solve(
             }
         }
     }
+    let (names, mode) = match input {
+        Input::Assertions(names) => (names, boolean::Mode::Check),
+        Input::Relaxation => (None, boolean::Mode::Relaxation),
+    };
     let mut limits = SearchLimits {
         cap,
         max_conflicts,
@@ -116,7 +126,7 @@ pub(super) fn solve(
     loop {
         let plan = plan.as_ref().filter(|_| !limits.retried);
         let roots = plan.map_or(ps, |p| &p.roots);
-        let Some(mut encoding) = boolean::encode(cx, roots, active, work, cap, false)? else {
+        let Some(mut encoding) = boolean::encode(cx, roots, active, work, cap, mode)? else {
             return Err(Unknown::Unsupported(
                 "unsupported Boolean structure in arithmetic".into(),
             ));
@@ -224,6 +234,11 @@ fn search(
             atom
         };
         bounds.push(Some(Bound::new(v, atom.lower, atom.bound, atom.strict)));
+    }
+    // A channel plan can bind a Boolean control to a necessary
+    // consequence rather than to an equivalent comparison.
+    if limits.controls.is_empty() && !symbols.is_empty() && bounds.len() >= 32 {
+        boolean::common_bounds(&mut sat, &bounds, Bound::direction, Bound::weaker, work)?;
     }
     let mut lattice_checks = 0;
     let prior_conflicts = work.conflicts;

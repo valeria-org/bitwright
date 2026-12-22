@@ -302,7 +302,11 @@ Use `--suite discrete` for nine integer workloads covering inventory
 limits, large packing coefficients and interchangeable machines. Each
 adds an infeasible constraint in a temporary scope and then pops it.
 
-`--suite all` runs all ten groups. Numeric sessions require v0.38.0 or
+Use `--suite closure` for twelve scripts with nested functions, finite
+projections, Boolean function keys and guarded differences. Each script
+introduces a temporary contradiction and restores the feasible question.
+
+`--suite all` runs all eleven groups. Numeric sessions require v0.38.0 or
 later. Use v0.39.0 or later as a baseline for the function sessions and
 v0.40.0 or later for integer arrays. Mixed integer and real sessions
 require v0.41.0 or later.

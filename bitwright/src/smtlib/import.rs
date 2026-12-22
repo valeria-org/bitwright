@@ -84,7 +84,8 @@ impl Import {
 /// by `ite`, a constant array (`(as const …)`) and a store into either are read through
 /// element by element, and an equality of arrays is a Boolean with the constraints of
 /// extensionality: an index where the two differ when it is false, and agreement at every
-/// index the script reads or writes when it is true.
+/// index the script reads or writes when it is true. Equalities involving
+/// constant arrays also check agreement outside those indices.
 ///
 /// Uninterpreted functions (`declare-fun` with parameters, over bit-vectors, Booleans and
 /// floats): each application is a symbol of its own, named `f!k`, and for every two
@@ -108,6 +109,7 @@ pub fn import(cx: &mut Context, script: &str) -> Result<Import, Error> {
             break;
         }
     }
+    st.complete_array_equalities()?;
     Ok(env.out)
 }
 
@@ -1916,6 +1918,67 @@ impl<'a, 's> State<'a, 's> {
             self.agree_at(e, a, b, i)?;
         }
         Ok(e)
+    }
+
+    /// Scalar import represents an array by its observed cells. Outside
+    /// that set every store is inactive, so all unobserved cells of each
+    /// symbol can share one value. A constant array may force this value,
+    /// even through a chain of equalities or a conditional. A witness for
+    /// disequality may coincide with a write, so it cannot cover this case.
+    fn complete_array_equalities(&mut self) -> Result<(), Error> {
+        if self.env.array_eqs.is_empty() || self.env.arrs.is_empty() {
+            return Ok(());
+        }
+        let mut widths = Vec::new();
+        let mut seen = vec![false; self.env.arrs.len()];
+        let mut todo: Vec<_> = self
+            .env
+            .array_eqs
+            .iter()
+            .flat_map(|&(_, a, b)| [a, b])
+            .collect();
+        while let Some(array) = todo.pop() {
+            let Val::Arr(k, shape) = array else { continue };
+            if core::mem::replace(&mut seen[k as usize], true) {
+                continue;
+            }
+            match self.env.arrs[k as usize] {
+                Arr::Const(_) => widths.push(shape.index.width()),
+                Arr::Store(base, _, _) => todo.push(base),
+                Arr::Ite(_, a, b) => todo.extend([a, b]),
+            }
+        }
+        widths.sort_unstable();
+        widths.dedup();
+        for width in widths {
+            let mut observed = Vec::new();
+            for &i in &self.env.indices {
+                if self.cx.width(i)? == width {
+                    observed.push(i);
+                }
+            }
+            if let Some(size) = 1usize.checked_shl(u32::from(width.bits()))
+                && size <= observed.len()
+            {
+                // Coverage now depends on symbolic aliases. This costs
+                // at most one extra index per already observed term.
+                for k in 0..size {
+                    let i = self.cx.constant_u64(width, k as u64)?;
+                    self.note_index(i)?;
+                }
+            } else {
+                // A fresh index is guaranteed to exist. Use the same one
+                // for every equality of this width, including transitive
+                // links between two otherwise unconstrained symbols.
+                let extra = self.private_symbol(width)?;
+                for i in observed {
+                    let apart = self.cx.cmp(CmpOpExt::Ne, extra, i)?;
+                    self.env.out.assertions.push(apart);
+                }
+                self.note_index(extra)?;
+            }
+        }
+        Ok(())
     }
 
     /// The value of a name, without reading it.

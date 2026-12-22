@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.46.0
+
+- Fix a false SAT result in `smtlib::import` when equal arrays must agree outside the indices read or written in a script. The session solver already handled these defaults.
+
+- Refute more finite function problems. Bitwright checks that each table covers every argument tuple, that its outputs stay in the asserted set, and that the entire question permits each proposed renaming.
+- Keep Boolean keys in the equality solver when a leading `false` folds into zero extension. Share named gates and reuse a prior array or function contradiction when a later query includes all its constraints.
+- Derive a common bound when both branches of a Boolean choice constrain the same linear expression. Send large groups of arithmetic clauses directly to SAT when the expansion stays small.
+- Avoid unnecessary conflicts in nested numeric functions by separating independent groups of arguments while preserving every comparison.
+- Reduce memory per SAT clause and avoid unnecessary arithmetic on unit coefficients.
+- Add a [comparison suite](compare/README.md#smt-lib-session-comparison) for nested applications, finite projections, Boolean function keys and guarded sums.
+
 ## 0.45.0
 
 - Solve more `QF_LIA` problems with independent finite choices. Bitwright groups choices connected by shared bounds, merges equivalent partial assignments and uses minimum remaining costs to prune infeasible combinations.

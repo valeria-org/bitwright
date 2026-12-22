@@ -36,7 +36,11 @@ expressions. A chain of `let`s, each in the body of the one before (z3 prints la
 may be as long as the script: only other nesting is bounded. Arrays from bit-vectors to bit-vectors (QF_ABV) become
 [memories](memory.md): `select` a load, `store` a store, resolved as the memory chapter
 describes; arrays that are compared, chosen by `ite` or constant are read element by element
-(see the session below). Anything else is an error, never a guess, and the
+(see the session below). When an equality involves a constant array,
+the importer also checks agreement outside the observed indices. It
+chooses one fresh index distinct from all observed terms if the domain
+is larger than their count. Otherwise it checks each concrete index,
+since symbolic terms can coincide. Anything else is an error, never a guess, and the
 reader is iterative and bounded, so hostile input cannot exhaust the stack.
 
 ```rust
@@ -94,6 +98,16 @@ checks. An unsatisfiable core can contain redundant assertions.
   functions with a scalar result and an argument tuple of at most 512 bits
   can use a private read-only array. Other supported signatures use
   pairwise consistency constraints.
+
+  A finite set of named values can sometimes suffice to prove a
+  contradiction. Suppose `a`, `b`, `c` and `d` are distinct and the
+  assertions restrict `x` and `y` to these four values. If all 16
+  table entries of `f` return their first argument, `(distinct (f x y) x)`
+  is impossible. Remove the bound on `x` and the interpretation can use
+  a fifth value. Bitwright checks the argument and result bounds before
+  enumerating finite tables. It can skip equivalent choices when swapping
+  names preserves every clause, including the assumptions. An unfinished
+  search leaves the question to the ordinary equality solver.
 - **Arrays** (`QF_AX` and `QF_ABV`). Indices and elements may be Boolean,
   native bit-vector or declared sorts. The session handles `select`, `store`,
   equality, `distinct` and `ite`. Extensional equality requires agreement
@@ -165,6 +179,10 @@ bit-vector expressions.
 Choose `QF_UFIDL`, `QF_UFLIA`, `QF_UFLRA`, `QF_UFLIRA` or `QF_UFNIA` to add uninterpreted
 functions, predicates and abstract sorts. Function arguments and results
 can use `Bool`, the logic's numeric sorts and declared sorts of arity zero.
+For chains of applications, the solver can give independent groups of
+arguments different values by shifting each group by a whole number.
+This preserves all differences within each group. Bitwright still checks
+that equal argument tuples have equal results before returning `sat`.
 
 ```smt2
 (set-logic QF_UFLIA)
@@ -283,6 +301,16 @@ This leaves every positive simple cycle nonnegative and exposes a zero
 cycle containing a strict inequality as a contradiction. Dividing a
 witness by the scale gives a rational model. The resulting integer
 weights in both difference logics must fit in `[-2^88, 2^88 - 1]`.
+
+When both branches of a Boolean choice limit the same difference,
+Bitwright can use the weaker bound immediately. For example, if
+`finish - start` is either 1 or 3, it is always at least 1 and at
+most 3. Propagating these bounds along a chain can detect an impossible
+deadline before choosing any branches. The original alternatives still
+rule out a duration of 2. The same reasoning applies to bounds on a shared
+linear expression. Large Boolean combinations of comparisons can
+go directly to the SAT solver as clauses. If expanding a shared
+expression would cost too much, the circuit encoder preserves sharing.
 
 #### Resource constraints
 

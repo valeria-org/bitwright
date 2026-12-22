@@ -274,7 +274,7 @@ pub(super) fn mixed(
         mut sat,
         bounds,
         symbols,
-    } = match boolean::encode(cx, ps, active, work, cap, true) {
+    } = match boolean::encode(cx, ps, active, work, cap, boolean::Mode::Incremental) {
         Err(why) => return Some(Err(why)),
         Ok(input) => input?,
     };
@@ -287,6 +287,18 @@ pub(super) fn mixed(
             })
         })
         .collect();
+    if !work.incremental
+        && edges.len() >= 32
+        && let Err(why) = boolean::common_bounds(
+            &mut sat,
+            &edges,
+            |e| (e.from, e.to),
+            |a, b| a.bound >= b.bound,
+            work,
+        )
+    {
+        return Some(Err(why));
+    }
     // No edge is active yet. Any initial potential is feasible.
     // Different starting values avoid accidental aliases at zero
     // between otherwise unrelated array indices.

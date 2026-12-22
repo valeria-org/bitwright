@@ -261,3 +261,95 @@ fn interpretation_limits_hide_incomplete_models() -> Result<(), Error> {
     assert_eq!(out, "unknown\n");
     Ok(())
 }
+
+#[test]
+fn nested_aliases_disappear_after_an_assumption_expires() -> Result<(), Error> {
+    for (logic, sort) in [
+        ("QF_UFIDL", "Int"),
+        ("QF_UFLIA", "Int"),
+        ("QF_UFLRA", "Real"),
+    ] {
+        let nest = |v: &str| format!("{}{v}{}", "(f ".repeat(48), ")".repeat(48));
+        let s = format!(
+            "(set-logic {logic})
+             (declare-const x {sort}) (declare-const y {sort})
+             (declare-fun f ({sort}) {sort})
+             (assert (distinct {} {}))
+             (check-sat) (check-sat-assuming ((= x y))) (check-sat)
+             (get-value ((= x y) (= (f x) (f y))))
+             (check-sat-assuming ((= (f x) (f y)))) (check-sat)",
+            nest("x"),
+            nest("y")
+        );
+        let mut cfg = Config::default();
+        cfg.prove.max_propagations = 250_000;
+        let mut out = String::new();
+        smtlib::run(&mut Context::new(), &s, &cfg, &mut out)?;
+        assert_eq!(
+            out, "sat\nunsat\nsat\n(((= x y) false) ((= (f x) (f y)) false))\nunsat\nsat\n",
+            "{logic}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn translating_independent_arguments_preserves_strict_bounds_and_fixed_rows() -> Result<(), Error> {
+    let s = "(set-logic QF_UFLRA)
+        (declare-fun f (Real) Real)
+        (declare-const x Real) (declare-const y Real)
+        (declare-const a Real) (declare-const b Real)
+        (assert (< (- x y) (/ 1 2))) (assert (> (- x y) (/ 1 3)))
+        (assert (= (- a b) 4)) (assert (= a (- 7)))
+        (assert (= (f (+ a b)) 5)) (assert (= (f a) 6))
+        (assert (distinct (f x) (f y)))
+        (assert (distinct (f (f x)) (f (f y))))
+        (assert (distinct (f (f (f x))) (f (f (f y)))))
+        (check-sat)
+        (get-value ((< (- x y) (/ 1 2)) (> (- x y) (/ 1 3))
+                    (= b (- 11)) (= (f (- 18)) 5) (= (f (- 7)) 6)))
+        (check-sat-assuming ((= x y))) (check-sat)";
+    let out = run(s)?;
+    assert!(
+        out.starts_with("sat\n") && out.ends_with("unsat\nsat\n"),
+        "{out}"
+    );
+    assert_eq!(out.matches(" true)").count(), 5, "{out}");
+    Ok(())
+}
+
+#[test]
+fn distant_fixed_values_leave_room_for_later_arguments() -> Result<(), Error> {
+    let s = "(set-logic QF_UFLIA)
+        (declare-fun f (Int) Int)
+        (declare-const a Int) (declare-const x Int) (declare-const y Int)
+        (assert (= a 85070591730234615865843651857942052864))
+        (assert (> (- x y) 4))
+        (assert (distinct (f (f (f (f x)))) (f (f (f (f y))))))
+        (check-sat)
+        (push 1) (assert (= (f (* 2 x)) 0)) (check-sat)
+        (pop 1) (check-sat)";
+    assert_eq!(run(s)?, "sat\nsat\nsat\n");
+    Ok(())
+}
+
+#[test]
+fn keep_fixed_arguments_free_of_accidental_collisions() -> Result<(), Error> {
+    for (a, arg) in [
+        (i128::MAX - 1, i128::MAX.to_string()),
+        (1, format!("(- {} (* {} y))", i128::MAX, i128::MAX - 2)),
+    ] {
+        let s = format!(
+            "(set-logic QF_UFLIA)
+            (declare-fun f (Int) Int)
+            (declare-const a Int) (declare-const x Int) (declare-const y Int)
+            (assert (= y 1)) (assert (= a {a}))
+            (assert (= (f x) 0)) (assert (= (f {arg}) 1))
+            (assert (= (f 20) 0)) (assert (= (f 21) 0)) (assert (= (f 22) 0))
+            (assert (= (f 23) 0)) (assert (= (f 24) 0)) (assert (= (f 25) 0))
+            (check-sat)"
+        );
+        assert_eq!(run(&s)?, "sat\n");
+    }
+    Ok(())
+}

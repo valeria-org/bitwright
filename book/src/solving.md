@@ -54,7 +54,10 @@ says which:
    how much of the assertion stack its model already satisfies. It checks
    new assertions and the current assumptions. A pop shortens the saved
    prefix, and changes to declared bits or the context invalidate it.
-4. **Memory.** The answers of slices seen before, and of unsatisfiable subsets of this one.
+4. **Memory.** The solver remembers answers for previously checked slices
+   and can reuse a refutation for a larger slice. For slices with arrays,
+   including functions stored as tables, this cache holds only refutations.
+   Replaying a satisfying assignment would also require the array entries.
 5. **Finite orders** (`Config::orders`, enabled by default) collapse mutually
    ordered terms, propagate signed or unsigned bounds, and follow definitions
    whose inputs have a unique value. Modular offsets keep track of wraparound.

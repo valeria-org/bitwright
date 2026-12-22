@@ -163,3 +163,71 @@ fn eager_congruence_preserves_sorts_when_a_tuple_exceeds_one_word() -> Result<()
     );
     Ok(())
 }
+
+#[test]
+fn a_projection_only_covers_the_named_arguments_inside_its_scope() -> Result<(), Error> {
+    use std::fmt::Write;
+    let mut s = String::from(
+        "(set-logic QF_UF)(declare-sort U 0)
+        (declare-fun f (U U) U)
+        (declare-const x U) (declare-const y U)
+        (declare-const a0 U) (declare-const a1 U)
+        (declare-const a2 U) (declare-const a3 U)
+        (assert (distinct a0 a1 a2 a3))",
+    );
+    let membership = |v: &str| format!("(or (= {v} a0) (= a1 {v}) (= {v} a2) (= a3 {v}))");
+    for i in 0..4 {
+        for j in 0..4 {
+            let entry = format!("(f a{i} a{j})");
+            write!(
+                s,
+                "(assert {})(assert (= {entry} a{i}))",
+                membership(&entry)
+            )
+            .unwrap();
+        }
+    }
+    write!(
+        s,
+        "(assert {})(assert (distinct (f x y) x))
+        (check-sat)
+        (push 1)(assert {})
+        (check-sat)(check-sat-assuming ((= x a3)))
+        (pop 1)(check-sat)
+        (get-value ((= x a0) (= x a1) (= x a2) (= x a3)))",
+        membership("y"),
+        membership("x")
+    )
+    .unwrap();
+    let out = run(&s)?;
+    assert_eq!(
+        out,
+        "sat\nunsat\nunsat\nsat\n(((= x a0) false) ((= x a1) false) ((= x a2) false) ((= x a3) false))\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn named_boolean_arguments_survive_renaming_and_false_packing() -> Result<(), Error> {
+    let mut s = String::from(
+        "(set-logic QF_UF)(declare-sort U 0)
+        (declare-const x U)(declare-const y U)(assert (= x y))
+        (declare-fun f (Bool U) U)(declare-const b0 Bool)",
+    );
+    for i in 0..80 {
+        let j = i + 1;
+        s += &format!(
+            "(declare-const b{j} Bool)
+          (assert (= b{j} (ite (= x y) b{i} (not b{i}))))"
+        );
+    }
+    s += "(assert (distinct (f b80 y) (f false x)))
+        (check-sat-assuming ((not b0)))
+        (check-sat)(get-value (b0 b1 b54 b80))
+        (check-sat-assuming ((not b76)))";
+    assert_eq!(
+        run(&s)?,
+        "unsat\nsat\n((b0 true) (b1 true) (b54 true) (b80 true))\nunsat\n"
+    );
+    Ok(())
+}

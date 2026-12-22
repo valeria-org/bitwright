@@ -190,22 +190,25 @@ def arithmetic_sessions():
         yield Session(f"{tag}-alternate", logic, alternate, "s" + "us" * 45)
 
 
+def function_chain(logic, sort, depth, name):
+    # Requiring equal inputs forces equal outputs at every depth.
+    # Otherwise the identity function satisfies the query.
+    left, right = "x0", "x1"
+    for _ in range(depth):
+        left, right = f"(f {left})", f"(f {right})"
+    body = [f"(declare-fun f ({sort}) {sort})", *declarations(2, sort),
+            f"(assert (distinct {left} {right}))", "(check-sat)",
+            "(check-sat-assuming ((= x0 x1)))", "(check-sat)"]
+    return Session(name, logic, body, "sus")
+
+
 def function_sessions():
     for logic in ("QF_UFIDL", "QF_UFLIA", "QF_UFLRA"):
         tag = logic[3:].lower()
         sort = "Real" if logic == "QF_UFLRA" else "Int"
         fn = f"(declare-fun f ({sort}) {sort})"
         base = [fn, *declarations(2, sort)]
-        # Equal inputs force equal outputs, however many times f is applied.
-        # With different inputs the identity function satisfies the query.
-        left, right = "x0", "x1"
-        for _ in range(24):
-            left, right = f"(f {left})", f"(f {right})"
-        nested = base + [
-            f"(assert (distinct {left} {right}))", "(check-sat)",
-            "(check-sat-assuming ((= x0 x1)))", "(check-sat)",
-        ]
-        yield Session(f"{tag}-chain", logic, nested, "sus")
+        yield function_chain(logic, sort, 24, f"{tag}-chain")
 
         # A missing row can have any value. Completing the table forces f(x0) = x0+1.
         n = 48
@@ -410,6 +413,62 @@ def scheduling_sessions():
         body.extend(f"(assert (< x{i} {n-1}))" for i in range(n))
         body.extend(["(check-sat)", "(pop 1)", "(check-sat)"])
         yield Session(f"grid-{n}-{'real' if real else 'int'}", "QF_RDL" if real else "QF_IDL", body, "sus")
+
+
+def closure_sessions():
+    # The final check has to interpret all the intermediate results
+    # after the equality assumption is removed.
+    for logic, sort in [("QF_UFIDL", "Int"), ("QF_UFLIA", "Int"), ("QF_UFLRA", "Real")]:
+        yield function_chain(logic, sort, 96, f"{logic[3:].lower()}-chain-96")
+
+    # A left projection on all named pairs also projects on any
+    # pair drawn from those labels. The sort can contain other values.
+    for n in (4, 6, 8):
+        labels = [f"a{i}" for i in range(n)]
+        body = ["(declare-sort U 0)", "(declare-fun f (U U) U)"]
+        body += [f"(declare-const {x} U)" for x in [*labels, "x", "y"]]
+        body.append(f"(assert (distinct {' '.join(labels)}))")
+
+        def bound(term):
+            choices = " ".join(f"(= {term} {v})" for v in labels)
+            return f"(assert (or {choices}))"
+
+        for i in labels:
+            for j in labels:
+                body += [bound(f"(f {i} {j})"), f"(assert (= (f {i} {j}) {i}))"]
+        body += [bound("y"), "(assert (distinct (f x y) x))", "(check-sat)",
+                 "(push 1)", bound("x"), "(check-sat)", "(assert (distinct x y))",
+                 "(check-sat)", "(pop 1)", "(check-sat)"]
+        yield Session(f"projection-{n}", "QF_UF", body, "suus")
+
+    # A false leading argument may be folded to a zero extension.
+    # A named Boolean circuit supplies the other application key.
+    for n in (64, 128, 256):
+        body = ["(declare-sort U 0)", "(declare-fun read (Bool U) U)",
+                "(declare-const x U)", "(declare-const y U)", "(assert (= x y))",
+                "(declare-const bit Bool)"]
+        last = "bit"
+        for i in range(n):
+            body += [f"(declare-const d{i} Bool)",
+                     f"(assert (= d{i} (ite (= x y) {last} (not {last}))))"]
+            last = f"d{i}"
+        body += [f"(assert (distinct (read false x) (read {last} y)))",
+                 "(check-sat)", "(push 1)", "(assert (not bit))", "(check-sat)",
+                 "(assert bit)", "(check-sat)", "(pop 1)", "(check-sat)"]
+        yield Session(f"boolean-key-{n}", "QF_UF", body, "suus")
+
+    # Guarded integer equalities expand to two conditional bounds.
+    # Each choice increases the total by either one or three.
+    for n in (16, 32, 48):
+        body = declarations(n + 1, "Int") + ["(assert (= x0 0))"]
+        for i in range(n):
+            body += [f"(declare-const b{i} Bool)",
+                     f"(assert (or b{i} (= x{i+1} (+ x{i} 1))))",
+                     f"(assert (or (not b{i}) (= x{i+1} (+ x{i} 3))))"]
+        body += [f"(assert (>= x{n} {3*n-2}))", "(check-sat)", "(push 1)",
+                 "(assert (not b0))", "(assert (not b1))", "(check-sat)",
+                 "(assert (not b2))", "(check-sat)", "(pop 1)", "(check-sat)"]
+        yield Session(f"guarded-sum-{n}", "QF_LIA", body, "suus")
 
 
 def discrete_sessions():
@@ -650,7 +709,7 @@ def main():
     parser.add_argument("--z3", help="Optional reference executable")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=5)
-    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "scheduling", "discrete", "all"], default="default")
+    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "scheduling", "discrete", "closure", "all"], default="default")
     parser.add_argument("--cpu", action="store_true", help="Use child process CPU seconds on Linux")
     parser.add_argument("--jsonl", type=Path)
     args = parser.parse_args()
@@ -679,6 +738,8 @@ def main():
         cases.extend(scheduling_sessions())
     if args.suite in ("discrete", "all"):
         cases.extend(discrete_sessions())
+    if args.suite in ("closure", "all"):
+        cases.extend(closure_sessions())
     commands = {"candidate": [args.candidate, "solve"]}
     if args.baseline:
         commands["baseline"] = [args.baseline, "solve"]

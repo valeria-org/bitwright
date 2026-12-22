@@ -401,3 +401,51 @@ fn every_lane_requires_the_exact_guarded_pair() -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[test]
+fn guarded_chain_keeps_the_weaker_bound_and_the_original_choices() -> Result<(), Error> {
+    // A choice of the shorter edge uses all of the slack. Two are impossible.
+    let mut s = String::from("(set-logic QF_IDL)(declare-const x0 Int)(assert (= x0 0))");
+    for i in 0..96 {
+        let j = i + 1;
+        s += &format!(
+            "(declare-const x{j} Int)(declare-const b{i} Bool)
+            (assert (or b{i} (= (- x{j} x{i}) 1)))
+            (assert (or (not b{i}) (= (- x{j} x{i}) 3)))"
+        );
+    }
+    s += "(assert (>= x96 286))
+        (check-sat-assuming ((not b1)))
+        (get-value (x96 b1 b2))
+        (push 1)(assert (not b2))
+        (check-sat-assuming ((not b1)))
+        (check-sat)
+        (pop 1)
+        (check-sat-assuming ((not b1)))
+        (check-sat-assuming ((= x96 287)))";
+    assert_eq!(
+        run(&s)?,
+        "sat\n((x96 286) (b1 false) (b2 true))\nunsat\nsat\nsat\nunsat\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn guards_on_strict_negative_real_bounds_are_local_to_the_query() -> Result<(), Error> {
+    let mut s = String::from("(set-logic QF_RDL)(declare-const x0 Real)(assert (= x0 0.0))");
+    for i in 0..24 {
+        let j = i + 1;
+        s += &format!(
+            "(declare-const x{j} Real)(declare-const b{i} Bool)
+            (assert (or b{i} (< (- x{j} x{i}) (- 0.5))))
+            (assert (or (not b{i}) (not (> (- x{j} x{i}) (- 0.25)))))"
+        );
+    }
+    s += "(push 1)(assert (>= x24 (- 6.0)))
+        (check-sat)(get-value (b3))
+        (check-sat-assuming ((not b3)))
+        (pop 1)
+        (check-sat-assuming ((not b3)))";
+    assert_eq!(run(&s)?, "sat\n((b3 true))\nunsat\nsat\n");
+    Ok(())
+}

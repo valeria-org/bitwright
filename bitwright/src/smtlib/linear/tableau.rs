@@ -50,6 +50,19 @@ pub(super) struct Bound {
 }
 
 impl Bound {
+    pub(super) fn direction(self) -> (usize, bool) {
+        (self.var, self.lower)
+    }
+
+    pub(super) fn weaker(self, other: Self) -> bool {
+        debug_assert_eq!(self.direction(), other.direction());
+        if self.lower {
+            self.value <= other.value
+        } else {
+            self.value >= other.value
+        }
+    }
+
     pub(super) fn new(var: usize, lower: bool, number: Number, strict: bool) -> Self {
         let b = if !strict {
             Number::ZERO

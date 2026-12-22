@@ -117,6 +117,7 @@ pub struct Config {
     /// own: smaller questions, answers that are remembered apart, and a core within one.
     pub slice: bool,
     /// The most slices whose answers are remembered (0: none); when full, all are forgotten.
+    /// Array slices retain only refutations. Their models also need array values.
     pub cache_entries: usize,
     /// Whether the quick attempt is made on one circuit and one search kept for the solver's
     /// life ([`prove::Incremental`]), not on new ones for each check.
@@ -942,8 +943,11 @@ impl Solver {
             ));
         }
         let old = old.as_deref();
+        // The local cache stores only word assignments. An array
+        // refutation, however, requires no model and stays valid for
+        // every superset, including further assumptions on a function.
         let caching = self.cfg.cache_entries > 0 && !has_arrays;
-        let key = if caching {
+        let key = if self.cfg.cache_entries > 0 {
             let mut k = es.to_vec();
             k.sort_by_key(|e| e.to_bits());
             k.dedup();
@@ -951,7 +955,7 @@ impl Solver {
         } else {
             Vec::new()
         };
-        if caching {
+        if self.cfg.cache_entries > 0 {
             match self.cache.exact.get(&key) {
                 Some(Ok(m)) => {
                     return Ok((
@@ -1593,7 +1597,7 @@ impl Solver {
             } else {
                 unsat_tier
             };
-            if caching {
+            if caching || answer.is_none() {
                 let entry = match &answer {
                     Some(m) => Ok(m.clone()),
                     None => Err(Tier::Earlier),
@@ -1632,7 +1636,7 @@ impl Solver {
                 return Ok((Err(why), None, by, None, None));
             }
         };
-        if caching {
+        if caching || answer.is_none() {
             let entry = match &answer {
                 Some(m) => Ok(m.clone()),
                 None => Err(Tier::Earlier),
@@ -7094,6 +7098,69 @@ mod tests {
                 .unwrap(),
             both
         );
+    }
+
+    #[test]
+    fn cached_array_refutations_follow_actual_predicates_across_scopes() -> Result<(), Error> {
+        let mut cx = Context::new();
+        let arr = cx.array_symbol("A", Width::W8, Width::W8)?;
+        let zero = cx.zero(Width::W8)?;
+        let one = cx.one(Width::W8)?;
+        let x = cx.array_select(arr, zero)?;
+        let y = cx.array_select(arr, one)?;
+        let p = cx.eq(x, zero)?;
+        let q = cx.eq(x, one)?;
+        let r = cx.eq(y, one)?;
+        let mut solver = Solver::new(Config::default().with_minimize_cores(false));
+        solver.assert(&cx, p)?;
+        assert_eq!(solver.check_assuming(&mut cx, &[q])?, Status::Unsat);
+        solver.push();
+        solver.assert(&cx, r)?;
+        assert_eq!(solver.check_assuming(&mut cx, &[q])?, Status::Unsat);
+        assert_eq!(solver.decided_by(), Some(DecidedBy::Cache));
+        let core = solver.unsat_core(&mut cx)?.unwrap();
+        assert_eq!(core.len(), 2);
+        assert!(core.contains(&CoreItem::Assertion(0)) && core.contains(&CoreItem::Assumption(0)));
+        assert_eq!(solver.check(&mut cx)?, Status::Sat);
+        assert_eq!(solver.value(&mut cx, y)?, Some(BitVec::one(Width::W8)));
+        solver.pop(1)?;
+        solver.reset();
+        solver.assert(&cx, q)?;
+        assert_eq!(solver.check(&mut cx)?, Status::Sat);
+        assert_eq!(solver.value(&mut cx, x)?, Some(BitVec::one(Width::W8)));
+        assert_eq!(solver.check_assuming(&mut cx, &[p])?, Status::Unsat);
+        assert_eq!(solver.decided_by(), Some(DecidedBy::Cache));
+        Ok(())
+    }
+
+    #[test]
+    fn array_witnesses_are_never_cached_as_word_only_models() -> Result<(), Error> {
+        let mut cx = Context::new();
+        let arr = cx.array_symbol("A", Width::W8, Width::W8)?;
+        let i = cx.zero(Width::W8)?;
+        let value = cx.array_select(arr, i)?;
+        let one = cx.one(Width::W8)?;
+        let p = cx.eq(value, one)?;
+        let q = cx.eq(value, i)?;
+        for entries in [0, 4] {
+            let mut s = Solver::new(Config::default().with_cache_entries(entries));
+            for (query, expected) in [(p, 1), (q, 0), (p, 1)] {
+                assert_eq!(s.check_assuming(&mut cx, &[query])?, Status::Sat);
+                assert_eq!(
+                    s.value(&mut cx, value)?,
+                    Some(if expected == 1 {
+                        BitVec::one(Width::W8)
+                    } else {
+                        BitVec::zero(Width::W8)
+                    })
+                );
+                assert_ne!(s.decided_by(), Some(DecidedBy::Cache));
+            }
+            assert_eq!(s.check_assuming(&mut cx, &[p, q])?, Status::Unsat);
+            assert_eq!(s.check_assuming(&mut cx, &[q, p])?, Status::Unsat);
+            assert_eq!(s.decided_by() == Some(DecidedBy::Cache), entries != 0);
+        }
+        Ok(())
     }
 
     #[test]
