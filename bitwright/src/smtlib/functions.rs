@@ -22,12 +22,14 @@ use core::fmt::Write;
 enum Argument {
     Boolean(Expr),
     Numeric(Form),
+    Array(u32),
 }
 
 impl Argument {
     fn new(t: &Theory, value: Val) -> Self {
         match value {
             Val::Bool(e) => Self::Boolean(e),
+            Val::IntArray(i) => Self::Array(i),
             Val::Arithmetic(i) | Val::Abstract(i, _) => Self::Numeric(t.terms[i as usize].clone()),
             _ => unreachable!("checked function signature"),
         }
@@ -35,6 +37,7 @@ impl Argument {
 
     fn evaluate(&self, cx: &mut Context, solver: &Solver, theory: &Theory) -> Result<Value, Error> {
         match self {
+            Self::Array(id) => Ok(Value::Array(theory.array_value(cx, solver, *id)?)),
             Self::Boolean(v) => {
                 let v = theory.instantiate(cx, &[*v])?[0];
                 let bit = solver
@@ -50,6 +53,7 @@ impl Argument {
 
     fn equal(&self, other: &Self, state: &mut State<'_, '_>) -> Result<Expr, Error> {
         match (self, other) {
+            (Self::Array(a), Self::Array(b)) => state.same_array(*a, *b),
             (Self::Boolean(a), Self::Boolean(b)) => state.cx.cmp(crate::CmpOpExt::Eq, *a, *b),
             (Self::Numeric(a), Self::Numeric(b)) => {
                 let d = Form::sum(&[a.clone(), b.clone()], true)?;
@@ -62,22 +66,26 @@ impl Argument {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Value {
     Boolean(bool),
     Numeric(Number),
+    Array(Rc<super::arrays::Map>),
 }
 
 impl Value {
     fn default_for(sort: Sort) -> Self {
-        if sort == Sort::Bool {
+        if sort == Sort::IntArray {
+            Self::Array(Default::default())
+        } else if sort == Sort::Bool {
             Self::Boolean(false)
         } else {
             Self::Numeric(Number::ZERO)
         }
     }
-    fn text(self, sort: Sort, names: &[String]) -> String {
+    fn text(&self, sort: Sort, names: &[String]) -> String {
         match (self, sort) {
+            (Self::Array(a), _) => a.text(),
             (Self::Boolean(b), _) => b.to_string(),
             (Self::Numeric(n), Sort::Free(i)) => {
                 // Both components are canonical, including the sign. No
@@ -121,7 +129,7 @@ pub(super) struct Functions {
 }
 
 impl Form {
-    fn variable(&self) -> Option<usize> {
+    pub(super) fn variable(&self) -> Option<usize> {
         let &[(v, Number::ONE)] = &*self.row else {
             return None;
         };
@@ -132,7 +140,7 @@ impl Form {
 impl Argument {
     fn variable(&self) -> Option<usize> {
         match self {
-            Self::Boolean(_) => None,
+            Self::Boolean(_) | Self::Array(_) => None,
             Self::Numeric(f) => f.variable(),
         }
     }
@@ -255,9 +263,11 @@ impl Theory {
     }
 
     pub(crate) fn interpreted(&self) -> bool {
-        self.functions
-            .as_ref()
-            .is_none_or(|f| f.interpreted == f.calls.len())
+        self.arrays.as_ref().is_none_or(|a| a.complete())
+            && self
+                .functions
+                .as_ref()
+                .is_none_or(|f| f.interpreted == f.calls.len())
     }
 
     pub(crate) fn applications(&self) -> usize {
@@ -361,16 +371,19 @@ impl<'s> State<'_, 's> {
                 .model
                 .get(name)
                 .and_then(|table| table.get(&args))
-                .map_or_else(|| Value::default_for(uf.result), |&(v, _)| v);
+                .map_or_else(|| Value::default_for(uf.result), |(v, _)| v.clone());
             return match value {
                 Value::Boolean(b) => Ok(Val::Bool(self.cx.bool(b)?)),
+                Value::Array(v) => t.literal_array(v),
                 Value::Numeric(n) => Ok(tag(t.save(Form::constant(n))?)),
             };
         }
         if let Some(&v) = f.by_call.get(&call) {
             return Ok(v);
         }
-        let result = if uf.result == Sort::Bool {
+        let result = if uf.result == Sort::IntArray {
+            t.array_variable(None)?
+        } else if uf.result == Sort::Bool {
             Val::Bool(self.private_symbol(Width::W1)?)
         } else {
             tag(t.fresh(None)?)
@@ -394,7 +407,11 @@ impl<'s> State<'_, 's> {
     ) -> Result<Vec<Expr>, Unknown> {
         let unsupported = |e: Error| Unknown::Unsupported(e.to_string());
         let t = self.env.arithmetic.as_mut().expect("arithmetic");
-        let free = t.free_arguments(work)?;
+        let free = if t.has_arrays() {
+            vec![false; t.variables.len() + 1]
+        } else {
+            t.free_arguments(work)?
+        };
         let f = t.functions.as_ref().expect("functions");
         let mut model: HashMap<Rc<str>, Table> = HashMap::new();
         let mut conflicts = Vec::new();
@@ -402,7 +419,7 @@ impl<'s> State<'_, 's> {
             work.step()?;
             for arg in call.args.iter() {
                 work.charge(match arg {
-                    Argument::Boolean(_) => 1,
+                    Argument::Boolean(_) | Argument::Array(_) => 1,
                     Argument::Numeric(form) => 1 + form.row.len(),
                 })?;
             }
@@ -410,11 +427,12 @@ impl<'s> State<'_, 's> {
             let result = Argument::new(t, *v)
                 .evaluate(self.cx, solver, t)
                 .map_err(unsupported)?;
-            let (other, j) = *model
+            let (other, j) = model
                 .entry(call.name.clone())
                 .or_default()
                 .entry(args)
-                .or_insert((result, i));
+                .or_insert((result.clone(), i))
+                .clone();
             if result != other {
                 // A fresh result is introduced after all its arguments.
                 // No earlier call can have read it. If it is free we can

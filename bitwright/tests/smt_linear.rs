@@ -242,3 +242,66 @@ fn integer_cuts_are_conditional_on_their_boolean_branch() -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[test]
+fn equations_propagate_exact_fractions_under_temporary_assumptions() -> Result<(), Error> {
+    let out = run("(set-logic QF_LRA)
+        (declare-const x Real)
+        (declare-const y Real)
+        (declare-const z Real)
+        (assert (= (+ x (* 3 y)) 2))
+        (assert (= (+ y z) 0))
+        (assert (= x 1))
+        (check-sat)
+        (get-value (x y z))
+        (check-sat-assuming ((>= z 0)))
+        (get-unsat-assumptions)
+        (check-sat)
+        (get-value (y z))
+        (push 1)
+        (assert (< y (/ 1 3)))
+        (check-sat)
+        (pop 1)
+        (check-sat)")?;
+    assert_eq!(
+        out.trim(),
+        "sat\n((x 1.0) (y (/ 1.0 3.0)) (z (- (/ 1.0 3.0))))\nunsat\n((>= z 0))\nsat\n((y (/ 1.0 3.0)) (z (- (/ 1.0 3.0))))\nunsat\nsat"
+    );
+    Ok(())
+}
+
+#[test]
+fn finite_domains_require_integrality_and_leave_open_branches_to_search() -> Result<(), Error> {
+    let out = run("(set-logic QF_LIA)
+        (declare-const x Int)
+        (declare-const y Int)
+        (declare-const z Int)
+        (declare-const p Bool)
+        (assert (= x 3))
+        (assert (or (= y 1) (= y 2)))
+        (assert (= (* 2 z) (+ x y)))
+        (check-sat)
+        (get-value (x y z))
+        (check-sat-assuming ((= y 2)))
+        (check-sat-assuming ((not (= z 2))))
+        (check-sat)
+        (push 1)
+        (assert (ite p (= y 2) (= z 2)))
+        (check-sat)
+        (get-value (z p))
+        (pop 1)
+        (reset)
+        (set-logic QF_LIA)
+        (declare-const x Int)
+        (declare-const y Int)
+        (assert (= (+ x y) 4))
+        (assert (> x 3))
+        (check-sat)
+        (check-sat-assuming ((> y 1)))
+        (check-sat)")?;
+    assert_eq!(
+        out.trim(),
+        "sat\n((x 3) (y 1) (z 2))\nunsat\nunsat\nsat\nsat\n((z 2) (p false))\nsat\nunsat\nsat"
+    );
+    Ok(())
+}

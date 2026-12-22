@@ -27,7 +27,11 @@ impl Value {
     fn add_multiple(self, factor: Number, other: Self) -> Result<Self> {
         Ok(Self {
             a: self.a.add_product(factor, other.a)?,
-            b: self.b.add_product(factor, other.b)?,
+            b: if other.b.num == 0 {
+                self.b
+            } else {
+                self.b.add_product(factor, other.b)?
+            },
         })
     }
     fn divide(self, c: Number) -> Result<Self> {
@@ -343,14 +347,19 @@ impl Tableau {
         work.charge(expr.len())?;
         let inv = Number::ONE.divide(coefficient)?;
         let neg = inv.negate()?;
-        for (v, c) in &mut expr {
-            if *v == x {
-                (*v, *c) = (y, inv);
-            } else {
+        // Only one variable changes. Move that entry to its ordered
+        // position instead of sorting every coefficient on each pivot.
+        let ix = expr
+            .binary_search_by_key(&x, |&(v, _)| v)
+            .expect("entering column");
+        expr.remove(ix);
+        if neg != Number::ONE {
+            for (_, c) in &mut expr {
                 *c = c.times(neg)?;
             }
         }
-        expr.sort_unstable_by_key(|&(v, _)| v);
+        let iy = expr.partition_point(|&(v, _)| v < y);
+        expr.insert(iy, (y, inv));
         self.columns[y].insert(r);
         let column = std::mem::take(&mut self.columns[x]);
         for j in column.rows() {
@@ -370,6 +379,39 @@ impl Tableau {
         Ok(())
     }
 
+    /// Favor a large violation in a short row. The approximate score is
+    /// only a priority. Both feasibility and every explanation still use
+    /// exact arithmetic, including strict bounds. Restrict the scan so
+    /// choosing a pivot stays cheap on large systems.
+    fn pop_pending(&mut self, rank: bool, work: &mut Work<'_>) -> Result<Option<usize>> {
+        if !rank || self.pending.len() < 2 {
+            return Ok(self.pending.pop_first());
+        }
+        const WINDOW: usize = 16;
+        work.charge(self.pending.len().min(WINDOW))?;
+        let score = |&&z: &&usize| {
+            let Some((_, bound)) = self.violation(z) else {
+                // Discard stale entries before scoring more rows.
+                return (std::cmp::Reverse(u64::MAX), 0);
+            };
+            let r = self.basic[z].expect("nonbasic values are in bounds");
+            let len = self.rows[r].terms.len();
+            let approx = |n: Number| n.num as f64 / n.den as f64;
+            let gap = (approx(self.values[z].a) - approx(bound.value.a)).abs();
+            let magnitude = gap / (len + 1) as f64;
+            // Positive finite scores have the same ordering as their bits.
+            (std::cmp::Reverse(magnitude.to_bits()), len)
+        };
+        let z = *self
+            .pending
+            .iter()
+            .take(WINDOW)
+            .min_by_key(score)
+            .expect("pending variables");
+        self.pending.remove(&z);
+        Ok(Some(z))
+    }
+
     fn repair(&mut self, work: &mut Work<'_>) -> Result<Option<Vec<Lit>>> {
         // On larger tableaux choose sparse columns first to limit
         // fill-in. Switch to Bland's rule for both variables after
@@ -379,7 +421,7 @@ impl Tableau {
         } else {
             0
         };
-        while let Some(y) = self.pending.pop_first() {
+        while let Some(y) = self.pop_pending(sparse > 0, work)? {
             work.step()?;
             let Some((increase, target)) = self.violation(y) else {
                 continue;
@@ -553,12 +595,7 @@ mod tests {
     #[test]
     fn reversible_pivots_and_conflict_reasons_match_projection() {
         let mut rng = Rng(8107123);
-        let mut work = Work {
-            conflicts: 0,
-            propagations: 0,
-            limit: u64::MAX,
-            deadline: None,
-        };
+        let mut work = Work::new(u64::MAX, None);
         for _ in 0..320 {
             let mut tab = Tableau::new(3);
             let mut atoms = Vec::new();

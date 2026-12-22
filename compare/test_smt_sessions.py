@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from smt_sessions import Session, arithmetic_sessions, function_sessions, measure, sessions, trial
+from smt_sessions import Session, arithmetic_sessions, array_sessions, function_sessions, measure, sessions, trial
 
 
 class SmtSessions(unittest.TestCase):
@@ -32,6 +32,15 @@ class SmtSessions(unittest.TestCase):
         cases = list(function_sessions())
         self.assertEqual(len(cases), 15)
         all_cases = [*sessions(), *arithmetic_sessions(), *cases]
+        self.assertEqual(len({case.name for case in all_cases}), len(all_cases))
+        for case in cases:
+            self.assertEqual(case.text().count("(check-sat"), len(case.expected()))
+            self.assertLessEqual(set(case.answers), {"s", "u"})
+
+    def test_array_workloads_count_scopes_and_assumptions(self):
+        cases = list(array_sessions())
+        self.assertEqual(len(cases), 8)
+        all_cases = [*sessions(), *arithmetic_sessions(), *function_sessions(), *cases]
         self.assertEqual(len({case.name for case in all_cases}), len(all_cases))
         for case in cases:
             self.assertEqual(case.text().count("(check-sat"), len(case.expected()))

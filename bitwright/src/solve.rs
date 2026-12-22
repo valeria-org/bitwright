@@ -48,6 +48,8 @@
 mod clauses;
 pub(crate) mod domains;
 mod equality;
+#[cfg(feature = "smtlib")]
+pub(crate) use equality::array_partition;
 mod order;
 mod witness;
 

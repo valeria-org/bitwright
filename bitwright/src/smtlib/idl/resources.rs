@@ -462,12 +462,7 @@ mod tests {
     }
 
     fn work() -> Work<'static> {
-        Work {
-            conflicts: 0,
-            propagations: 0,
-            limit: 10_000_000,
-            deadline: None,
-        }
+        Work::new(10_000_000, None)
     }
 
     #[test]

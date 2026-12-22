@@ -235,6 +235,75 @@ def function_sessions():
         yield Session(f"{tag}-predicate", logic, pred, "sus")
 
 
+def array_sessions():
+    arr = "(Array Int Int)"
+    a = f"(declare-const a {arr})"
+
+    # Reads from a long chain of writes at translated indices.
+    writes = "a"
+    for i in range(64):
+        writes = f"(store {writes} (+ x0 {i}) {i + 1})"
+    yield Session("array-stores64", "QF_ALIA", [
+        a, *declarations(1, "Int"), f"(define-const b {arr} {writes})",
+        "(assert (distinct (select b x0) 1))",
+    ], "u")
+
+    # The observed value depends on which write was last.
+    base = [a, *declarations(3, "Int")]
+    yield Session("array-alias", "QF_ALIA", [
+        *base, "(assert (= (select (store (store a x0 1) x1 2) x2) 1))",
+        "(check-sat)", "(check-sat-assuming ((= x1 x2)))",
+        "(check-sat-assuming ((= x0 x2) (distinct x0 x1)))", "(check-sat)",
+    ], "suss")
+
+    # Only the modified index can distinguish these arrays.
+    witness = [*base, f"(define-const b {arr} (store a x0 42))",
+               "(assert (distinct (select b x1) (select a x1)))", "(check-sat)"]
+    for i in range(1, 25):
+        witness += ["(push 1)", f"(assert (= x1 (+ x0 {i})))", "(check-sat)",
+                    "(pop 1)", "(check-sat)"]
+    yield Session("array-witness", "QF_ALIA", witness, "s" + "us" * 24)
+
+    # Choose one update per step. No update may change the observed cell.
+    path = [*base, "(assert (distinct x0 x1))", "(assert (= (select a x0) 3))"]
+    prev = "a"
+    for i in range(20):
+        nxt = f"a{i}"
+        path += [f"(declare-const p{i} Bool)", f"(declare-const {nxt} {arr})",
+                 f"(assert (= {nxt} (ite p{i} (store {prev} x1 {i}) {prev})))"]
+        prev = nxt
+    path += ["(check-sat)", f"(check-sat-assuming ((distinct (select {prev} x0) 3)))",
+             "(check-sat)"]
+    yield Session("array-choices", "QF_ALIA", path, "sus")
+
+    repeat = [*base, f"(declare-const b {arr})", "(assert (= b (store a x0 7)))"]
+    repeat += [f"(assert (= (select b (+ x0 {i})) {i + 7}))" for i in range(24)]
+    yield Session("array-repeat", "QF_ALIA", repeat + ["(check-sat)"] * 40, "s" * 40)
+
+    # Swaps at disjoint pairs of indices commute.
+    def swap(name, source, i, j):
+        updated = f"(store (store {source} {i} (select {source} {j})) {j} (select {source} {i}))"
+        return f"(define-const {name} {arr} {updated})"
+
+    commute = [a, *declarations(4, "Int"), swap("b", "a", "x0", "x1"),
+               swap("c", "a", "x2", "x3"), swap("d", "b", "x2", "x3"),
+               swap("e", "c", "x0", "x1"), "(assert (distinct d e))",
+               "(check-sat)", "(check-sat-assuming ((distinct x0 x1 x2 x3)))", "(check-sat)"]
+    yield Session("array-swaps", "QF_AUFLIA", commute, "sus")
+
+    # An uninterpreted function respects equality of the whole array.
+    yield Session("array-arg", "QF_AUFLIA", [
+        *base, f"(declare-fun f ({arr}) Int)",
+        "(assert (distinct (f a) (f (store a x0 x1))))", "(check-sat)",
+        "(check-sat-assuming ((= (select a x0) x1)))", "(check-sat)",
+    ], "sus")
+    yield Session("array-result", "QF_AUFLIA", [
+        *base, f"(declare-fun g (Int) {arr})",
+        "(assert (= (select (g x0) x2) 1))", "(assert (= (select (g x1) x2) 2))",
+        "(check-sat)", "(check-sat-assuming ((= x0 x1)))", "(check-sat)",
+    ], "sus")
+
+
 def child_seconds():
     import resource
 
@@ -305,7 +374,7 @@ def main():
     parser.add_argument("--z3", help="Optional reference executable")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=5)
-    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "all"], default="default")
+    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "all"], default="default")
     parser.add_argument("--cpu", action="store_true", help="Use child process CPU seconds on Linux")
     parser.add_argument("--jsonl", type=Path)
     args = parser.parse_args()
@@ -320,6 +389,8 @@ def main():
         cases.extend(arithmetic_sessions())
     if args.suite in ("functions", "all"):
         cases.extend(function_sessions())
+    if args.suite in ("arrays", "all"):
+        cases.extend(array_sessions())
     commands = {"candidate": [args.candidate, "solve"]}
     if args.baseline:
         commands["baseline"] = [args.baseline, "solve"]

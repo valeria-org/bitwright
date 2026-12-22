@@ -43,7 +43,9 @@ pub struct Summary {
 /// An explicit `set-logic` before declarations selects integer or real difference
 /// constraints (`QF_IDL`, `QF_RDL`) or linear arithmetic (`QF_LIA`, `QF_LRA`).
 /// Add uninterpreted functions and sorts with `QF_UFIDL`, `QF_UFLIA` or
-/// `QF_UFLRA`. These sessions allow Boolean combinations of constraints, scoped
+/// `QF_UFLRA`. Use `QF_ALIA` for linear integer arithmetic with arrays of sort
+/// `(Array Int Int)` or `QF_AUFLIA` to include functions over those arrays.
+/// These sessions allow Boolean combinations of constraints, scoped
 /// assertions, assumptions, models and cores. Numbers use checked 128-bit
 /// rational arithmetic. Scaled difference bounds must fit signed 89-bit
 /// integers. Numeric optimization and Lean proofs in these logics are unsupported.
@@ -417,6 +419,8 @@ impl<'a> Session<'a> {
                                 | "QF_UFIDL"
                                 | "QF_UFLIA"
                                 | "QF_UFLRA"
+                                | "QF_ALIA"
+                                | "QF_AUFLIA"
                         )
                     ) =>
             {
@@ -433,13 +437,14 @@ impl<'a> Session<'a> {
                 let real = matches!(sx.sym(args[0]), Some("QF_RDL" | "QF_LRA" | "QF_UFLRA"));
                 let linear = matches!(
                     sx.sym(args[0]),
-                    Some("QF_LIA" | "QF_LRA" | "QF_UFLIA" | "QF_UFLRA")
+                    Some("QF_LIA" | "QF_LRA" | "QF_UFLIA" | "QF_UFLRA" | "QF_ALIA" | "QF_AUFLIA")
                 );
                 self.env.arithmetic = Some(Box::new(super::import::arithmetic::Theory::new(
                     real,
                     linear,
                     sx.sym(args[0])
-                        .is_some_and(|name| name.starts_with("QF_UF")),
+                        .is_some_and(|name| name.starts_with("QF_UF") || name == "QF_AUFLIA"),
+                    matches!(sx.sym(args[0]), Some("QF_ALIA" | "QF_AUFLIA")),
                 )));
                 Ok(None)
             }
@@ -579,6 +584,13 @@ impl<'a> Session<'a> {
                 }
                 if let Some(theory) = &self.env.arithmetic {
                     let sort = if theory.real { "Real" } else { "Int" };
+                    for (name, value) in theory.array_bindings() {
+                        let _ = write!(
+                            text,
+                            "\n  (define-fun {} () (Array Int Int) {value})",
+                            Symbol(name)
+                        );
+                    }
                     for (name, value) in theory.model() {
                         if let Val::Abstract(i, id) = self.env.globals[name].0 {
                             let s = SortText(Sort::Free(id), &self.env.sort_journal);
@@ -642,7 +654,10 @@ impl<'a> Session<'a> {
                     }
                     if matches!(
                         val,
-                        Val::ArrNode(..) | Val::Arithmetic(_) | Val::Abstract(..)
+                        Val::ArrNode(..)
+                            | Val::Arithmetic(_)
+                            | Val::Abstract(..)
+                            | Val::IntArray(_)
                     ) {
                         let zero = self.cx.bool(false)?;
                         vals.push((t, val, zero));
@@ -671,6 +686,16 @@ impl<'a> Session<'a> {
                 }
                 let mut parts = Vec::with_capacity(terms.len());
                 for (k, (t, val, e)) in vals.into_iter().enumerate() {
+                    if let Val::IntArray(i) = val {
+                        let value = self
+                            .env
+                            .arithmetic
+                            .as_ref()
+                            .expect("integer arrays")
+                            .array_text(self.cx, &self.solver, i)?;
+                        parts.push(format!("({} {value})", sx.text(t)));
+                        continue;
+                    }
                     if let Val::Abstract(i, sort) = val {
                         let value = self
                             .env
@@ -924,9 +949,10 @@ impl<'a> Session<'a> {
         if self.objectives.is_empty() {
             let status = if let Some(theory) = &mut self.env.arithmetic {
                 let mut work = Work::new(self.solver.config().prove.max_propagations, deadline);
-                if theory.applications() == 0 {
+                if !theory.needs_interpretation() {
                     theory.check(self.cx, &mut self.solver, assumptions, &mut work)?
                 } else {
+                    work.refine(theory);
                     self.check_functions(assumptions, &mut work)
                 }
             } else {
@@ -976,15 +1002,25 @@ impl<'a> Session<'a> {
                 if status != Status::Sat {
                     return Ok(status);
                 }
+                let mark = t.mark();
                 let mut state = State::new(self.cx, &mut self.env);
-                let lemmas = match state.congruence(&self.solver, work, max_conflicts) {
-                    Ok(lemmas) => lemmas,
-                    Err(why) => return Ok(self.solver.arithmetic_unknown(why)),
+                let result = state.refine(&mut self.solver, assumptions, work, max_conflicts);
+                let lemmas = match result {
+                    Ok(lemmas) if !work.expired() => lemmas,
+                    other => {
+                        self.env.out.assertions.clear();
+                        self.env
+                            .arithmetic
+                            .as_mut()
+                            .expect("arithmetic")
+                            .forget(mark);
+                        return Ok(self
+                            .solver
+                            .arithmetic_unknown(other.err().unwrap_or(Unknown::Deadline)));
+                    }
                 };
-                if work.expired() {
-                    return Ok(self.solver.arithmetic_unknown(Unknown::Deadline));
-                }
-                if lemmas.is_empty() {
+                let added = self.sides()?;
+                if !added && lemmas.is_empty() {
                     return Ok(Status::Sat);
                 }
                 for lemma in lemmas {
@@ -1275,6 +1311,7 @@ impl fmt::Display for SortText<'_> {
             Sort::Bool => f.write_str("Bool"),
             Sort::Int => f.write_str("Int"),
             Sort::Real => f.write_str("Real"),
+            Sort::IntArray => f.write_str("(Array Int Int)"),
             Sort::Rm => f.write_str("RoundingMode"),
             Sort::Fp(format) => write!(f, "(_ FloatingPoint {} {})", format.eb(), format.sb()),
             Sort::Bv(w) => write!(f, "(_ BitVec {})", w.bits()),

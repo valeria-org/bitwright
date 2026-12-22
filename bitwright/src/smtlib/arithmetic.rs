@@ -10,10 +10,14 @@ use crate::prove::Unknown;
 use crate::solve::{DecidedBy, Solver, Status};
 use std::rc::Rc;
 
+#[path = "integer_arrays.rs"]
+mod arrays;
 #[path = "boolean.rs"]
 mod boolean;
 #[path = "division.rs"]
 mod division;
+#[path = "equations.rs"]
+mod equations;
 #[path = "functions.rs"]
 mod functions;
 #[path = "idl.rs"]
@@ -206,6 +210,7 @@ pub(crate) struct Mark {
     atoms: usize,
     quotients: usize,
     applications: usize,
+    arrays: arrays::Mark,
 }
 
 #[derive(Default)]
@@ -221,6 +226,7 @@ pub(crate) struct Theory {
     pub(crate) real: bool,
     linear: bool,
     functions: Option<functions::Functions>,
+    arrays: Option<Box<arrays::Arrays>>,
     /// Nonempty only for a verified numeric witness, including position
     /// zero for the origin. Direct refutations leave both halves of the
     /// last model intact. Clear this before any Boolean-only search.
@@ -228,11 +234,12 @@ pub(crate) struct Theory {
 }
 
 impl Theory {
-    pub(crate) fn new(real: bool, linear: bool, functions: bool) -> Self {
+    pub(crate) fn new(real: bool, linear: bool, functions: bool, arrays: bool) -> Self {
         Self {
             real,
             linear,
             functions: functions.then(Default::default),
+            arrays: arrays.then(Default::default),
             ..Self::default()
         }
     }
@@ -244,10 +251,14 @@ impl Theory {
             atoms: self.atoms.len(),
             quotients: self.quotients.len(),
             applications: self.applications(),
+            arrays: self.arrays.as_ref().map(|a| a.mark()).unwrap_or_default(),
         }
     }
 
     pub(crate) fn forget(&mut self, mark: Mark) {
+        if let Some(a) = &mut self.arrays {
+            a.forget(mark.arrays);
+        }
         if let Some(f) = &mut self.functions {
             f.forget(mark.applications);
         }
@@ -324,6 +335,11 @@ pub(in crate::smtlib) struct Work<'a> {
     propagations: u64,
     limit: u64,
     deadline: Option<Deadline<'a>>,
+    // Private to one check. Its assumptions stay fixed and the only
+    // change to the context is the addition of proved theory lemmas.
+    incremental: bool,
+    spread_indices: bool,
+    circuit: Option<Box<boolean::Saved>>,
 }
 
 impl<'a> Work<'a> {
@@ -333,7 +349,15 @@ impl<'a> Work<'a> {
             propagations: 0,
             limit,
             deadline,
+            incremental: false,
+            spread_indices: false,
+            circuit: None,
         }
+    }
+
+    pub(in crate::smtlib) fn refine(&mut self, t: &Theory) {
+        self.incremental = !t.real;
+        self.spread_indices = self.incremental && t.has_arrays();
     }
 
     pub(in crate::smtlib) fn expired(&self) -> bool {
@@ -559,6 +583,9 @@ impl Theory {
         if work.expired() {
             return Ok(solver.arithmetic_unknown(Unknown::Deadline));
         }
+        if let Some(a) = &mut self.arrays {
+            a.clear_candidate();
+        }
         // Assertions, pop and reset invalidate the solver's last outcome.
         // Reusing a refutation also requires identical ordered assumptions.
         if solver.status() == Some(&Status::Unsat) && self.conflict.as_deref() == Some(assumptions)
@@ -598,6 +625,11 @@ impl Theory {
         let mut ps = solver.assertions().to_vec();
         ps.extend_from_slice(assumptions);
         let cfg = solver.config().prove;
+        if self.has_arrays()
+            && let Some(status) = self.try_partition(cx, solver, &ps, work)?
+        {
+            return Ok(status);
+        }
         if let Some(status) = self.try_finite(cx, solver, &ps, work)? {
             return Ok(status);
         }

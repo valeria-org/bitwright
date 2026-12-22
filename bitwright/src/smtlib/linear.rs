@@ -64,7 +64,7 @@ pub(super) fn solve(
     loop {
         let plan = plan.as_ref().filter(|_| !limits.retried);
         let roots = plan.map_or(ps, |p| &p.roots);
-        let Some(mut encoding) = boolean::encode(cx, roots, active, work, cap)? else {
+        let Some(mut encoding) = boolean::encode(cx, roots, active, work, cap, false)? else {
             return Err(Unknown::Unsupported(
                 "unsupported Boolean structure in arithmetic".into(),
             ));

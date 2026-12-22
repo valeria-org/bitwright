@@ -145,6 +145,8 @@ quantifier-free fragments. Use `reset` to change logic.
 | `QF_UFIDL` | `Int` | `(<= (- (finish task) start) 8)` |
 | `QF_UFLIA` | `Int` | `(= (+ (cost a) (* 2 (cost b))) 17)` |
 | `QF_UFLRA` | `Real` | `(< (price item) (/ 7 2))` |
+| `QF_ALIA` | `Int`, `(Array Int Int)` | `(= (select a i) (+ i 1))` |
+| `QF_AUFLIA` | `Int`, `(Array Int Int)` | `(= (select (f i) j) 5)` |
 
 Each supports Boolean combinations, `push`, `pop`, `check-sat-assuming`,
 named assertions, cores, models and value queries. The numeric solvers
@@ -196,6 +198,44 @@ a new check before the model can be read. Use `reset` to change logics.
 All numeric bounds on the selected logic still apply. In `QF_UFIDL`,
 comparing two argument expressions may require a constraint outside
 difference logic. Such a refinement can leave the answer `unknown`.
+
+#### Integer arrays
+
+Use `QF_ALIA` for linear integer arithmetic with arrays of sort
+`(Array Int Int)`. Use `QF_AUFLIA` to include uninterpreted functions
+and predicates. This is a solver session feature. Array operations include
+`select`, `store`, `ite`, equality and `distinct`. Bitwright also accepts
+`((as const (Array Int Int)) 0)` for the array whose entries are all zero.
+
+```smt2
+(set-logic QF_ALIA)
+(declare-const a (Array Int Int))
+(declare-const i Int)
+(declare-const j Int)
+(assert (= (select a i) 4))
+(define-const b (Array Int Int) (store a j 9))
+(check-sat)
+(check-sat-assuming ((distinct i j) (= (select b i) 9)))
+(check-sat-assuming ((= i j)))
+(get-value ((select b i)))
+```
+
+The answers are `sat`, `unsat`, `sat` and `(((select b i) 9))`. The
+first assumption query writes at a different index, so the read at `i`
+still returns 4. In the next query both indices coincide and the write
+determines the answer.
+
+An array model contains a default integer and a finite set of updates.
+Equality covers every index. Two arrays may differ at an index that never
+appears in a user assertion. The solver can introduce a private index to
+witness this difference. When it follows a chain of writes and equalities
+to a contradiction, it records the conditions that made the read follow
+that path. New assumptions can change the path.
+
+Array arguments and results of functions use the same interpretation in
+`check-sat`, `get-model` and `get-value`. Nested arrays, arrays of reals
+and quantified constraints are outside this fragment. Large combinations
+of symbolic indices and choices can exhaust the work limit.
 
 #### Difference constraints
 

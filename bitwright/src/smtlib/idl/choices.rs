@@ -426,12 +426,7 @@ mod tests {
                 let at = |i: u32| ((x >> i) & 3i128) - 1;
                 valid(&[0, at(0), at(2), at(4), at(6)])
             });
-            let mut work = Work {
-                conflicts: 0,
-                propagations: 0,
-                limit: 1000000,
-                deadline: None,
-            };
+            let mut work = Work::new(1000000, None);
             match ps.solve(5, &mut work, 10000).unwrap() {
                 ResultOfCheck::Model(m) => assert!(possible && valid(&m)),
                 ResultOfCheck::Conflict(_) => assert!(!possible),

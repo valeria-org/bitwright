@@ -211,6 +211,7 @@ fn run(
 ) -> Result<Option<Vec<bool>>, Unknown> {
     let mut dense = closure::Closure::new(graph, edges, work)?;
     let initial = work.conflicts;
+    let (c0, p0) = (sat.conflicts, sat.propagations);
     let limits = Limits {
         conflicts: max_conflicts.saturating_sub(initial),
         propagations: work.limit.saturating_sub(work.propagations),
@@ -241,8 +242,8 @@ fn run(
         }
         Ok::<_, Unknown>(None)
     })?;
-    work.conflicts = initial + sat.conflicts;
-    work.charge((sat.propagations - previous) as usize)?;
+    work.conflicts = initial + (sat.conflicts - c0);
+    work.charge((sat.propagations - p0 - previous) as usize)?;
     match answer {
         sat::Answer::Sat(v) => {
             if let Some(matrix) = dense {
@@ -271,7 +272,7 @@ pub(super) fn mixed(
         mut sat,
         bounds,
         symbols,
-    } = match boolean::encode(cx, ps, active, work, cap) {
+    } = match boolean::encode(cx, ps, active, work, cap, true) {
         Err(why) => return Some(Err(why)),
         Ok(input) => input?,
     };
@@ -284,21 +285,33 @@ pub(super) fn mixed(
             })
         })
         .collect();
-    let mut graph = Graph::new(vec![0; n], &[]);
-    Some(
-        run(&mut graph, &mut sat, &edges, work, max_conflicts).map(|result| {
-            if let Some(bits) = result {
-                let origin = graph.values[0];
-                for v in &mut graph.values {
-                    *v -= origin;
-                }
-                let m = boolean::model(&symbols, &bits);
-                (ResultOfCheck::Model(graph.values), m)
-            } else {
-                (ResultOfCheck::Conflict((0..ps.len()).collect()), Vec::new())
+    // No edge is active yet. Any initial potential is feasible.
+    // Different starting values avoid accidental aliases at zero
+    // between otherwise unrelated array indices.
+    let first = if work.spread_indices {
+        (0..n).map(|i| i as i128).collect()
+    } else {
+        vec![0; n]
+    };
+    let mut graph = Graph::new(first, &[]);
+    let result = run(&mut graph, &mut sat, &edges, work, max_conflicts);
+    if let Some(cache) = &mut work.circuit
+        && matches!(result, Ok(Some(_)))
+    {
+        cache.sat = Some(sat);
+    }
+    Some(result.map(|result| {
+        if let Some(bits) = result {
+            let origin = graph.values[0];
+            for v in &mut graph.values {
+                *v -= origin;
             }
-        }),
-    )
+            let m = boolean::model(&symbols, &bits);
+            (ResultOfCheck::Model(graph.values), m)
+        } else {
+            (ResultOfCheck::Conflict((0..ps.len()).collect()), Vec::new())
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -308,12 +321,7 @@ mod tests {
     use crate::testutil::Rng;
 
     fn work() -> Work<'static> {
-        Work {
-            deadline: None,
-            propagations: 0,
-            conflicts: 0,
-            limit: 10_000_000,
-        }
+        Work::new(10_000_000, None)
     }
 
     #[test]

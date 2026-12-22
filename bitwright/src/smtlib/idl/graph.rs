@@ -123,12 +123,7 @@ mod tests {
     use crate::testutil::Rng;
 
     fn work(limit: u64) -> Work<'static> {
-        Work {
-            conflicts: 0,
-            propagations: 0,
-            limit,
-            deadline: None,
-        }
+        Work::new(limit, None)
     }
 
     #[test]

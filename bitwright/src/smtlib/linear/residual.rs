@@ -227,12 +227,7 @@ mod tests {
     #[test]
     fn bounded_inequalities_match_exhaustive_integer_solutions() {
         let mut rng = Rng(781803);
-        let mut work = Work {
-            conflicts: 0,
-            propagations: 0,
-            limit: u64::MAX,
-            deadline: None,
-        };
+        let mut work = Work::new(u64::MAX, None);
         let mut cases = [0; 2];
         for _ in 0..5000 {
             let [a, b, c, d, h, k] = std::array::from_fn(|_| rng.below(11) as i128 - 5);

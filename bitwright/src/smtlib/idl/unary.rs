@@ -409,12 +409,7 @@ mod tests {
                 }
             }
             let possible = enumerate(&d, &mut Vec::new());
-            let mut work = Work {
-                conflicts: 0,
-                propagations: 0,
-                limit: 10_000_000,
-                deadline: None,
-            };
+            let mut work = Work::new(10_000_000, None);
             match solve(&d, &mut work, 10000).unwrap() {
                 Answer::Conflict => assert!(!possible),
                 Answer::Starts(s) => assert!(possible && valid(&d, &s)),

@@ -2,6 +2,24 @@
 use super::{Context, Expr, Unknown, Work};
 use crate::{BitVec, SymbolKey, hash::IdMap, prove::sat};
 
+use crate::hash::IdSet;
+use crate::prove::{
+    aig::{Aig, Cnf},
+    blast::Bits,
+};
+
+/// Only a growing set of integer difference constraints can resume this
+/// circuit. Every old SAT variable keeps its meaning. New occurrences
+/// may add a polarity to an atom but never remove an old implication.
+pub(super) struct Saved {
+    graph: Aig,
+    bits: IdMap<u32, Bits>,
+    inputs: Vec<(u32, Bits)>,
+    cnf: Cnf,
+    asserted: IdSet<u32>,
+    pub(super) sat: Option<sat::Solver>,
+}
+
 pub(super) struct Encoding {
     pub(super) sat: sat::Solver,
     /// For each SAT literal, the bound required when it becomes true.
@@ -53,9 +71,10 @@ pub(super) fn encode<T>(
     active: &[(T, Expr)],
     work: &mut Work<'_>,
     cap: usize,
+    incremental: bool,
 ) -> Result<Option<Encoding>, Unknown> {
     use crate::expr::OpCode;
-    use crate::prove::{Blaster, aig::Cnf};
+    use crate::prove::Blaster;
     let nodes: Vec<_> = ps.iter().map(|p| p.index()).collect();
     let order = cx.post_order_ids(&nodes);
     if order.len() > cap
@@ -80,18 +99,50 @@ pub(super) fn encode<T>(
     }
     work.charge(order.len())?;
     let signs = polarities(cx, &nodes, &order);
-    let mut b = Blaster::new(cx, cap);
+    let keep = incremental && work.incremental;
+    let mut asserted = IdSet::default();
+    let mut resume = None;
+    let mut b = if keep && let Some(previous) = work.circuit.take() {
+        let Saved {
+            graph,
+            bits,
+            inputs,
+            cnf,
+            asserted: old,
+            sat,
+        } = *previous;
+        let current: IdSet<_> = nodes.iter().copied().collect();
+        if old.is_subset(&current)
+            && let Some(sat) = sat
+        {
+            resume = Some((sat, cnf));
+            asserted = old;
+            Blaster::resume(cx, graph, bits, inputs, vec![], Default::default(), cap)
+        } else {
+            Blaster::new(cx, cap)
+        }
+    } else {
+        Blaster::new(cx, cap)
+    };
     let mut roots = Vec::new();
-    for v in nodes {
+    for &v in &nodes {
         roots.push(b.blast(v).map_err(|_| work.budget())?[0]);
     }
     // Even an input that was folded out of the circuit must have a
     // consistent value in the arithmetic assignment and the Boolean model.
     roots.extend(b.symbols.iter().map(|(_, bits)| bits[0]));
-    let mut sat = sat::Solver::new();
-    let mut cnf = Cnf::encode(&b.g, &roots, &mut sat, false);
-    for &r in &roots[..ps.len()] {
-        cnf.assert(r, &mut sat);
+    let (mut sat, mut cnf) = if let Some((mut sat, mut cnf)) = resume {
+        cnf.extend(&b.g, &roots, &mut sat, false);
+        (sat, cnf)
+    } else {
+        let mut sat = sat::Solver::new();
+        let cnf = Cnf::encode(&b.g, &roots, &mut sat, false);
+        (sat, cnf)
+    };
+    for (&id, &r) in nodes.iter().zip(&roots) {
+        if !keep || asserted.insert(id) {
+            cnf.assert(r, &mut sat);
+        }
     }
     let atoms: IdMap<_, _> = active
         .iter()
@@ -119,6 +170,17 @@ pub(super) fn encode<T>(
             };
             symbols.push((key.clone(), l));
         }
+    }
+    if keep {
+        let (graph, bits, inputs, _, _, _) = b.into_parts();
+        work.circuit = Some(Box::new(Saved {
+            graph,
+            bits,
+            inputs,
+            cnf,
+            asserted,
+            sat: None,
+        }));
     }
     Ok(Some(Encoding {
         sat,

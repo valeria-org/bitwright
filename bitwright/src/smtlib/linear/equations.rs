@@ -149,12 +149,7 @@ mod tests {
     #[test]
     fn integer_equation_elimination_matches_cramers_rule_and_preserves_known_points() {
         let mut r = Rng(139581);
-        let mut work = Work {
-            conflicts: 0,
-            propagations: 0,
-            limit: u64::MAX,
-            deadline: None,
-        };
+        let mut work = Work::new(u64::MAX, None);
         for iteration in 0..5000 {
             let mut draw = || r.below(25) as i128 - 12;
             let mut matrix: [[i128; 3]; 3] =

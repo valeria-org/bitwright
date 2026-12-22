@@ -82,6 +82,52 @@ impl Points {
             }
         }
         let (width, element) = sort?;
+        // An expanded read-over-write can mention a key only in the
+        // guard of an ite. An index can also be equal to a fresh name
+        // introduced for a function result. Close these names under
+        // asserted equality before separating indices from cell data.
+        let simple = |id| {
+            let n = cx.node(id);
+            n.width == width.bits() && matches!(n.op, OpCode::Sym | OpCode::Const)
+        };
+        let mut add = |v, ids: &mut Vec<u32>| -> Option<()> {
+            if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(v) {
+                if ids.len() >= 128 {
+                    return None;
+                }
+                slot.insert(ids.len());
+                ids.push(v);
+            }
+            Some(())
+        };
+        for &id in order {
+            let n = cx.node(id);
+            if matches!(n.op, OpCode::Select | OpCode::ArrIte) {
+                let c = cx.node(n.a);
+                if matches!(c.op, OpCode::Eq | OpCode::Ne) && simple(c.a) && simple(c.b) {
+                    add(c.a, &mut ids)?;
+                    add(c.b, &mut ids)?;
+                }
+            }
+        }
+        let mut neighbors: IdMap<u32, Vec<u32>> = IdMap::default();
+        for t in tests
+            .iter()
+            .filter(|t| t.equal && !t.array && simple(t.a) && simple(t.b))
+        {
+            neighbors.entry(t.a).or_default().push(t.b);
+            neighbors.entry(t.b).or_default().push(t.a);
+        }
+        let mut cursor = 0;
+        while cursor < ids.len() {
+            if let Some(more) = neighbors.get(&ids[cursor]) {
+                for &v in more {
+                    add(v, &mut ids)?;
+                }
+            }
+            cursor += 1;
+        }
+
         let mut labels: Vec<_> = (0..ids.len()).collect();
         let mut neq = Vec::new();
         tests.retain(|test| {
@@ -354,9 +400,84 @@ impl Cells {
     }
 }
 
+/// If a key occurs only in a disequality between two reads, it can
+/// choose any position at which the two arrays differ. There is no
+/// need to branch on its aliases. Keep both destination slots so the
+/// model also interprets any symbols defined by these reads.
+struct Witness {
+    point: usize,
+    reads: [(usize, usize); 2],
+}
+
+impl Program {
+    fn witnesses(&mut self, cx: &Context, points: &Points) -> Vec<Witness> {
+        if self.different.is_empty() {
+            return Vec::new();
+        }
+        let mut blocked: Vec<_> = points.apart.iter().map(|&v| v != 0).collect();
+        for id in &points.ids {
+            if cx.const_val(*id).is_some() {
+                blocked[points.class[id]] = true;
+            }
+        }
+        let mut loads = IdMap::default();
+        let mut count = vec![0usize; blocked.len()];
+        let mut used = vec![0u32; self.slots];
+        for &op in &self.ops {
+            match op {
+                Op::Load(dst, a, i) => {
+                    loads.insert(dst, (a, i));
+                    count[i] += 1;
+                }
+                Op::Store(_, _, i, v) => {
+                    blocked[i] = true;
+                    used[v] += 1;
+                }
+                Op::Fill(_, v) => used[v] += 1,
+                Op::Choose {
+                    a, b, i, j, array, ..
+                } => {
+                    blocked[i] = true;
+                    blocked[j] = true;
+                    if !array {
+                        used[a] += 1;
+                        used[b] += 1;
+                    }
+                }
+            }
+        }
+        for &(a, b, array) in self.equal.iter().chain(&self.different) {
+            if !array {
+                used[a] += 1;
+                used[b] += 1;
+            }
+        }
+        let mut witnesses = Vec::new();
+        self.different.retain(|&(a, b, array)| {
+            if !array
+                && used[a] == 1
+                && used[b] == 1
+                && let (Some(&(x, i)), Some(&(y, j))) = (loads.get(&a), loads.get(&b))
+                && i == j
+                && !blocked[i]
+                && count[i] == 2
+            {
+                witnesses.push(Witness {
+                    point: i,
+                    reads: [(a, x), (b, y)],
+                });
+                return false;
+            }
+            true
+        });
+        witnesses
+    }
+}
+
 struct Search<'a> {
     points: &'a Points,
     program: &'a Program,
+    witnesses: Vec<Witness>,
     order: Vec<usize>,
     position: Vec<usize>,
     members: Vec<u128>,
@@ -373,13 +494,15 @@ fn capacity(w: Width) -> usize {
 }
 
 impl<'a> Search<'a> {
-    fn new(points: &'a Points, program: &'a Program) -> Self {
+    fn new(points: &'a Points, program: &'a Program, witnesses: Vec<Witness>) -> Self {
         let n = points.apart.len();
         let mut order: Vec<_> = (0..n).collect();
+        order.retain(|&v| !witnesses.iter().any(|w| w.point == v));
         order.sort_unstable_by_key(|&i| (std::cmp::Reverse(points.apart[i].count_ones()), i));
         Self {
             points,
             program,
+            witnesses,
             order,
             position: vec![0; n],
             members: vec![0; n],
@@ -394,8 +517,12 @@ impl<'a> Search<'a> {
         self.left = self.left.checked_sub(1)?;
         let p = self.program;
         let size = used + usize::from(used < capacity(self.points.index));
-        let steps = p.ops.len() + size * (p.equal.len() + p.different.len()) + 1;
+        let steps =
+            p.ops.len() + size * (p.equal.len() + p.different.len() + self.witnesses.len()) + 1;
         meter.charge(Counter::PassWork, steps as u64).ok()?;
+        for w in &self.witnesses {
+            self.position[w.point] = 0;
+        }
         p.run(&mut self.values, &self.position, size);
         let value = &self.values;
         let cells = &mut self.cells;
@@ -410,6 +537,18 @@ impl<'a> Search<'a> {
                 .all(|j| cells.root(value[a + j]) == cells.root(value[b + j]))
             {
                 return Some(false);
+            }
+        }
+        for w in &self.witnesses {
+            let [(_, a), (_, b)] = w.reads;
+            let Some(k) = (0..size)
+                .find(|&k| cells.root(self.values[a + k]) != cells.root(self.values[b + k]))
+            else {
+                return Some(false);
+            };
+            self.position[w.point] = k;
+            for (dst, src) in w.reads {
+                self.values[dst] = self.values[src + k];
             }
         }
         self.used = used;
@@ -544,9 +683,10 @@ pub(super) fn attempt(
 ) -> Option<Decision> {
     let mut tests = tests(cx, es)?;
     let points = Points::read(cx, order, &mut tests)?;
-    let program = Program::read(cx, &points, &tests)?;
+    let mut program = Program::read(cx, &points, &tests)?;
     meter.charge(Counter::PassWork, program.slots as u64).ok()?;
-    let mut search = Search::new(&points, &program);
+    let witnesses = program.witnesses(cx, &points);
+    let mut search = Search::new(&points, &program, witnesses);
     if search.visit(0, 0, meter)? {
         let (model, arrays) = search.model(cx)?;
         Some((prove::IncrementalAnswer::Sat(model), Some(arrays)))
@@ -640,6 +780,85 @@ mod tests {
             }
         }
         assert!(counts.into_iter().all(|n| n > 40), "{counts:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn read_witnesses_obey_aliases_constants_exclusions_and_other_reads() -> Result<(), crate::Error>
+    {
+        let w = Width::W8;
+        let mut cx = Context::new();
+        let a = cx.array_symbol("a", w, w)?;
+        let b = cx.array_symbol("b", w, w)?;
+        let x = cx.symbol("x", w)?;
+        let y = cx.symbol("y", w)?;
+        let z = cx.symbol("z", w)?;
+        let alias = cx.symbol("alias", w)?;
+        let another = cx.symbol("another", w)?;
+        let data = cx.symbol("data", w)?;
+        let updated = cx.array_store(a, x, data)?;
+        let link = cx.array_eq(b, updated)?;
+        let mut differ = |k| {
+            let av = cx.array_select(a, k)?;
+            let bv = cx.array_select(b, k)?;
+            cx.cmp(CmpOp::Ne, av, bv)
+        };
+        let dy = differ(y)?;
+        let dz = differ(z)?;
+        let xy = cx.cmp(CmpOp::Ne, x, y)?;
+        let yz = cx.cmp(CmpOp::Ne, y, z)?;
+        let ya = cx.cmp(CmpOp::Eq, y, alias)?;
+        let aa = cx.cmp(CmpOp::Eq, alias, another)?;
+        let xa = cx.cmp(CmpOp::Ne, x, another)?;
+        let zero = cx.constant_u64(w, 0)?;
+        let at_zero = cx.cmp(CmpOp::Eq, y, zero)?;
+        let elsewhere = cx.cmp(CmpOp::Ne, x, zero)?;
+        for (es, expected) in [
+            (vec![link, dy, dz], true),
+            (vec![link, dy, xy], false),
+            (vec![link, dy, dz, yz], false),
+            (vec![link, dy, ya, aa], true),
+            (vec![link, dy, ya, aa, xa], false),
+            (vec![link, dy, at_zero, elsewhere], false),
+        ] {
+            let order = cx.post_order_ids(&es.iter().map(|e| e.index()).collect::<Vec<_>>());
+            let mut meter = Meter::new(Budget::default(), None);
+            let (r, arrays) = attempt(&cx, &es, &order, &mut meter).expect("index partition");
+            match r {
+                prove::IncrementalAnswer::Sat(m) => {
+                    assert!(expected);
+                    assert!(holds_with_arrays(&mut cx, &es, &m, &arrays.unwrap())?);
+                }
+                prove::IncrementalAnswer::Unsat(_) => assert!(!expected),
+                _ => unreachable!(),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_index_used_only_in_an_array_guard_keeps_its_class() -> Result<(), crate::Error> {
+        let mut cx = Context::new();
+        let w = Width::W8;
+        let x = cx.symbol("x", w)?;
+        let y = cx.symbol("y", w)?;
+        let z = cx.symbol("z", w)?;
+        let a = cx.array_symbol("a", w, w)?;
+        let b = cx.array_symbol("b", w, w)?;
+        let same = cx.cmp(CmpOp::Eq, x, y)?;
+        let selected = cx.array_ite(same, a, b)?;
+        let equals = cx.array_eq(selected, b)?;
+        let diff = cx.un(UnOp::Not, equals)?;
+        let xy = cx.cmp(CmpOp::Ne, x, y)?;
+        // This read introduces a third index, independent of the two guard operands.
+        let av = cx.array_select(a, z)?;
+        let bv = cx.array_select(b, z)?;
+        let ne = cx.cmp(CmpOp::Ne, av, bv)?;
+        let es = [diff, xy, ne];
+        let order = cx.post_order_ids(&es.map(|e| e.index()));
+        let mut meter = Meter::new(Budget::default(), None);
+        let (r, _) = attempt(&cx, &es, &order, &mut meter).expect("guarded partition");
+        assert!(matches!(r, prove::IncrementalAnswer::Unsat(_)));
         Ok(())
     }
 

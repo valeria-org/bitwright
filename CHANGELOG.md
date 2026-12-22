@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.40.0
+
+- Propagate fixed values through linear equations before simplex search. Recheck candidate assignments against the original assertions and temporary assumptions.
+- Choose sparse simplex pivots by scoring a small window of violated rows. Use exact rational arithmetic for all bound checks, updates, models and refutations.
+- Support integer arrays in `QF_ALIA` and `QF_AUFLIA` solver sessions. Array models describe every index, including those outside the reads and writes in the input. Uninterpreted functions can take and return arrays in `QF_AUFLIA`.
+- Track conditions on reads across stores and equal arrays. Skip conditional writes at unrelated indices and report conflicts with their index and branch conditions.
+- Reuse the Boolean search while adding integer difference constraints within one check. Keep its assumptions, budgets and learned clauses local to that check.
+- Extend the index partition solver to handle aliases, conditional indices and fresh distinguishing reads. Add eight integer array workloads to the [CLI comparison](compare/README.md#smt-lib-session-comparison).
+
 ## 0.39.0
 
 - Support ground functions and predicates with numeric, Boolean and uninterpreted arguments and results in `QF_UFIDL`, `QF_UFLIA` and `QF_UFLRA` sessions. Model queries use the same total function interpretations as the satisfiability check.

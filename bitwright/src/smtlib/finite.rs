@@ -1,4 +1,4 @@
-//! Bounded search for ground constraints with explicit finite domains.
+//! Propagate unconditional equations, optionally enumerating finite domains.
 //!
 //! Collect forced equations and disjunctions of equalities. A table entry
 //! is usable only when both the argument tuple and its value are known.
@@ -14,52 +14,9 @@ use crate::expr::OpCode;
 type Values = [Option<Number>];
 type Result<T> = core::result::Result<T, ()>;
 
-struct Problem<'a> {
-    cx: &'a Context,
-    t: &'a Theory,
-}
-
-#[derive(Clone, Copy)]
-struct Literal(u32, bool);
+use super::super::equations::{Literal, Problem};
 
 impl Problem<'_> {
-    fn signed(&self, l: Literal) -> Literal {
-        let n = self.cx.node(l.0);
-        if n.op == OpCode::Not {
-            Literal(n.a, !l.1)
-        } else {
-            l
-        }
-    }
-
-    fn split(&self, l: Literal, and: bool) -> Option<[Literal; 2]> {
-        let Literal(id, s) = self.signed(l);
-        let n = self.cx.node(id);
-        (n.op == if s == and { OpCode::And } else { OpCode::Or })
-            .then_some([Literal(n.a, s), Literal(n.b, s)])
-    }
-
-    fn bound(&self, l: Literal) -> Option<Atom> {
-        let Literal(id, s) = self.signed(l);
-        let n = self.cx.node(id);
-        if n.op != OpCode::Sym {
-            return None;
-        }
-        let (a, _, _) = &self.t.atoms[*self.t.by_symbol.get(&crate::SymbolId(n.a))?];
-        if s {
-            Some(a.clone())
-        } else {
-            a.opposite(self.t.real).ok()
-        }
-    }
-
-    fn equation(&self, l: Literal) -> Option<Atom> {
-        let [a, b] = self.split(l, true)?;
-        let (a, b) = (self.bound(a)?, self.bound(b)?);
-        (!a.strict && !b.strict && a.lower != b.lower && a.bound == b.bound && a.row == b.row)
-            .then_some(a)
-    }
-
     /// Keep a domain only if *all* disjuncts force the same variable.
     fn domain(&self, l: Literal, work: &mut Work<'_>) -> Option<(usize, Vec<Number>)> {
         let mut stack = vec![l];
@@ -338,7 +295,12 @@ enum Trial {
 
 impl Problem<'_> {
     fn rows(&self, initial: &Values, work: &mut Work<'_>) -> Result<Rows<'_>> {
-        let f = self.t.functions.as_ref().ok_or(())?;
+        let Some(f) = &self.t.functions else {
+            return Ok(Rows {
+                tables: HashMap::new(),
+                pending: Vec::new(),
+            });
+        };
         let mut tables: HashMap<Rc<str>, HashMap<Vec<Number>, Number>> = HashMap::new();
         let mut pending = Vec::new();
         for (call, result) in &f.calls {
@@ -410,7 +372,9 @@ impl Problem<'_> {
                 }
             }
         }
-        if domains.is_empty() {
+        // A single trial is enough when there are no domain choices.
+        // Leave unconstrained inequalities to the regular search.
+        if domains.is_empty() && !initial.iter().any(Option::is_some) {
             return Err(());
         }
         let cases = domains
@@ -432,7 +396,7 @@ impl Problem<'_> {
                 })
             })
             .collect();
-        if reads.is_empty() {
+        if reads.is_empty() && rules.is_empty() && domains.is_empty() {
             return Err(());
         }
         let plan = Plan {
@@ -521,11 +485,7 @@ impl Theory {
         ps: &[Expr],
         work: &mut Work<'_>,
     ) -> core::result::Result<Option<Status>, Error> {
-        if self.applications() < 2
-            || self.variables.len() > 8192
-            || ps.len() > 16384
-            || work.limit != u64::MAX
-        {
+        if self.variables.len() > 8192 || ps.len() > 16384 || work.limit != u64::MAX {
             return Ok(None);
         }
         let budget = solver
@@ -533,7 +493,23 @@ impl Theory {
             .prove
             .max_conflicts
             .saturating_sub(work.conflicts);
-        let mut trial = Work::new(8_000_000, work.deadline);
+        let tables = self.applications() >= 2;
+        if !tables {
+            // Look for a chain of equations before paying for the general
+            // search. This is especially helpful with changing assumptions.
+            let p = Problem { cx, t: self };
+            if !self.linear
+                || self.has_arrays()
+                || !ps
+                    .iter()
+                    .take(16)
+                    .any(|e| p.equation(Literal(e.index(), true)).is_some())
+            {
+                return Ok(None);
+            }
+        }
+        let budget = if tables { budget } else { budget.min(128) };
+        let mut trial = Work::new(if tables { 8_000_000 } else { 500_000 }, work.deadline);
         let outcome = Problem { cx, t: self }.trial(ps, &mut trial, budget);
         work.propagations = work.propagations.saturating_add(trial.propagations);
         if work.expired() {

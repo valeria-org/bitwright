@@ -522,8 +522,13 @@ impl<'s> Sx<'s> {
             && k.len() == 3
             && self.sym(k[0]) == Some("Array")
         {
-            let cell = |at| {
-                CellSort::of(self.sort(at, defined)?).ok_or_else(|| {
+            let index = self.sort(k[1], defined)?;
+            let element = self.sort(k[2], defined)?;
+            if index == Sort::Int && element == Sort::Int {
+                return Ok(Sort::IntArray);
+            }
+            let cell = |at, sort| {
+                CellSort::of(sort).ok_or_else(|| {
                     self.err(
                         at,
                         "array indices and elements must be Boolean, bit-vectors or declared sorts",
@@ -531,8 +536,8 @@ impl<'s> Sx<'s> {
                 })
             };
             return Ok(Sort::Array(ArraySort {
-                index: cell(k[1])?,
-                element: cell(k[2])?,
+                index: cell(k[1], index)?,
+                element: cell(k[2], element)?,
             }));
         }
         Err(self.err(
@@ -574,6 +579,8 @@ pub(super) enum Val {
     /// A tag in the numeric solver, with a separate nominal sort.
     #[cfg(feature = "prove")]
     Abstract(u32, u32),
+    #[cfg(feature = "prove")]
+    IntArray(u32),
 }
 
 /// An array that is not a declared one at a version.
@@ -606,7 +613,7 @@ impl Val {
             | Val::Int(e) => Some(e),
             Val::Rm(_) | Val::Array(..) | Val::Arr(..) | Val::ArrNode(..) | Val::Wide(_) => None,
             #[cfg(feature = "prove")]
-            Val::Arithmetic(_) | Val::Abstract(..) => None,
+            Val::Arithmetic(_) | Val::Abstract(..) | Val::IntArray(_) => None,
         }
     }
 }
@@ -628,6 +635,7 @@ pub(super) enum Sort {
     Fp(FpFormat),
     Rm,
     Array(ArraySort),
+    IntArray,
     /// A bit-vector above 512 bits, of this many.
     Wide(u32),
     /// The integers (read where a bit-vector bounds them).
@@ -1041,6 +1049,7 @@ impl<'a, 's> State<'a, 's> {
                     if let Some(theory) = &self.env.arithmetic {
                         return if matches!(sort, Sort::Bool | Sort::Free(_))
                             || sort == theory.numeric_sort()
+                            || (sort == Sort::IntArray && theory.has_arrays())
                         {
                             Ok(sort)
                         } else {
@@ -1049,7 +1058,7 @@ impl<'a, 's> State<'a, 's> {
                     }
                     match sort {
                     Sort::Bool | Sort::Bv(_) | Sort::Fp(_) | Sort::Free(_) => Ok(sort),
-                    Sort::Rm | Sort::Array(..) | Sort::Wide(_) | Sort::Int | Sort::Real => Err(Error::Unsupported(
+                    Sort::Rm | Sort::Array(..) | Sort::Wide(_) | Sort::Int | Sort::Real | Sort::IntArray => Err(Error::Unsupported(
                         sx.err(
                             at,
                             "a function over rounding modes, arrays or bit-vectors above 512 bits",
@@ -1271,7 +1280,7 @@ impl<'a, 's> State<'a, 's> {
                 Sort::Bv(w) => BoundSort::Bv(w),
                 Sort::Fp(f) => BoundSort::Fp(f),
                 Sort::Rm => BoundSort::Rm,
-                Sort::Array(..) | Sort::Wide(_) | Sort::Int | Sort::Real => {
+                Sort::Array(..) | Sort::Wide(_) | Sort::Int | Sort::Real | Sort::IntArray => {
                     return Err(Error::Unsupported(
                         "a quantifier over arrays, integers, or bit-vectors above 512 bits".into(),
                     ));
@@ -1388,6 +1397,15 @@ impl<'a, 's> State<'a, 's> {
     /// The sort written at `id`, a defined one included.
     fn sort(&self, sx: &Sx<'s>, id: u32) -> Result<Sort, Error> {
         match sx.sort(id, &self.env.sorts)? {
+            Sort::IntArray => {
+                #[cfg(feature = "prove")]
+                if self.env.arithmetic.as_ref().is_some_and(|t| t.has_arrays()) {
+                    return Ok(Sort::IntArray);
+                }
+                Err(Error::Unsupported(
+                    "integer arrays require a QF_ALIA or QF_AUFLIA session".into(),
+                ))
+            }
             // (An import lists each declared name with one expression.)
             Sort::Wide(_) if !self.env.session => {
                 Err(sx.err(id, "bit-vector widths must be 1..=512"))
@@ -1443,7 +1461,12 @@ impl<'a, 's> State<'a, 's> {
             Sort::Bv(w) => w,
             Sort::Free(_) => Width::W64,
             Sort::Fp(f) => f.width(),
-            Sort::Rm | Sort::Array(..) | Sort::Wide(_) | Sort::Int | Sort::Real => {
+            Sort::Rm
+            | Sort::Array(..)
+            | Sort::Wide(_)
+            | Sort::Int
+            | Sort::Real
+            | Sort::IntArray => {
                 unreachable!("refused at the declaration")
             }
         };
@@ -1630,6 +1653,18 @@ impl<'a, 's> State<'a, 's> {
         if let Some(theory) = &self.env.arithmetic
             && sort != Sort::Bool
         {
+            if sort == Sort::IntArray && theory.has_arrays() {
+                if self.taken(name) {
+                    return Err(sx.err(name_id, "already declared"));
+                }
+                let v = self
+                    .env
+                    .arithmetic
+                    .as_mut()
+                    .expect("arithmetic")
+                    .array_variable(Some(name.to_string()))?;
+                return self.bind_global(sx, name_id, name, v);
+            }
             if sort != theory.numeric_sort()
                 && !(matches!(sort, Sort::Free(_)) && theory.with_functions())
             {
@@ -1719,7 +1754,7 @@ impl<'a, 's> State<'a, 's> {
                 self.env.out.symbols.push((name.to_string(), e));
                 return Ok(());
             }
-            Sort::Array(..) | Sort::Wide(_) | Sort::Int | Sort::Real => {
+            Sort::Array(..) | Sort::Wide(_) | Sort::Int | Sort::Real | Sort::IntArray => {
                 unreachable!("declared above")
             }
         };
@@ -1745,6 +1780,8 @@ impl<'a, 's> State<'a, 's> {
             (Val::Int(_), Sort::Int) => true,
             #[cfg(feature = "prove")]
             (Val::Abstract(_, a), Sort::Free(b)) => a == b,
+            #[cfg(feature = "prove")]
+            (Val::IntArray(_), Sort::IntArray) => true,
             #[cfg(feature = "prove")]
             (Val::Arithmetic(_), sort) => self
                 .env
@@ -2096,6 +2133,19 @@ impl<'a, 's> State<'a, 's> {
                         && sx.sym(a) == Some("as")
                         && sx.sym(c) == Some("const")
                     {
+                        #[cfg(feature = "prove")]
+                        if self.sort(sx, sort)? == Sort::IntArray {
+                            let [v] = *args else {
+                                return Err(sx.err(id, "one array element expected"));
+                            };
+                            let value = self.term(sx, v)?;
+                            return self
+                                .env
+                                .arithmetic
+                                .as_mut()
+                                .ok_or_else(|| sx.err(id, "integer arrays require array logic"))?
+                                .constant_array(value);
+                        }
                         let Sort::Array(shape) = self.sort(sx, sort)? else {
                             return Err(sx.err(sort, "expected an array sort"));
                         };
@@ -2381,10 +2431,13 @@ impl<'a, 's> State<'a, 's> {
         #[cfg(feature = "prove")]
         if args
             .iter()
-            .any(|&(_, v)| matches!(v, Val::Arithmetic(_) | Val::Abstract(..)))
+            .any(|&(_, v)| matches!(v, Val::Arithmetic(_) | Val::Abstract(..) | Val::IntArray(_)))
         {
             if self.env.funs.contains_key(op) || self.env.ufs.contains_key(op) {
                 return self.expand(sx, id, op, args);
+            }
+            if args.iter().any(|&(_, v)| matches!(v, Val::IntArray(_))) {
+                return self.array_operator(sx, id, op, args);
             }
             if let Some(sort) = args.iter().find_map(|&(_, v)| match v {
                 Val::Abstract(_, s) => Some(s),
@@ -2577,7 +2630,7 @@ impl<'a, 's> State<'a, 's> {
                     Val::Int(_) => 6,
                     Val::Free(..) => 7,
                     #[cfg(feature = "prove")]
-                    Val::Arithmetic(_) | Val::Abstract(..) => {
+                    Val::Arithmetic(_) | Val::Abstract(..) | Val::IntArray(_) => {
                         unreachable!("handled with the integer operators")
                     }
                 };

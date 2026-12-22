@@ -319,7 +319,7 @@ mod tests {
         ] {
             let mut cx = Context::new();
             let mut env = Env::new(true);
-            env.arithmetic = Some(Box::new(Theory::new(true, true, false)));
+            env.arithmetic = Some(Box::new(Theory::new(true, true, false, false)));
             let mut sx = Sx::default();
             let mut pos = 0;
             let mut src=String::from("(declare-const a Bool)(declare-const b Bool)(declare-const x Real)(declare-const y Real)
@@ -351,12 +351,7 @@ mod tests {
             }
             let t = env.arithmetic.as_ref().unwrap();
             let atoms: Vec<_> = t.atoms.iter().map(|(a, v, _)| (a, *v)).collect();
-            let mut work = Work {
-                conflicts: 0,
-                propagations: 0,
-                limit: 100_000,
-                deadline: None,
-            };
+            let mut work = Work::new(100_000, None);
             let plan = Plan::compile(&cx, &env.out.assertions, &atoms, 3, 4096, &mut work).unwrap();
             assert_eq!(plan.is_some(), expected, "case {changes}");
             if let Some(plan) = plan {

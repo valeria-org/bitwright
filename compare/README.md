@@ -276,8 +276,14 @@ logic has a chain of 24 nested calls, a partial table followed by its
 completion, repeated and scoped model checks, and a predicate with numeric
 and Boolean arguments.
 
-`--suite all` runs all three groups. Numeric sessions require v0.38.0 or
-later. Use v0.39.0 or later as a baseline for the function sessions.
+Use `--suite arrays` for eight scripts with integer arrays. These cover
+reads through long chains of stores, aliasing indices, distinguishing
+reads, conditional updates, repeated checks, swaps and functions whose
+arguments or results are arrays.
+
+`--suite all` runs all four groups. Numeric sessions require v0.38.0 or
+later. Use v0.39.0 or later as a baseline for the function sessions and
+v0.40.0 or later for integer arrays.
 
 On Linux, `--cpu` measures user and system CPU time for the solver
 process and applies `--timeout` in CPU seconds. A separate wall limit

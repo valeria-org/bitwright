@@ -102,14 +102,9 @@ mod tests {
             epoch: 0,
             horizon: times.iter().sum(),
         };
-        let mut work = Work {
-            conflicts: 0,
-            propagations: 0,
-            limit: 1_000_000,
-            deadline: None,
-        };
+        let mut work = Work::new(1_000_000, None);
         assert!(
-            Loads::build(&d, &tasks, &mut Work { limit: 10, ..work })
+            Loads::build(&d, &tasks, &mut Work::new(10, None))
                 .unwrap()
                 .is_none()
         );

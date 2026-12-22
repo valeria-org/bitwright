@@ -365,25 +365,13 @@ mod tests {
             .collect();
         let active: Vec<_> = rows.iter().map(|a| (a, expr)).collect();
         let atoms: Vec<_> = (0..64).map(|i| Some((i / 2, i % 2 == 1))).collect();
-        let mut work = Work {
-            conflicts: 0,
-            propagations: 0,
-            limit: u64::MAX,
-            deadline: None,
-        };
+        let mut work = Work::new(u64::MAX, None);
         let mut d = Domains::compile(&atoms, &active, 64, &mut work)
             .unwrap()
             .unwrap();
         assert_eq!(d.decision(&mut work).unwrap(), None);
         d.remaining = 0;
-        assert!(
-            !d.extend(&mut Work {
-                limit: 1000,
-                propagations: 0,
-                ..work
-            })
-            .unwrap()
-        );
+        assert!(!d.extend(&mut Work::new(1000, None)).unwrap());
         assert!(matches!(
             d.check(&[Lit(62), Lit(61)], 0, &mut work),
             Ok(Progress::Stable)
@@ -403,12 +391,7 @@ mod tests {
     #[test]
     fn integer_propagation_and_explanations_survive_backjumps() {
         let mut r = Rng(17491);
-        let mut work = Work {
-            conflicts: 0,
-            propagations: 0,
-            limit: u64::MAX,
-            deadline: None,
-        };
+        let mut work = Work::new(u64::MAX, None);
         let expr = Context::new().one(Width::W1).unwrap();
         let mut implications = 0;
         let mut conflicts = 0;

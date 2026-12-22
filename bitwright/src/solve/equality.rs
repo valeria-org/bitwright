@@ -314,6 +314,30 @@ impl Formula {
     }
 }
 
+/// Use only the exact index partition algorithm on a separate array problem.
+/// Inapplicable shapes and exhausted budgets return no decision.
+#[cfg(feature = "smtlib")]
+pub(crate) fn array_partition(
+    cx: &mut Context,
+    es: &[Expr],
+    cfg: &prove::Config,
+    deadline: Option<Deadline<'_>>,
+) -> Option<Result<(Model, crate::ArrayModel), ()>> {
+    let order = cx.post_order_ids(&es.iter().map(|e| e.index()).collect::<Vec<_>>());
+    if order.len() > cfg.max_nodes.min(1 << 18) {
+        return None;
+    }
+    let mut meter = Meter::new(cfg.simplify_budget, deadline);
+    meter.charge(Counter::NodeVisits, order.len() as u64).ok()?;
+    match arrays::attempt(cx, es, &order, &mut meter)? {
+        (prove::IncrementalAnswer::Sat(m), Some(a)) => holds_with_arrays(cx, es, &m, &a)
+            .ok()?
+            .then_some(Ok((m, a))),
+        (prove::IncrementalAnswer::Unsat(_), _) => Some(Err(())),
+        _ => None,
+    }
+}
+
 type Decision = (prove::IncrementalAnswer, Option<crate::ArrayModel>);
 
 pub(super) fn attempt(

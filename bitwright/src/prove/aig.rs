@@ -804,7 +804,7 @@ impl Cnf {
     /// encoding grows with the graph, at the cost of what is new. A node encoded before is
     /// an input of what is encoded now (its variable is its meaning), so the gates chosen for
     /// one call's cone are chosen as for a graph that ended there.
-    pub(super) fn extend<S: Backend + ?Sized>(
+    pub(crate) fn extend<S: Backend + ?Sized>(
         &mut self,
         aig: &Aig,
         roots: &[L],
