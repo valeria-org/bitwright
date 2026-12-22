@@ -13,6 +13,8 @@ use super::{
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+#[path = "array_pairs.rs"]
+mod pairs;
 #[path = "index_partition.rs"]
 mod partition;
 #[path = "array_paths.rs"]
@@ -164,7 +166,7 @@ impl Theory {
         self.arrays.as_deref_mut().expect("integer arrays")
     }
     fn fresh_integer(&mut self) -> Result<u32, Error> {
-        let Val::Arithmetic(i) = self.fresh(None)? else {
+        let Val::Arithmetic(i) = self.fresh(None, false)? else {
             unreachable!()
         };
         Ok(i)
@@ -190,7 +192,7 @@ impl Theory {
         ))
     }
     pub(super) fn literal_array(&mut self, value: Rc<Map>) -> Result<Val, Error> {
-        let Val::Arithmetic(d) = self.save(Form::constant(value.default))? else {
+        let Val::Arithmetic(d) = self.save(Form::constant(value.default), false)? else {
             unreachable!()
         };
         self.arrays_mut().push(Op::Literal(value), d)
@@ -343,7 +345,8 @@ impl State<'_, '_> {
         if let Some(solver) = self.model {
             let t = self.env.arithmetic.as_ref().expect("numeric session");
             let value = t.array_value(self.cx, solver, id)?.get(t.integer(key)?);
-            let Val::Arithmetic(result) = self.numeric_mut().save(Form::constant(value))? else {
+            let Val::Arithmetic(result) = self.numeric_mut().save(Form::constant(value), false)?
+            else {
                 unreachable!()
             };
             return Ok(result);
@@ -619,6 +622,19 @@ impl State<'_, '_> {
             let conflicts = t.check_arrays(self.cx, solver, assumptions, work)?;
             if !conflicts.is_empty() {
                 let mut lemmas = Vec::new();
+                if !work.paired_reads {
+                    work.paired_reads = true;
+                    // Large differences of indices may not be representable.
+                    // In that case keep the ordinary lazy conflict path.
+                    let mark = self.numeric().mark();
+                    match self.pair_reads(solver, work, &mut lemmas) {
+                        Err(Unknown::Unsupported(_)) => {
+                            self.numeric_mut().forget(mark);
+                            lemmas.clear();
+                        }
+                        result => result?,
+                    }
+                }
                 for conflict in conflicts {
                     if work.conflicts >= max_conflicts {
                         return Err(work.budget());

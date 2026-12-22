@@ -22,6 +22,26 @@ pub(super) enum Outcome {
     Open,
 }
 
+/// All rows here are equations implied by a particular SAT assignment.
+/// A witness for these rows alone cannot decide the entire problem.
+pub(super) fn inconsistent(rows: &[Atom], n: usize, work: &mut Work<'_>) -> Result<bool, Unknown> {
+    let planes: Vec<_> = rows
+        .iter()
+        .flat_map(|atom| {
+            [false, true].map(|lower| Plane {
+                atom,
+                neg: false,
+                lower,
+                rhs: atom.bound.num,
+            })
+        })
+        .collect();
+    Ok(matches!(
+        equations::attempt(&planes, n, work)?,
+        Outcome::Infeasible
+    ))
+}
+
 pub(super) fn attempt(
     solver: &mut sat::Solver,
     atoms: &[Option<(usize, bool)>],

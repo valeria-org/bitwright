@@ -69,7 +69,7 @@ impl State<'_, '_> {
             let id = if let Some(id) = cached {
                 id
             } else {
-                let Val::Arithmetic(id) = theory.fresh(None)? else {
+                let Val::Arithmetic(id) = theory.fresh(None, false)? else {
                     unreachable!()
                 };
                 id

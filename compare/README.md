@@ -281,9 +281,15 @@ reads through long chains of stores, aliasing indices, distinguishing
 reads, conditional updates, repeated checks, swaps and functions whose
 arguments or results are arrays.
 
-`--suite all` runs all four groups. Numeric sessions require v0.38.0 or
+Use `--suite mixed` for seven scripts combining integer and real terms,
+strict bounds, negative floors, integrality predicates and ground
+functions. Use `--suite capacity` for four integer scripts with weighted
+sums over two-point domains.
+
+`--suite all` runs all six groups. Numeric sessions require v0.38.0 or
 later. Use v0.39.0 or later as a baseline for the function sessions and
-v0.40.0 or later for integer arrays.
+v0.40.0 or later for integer arrays. Mixed integer and real sessions
+require v0.41.0 or later.
 
 On Linux, `--cpu` measures user and system CPU time for the solver
 process and applies `--timeout` in CPU seconds. A separate wall limit

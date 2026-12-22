@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.41.0
+
+- Solve linear constraints over integers and reals in one session with `QF_LIRA` and `QF_UFLIRA`. Support `to_real`, `to_int` and `is_int`, including floors of negative numbers. Project equalities onto integer variables to rule out fractional solutions.
+- Propagate weighted constraints on integers with two consecutive possible values. Use the same Boolean search for clauses and capacity bounds, and check each model against the original constraints.
+- Parse flat sums directly, share complementary comparisons and release temporary arithmetic expressions after assertions.
+- Connect reads of equal arrays through guarded index equalities. Detect short inconsistent cycles in the difference constraints that arise during array refinement.
+- Check wide integral comparisons exactly when their intermediate sums exceed 128 bits. Return `unknown` if a result still exceeds arithmetic or search limits.
+- Add mixed arithmetic and capacity workloads to the [CLI comparison](compare/README.md#smt-lib-session-comparison).
+
 ## 0.40.0
 
 - Propagate fixed values through linear equations before simplex search. Recheck candidate assignments against the original assertions and temporary assumptions.

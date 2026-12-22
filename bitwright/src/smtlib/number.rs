@@ -3,6 +3,46 @@
 use super::{Error, large};
 use core::cmp::Ordering;
 
+use crate::value::wide::{self, Limbs};
+const W: u16 = 384;
+fn extend(n: i128) -> Limbs {
+    let mut x = [0; wide::MAX_LIMBS];
+    x[0] = n as u64;
+    x[1] = (n >> 64) as u64;
+    wide::sext(&x, 128, W)
+}
+/// A comparison can fit the solver even when the value being
+/// compared does not. A signed 128-bit product has magnitude at
+/// most 2^254 and a row has at most 2^32 distinct variable IDs.
+/// Its sum minus the bound fits in the same 384-bit scratch value
+/// used for exact rational products.
+#[cold]
+pub(super) fn integer_order(
+    row: &[(u32, Number)],
+    values: &[Number],
+    bound: Number,
+) -> Option<Ordering> {
+    if bound.den != 1 {
+        return None;
+    }
+    let mut total = wide::neg(W, &extend(bound.num));
+    for &(v, c) in row {
+        let x = values.get(v as usize).copied().unwrap_or_default();
+        if c.den != 1 || x.den != 1 {
+            return None;
+        }
+        let term = wide::mul(W, &extend(c.num), &extend(x.num));
+        total = wide::add(W, &total, &term);
+    }
+    Some(if wide::is_zero(&total) {
+        Ordering::Equal
+    } else if total[W as usize / 64 - 1] >> 63 != 0 {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    })
+}
+
 fn small_gcd(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {
         (a, b) = (b, a % b);
@@ -207,14 +247,6 @@ impl Number {
     /// before requiring the result to fit the ordinary pair of i128s.
     #[cold]
     fn wide_sum(self, a: Self, b: Self) -> Result<Self, Error> {
-        use crate::value::wide::{self, Limbs};
-        const W: u16 = 384;
-        fn extend(n: i128) -> Limbs {
-            let mut x = [0; wide::MAX_LIMBS];
-            x[0] = n as u64;
-            x[1] = (n >> 64) as u64;
-            wide::sext(&x, 128, W)
-        }
         fn product(x: i128, y: i128, z: i128) -> Limbs {
             wide::mul(W, &wide::mul(W, &extend(x), &extend(y)), &extend(z))
         }

@@ -8,12 +8,16 @@ use crate::{
     BitVec, SymbolKey,
     prove::{Limits, sat},
 };
+#[path = "linear/binary.rs"]
+mod binary;
 #[path = "linear/channels.rs"]
 mod channels;
 #[path = "linear/integers.rs"]
 mod integers;
 #[path = "linear/interval.rs"]
 mod interval;
+#[path = "linear/lattice.rs"]
+mod lattice;
 #[path = "linear/projection.rs"]
 mod projection;
 #[path = "linear/tableau.rs"]
@@ -38,17 +42,32 @@ impl From<Unknown> for Stop {
 type Result<T> = std::result::Result<T, Stop>;
 type Model = (Vec<Number>, Vec<(SymbolKey, BitVec)>);
 
+#[derive(Clone, Copy)]
+pub(super) enum Domain<'a> {
+    Integer,
+    Real,
+    /// One flag per declared or auxiliary variable, excluding the origin.
+    Mixed(&'a [bool]),
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn solve(
     cx: &mut Context,
     ps: &[Expr],
     active: &[(&Atom, Expr)],
     n: usize,
-    real: bool,
+    domain: Domain<'_>,
     work: &mut Work<'_>,
     cap: usize,
     max_conflicts: u64,
 ) -> std::result::Result<Option<Model>, Unknown> {
+    if matches!(domain, Domain::Integer) {
+        match binary::attempt(cx, ps, active, n, work, cap, max_conflicts)? {
+            integers::Outcome::Infeasible => return Ok(None),
+            integers::Outcome::Point(values) => return Ok(Some((values, Vec::new()))),
+            integers::Outcome::Open => {}
+        }
+    }
     let mut limits = SearchLimits {
         cap,
         max_conflicts,
@@ -56,7 +75,9 @@ pub(super) fn solve(
         retried: false,
         controls: Vec::new(),
     };
-    let plan = if real {
+    // Affine tables can eliminate variables. Mixed input needs to
+    // retain every integer column throughout branch and bound.
+    let plan = if matches!(domain, Domain::Real) {
         channels::Plan::compile(cx, ps, active, n, cap, work)?
     } else {
         None
@@ -77,7 +98,7 @@ pub(super) fn solve(
         } else {
             (active, n)
         };
-        let answer = search(encoding, atoms, n, real, work, &mut limits).and_then(|mut item| {
+        let answer = search(encoding, atoms, n, domain, work, &mut limits).and_then(|mut item| {
             if let Some((values, _)) = &mut item
                 && let Some(plan) = plan
             {
@@ -114,10 +135,11 @@ fn search(
     encoding: boolean::Encoding,
     active: &[(&Atom, Expr)],
     n: usize,
-    real: bool,
+    domain: Domain<'_>,
     work: &mut Work<'_>,
     limits: &mut SearchLimits,
 ) -> Result<Option<Model>> {
+    let real = !matches!(domain, Domain::Integer);
     let boolean::Encoding {
         mut sat,
         bounds: atoms,
@@ -166,6 +188,7 @@ fn search(
         };
         bounds.push(Some(Bound::new(v, atom.lower, atom.bound, atom.strict)));
     }
+    let mut lattice_checks = 0;
     let prior_conflicts = work.conflicts;
     loop {
         let initial = work.conflicts;
@@ -211,13 +234,47 @@ fn search(
             // Keep the learned clauses and restart with full simplex.
             continue;
         }
-        if !real && let Some((v, x)) = tab.fractional(n) {
+        // Strict constraints use an infinitesimal internally. Choose
+        // a concrete rational witness before testing integrality so
+        // even a value of k + epsilon triggers a split if necessary.
+        let candidate = match domain {
+            Domain::Mixed(_) => Some(tab.model(n, true)?),
+            _ => None,
+        };
+        let fractional = match domain {
+            Domain::Integer => tab.fractional(n),
+            Domain::Real => None,
+            Domain::Mixed(integers) => candidate.as_deref().and_then(|values| {
+                values
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .skip(1)
+                    .find(|&(i, x)| integers[i - 1] && x.den != 1)
+            }),
+        };
+        if let Some((v, x)) = fractional {
             if sat.num_vars() as usize >= limits.cap {
                 return Err(work.budget().into());
             }
+            if let Domain::Mixed(integers) = domain
+                && lattice_checks < 12
+                && n <= 96
+                && rows.len() <= 8 * n
+            {
+                lattice_checks += 1;
+                if let Some(clause) = lattice::conflict(&tab, &rows, integers, work)? {
+                    if !sat.add_clause(&clause) {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+            }
             // The new bound is required only when all premises hold.
             // If SAT flips a premise, the cut may become inactive.
-            if limits.cuts > 0
+            // The integer cuts require every column to be integral.
+            if !real
+                && limits.cuts > 0
                 && let Some((bound, mut causes)) = tab.strengthen(work)?
             {
                 work.charge(causes.len())?;
@@ -242,7 +299,10 @@ fn search(
             bounds.extend(split.map(Some));
             continue;
         }
-        let mut values = tab.model(n, real)?;
+        let mut values = match candidate {
+            Some(values) => values,
+            None => tab.model(n, real)?,
+        };
         projection.restore(&mut values)?;
         return Ok(Some((values, boolean::model(&symbols, &bits))));
     }

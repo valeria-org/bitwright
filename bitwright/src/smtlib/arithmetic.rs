@@ -2,12 +2,14 @@
 //! on a sparse linear form. Keep difference logic on the graph solvers,
 //! even in a linear session whose current checks need nothing stronger.
 
-use super::{BinOp, Context, Error, Expr, HashMap, State, Sx, Val, Width};
+use super::{BinOp, Context, Error, Expr, HashMap, Sort, State, Sx, Val, Width};
 use crate::SymbolId;
 use crate::engine::Deadline;
 use crate::hash::{IdMap, IdSet};
 use crate::prove::Unknown;
 use crate::solve::{DecidedBy, Solver, Status};
+use hashbrown::HashTable;
+use std::hash::{BuildHasher, RandomState};
 use std::rc::Rc;
 
 #[path = "integer_arrays.rs"]
@@ -18,12 +20,16 @@ mod boolean;
 mod division;
 #[path = "equations.rs"]
 mod equations;
+#[path = "flat.rs"]
+mod flat;
 #[path = "functions.rs"]
 mod functions;
 #[path = "idl.rs"]
 mod idl;
 #[path = "linear.rs"]
 mod linear;
+#[path = "mixed.rs"]
+mod mixed;
 #[path = "number.rs"]
 mod number;
 
@@ -79,6 +85,19 @@ impl Form {
     /// Flatten an n-ary sum once, including cancellations across all
     /// operands. Repeated pairwise merging would be quadratic on long sums.
     fn sum(terms: &[Self], subtract: bool) -> Result<Self, Error> {
+        if let [a, b] = terms
+            && b.row.is_empty()
+        {
+            let delta = if subtract {
+                b.offset.negate()?
+            } else {
+                b.offset
+            };
+            return Ok(Self {
+                row: a.row.clone(),
+                offset: a.offset.plus(delta)?,
+            });
+        }
         let mut row = Vec::with_capacity(terms.iter().map(|t| t.row.len()).sum());
         let mut offset = Number::ZERO;
         for (i, t) in terms.iter().enumerate() {
@@ -92,6 +111,10 @@ impl Form {
                 row.extend_from_slice(&t.row);
             }
         }
+        Self::collect(row, offset)
+    }
+
+    fn collect(mut row: Vec<(u32, Number)>, offset: Number) -> Result<Self, Error> {
         row.sort_unstable_by_key(|&(v, _)| v);
         let mut end = 0;
         for i in 0..row.len() {
@@ -194,11 +217,14 @@ impl Atom {
     }
 
     fn holds(&self, values: &[Number]) -> Result<bool, Error> {
-        let value = evaluate(&self.row, values)?;
-        Ok(if self.bound == value {
+        let order = match evaluate(&self.row, values) {
+            Ok(value) => value.cmp(&self.bound),
+            Err(e) => number::integer_order(&self.row, values, self.bound).ok_or(e)?,
+        };
+        Ok(if order.is_eq() {
             !self.strict
         } else {
-            (value > self.bound) == self.lower
+            order.is_gt() == self.lower
         })
     }
 }
@@ -209,6 +235,7 @@ pub(crate) struct Mark {
     terms: usize,
     atoms: usize,
     quotients: usize,
+    floors: usize,
     applications: usize,
     arrays: arrays::Mark,
 }
@@ -221,9 +248,15 @@ pub(crate) struct Theory {
     by_symbol: IdMap<SymbolId, usize>,
     /// The assumptions of the last refutation, in core index order.
     conflict: Option<Vec<Expr>>,
-    by_atom: HashMap<Atom, Expr>,
+    // The full atom lives in `atoms`. Index both polarities by one
+    // keyed hash, checking equality in the original row on every hit.
+    atom_hash: RandomState,
+    by_atom: HashTable<(u64, usize)>,
     quotients: HashMap<(Form, i128), u32>,
-    pub(crate) real: bool,
+    /// Real normalization keeps strict bounds symbolic. In a mixed
+    /// session only the designated variables require integral values.
+    real: bool,
+    mixed: Option<Box<mixed::Mixed>>,
     linear: bool,
     functions: Option<functions::Functions>,
     arrays: Option<Box<arrays::Arrays>>,
@@ -234,12 +267,16 @@ pub(crate) struct Theory {
 }
 
 impl Theory {
-    pub(crate) fn new(real: bool, linear: bool, functions: bool, arrays: bool) -> Self {
+    pub(crate) fn new(logic: &str) -> Self {
+        let mixed = matches!(logic, "QF_LIRA" | "QF_UFLIRA");
+        let functions = logic.starts_with("QF_UF") || logic == "QF_AUFLIA";
+        let arrays = matches!(logic, "QF_ALIA" | "QF_AUFLIA");
         Self {
-            real,
-            linear,
+            real: mixed || matches!(logic, "QF_RDL" | "QF_LRA" | "QF_UFLRA"),
+            linear: !matches!(logic, "QF_IDL" | "QF_UFIDL" | "QF_RDL"),
             functions: functions.then(Default::default),
             arrays: arrays.then(Default::default),
+            mixed: mixed.then(Default::default),
             ..Self::default()
         }
     }
@@ -250,6 +287,7 @@ impl Theory {
             terms: self.terms.len(),
             atoms: self.atoms.len(),
             quotients: self.quotients.len(),
+            floors: self.mixed.as_deref().map_or(0, mixed::Mixed::floors),
             applications: self.applications(),
             arrays: self.arrays.as_ref().map(|a| a.mark()).unwrap_or_default(),
         }
@@ -262,49 +300,89 @@ impl Theory {
         if let Some(f) = &mut self.functions {
             f.forget(mark.applications);
         }
+        if let Some(m) = &mut self.mixed {
+            m.forget(mark);
+        }
         self.variables.truncate(mark.variables);
         self.terms.truncate(mark.terms);
         if self.quotients.len() > mark.quotients {
             self.quotients.retain(|_, id| (*id as usize) < mark.terms);
         }
-        for (atom, _, id) in self.atoms.drain(mark.atoms..) {
+        for (i, (atom, _, id)) in self.atoms.drain(mark.atoms..).enumerate() {
             self.by_symbol.remove(&id);
-            self.by_atom.remove(&atom);
+            let hash = if atom.lower {
+                self.atom_hash
+                    .hash_one(atom.opposite(self.real).expect("interned opposite"))
+            } else {
+                self.atom_hash.hash_one(&atom)
+            };
+            self.by_atom
+                .find_entry(hash, |&(_, j)| j == i + mark.atoms)
+                .expect("interned atom")
+                .remove();
         }
         // Rollback of a failed command preserves the preceding model.
         self.values.truncate(mark.variables + 1);
     }
 
-    fn save(&mut self, f: Form) -> Result<Val, Error> {
+    /// Only the final comparison rows survive a plain assertion.
+    /// Keep terms that may have escaped into a quotient, a floor,
+    /// a ground function application or an array.
+    pub(super) fn finish_assertion(&mut self, mark: Mark) {
+        if self.functions.is_none()
+            && self.arrays.is_none()
+            && self.mixed.is_none()
+            && self.quotients.len() == mark.quotients
+        {
+            self.terms.truncate(mark.terms);
+        }
+    }
+
+    fn save(&mut self, f: Form, real: bool) -> Result<Val, Error> {
         let id = u32::try_from(self.terms.len())
             .map_err(|_| Error::Unsupported("too many arithmetic terms".into()))?;
+        if let Some(m) = &mut self.mixed {
+            m.real_terms.push(real);
+        }
         self.terms.push(f);
         Ok(Val::Arithmetic(id))
     }
 
     pub(super) fn literal(&mut self, text: &str) -> Result<Val, Error> {
-        self.save(Form::constant(Number::parse(text, self.real)?))
+        let real = self.real && (self.mixed.is_none() || text.contains('.'));
+        self.save(Form::constant(Number::parse(text, real)?), real)
     }
 
-    pub(super) fn variable(&mut self, name: &str) -> Result<Val, Error> {
-        self.fresh(Some(name.to_string()))
+    pub(super) fn variable(&mut self, name: &str, sort: Sort) -> Result<Val, Error> {
+        self.fresh(Some(name.to_string()), self.real && sort != Sort::Int)
     }
 
-    fn fresh(&mut self, name: Option<String>) -> Result<Val, Error> {
+    fn fresh(&mut self, name: Option<String>, real: bool) -> Result<Val, Error> {
         let v = u32::try_from(self.variables.len() + 1)
             .map_err(|_| Error::Unsupported("too many arithmetic variables".into()))?;
-        let term = self.save(Form {
-            row: Rc::from([(v, Number::ONE)]),
-            offset: Number::ZERO,
-        })?;
+        let term = self.save(
+            Form {
+                row: Rc::from([(v, Number::ONE)]),
+                offset: Number::ZERO,
+            },
+            real,
+        )?;
+        if let Some(m) = &mut self.mixed {
+            m.integers.push(!real);
+        }
         self.variables.push(name);
         Ok(term)
     }
 
-    pub(crate) fn model(&self) -> impl Iterator<Item = (&str, String)> {
+    pub(crate) fn model(&self) -> impl Iterator<Item = (&str, &'static str, String)> {
         self.variables.iter().enumerate().filter_map(|(i, name)| {
             let value = self.values.get(i + 1).copied().unwrap_or_default();
-            Some((name.as_deref()?, value.text(self.real)))
+            let real = self.mixed.as_ref().map_or(self.real, |m| !m.integers[i]);
+            Some((
+                name.as_deref()?,
+                if real { "Real" } else { "Int" },
+                value.text(real),
+            ))
         })
     }
 
@@ -312,7 +390,7 @@ impl Theory {
         let f = &self.terms[id as usize];
         Ok(evaluate(&f.row, &self.values)?
             .plus(f.offset)?
-            .text(self.real))
+            .text(self.real_term(id)))
     }
 
     /// Interpret comparisons introduced in get-value, including terms
@@ -339,6 +417,9 @@ pub(in crate::smtlib) struct Work<'a> {
     // change to the context is the addition of proved theory lemmas.
     incremental: bool,
     spread_indices: bool,
+    // These optional lemmas are private to the current refinement loop.
+    paired_reads: bool,
+    cycle_threshold: usize,
     circuit: Option<Box<boolean::Saved>>,
 }
 
@@ -351,6 +432,8 @@ impl<'a> Work<'a> {
             deadline,
             incremental: false,
             spread_indices: false,
+            paired_reads: false,
+            cycle_threshold: 0,
             circuit: None,
         }
     }
@@ -400,22 +483,41 @@ impl<'s> State<'_, 's> {
                 "expression outside difference logic".into(),
             ));
         }
-        let atom = f.atom(strict, theory.real)?;
+        let atom = if let Some(a) = theory
+            .mixed
+            .as_ref()
+            .and_then(|m| m.integer_bound(f, strict))
+        {
+            a
+        } else {
+            f.atom(strict, theory.real)?
+        };
         if atom.row.is_empty() {
             return self.cx.bool(atom.holds(&[])?);
         }
         if !theory.linear {
             atom.validate_difference(theory.real)?;
         }
-        if let Some(&v) = theory.by_atom.get(&atom) {
-            return Ok(v);
-        }
-        if let Some(&v) = theory.by_atom.get(&atom.opposite(theory.real)?) {
-            return self.cx.not(v);
+        let opposite = atom.opposite(theory.real)?;
+        let hash = theory
+            .atom_hash
+            .hash_one(if atom.lower { &opposite } else { &atom });
+        if let Some(&(_, i)) = theory.by_atom.find(hash, |&(_, i)| {
+            let old = &theory.atoms[i].0;
+            *old == atom || *old == opposite
+        }) {
+            let (ref old, v, _) = theory.atoms[i];
+            return if old.lower == atom.lower {
+                Ok(v)
+            } else {
+                self.cx.not(v)
+            };
         }
         let v = self.private_symbol(Width::W1)?;
         let theory = self.env.arithmetic.as_mut().expect("arithmetic");
-        theory.by_atom.insert(atom.clone(), v);
+        theory
+            .by_atom
+            .insert_unique(hash, (hash, theory.atoms.len()), |&(h, _)| h);
         let id = self.cx.symbol_id(v)?.expect("comparison");
         theory.by_symbol.insert(id, theory.atoms.len());
         theory.atoms.push((atom, v, id));
@@ -432,6 +534,13 @@ impl<'s> State<'_, 's> {
         ] = args
         else {
             return Err(sx.err(id, "expected a Boolean condition and two numeric terms"));
+        };
+        let theory = self.env.arithmetic.as_mut().expect("arithmetic");
+        let real = theory.is_real(t) || theory.is_real(f);
+        let (t, f) = if real {
+            (theory.promote(t)?, theory.promote(f)?)
+        } else {
+            (t, f)
         };
         if t == f {
             return Ok(t);
@@ -452,7 +561,7 @@ impl<'s> State<'_, 's> {
             .arithmetic
             .as_mut()
             .expect("arithmetic")
-            .fresh(None)?;
+            .fresh(None, real)?;
         let mut equality = |arm| {
             let Val::Bool(e) = self.apply_arithmetic(sx, id, "=", &[(id, v), (id, arm)])? else {
                 unreachable!()
@@ -466,7 +575,7 @@ impl<'s> State<'_, 's> {
 
     pub(super) fn linear_divisible(&mut self, term: u32, d: u32) -> Result<Val, Error> {
         let theory = self.env.arithmetic.as_ref().expect("arithmetic");
-        if !theory.linear || theory.real || d == 0 {
+        if !theory.linear || theory.real_term(term) || d == 0 {
             return Err(Error::Unsupported(
                 "divisible requires a positive index in linear integer logic".into(),
             ));
@@ -485,7 +594,14 @@ impl<'s> State<'_, 's> {
         args: &[(u32, Val)],
     ) -> Result<Val, Error> {
         let theory = self.env.arithmetic.as_ref().expect("arithmetic");
-        let (real, linear) = (theory.real, theory.linear);
+        if theory.mixed.is_some() && matches!(op, "to_real" | "to_int" | "is_int") {
+            return self.convert_number(sx, id, op, args);
+        }
+        let linear = theory.linear;
+        let real = theory.real
+            && (theory.mixed.is_none()
+                || op == "/"
+                || args.iter().any(|&(_, v)| theory.is_real(v)));
         if (linear || theory.functions.is_some()) && op == "ite" {
             return self.numeric_ite(sx, id, args);
         }
@@ -504,7 +620,7 @@ impl<'s> State<'_, 's> {
                     .arithmetic
                     .as_mut()
                     .expect("arithmetic")
-                    .save(terms[0].scaled(Number::MINUS_ONE)?)?;
+                    .save(terms[0].scaled(Number::MINUS_ONE)?, false)?;
                 return self.numeric_ite(sx, id, &[(id, Val::Bool(c)), (id, negative), args[0]]);
             }
             "-" if terms.len() == 1 => terms[0].scaled(Number::MINUS_ONE)?,
@@ -568,7 +684,11 @@ impl<'s> State<'_, 's> {
                 "expression outside difference logic".into(),
             ));
         }
-        self.env.arithmetic.as_mut().expect("arithmetic").save(f)
+        self.env
+            .arithmetic
+            .as_mut()
+            .expect("arithmetic")
+            .save(f, real)
     }
 }
 
@@ -594,12 +714,17 @@ impl Theory {
         }
         self.conflict = None;
         if !self.values.is_empty()
-            && solver.replay_arithmetic(cx, assumptions, |id| {
+            && match solver.replay_arithmetic(cx, assumptions, |id| {
                 self.by_symbol
                     .get(&id)
                     .map(|&i| self.atoms[i].0.holds(&self.values))
                     .transpose()
-            })?
+            }) {
+                // A failed probe of the previous witness says nothing
+                // about whether this query has a representable solution.
+                Err(Error::Unsupported(_)) => false,
+                other => other?,
+            }
         {
             return Ok(if work.expired() {
                 solver.arithmetic_unknown(Unknown::Deadline)
@@ -607,7 +732,10 @@ impl Theory {
                 Status::Sat
             });
         }
-        let status = self.search(cx, solver, assumptions, work)?;
+        let status = match self.search(cx, solver, assumptions, work) {
+            Err(Error::Unsupported(msg)) => solver.arithmetic_unknown(Unknown::Unsupported(msg)),
+            other => other?,
+        };
         if status == Status::Unsat {
             self.conflict = Some(assumptions.to_vec());
         }
@@ -630,7 +758,9 @@ impl Theory {
         {
             return Ok(status);
         }
-        if let Some(status) = self.try_finite(cx, solver, &ps, work)? {
+        if self.mixed.is_none()
+            && let Some(status) = self.try_finite(cx, solver, &ps, work)?
+        {
             return Ok(status);
         }
         let symbols: IdSet<_> = cx.symbols_in(&ps)?.into_iter().collect();
@@ -644,19 +774,40 @@ impl Theory {
             self.values.clear();
             return solver.check_within(cx, assumptions, deadline);
         }
-        match idl::edges(&active, self.real, self.variables.len()) {
-            Ok((scale, edges)) => {
-                return self.check_differences(cx, solver, &ps, assumptions, &edges, scale, work);
+        let domain = if let Some(m) = &self.mixed {
+            m.domain(&active)
+        } else if self.real {
+            linear::Domain::Real
+        } else {
+            linear::Domain::Integer
+        };
+        if !matches!(domain, linear::Domain::Mixed(_)) {
+            match idl::edges(
+                &active,
+                matches!(domain, linear::Domain::Real),
+                self.variables.len(),
+            ) {
+                Ok((scale, edges)) => {
+                    return self.check_differences(
+                        cx,
+                        solver,
+                        &ps,
+                        assumptions,
+                        &edges,
+                        scale,
+                        work,
+                    );
+                }
+                Err(e) if !self.linear => return Err(e),
+                Err(_) => {}
             }
-            Err(e) if !self.linear => return Err(e),
-            Err(_) => {}
         }
         let answer = linear::solve(
             cx,
             &ps,
             &active,
             self.variables.len() + 1,
-            self.real,
+            domain,
             work,
             cfg.max_nodes,
             cfg.max_conflicts,
@@ -669,6 +820,13 @@ impl Theory {
             Ok(result) => {
                 let mut witness = None;
                 let decision = if let Some((values, mut assignment)) = result {
+                    if let Some(m) = &self.mixed
+                        && !m.integral(&values)
+                    {
+                        return Ok(solver.arithmetic_unknown(Unknown::Unsupported(
+                            "nonintegral mixed model".into(),
+                        )));
+                    }
                     assignment.reserve(active.len());
                     for (atom, symbol) in active {
                         let key = cx

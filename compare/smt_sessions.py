@@ -304,6 +304,78 @@ def array_sessions():
     ], "sus")
 
 
+def mixed_sessions():
+    nonintegral = [
+        "(declare-const x Real)", "(declare-const i Int)",
+        "(assert (< (- 1.0) x))", "(assert (< x 0.0))",
+        "(assert (= i (to_int x)))",
+    ]
+    yield Session("mixed-floor", "QF_LIRA", [
+        *nonintegral, "(check-sat)", "(push 1)", "(assert (>= i 0))",
+        "(check-sat)", "(pop 1)", "(check-sat-assuming ((is_int x)))", "(check-sat)",
+    ], "suus")
+    yield Session("mixed-alternate", "QF_LIRA", [
+        *nonintegral,
+        *["(check-sat-assuming ((= i 0)))", "(check-sat)"] * 64,
+    ], "us" * 64)
+    yield Session("mixed-strict", "QF_LIRA", [
+        "(declare-const r Real)", "(declare-const n Int)",
+        "(assert (> r 0.0))", "(assert (< r 1.0))",
+        "(assert (= (* 2 r) (to_real n)))", "(check-sat)",
+        "(check-sat-assuming ((distinct n 1)))", "(check-sat)",
+    ], "sus")
+    yield Session("mixed-grid", "QF_LIRA", [
+        *(f"(declare-const i{i} Int)" for i in range(32)),
+        "(declare-const r Real)",
+        *(f"(assert (= r (+ (/ (to_real i{i}) 3) {i}.0)))" for i in range(32)),
+        "(check-sat-assuming ((= r 0.0)))",
+        "(assert (= r 0.5))", "(check-sat)",
+    ], "su")
+    yield Session("mixed-projection", "QF_LIRA", [
+        "(declare-const x Real)", "(declare-const y Real)",
+        "(assert (is_int (- x y)))", "(check-sat)",
+        "(assert (is_int (+ (* 2 (- x y)) (/ 1 3))))", "(check-sat)",
+    ], "su")
+    yield Session("mixed-functions", "QF_UFLIRA", [
+        "(declare-fun f (Real) Int)", "(declare-fun g (Int) Real)",
+        "(declare-const i Int)", "(declare-const x Real)",
+        "(assert (= x (to_real i)))", "(assert (= i 4))",
+        "(assert (= (g (f x)) (/ 3 2)))", "(check-sat)",
+        "(check-sat-assuming ((is_int (g (f 4.0)))))", "(check-sat)",
+    ], "sus")
+    yield Session("mixed-predicate", "QF_UFLIRA", [
+        "(declare-fun p (Int Real) Bool)", "(declare-const x Real)",
+        "(assert (= x (- 3.25)))", "(assert (p (to_int x) x))",
+        "(check-sat)", "(assert (not (p (- 4) (- (/ 13 4)))))", "(check-sat)",
+    ], "su")
+
+
+def capacity_sessions():
+    for n in (16, 128, 512):
+        # Each pair needs at least one unit. Every group of four pairs
+        # can use at most four, so both members of a pair cannot be set.
+        body = declarations(8 * n, "Int")
+        for i in range(8 * n):
+            body.extend([f"(assert (>= x{i} 0))", f"(assert (<= x{i} 1))"])
+        for i in range(0, 8 * n, 2):
+            body.append(f"(assert (>= (+ x{i} x{i+1}) 1))")
+        for i in range(0, 8 * n, 8):
+            row = " ".join(f"x{j}" for j in range(i, i + 8))
+            body.append(f"(assert (<= (+ {row}) 4))")
+        yield Session(f"capacity-{n}", "QF_LIA", [
+            *body, "(check-sat)", "(push 1)", "(assert (= x0 1))",
+            "(assert (= x1 1))", "(check-sat)", "(pop 1)", "(check-sat)",
+        ], "sus")
+    yield Session("capacity-shifted", "QF_LIA", [
+        *declarations(3, "Int"),
+        "(assert (and (>= x0 9) (<= x0 10) (>= x1 (- 4)) (<= x1 (- 3))))",
+        "(assert (not (or (< x2 0) (> x2 1))))",
+        "(assert (>= (+ (* 5 x0) (* (- 3) x1) (* 2 x2)) 62))",
+        "(assert (<= (+ (* 2 x0) (* (- 4) x1) (* 3 x2)) 36))",
+        "(check-sat)", "(check-sat-assuming ((= x2 1)))", "(check-sat)",
+    ], "sus")
+
+
 def child_seconds():
     import resource
 
@@ -374,7 +446,7 @@ def main():
     parser.add_argument("--z3", help="Optional reference executable")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=5)
-    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "all"], default="default")
+    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "all"], default="default")
     parser.add_argument("--cpu", action="store_true", help="Use child process CPU seconds on Linux")
     parser.add_argument("--jsonl", type=Path)
     args = parser.parse_args()
@@ -391,6 +463,10 @@ def main():
         cases.extend(function_sessions())
     if args.suite in ("arrays", "all"):
         cases.extend(array_sessions())
+    if args.suite in ("mixed", "all"):
+        cases.extend(mixed_sessions())
+    if args.suite in ("capacity", "all"):
+        cases.extend(capacity_sessions())
     commands = {"candidate": [args.candidate, "solve"]}
     if args.baseline:
         commands["baseline"] = [args.baseline, "solve"]

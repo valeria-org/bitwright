@@ -305,3 +305,34 @@ fn finite_domains_require_integrality_and_leave_open_branches_to_search() -> Res
     );
     Ok(())
 }
+
+#[test]
+fn flat_comparisons_keep_strictness_and_coalesce_duplicate_columns() -> Result<(), Error> {
+    let out = run("(set-logic QF_LRA)
+        (declare-const x Real) (declare-const y Real)
+        (assert (>= (+ (* 2.5 x) (* x (- 2.5)) (* y 1.5)) 3.0))
+        (assert (<= y 2)) (check-sat) (get-value (y))
+        (push 1) (assert (< (+ x y (* (- 1) x)) 2.0)) (check-sat) (pop 1)
+        (assert (> (+ x x (* (- 2) x)) (- 1.0))) (check-sat)
+        (assert (< (* 0 x) 0)) (check-sat)")?;
+    assert_eq!(out, "sat\n((y 2.0))\nunsat\nsat\nunsat\n");
+    Ok(())
+}
+
+#[test]
+fn assertion_temporaries_do_not_replace_quotients_or_declarations() -> Result<(), Error> {
+    let out = run("(set-logic QF_LIA)
+        (declare-const x Int)
+        (assert (= (div x 3) 2))
+        (assert (= (+ (* x 2) (* x (- 1))) 7))
+        (define-fun y () Int (+ (* x 2) 1))
+        (check-sat) (get-value (x y (div x 3) (mod x 3)))
+        (push 1) (assert (= (mod x 3) 2)) (check-sat) (pop 1)
+        (assert (let ((x 9)) (>= (* 2 x) 18)))
+        (check-sat) (get-value (y (div x 3)))")?;
+    assert_eq!(
+        out,
+        "sat\n((x 7) (y 15) ((div x 3) 2) ((mod x 3) 1))\nunsat\nsat\n((y 15) ((div x 3) 2))\n"
+    );
+    Ok(())
+}

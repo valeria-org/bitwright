@@ -640,7 +640,7 @@ pub(super) enum Sort {
     Wide(u32),
     /// The integers (read where a bit-vector bounds them).
     Int,
-    /// Real variables are available in explicit QF_RDL and QF_LRA sessions.
+    /// Real variables are available in real and mixed arithmetic sessions.
     Real,
 }
 
@@ -1048,7 +1048,7 @@ impl<'a, 's> State<'a, 's> {
                     #[cfg(feature = "prove")]
                     if let Some(theory) = &self.env.arithmetic {
                         return if matches!(sort, Sort::Bool | Sort::Free(_))
-                            || sort == theory.numeric_sort()
+                            || theory.numeric_sort(sort)
                             || (sort == Sort::IntArray && theory.has_arrays())
                         {
                             Ok(sort)
@@ -1163,6 +1163,8 @@ impl<'a, 's> State<'a, 's> {
                 let sort = self.sort(sx, args[2])?;
                 let v = self.term(sx, args[3])?;
                 self.check_sort(sx, args[3], v, sort)?;
+                #[cfg(feature = "prove")]
+                let v = self.promote_parameter(v, sort)?;
                 self.bind_global(sx, args[0], name, v)?;
                 if let Some(e) = v.expr() {
                     self.env.out.definitions.push((name.to_string(), e));
@@ -1173,7 +1175,13 @@ impl<'a, 's> State<'a, 's> {
                 if !self.env.session && self.float_bits(sx, args[0])? {
                     return Ok(());
                 }
+                #[cfg(feature = "prove")]
+                let mark = self.env.arithmetic.as_deref().map(arithmetic::Theory::mark);
                 let e = self.assertion(sx, args[0], true)?;
+                #[cfg(feature = "prove")]
+                if let (Some(t), Some(m)) = (&mut self.env.arithmetic, mark) {
+                    t.finish_assertion(m);
+                }
                 self.env.out.assertions.push(e);
                 Ok(())
             }
@@ -1190,6 +1198,12 @@ impl<'a, 's> State<'a, 's> {
     /// `not`, `and` (positive), `or`/`=>` (negative), and `let` bindings.
     fn assertion(&mut self, sx: &Sx<'s>, id: u32, positive: bool) -> Result<Expr, Error> {
         if let Some(&[head, ref args @ ..]) = sx.list(id) {
+            #[cfg(feature = "prove")]
+            if let (Some(op @ ("<" | "<=" | ">" | ">=")), &[lhs, rhs]) = (sx.sym(head), args)
+                && let Some(bound) = self.flat_bound(sx, op, lhs, rhs)
+            {
+                return bound;
+            }
             match (sx.sym(head), args) {
                 (Some("not"), &[t]) => {
                     let e = self.assertion(sx, t, !positive)?;
@@ -1638,11 +1652,15 @@ impl<'a, 's> State<'a, 's> {
             readings: self.readings,
             forced: Vec::new(),
         };
-        for ((name, _), &(_, v)) in fun.params.iter().zip(args) {
+        for ((name, _sort), &(_, v)) in fun.params.iter().zip(args) {
+            #[cfg(feature = "prove")]
+            let v = inner.promote_parameter(v, *_sort)?;
             inner.scope.bind(name, v);
         }
         let v = inner.term(&body, root)?;
         inner.check_sort(&body, root, v, fun.result)?;
+        #[cfg(feature = "prove")]
+        let v = inner.promote_parameter(v, fun.result)?;
         Ok(v)
     }
 
@@ -1665,7 +1683,7 @@ impl<'a, 's> State<'a, 's> {
                     .array_variable(Some(name.to_string()))?;
                 return self.bind_global(sx, name_id, name, v);
             }
-            if sort != theory.numeric_sort()
+            if !theory.numeric_sort(sort)
                 && !(matches!(sort, Sort::Free(_)) && theory.with_functions())
             {
                 return Err(Error::Unsupported(
@@ -1680,7 +1698,7 @@ impl<'a, 's> State<'a, 's> {
                 .arithmetic
                 .as_mut()
                 .expect("arithmetic logic")
-                .variable(name)?;
+                .variable(name, sort)?;
             let v = match (sort, v) {
                 (Sort::Free(sort), Val::Arithmetic(i)) => Val::Abstract(i, sort),
                 _ => v,
@@ -1783,11 +1801,11 @@ impl<'a, 's> State<'a, 's> {
             #[cfg(feature = "prove")]
             (Val::IntArray(_), Sort::IntArray) => true,
             #[cfg(feature = "prove")]
-            (Val::Arithmetic(_), sort) => self
+            (Val::Arithmetic(i), sort) => self
                 .env
                 .arithmetic
                 .as_ref()
-                .is_some_and(|t| sort == t.numeric_sort()),
+                .is_some_and(|t| t.accepts(i, sort)),
             (v, Sort::Array(shape)) => v.array_sort() == Some(shape),
             _ => false,
         };

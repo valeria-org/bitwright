@@ -274,10 +274,6 @@ impl Theory {
         self.functions.as_ref().map_or(0, |f| f.calls.len())
     }
 
-    pub(in crate::smtlib) fn numeric_sort(&self) -> Sort {
-        if self.real { Sort::Real } else { Sort::Int }
-    }
-
     pub(in crate::smtlib) fn domain_value(
         &self,
         i: u32,
@@ -361,6 +357,7 @@ impl<'s> State<'_, 's> {
             args: args.iter().map(|&(_, v)| Argument::new(t, v)).collect(),
         };
         let f = t.functions.as_ref().expect("functions");
+        let real = t.real && uf.result != Sort::Int;
         let tag = |v| match (uf.result, v) {
             (Sort::Free(sort), Val::Arithmetic(i)) => Val::Abstract(i, sort),
             _ => v,
@@ -375,7 +372,7 @@ impl<'s> State<'_, 's> {
             return match value {
                 Value::Boolean(b) => Ok(Val::Bool(self.cx.bool(b)?)),
                 Value::Array(v) => t.literal_array(v),
-                Value::Numeric(n) => Ok(tag(t.save(Form::constant(n))?)),
+                Value::Numeric(n) => Ok(tag(t.save(Form::constant(n), real)?)),
             };
         }
         if let Some(&v) = f.by_call.get(&call) {
@@ -386,7 +383,7 @@ impl<'s> State<'_, 's> {
         } else if uf.result == Sort::Bool {
             Val::Bool(self.private_symbol(Width::W1)?)
         } else {
-            tag(t.fresh(None)?)
+            tag(t.fresh(None, real)?)
         };
         let f = self
             .env

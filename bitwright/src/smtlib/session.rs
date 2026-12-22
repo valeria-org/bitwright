@@ -416,6 +416,8 @@ impl<'a> Session<'a> {
                                 | "QF_RDL"
                                 | "QF_LIA"
                                 | "QF_LRA"
+                                | "QF_LIRA"
+                                | "QF_UFLIRA"
                                 | "QF_UFIDL"
                                 | "QF_UFLIA"
                                 | "QF_UFLRA"
@@ -434,18 +436,8 @@ impl<'a> Session<'a> {
                         "select arithmetic logic before declarations, scopes and assertions",
                     ));
                 }
-                let real = matches!(sx.sym(args[0]), Some("QF_RDL" | "QF_LRA" | "QF_UFLRA"));
-                let linear = matches!(
-                    sx.sym(args[0]),
-                    Some("QF_LIA" | "QF_LRA" | "QF_UFLIA" | "QF_UFLRA" | "QF_ALIA" | "QF_AUFLIA")
-                );
-                self.env.arithmetic = Some(Box::new(super::import::arithmetic::Theory::new(
-                    real,
-                    linear,
-                    sx.sym(args[0])
-                        .is_some_and(|name| name.starts_with("QF_UF") || name == "QF_AUFLIA"),
-                    matches!(sx.sym(args[0]), Some("QF_ALIA" | "QF_AUFLIA")),
-                )));
+                let logic = sx.sym(args[0]).expect("numeric logic");
+                self.env.arithmetic = Some(Box::new(super::import::arithmetic::Theory::new(logic)));
                 Ok(None)
             }
             Some("set-logic") if self.env.arithmetic.is_some() => {
@@ -583,7 +575,6 @@ impl<'a> Session<'a> {
                     );
                 }
                 if let Some(theory) = &self.env.arithmetic {
-                    let sort = if theory.real { "Real" } else { "Int" };
                     for (name, value) in theory.array_bindings() {
                         let _ = write!(
                             text,
@@ -591,7 +582,7 @@ impl<'a> Session<'a> {
                             Symbol(name)
                         );
                     }
-                    for (name, value) in theory.model() {
+                    for (name, sort, value) in theory.model() {
                         if let Val::Abstract(i, id) = self.env.globals[name].0 {
                             let s = SortText(Sort::Free(id), &self.env.sort_journal);
                             let value = theory.domain_value(i, id, &self.env.sort_journal)?;

@@ -292,4 +292,21 @@ mod sessions {
         assert_eq!(out, "unsat\nsat\nunsat\n");
         Ok(())
     }
+
+    #[test]
+    fn paired_reads_keep_alias_guards_through_store_and_pop() -> Result<(), Error> {
+        let out = run("(set-logic QF_ALIA)
+            (declare-const a (Array Int Int)) (declare-const b (Array Int Int))
+            (declare-const i Int) (declare-const j Int) (declare-const k Int)
+            (declare-const p Bool)
+            (assert (or (and p (= b (store a k 7))) (and (not p) (= a b))))
+            (assert (= (select a i) 4)) (assert (= (select b j) 7))
+            (check-sat) (check-sat-assuming ((= i j) (not p)))
+            (check-sat-assuming ((= i j) p))
+            (push 1) (assert (distinct k j)) (check-sat-assuming ((= i j)))
+            (check-sat-assuming ((distinct i j))) (pop 1)
+            (check-sat-assuming ((= k j) p))")?;
+        assert_eq!(out, "sat\nunsat\nsat\nunsat\nsat\nsat\n");
+        Ok(())
+    }
 }

@@ -142,26 +142,27 @@ quantifier-free fragments. Use `reset` to change logic.
 | `QF_RDL` | `Real` | `(< (- finish start) (/ 1 3))` |
 | `QF_LIA` | `Int` | `(= (+ (* 2 x) (* 3 y)) 11)` |
 | `QF_LRA` | `Real` | `(< (+ x (* 1.5 y)) 10)` |
+| `QF_LIRA` | `Int`, `Real` | `(= (to_int price) units)` |
 | `QF_UFIDL` | `Int` | `(<= (- (finish task) start) 8)` |
 | `QF_UFLIA` | `Int` | `(= (+ (cost a) (* 2 (cost b))) 17)` |
 | `QF_UFLRA` | `Real` | `(< (price item) (/ 7 2))` |
+| `QF_UFLIRA` | `Int`, `Real` | `(<= (cost units) price)` |
 | `QF_ALIA` | `Int`, `(Array Int Int)` | `(= (select a i) (+ i 1))` |
 | `QF_AUFLIA` | `Int`, `(Array Int Int)` | `(= (select (f i) j) 5)` |
 
 Each supports Boolean combinations, `push`, `pop`, `check-sat-assuming`,
 named assertions, cores, models and value queries. The numeric solvers
 work on the current assertion set at each check. They share the search
-limits and deadline with the Boolean search. Numeric optimization,
-mixed integer and real arithmetic and `get-proof` in these logics are
-unsupported. The standalone
+limits and deadline with the Boolean search. Numeric optimization
+and `get-proof` in these logics are unsupported. The standalone
 `smtlib::import` API continues to accept integers whose ranges fit
 bit-vector expressions.
 
 #### Functions over numbers
 
-Choose `QF_UFIDL`, `QF_UFLIA` or `QF_UFLRA` to add uninterpreted functions,
-predicates and abstract sorts. Function arguments and results can use
-`Bool`, the logic's numeric sort and declared sorts of arity zero.
+Choose `QF_UFIDL`, `QF_UFLIA`, `QF_UFLRA` or `QF_UFLIRA` to add uninterpreted
+functions, predicates and abstract sorts. Function arguments and results
+can use `Bool`, the logic's numeric sorts and declared sorts of arity zero.
 
 ```smt2
 (set-logic QF_UFLIA)
@@ -316,6 +317,12 @@ solutions into complementary integer bounds. If an integer cut relies
 on a bound selected by Boolean search, its clause also records that
 premise. Backtracking can therefore disable the cut.
 
+A conjunction that bounds each integer to one value or two consecutive
+values can use a smaller search. Each two-value choice becomes a Boolean.
+When a weighted sum reaches its limit, any remaining choice that would
+exceed the limit is forced off. The solver keeps track of which choices
+justified that inference so it can backtrack.
+
 Repeated checks can reuse an existing numeric model. An extension
 checks new assertions and assumptions at that assignment, including
 any comparisons introduced since the last check. A failed replay
@@ -335,6 +342,33 @@ fragment, an unrepresentable literal or an oversized intermediate can
 produce a command error or `unknown`. Integer search can also reach
 a work limit. A limit never proves infeasibility. Use
 `(get-info :reason-unknown)` after an inconclusive check.
+
+#### Mixed integers and reals
+
+Use `QF_LIRA` or `QF_UFLIRA` to combine linear integer and real arithmetic
+in one session. `to_real` embeds an integer exactly. `to_int` returns the
+greatest integer less than or equal to its argument. `is_int` tests whether
+a real has an integral value. For example, a reading of -1.5 belongs to
+the interval [-2, -1).
+
+```smt2
+(set-logic QF_LIRA)
+(declare-const reading Real)
+(declare-const bucket Int)
+(assert (= reading (- 1.5)))
+(assert (= bucket (to_int reading)))
+(check-sat)
+(get-value (bucket (is_int reading)))
+(push 1)
+(assert (= reading (to_real bucket)))
+(check-sat)
+(pop 1)
+```
+
+The first check gives `sat` with `bucket` equal to `(- 2)` and
+`(is_int reading)` equal to `false`. The second gives `unsat`. The solver
+uses the exact inequalities `bucket <= reading < bucket + 1`. It only
+branches on fractional values of variables that must be integral.
 
 ## Rule obligations
 

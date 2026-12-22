@@ -198,6 +198,15 @@ impl Tableau {
         v
     }
 
+    /// Both bounds are premises when a row is treated as an equation.
+    pub(super) fn fixed(&self, v: usize) -> Option<(Number, [Lit; 2])> {
+        let [Some(a), Some(b)] = self.bounds[v] else {
+            return None;
+        };
+        (a.value == b.value && a.value.b == Number::ZERO)
+            .then_some((a.value.a, [a.reason, b.reason]))
+    }
+
     fn violation(&self, v: usize) -> Option<(bool, Limit)> {
         let [upper, lower] = self.bounds[v];
         if let Some(l) = lower

@@ -11,6 +11,8 @@ use std::collections::BinaryHeap;
 
 #[path = "closure.rs"]
 mod closure;
+#[path = "cycles.rs"]
+mod cycles;
 
 #[derive(Clone, Copy)]
 struct Arc {
@@ -293,6 +295,19 @@ pub(super) fn mixed(
     } else {
         vec![0; n]
     };
+    // Array refinement can introduce thousands of related index
+    // tests. Seed short cycles on the first encoding and again after
+    // substantial growth. Reused SAT clauses stay in this check only.
+    if work.spread_indices
+        && (65..=8192).contains(&n)
+        && active.len() > work.cycle_threshold
+        && active.len() <= 30_000
+    {
+        if let Err(why) = cycles::seed(&mut sat, &edges, n, work) {
+            return Some(Err(why));
+        }
+        work.cycle_threshold = active.len() + active.len() / 2;
+    }
     let mut graph = Graph::new(first, &[]);
     let result = run(&mut graph, &mut sat, &edges, work, max_conflicts);
     if let Some(cache) = &mut work.circuit
