@@ -38,10 +38,18 @@ mod nonlinear;
 mod number;
 #[path = "quadratic_value.rs"]
 mod quadratic_value;
+#[path = "real_root.rs"]
+mod real_root;
+#[path = "signed.rs"]
+mod signed;
+#[path = "tower.rs"]
+mod tower;
 
-use field_model::QuadraticModel;
+use field_model::ExactModel;
 use number::{Number, gcd};
 use quadratic_value::{Field, Scalar};
+use real_root::{Element as ModelScalar, Root};
+use tower::{Tower, Value as TowerValue};
 
 fn large() -> Error {
     Error::Unsupported("arithmetic needs a larger numerator or denominator".into())
@@ -282,7 +290,7 @@ pub(crate) struct Theory {
     /// last model intact. Clear this before any Boolean-only search.
     values: Vec<Number>,
     /// Alternative to the rational vector, only for pure real products.
-    quadratic: Option<Box<QuadraticModel>>,
+    exact: Option<Box<ExactModel>>,
 }
 
 impl Theory {
@@ -355,7 +363,7 @@ impl Theory {
         }
         // Rollback of a failed command preserves the preceding model.
         self.values.truncate(mark.variables + 1);
-        if let Some(m) = &mut self.quadratic {
+        if let Some(m) = &mut self.exact {
             m.truncate(mark.variables);
         }
     }
@@ -413,8 +421,8 @@ impl Theory {
     pub(crate) fn model(&self) -> impl Iterator<Item = (&str, &'static str, String)> {
         self.variables.iter().enumerate().filter_map(|(i, name)| {
             let name = name.as_deref()?;
-            if let Some(m) = &self.quadratic {
-                let x = m.values.get(i + 1).copied().unwrap_or_default();
+            if let Some(m) = &self.exact {
+                let x = m.at(i + 1).unwrap_or_default();
                 return Some((name, "Real", m.text(x)));
             }
             let value = self.values.get(i + 1).copied().unwrap_or_default();
@@ -425,8 +433,8 @@ impl Theory {
 
     pub(crate) fn value(&self, id: u32) -> Result<String, Error> {
         let f = &self.terms[id as usize];
-        if let Some(m) = &self.quadratic {
-            return Ok(m.text(self.quadratic_form(m, &f.row, f.offset)?));
+        if let Some(m) = &self.exact {
+            return m.read(self, f);
         }
         Ok(evaluate(&f.row, &self.model_values(&f.row)?)?
             .plus(f.offset)?
@@ -672,7 +680,7 @@ impl<'s> State<'_, 's> {
                 _ => Err(sx.err(i, "expected a numeric term")),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if self.model.is_some() && theory.quadratic.is_some() {
+        if self.model.is_some() && theory.exact.is_some() {
             return self.model_arithmetic(sx, id, op, &terms);
         }
         let f = match op {
@@ -792,7 +800,7 @@ impl Theory {
             return Ok(Status::Unsat);
         }
         self.conflict = None;
-        if (!self.values.is_empty() || (self.quadratic.is_some() && self.applications() == 0))
+        if (!self.values.is_empty() || (self.exact.is_some() && self.applications() == 0))
             && (self.products.as_ref().is_none_or(|p| p.is_empty())
                 || (work.limit == u64::MAX && work.deadline.is_none()))
             && match solver.replay_arithmetic(cx, assumptions, |id| {
@@ -813,7 +821,7 @@ impl Theory {
                 Status::Sat
             });
         }
-        self.quadratic = None;
+        self.exact = None;
         if let Some(p) = &mut self.products {
             p.ready = 0;
         }

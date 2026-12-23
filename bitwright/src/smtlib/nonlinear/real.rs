@@ -573,6 +573,31 @@ impl Check<'_> {
     }
 }
 
+/// Last attempt to prove a polynomial contradiction. Keep division out
+/// of the product expansion, and never rely on candidate assignments.
+pub(in super::super) fn refute_products(
+    cx: &Context,
+    roots: &[Expr],
+    theory: &Theory,
+    live: &[bool],
+    work: &mut Work<'_>,
+) -> std::result::Result<bool, Unknown> {
+    if live.len() > 512 || roots.len() > 64 || theory.real_quotients().any(|(i, _, _)| live[i]) {
+        return Ok(false);
+    }
+    let Some(products) = &theory.products else {
+        return Ok(false);
+    };
+    work.charge(products.rows.len())?;
+    let rows: Vec<_> = products
+        .rows
+        .iter()
+        .filter(|(i, _)| live[*i as usize])
+        .map(|(i, pair)| (*i as usize, pair.as_ref()))
+        .collect();
+    substitution::lifted_refutation(Problem { cx, t: theory }, roots, live.len(), &rows, work)
+}
+
 /// A returned point has already passed arithmetic_decision. None is a
 /// refutation and every resource or representational limit gives Unknown.
 pub(in super::super) fn attempt(

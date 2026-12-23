@@ -710,6 +710,62 @@ def numeric_sessions():
         yield Session(f"memory-function-{width}", "QF_AUFBV", body, "u")
 
 
+def circuit_sessions():
+    # A two-stage multiplexer can route by row first or column first.
+    # Every port reads the same four arrays. One optional corrupted bit
+    # distinguishes a genuine equivalence from a satisfiable mismatch.
+    for n in (64, 96, 128):
+        sort = "(Array (_ BitVec 8) (_ BitVec 16))"
+        body = [f"(declare-const {name} {sort})" for name in "ABCD"]
+        mismatch = []
+        for i in range(n):
+            a, b, c, d = (f"(select {name} {bv(i, 8)})" for name in "ABCD")
+            p, q = f"p{i}", f"q{i}"
+            body.extend([f"(declare-const {p} Bool)", f"(declare-const {q} Bool)"])
+            left = f"(ite {p} (ite {q} {a} {b}) (ite {q} {c} {d}))"
+            right = f"(ite {q} (ite {p} {a} {c}) (ite {p} {b} {d}))"
+            mismatch.append(f"(distinct {left} {right})")
+
+        def query(terms):
+            return body + [f"(assert (or {' '.join(terms)}))"]
+
+        yield Session(f"mux-equivalence-{n}", "QF_ABV", query(mismatch), "u")
+        mismatch[-1] = f"(distinct {left} (bvxor {right} {bv(32768, 16)}))"
+        yield Session(f"mux-mismatch-{n}", "QF_ABV", query(mismatch))
+
+    # Each store must have a nonzero value. The four signatures of the
+    # original cells are disjoint, so one bit cannot witness them all.
+    for width in (16, 33, 64):
+        sort = f"(Array (_ BitVec 1) (_ BitVec {width}))"
+        base = [f"(declare-const source {sort})"]
+        a, b = "(select source #b0)", "(select source #b1)"
+        signatures = [
+            f"(bvand {x} {y})"
+            for x in (a, f"(bvnot {a})")
+            for y in (b, f"(bvnot {b})")
+        ]
+        for alias in (False, True):
+            body = list(base)
+            current = "source"
+            for i in range(24):
+                value = signatures[i % len(signatures)]
+                body.extend([
+                    f"(declare-const at{i} (_ BitVec 1))",
+                    f"(declare-const s{i} {sort})",
+                    f"(assert (= s{i} (store {current} at{i} {value})))",
+                    f"(assert (distinct (select s{i} at{i}) {bv(0, width)}))",
+                ])
+                current = f"s{i}"
+                if alias and i % 6 == 0:
+                    current = f"copy{i}"
+                    body.extend([f"(declare-const {current} {sort})", f"(assert (= {current} s{i}))"])
+            body.extend(["(check-sat)", "(push 1)", f"(assert (= {a} {b}))",
+                         "(check-sat)", "(pop 1)", "(check-sat)"])
+            kind = "alias" if alias else "direct"
+            yield Session(f"payload-{kind}-{width}", "QF_ABV", body, "sus")
+
+
+
 def string_sessions():
     """Word equations, regular languages, edits, conversions and code points."""
     x = "(declare-const x String)"
@@ -756,6 +812,117 @@ def string_sessions():
             '(assert (= y (str.++ x "-" x)))', "(check-sat)", "(push 1)",
             f"(assert (<= (str.len y) {2*n}))",
             "(check-sat)", "(pop 1)", "(check-sat)",
+        ], "sus")
+
+
+def root_sessions():
+    """Isolated algebraic roots, shared cube coordinates and projections."""
+    xy = ["(declare-const x Real)", "(declare-const y Real)"]
+    for degree in (3, 5, 7, 10):
+        power = "(* " + " ".join(["x"] * degree) + ")"
+        yield Session(f"nth-root-{degree}", "QF_NRA", [
+            *xy, f"(assert (= {power} 2))", "(assert (< 1 x 2))",
+            "(assert (= (* x y) 1))", "(check-sat)", "(push 1)",
+            "(assert (<= x 1))", "(check-sat)", "(pop 1)", "(check-sat)",
+        ], "sus")
+    for a in (2, 3, 5, 7):
+        # The cubic has a root strictly between -1 and 0 for a + 1 > 2.
+        yield Session(f"middle-root-{a}", "QF_NRA", [
+            *xy, f"(assert (= (* x x x) (+ (* {a + 1} x) 1)))",
+            "(assert (< (- 1) x 0))", "(assert (= y (* x x)))", "(check-sat)",
+            "(check-sat-assuming ((> x 0)))", "(check-sat)",
+        ], "sus")
+    for a, b in ((2, 3), (3, 5), (5, 7), (7, 11)):
+        yield Session(f"paired-cubes-{a}-{b}", "QF_NRA", [
+            *xy, f"(assert (= (* x x x) {a}))", f"(assert (= (* y y y) {b}))",
+            "(assert (< 0 x y))", "(check-sat)", "(push 1)", "(assert (>= x y))",
+            "(check-sat)", "(pop 1)", "(check-sat)",
+        ], "sus")
+        yield Session(f"dependent-cubes-{a}-{b}", "QF_NRA", [
+            *xy, "(declare-const z Real)", f"(assert (= (* z z z) (- {a * b * 8})))",
+            f"(assert (= (* x x x) {a}))", f"(assert (= (* y y y) {b}))",
+            "(assert (= z (* (- 2) x y)))", "(assert (< z 0))", "(check-sat)",
+            "(check-sat-assuming ((>= z 0)))", "(check-sat)",
+        ], "sus")
+
+
+def layout_sessions():
+    """Interior runs and repeated variables in a unary context."""
+    context = [f"(declare-const {v} String)" for v in "uvwxzy"]
+    context += [
+        f'(assert (= (str.++ {v} "a") (str.++ "a" {v})))' for v in "uvwz"
+    ]
+    for n in (3, 7, 11, 17):
+        first = "aaab" + "a" * n + "baaaa"
+        second = "aaab" + "a" * (n - 1) + "baaaa"
+        yield Session(f"word-gap-{n}", "QF_S", [
+            *context, f'(assert (= (str.++ u x v) (str.++ w "{first}" z)))',
+            "(push 1)", f'(assert (= (str.++ u x w) (str.++ z "{second}" z)))',
+            "(check-sat)", "(pop 1)",
+            f'(assert (= (str.++ u x w) (str.++ z "{first}" z)))', "(check-sat)",
+        ], "us")
+        # A rotation of the interior preserves the count of c characters.
+        middle = "b" * n + "cc" + "bc" * 4
+        rotation = middle[n:] + middle[:n]
+        broken = "b" + rotation[1:]
+        yield Session(f"word-rotation-{n}", "QF_S", [
+            *context, f'(assert (= (str.++ u "b" x y "b" v) (str.++ w "b{middle}b" z)))',
+            "(push 1)",
+            f'(assert (= (str.++ v "b" y x "b" w) (str.++ z "b{broken}b" u)))',
+            "(check-sat)", "(pop 1)",
+            f'(assert (= (str.++ v "b" y x "b" w) (str.++ z "b{rotation}b" u)))',
+            "(check-sat)",
+        ], "us")
+
+
+def ufdt_sessions():
+    """Congruence, finite ranges, selector values, and distinct function images."""
+    for size in (4, 12, 32, 96):
+        members = " ".join(f"(r{i})" for i in range(size))
+        inputs = " ".join(f"(k{i})" for i in range(size + 1))
+        terms = " ".join(f"(color k{i})" for i in range(size))
+        yield Session(f"ufdt-range-{size}", "QF_UFDT", [
+            f"(declare-datatype Color ({members}))", f"(declare-datatype Key ({inputs}))",
+            "(declare-fun color (Key) Color)",
+            f"(assert (distinct {terms}))", "(check-sat)", "(push 1)",
+            f"(assert (distinct {terms} (color k{size})))", "(check-sat)",
+            "(pop 1)", f"(assert (= (color k{size}) (color k0)))", "(check-sat)",
+        ], "sus")
+    for size in (8, 24, 128, 512):
+        terms = " ".join(f"(bucket false x{i})" for i in range(size))
+        yield Session(f"ufdt-injective-{size}", "QF_UFDT", [
+            "(declare-sort Index 0)", "(declare-sort Result 0)",
+            *declarations(size, "Index"), "(declare-fun bucket (Bool Index) Result)",
+            f"(assert (distinct {terms}))", "(check-sat)", "(push 1)",
+            f"(assert (= x0 x{size-1}))", "(check-sat)", "(pop 1)",
+            "(assert (= (bucket true x1) (bucket false x0)))", "(check-sat)",
+        ], "sus")
+    for size in (4, 16, 64, 128):
+        steps = [f"(define-fun {v}{i} () T (advance {v}{i-1}))"
+                 for i in range(1, size + 1) for v in ("x", "y")]
+        yield Session(f"ufdt-chain-{size}", "QF_UFDT", [
+            "(declare-datatype T ((a) (b) (c)))", "(declare-fun advance (T) T)",
+            "(declare-const x0 T)", "(declare-const y0 T)", *steps,
+            "(assert (= x0 y0))", "(push 1)",
+            f"(assert (distinct x{size} y{size}))", "(check-sat)", "(pop 1)",
+            "(assert (= (advance a) b))", "(assert (= (advance b) a))",
+            "(assert (= x0 a))", "(check-sat)", f"(assert (distinct y{size} a))", "(check-sat)",
+        ], "usu")
+    for size in (2, 4, 8, 16):
+        tail = "xs"
+        for _ in range(size):
+            tail = f"(next {tail})"
+        value = "end"
+        for i in range(size):
+            bit = "true" if i % 2 else "false"
+            value = f"(cons {bit} {value})"
+        yield Session(f"ufdt-selector-{size}", "QF_UFDT", [
+            "(declare-datatype Chain ((end) (cons (bit Bool) (next Chain))))",
+            "(declare-const xs Chain)", "(declare-fun step (Chain Bool) Chain)",
+            f"(assert (= xs {value}))", "(assert (= (step end (bit end)) end))",
+            "(check-sat)", "(push 1)",
+            f"(assert (distinct (step {tail} (bit {tail})) end))", "(check-sat)",
+            "(pop 1)", "(assert (= (step end (not (bit end))) xs))", "(check-sat)",
         ], "sus")
 
 
@@ -817,6 +984,42 @@ def datatype_sessions():
         "(push 1)", "(assert (distinct (left t) (right t)))", "(check-sat)",
         "(pop 1)", "(assert ((_ is node) t))", "(check-sat)"
     ], "sus")
+
+
+
+def extension_sessions():
+    """Exact algebraic witnesses, expanded products and rational faces."""
+    xy = ["(declare-const x Real)", "(declare-const y Real)"]
+    for a, b in ((2, 3), (2, 5), (3, 7), (5, 11)):
+        for mode, rhs in (("independent", str(b)), ("nested", f"(+ {b} x)")):
+            yield Session(f"{mode}-roots-{a}-{b}", "QF_NRA", [
+                *xy, f"(assert (= (* x x) {a}))", "(assert (> x 0))",
+                f"(assert (= (* y y) {rhs}))", "(assert (> y 0))",
+                "(check-sat)", "(push 1)", "(assert (< y 0))", "(check-sat)",
+                "(pop 1)", "(check-sat-assuming ((> y 1)))",
+            ], "sus")
+        # These inequalities bound the expanded product (x-a)*(y-b).
+        yield Session(f"affine-product-{a}-{b}", "QF_NRA", [
+            *xy, f"(assert (>= x {a}))", f"(assert (> y {b}))",
+            f"(assert (<= (+ (* x y) {a * b}) (+ (* {b} x) (* {a} y))))",
+            "(check-sat)", f"(check-sat-assuming ((> x {a})))", "(check-sat)",
+        ], "sus")
+        yield Session(f"sloping-boundary-{a}-{b}", "QF_NRA", [
+            *xy, "(declare-const z Real)",
+            f"(assert (> (- x y) {a}))", f"(assert (<= (* {b} y) {a}))",
+            "(assert (> (+ z 3) 0))",
+            f"(assert (<= (* (- (- x y) {a}) (- {a} (* {b} y)) (+ z 3)) 0))",
+            "(check-sat)", f"(check-sat-assuming ((< (* {b} y) {a})))", "(check-sat)",
+        ], "sus")
+    for a in (1, 2, 3, 5):
+        # A nonnegative multiple of a square cannot be strictly negative.
+        yield Session(f"signed-square-{a}", "QF_NRA", [
+            *xy, "(declare-const z Real)", "(assert (<= z 0))",
+            f"(assert (>= (+ (* x x z) (* {a*a} y y z)) (* {2*a} x y z)))",
+            "(check-sat)", "(push 1)",
+            f"(assert (> (+ (* x x z) (* {a*a} y y z)) (* {2*a} x y z)))",
+            "(check-sat)", "(pop 1)", "(check-sat-assuming ((= z 0)))",
+        ], "sus")
 
 
 
@@ -1073,7 +1276,7 @@ def main():
     parser.add_argument("--z3", help="Optional reference executable")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=5)
-    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "scheduling", "discrete", "closure", "memory", "real-products", "numeric", "quadratic", "datatypes", "strings", "all"], default="default")
+    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "scheduling", "discrete", "closure", "memory", "real-products", "numeric", "quadratic", "datatypes", "strings", "circuits", "extensions", "ufdt", "roots", "layouts", "all"], default="default")
     parser.add_argument("--cpu", action="store_true", help="Use child process CPU seconds on Linux")
     parser.add_argument("--jsonl", type=Path)
     args = parser.parse_args()
@@ -1116,6 +1319,16 @@ def main():
         cases.extend(datatype_sessions())
     if args.suite in ("strings", "all"):
         cases.extend(string_sessions())
+    if args.suite in ("circuits", "all"):
+        cases.extend(circuit_sessions())
+    if args.suite in ("extensions", "all"):
+        cases.extend(extension_sessions())
+    if args.suite in ("ufdt", "all"):
+        cases.extend(ufdt_sessions())
+    if args.suite in ("roots", "all"):
+        cases.extend(root_sessions())
+    if args.suite in ("layouts", "all"):
+        cases.extend(layout_sessions())
     commands = {"candidate": [args.candidate, "solve"]}
     if args.baseline:
         commands["baseline"] = [args.baseline, "solve"]

@@ -102,19 +102,24 @@ fn exact_strict_endpoints_and_late_positive_branch() -> Result<(), Error> {
 }
 
 #[test]
-fn a_missing_real_root_leaves_its_branch_open() -> Result<(), Error> {
-    // One sign of x makes the inner square negative. The other has a
-    // real root outside this field. Test both branch orders.
+fn a_second_root_is_replayed_in_both_branch_orders() -> Result<(), Error> {
+    // The witness needs a second generator. In the first four cases
+    // the opposite sign of x would make the inner square negative.
     for rhs in ["x", "(- x)", "(+ x 1)", "(- 1 x)", "3"] {
         let out = run(
             &format!(
                 "{ROOT}
             (assert (= (* y y) {rhs}))
-            (check-sat)"
+            (check-sat)
+            (get-value ((= (* x x) 2) (= (* y y) {rhs})))"
             ),
             &Config::default(),
         )?;
-        assert_eq!(out, "unknown\n", "{rhs}");
+        assert_eq!(
+            out,
+            format!("sat\n(((= (* x x) 2) true) ((= (* y y) {rhs}) true))\n"),
+            "{rhs}"
+        );
     }
     Ok(())
 }
@@ -157,12 +162,18 @@ fn no_refutation_after_budgeted_root_prefixes() -> Result<(), Error> {
 
 #[test]
 fn discarded_applications_are_not_admitted_as_proof_premises() -> Result<(), Error> {
+    // The failed assumption may leave a division application in the
+    // context. The positive square root is strictly inside the interval,
+    // while the negative one lies outside it. Check both signs before
+    // reading the unconstrained value from the final model.
     let out = run(
         &format!(
             "{ROOT}
         (check-sat-assuming ((= (/ x 0) 7)))
         (check-sat)
         (check-sat-assuming ((> x 0) (not (< 1.414 x 1.415))))
+        (check-sat-assuming ((> x 0) (< 1.414 x 1.415)))
+        (check-sat-assuming ((< x 0) (not (< 1.414 x 1.415))))
         (check-sat)
         (get-value ((= (* x x) 2) (/ x 0)))"
         ),
@@ -170,15 +181,15 @@ fn discarded_applications_are_not_admitted_as_proof_premises() -> Result<(), Err
     )?;
     assert_eq!(
         out,
-        "unknown\nsat\nunknown\nsat\n(((= (* x x) 2) true) ((/ x 0) 0.0))\n"
+        "unknown\nsat\nunsat\nsat\nsat\nsat\n(((= (* x x) 2) true) ((/ x 0) 0.0))\n"
     );
     Ok(())
 }
 
 #[test]
-fn an_open_sibling_cannot_rule_out_a_model_or_force_a_refutation() -> Result<(), Error> {
-    // At z = 1 the two independent radicals require a larger field.
-    // The model at z = -1 is entirely representable.
+fn the_second_root_is_available_under_later_assumptions() -> Result<(), Error> {
+    // The initial search succeeds with one generator. The next
+    // assumption requires the alternative with two generators.
     for sign in ["z", "(- z)"] {
         let out = run(
             &format!(
@@ -189,28 +200,36 @@ fn an_open_sibling_cannot_rule_out_a_model_or_force_a_refutation() -> Result<(),
             (check-sat)
             (get-value ((= (* y y) 2)))
             (check-sat-assuming ((distinct (* y y) 2)))
+            (get-value ((= (* y y) 3)))
             (check-sat-assuming ((= (* y y) 2)))"
             ),
             &Config::default(),
         )?;
-        assert_eq!(out, "sat\n(((= (* y y) 2) true))\nunknown\nsat\n", "{sign}");
+        assert_eq!(
+            out, "sat\n(((= (* y y) 2) true))\nsat\n(((= (* y y) 3) true))\nsat\n",
+            "{sign}"
+        );
     }
     Ok(())
 }
 
 #[test]
-fn a_negative_discriminant_is_different_from_a_missing_root() -> Result<(), Error> {
+fn exact_sign_of_a_discriminant_near_zero() -> Result<(), Error> {
     // The thresholds differ by 10^-36. The smaller one admits a real
-    // fourth-degree root which is not an element of this field.
+    // fourth-degree root. Its conjugate square is negative.
     let out = run(
         &format!(
             "{ROOT}
         (check-sat-assuming ((= (* y y) (- x 1.414213562373095048801688724209698079))))
-        (check-sat-assuming ((= (* y y) (- x 1.414213562373095048801688724209698078))))"
+        (check-sat-assuming ((= (* y y) (- x 1.414213562373095048801688724209698078))))
+        (get-value ((= (* y y) (- x 1.414213562373095048801688724209698078))))"
         ),
         &Config::default(),
     )?;
-    assert_eq!(out, "unsat\nunknown\n");
+    assert_eq!(
+        out,
+        "unsat\nsat\n(((= (* y y) (- x 1.414213562373095048801688724209698078)) true))\n"
+    );
     Ok(())
 }
 

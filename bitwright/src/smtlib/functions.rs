@@ -651,11 +651,11 @@ impl<'s> State<'_, 's> {
     ) -> Result<Vec<Expr>, Unknown> {
         let unsupported = |e: Error| Unknown::Unsupported(e.to_string());
         let t = self.env.arithmetic.as_mut().expect("arithmetic");
-        if let Some(model) = &t.quadratic {
+        if let Some(model) = &t.exact {
             work.charge(t.applications())?;
-            if !t.only_zero_divisors(|i| model.values.get(i) == Some(&super::Scalar::ZERO)) {
+            if !t.only_zero_divisors(|i| model.at(i) == Some(super::ModelScalar::ZERO)) {
                 return Err(Unknown::Unsupported(
-                    "quadratic function interpretation".into(),
+                    "algebraic function interpretation".into(),
                 ));
             }
             let f = t.functions.as_mut().expect("functions");

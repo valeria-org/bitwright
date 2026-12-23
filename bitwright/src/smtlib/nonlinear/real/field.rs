@@ -1,9 +1,11 @@
-//! Exact bounded search in one quadratic extension. After substitution,
+//! Exact bounded search in quadratic extensions. After substitution,
 //! a mandatory univariate linear or quadratic equation gives a finite,
 //! exhaustive set of choices. A sampled coordinate, an inexpressible
 //! root or a stopped search instead leaves that branch open.
 
-use super::super::super::super::{Field, QuadraticModel, Scalar};
+use super::super::super::super::{
+    Error, ExactModel, Field, ModelScalar, Root, Scalar, Tower, TowerValue,
+};
 use super::super::super::RealModel;
 use super::{
     Atom, BitVec, Context, DecidedBy, Domains, Expr, Factors, Form, Magnitudes, Number, Problem,
@@ -18,6 +20,13 @@ pub(in super::super::super) enum Outcome {
 }
 
 use Outcome::{Open, Refuted, Sat};
+
+#[path = "root_search.rs"]
+mod root_search;
+#[path = "sections.rs"]
+mod sections;
+#[path = "tower_search.rs"]
+mod tower_search;
 
 #[derive(Clone, Copy)]
 struct Poly {
@@ -340,6 +349,7 @@ struct Search<'a> {
     cost: usize,
     remaining: usize,
     direct: bool,
+    forced_only: bool,
 }
 
 impl Search<'_> {
@@ -385,10 +395,47 @@ impl Search<'_> {
         work: &mut Work<'_>,
     ) -> Result<Outcome, Unknown> {
         let field = active(basis);
-        let mut values: Vec<_> = point.iter().map(|x| x.unwrap_or_default()).collect();
+        let values: Vec<_> = point.iter().map(|x| x.unwrap_or_default()).collect();
+        self.replay(
+            values,
+            Scalar::row,
+            |x, y| field.times(x, y),
+            |a, v| Some(a.accepts(field.compare(v, Scalar::rational(a.bound)))),
+            |values| {
+                // Preserve rational models and the original low-cost
+                // arithmetic until an irrational witness is accepted.
+                if values.iter().all(|v| v.b == Number::ZERO) {
+                    Some(RealModel::Rational(
+                        values.into_iter().map(|v| v.a).collect(),
+                    ))
+                } else {
+                    basis.map(|f| {
+                        RealModel::Exact(Box::new(ExactModel::tower(
+                            Tower::simple(f),
+                            values.into_iter().map(TowerValue::low),
+                        )))
+                    })
+                }
+            },
+            work,
+        )
+    }
+
+    fn replay<T: Copy>(
+        &mut self,
+        mut values: Vec<T>,
+        row: impl Fn(&[(u32, Number)], &[T], Number) -> Result<T, Error>,
+        times: impl Fn(T, T) -> Result<T, Error>,
+        accepts: impl Fn(&Atom, T) -> Option<bool>,
+        model: impl FnOnce(Vec<T>) -> Option<RealModel>,
+        work: &mut Work<'_>,
+    ) -> Result<Outcome, Unknown> {
         for &(i, (a, b)) in &self.rows {
-            let at = |x: &Form| Scalar::row(&x.row, &values, x.offset);
-            let Ok(y) = at(a).and_then(|u| field.times(u, at(b)?)) else {
+            if work.expired() {
+                return Err(Unknown::Deadline);
+            }
+            let at = |x: &Form| row(&x.row, &values, x.offset);
+            let Ok(y) = at(a).and_then(|u| times(u, at(b)?)) else {
                 return Ok(Open);
             };
             values[i] = y;
@@ -404,10 +451,12 @@ impl Search<'_> {
                         .expect("comparison"),
                 )
                 .expect("key");
-            let Ok(v) = Scalar::row(&a.row, &values, Number::ZERO) else {
+            let Ok(v) = row(&a.row, &values, Number::ZERO) else {
                 return Ok(Open);
             };
-            let ok = a.accepts(field.compare(v, Scalar::rational(a.bound)));
+            let Some(ok) = accepts(a, v) else {
+                return Ok(Open);
+            };
             assignment.push((key.clone(), BitVec::from_bool(ok)));
         }
         for bits in 0..1usize << self.booleans.len() {
@@ -431,14 +480,7 @@ impl Search<'_> {
             if work.expired() {
                 return Err(Unknown::Deadline);
             }
-            // The rational search may have missed a point. Use the
-            // ordinary representation if every coordinate is rational,
-            // preserving the same replay and model commitments.
-            let model = if values.iter().all(|v| v.b == Number::ZERO) {
-                RealModel::Rational(values.into_iter().map(|v| v.a).collect())
-            } else if basis.is_some() {
-                RealModel::Quadratic(Box::new(QuadraticModel::new(field, values)))
-            } else {
+            let Some(model) = model(values) else {
                 return Ok(Open);
             };
             if matches!(
@@ -577,7 +619,7 @@ impl Search<'_> {
         // A sample may find a model. Even if every sample failed,
         // other real values would still be possible. For an equation,
         // require an independent refutation of every actual root.
-        if self.direct && choice.is_none() {
+        if (self.direct || self.forced_only) && choice.is_none() {
             return Ok(Open);
         }
         let mut complete = choice.is_some();
@@ -645,11 +687,29 @@ pub(in super::super::super) fn solve<const DIRECT: bool>(
 ) -> Result<Outcome, Unknown> {
     let n = live.len();
     let remaining = solver.config().probes.min(4) as usize * 64;
-    if remaining == 0
-        || n > 256
-        || atoms.len() > 128
-        || roots.len() > 256
-        || (DIRECT && !direct_candidate(theory, atoms))
+    if remaining == 0 || n > 256 || atoms.len() > 128 || roots.len() > 256 {
+        return Ok(Open);
+    }
+    // Only the original small cases can establish a direct refutation.
+    // Two observed squares are a cheap scheduling hint for a larger
+    // determined system. A model still requires exact replay.
+    let small = DIRECT
+        && n <= 64
+        && atoms.len() <= 64
+        && roots.len() <= 128
+        && direct_candidate(theory, atoms);
+    if DIRECT
+        && !small
+        && theory
+            .products
+            .as_ref()
+            .expect("products")
+            .rows
+            .iter()
+            .filter(|(i, p)| live[*i as usize] && p.0 == p.1)
+            .take(2)
+            .count()
+            < 2
     {
         return Ok(Open);
     }
@@ -690,21 +750,24 @@ pub(in super::super::super) fn solve<const DIRECT: bool>(
         }
     }
     let mut axes: Vec<_> = (1..n).filter(|&i| free[i]).collect();
-    if axes.is_empty() || axes.len() > 16 || cost > 4096 {
+    if axes.is_empty() || axes.len() > 32 || cost > 4096 {
         return Ok(Open);
     }
     axes.sort_by_key(|&i| std::cmp::Reverse((occurrences[i], i)));
     let mut facts = Facts::default();
-    Range::asserted(
+    let mut magnitudes = Magnitudes::default();
+    let (ranges, _) = Range::asserted(
         Problem { cx, t: theory },
         roots,
         n,
-        &mut Magnitudes::default(),
+        &mut magnitudes,
         &mut Domains::default(),
         &mut facts,
         work,
     )?;
-    if facts.equations.is_empty() || (DIRECT && facts.equations.len() < axes.len()) {
+    if (DIRECT && facts.equations.len() < axes.len())
+        || (facts.equations.is_empty() && axes.len() > 4)
+    {
         return Ok(Open);
     }
     let mut search = Search {
@@ -720,12 +783,45 @@ pub(in super::super::super) fn solve<const DIRECT: bool>(
         cost,
         remaining: if DIRECT { remaining.min(64) } else { remaining },
         direct: DIRECT,
+        forced_only: false,
     };
+    if search.axes.len() > 16 || (DIRECT && !small) {
+        return search.extensions(n, remaining, work);
+    }
+    if search.facts.equations.is_empty() {
+        return match search.interior(&ranges, work)? {
+            Open => search.algebraic(n, remaining, work),
+            answer => Ok(answer),
+        };
+    }
     match search.visit(&mut vec![None; n], None, work)? {
         Refuted if work.expired() => Err(Unknown::Deadline),
         // Dormant quotient tables are supported for model completion
         // only. Keep refutations in the pure polynomial fragment.
         Refuted if theory.applications() != 0 => Ok(Open),
+        Open if DIRECT => search.extensions(n, remaining, work),
+        Open => {
+            if !magnitudes.directions.is_empty() {
+                work.charge(search.cost + search.rows.len() * n)?;
+                magnitudes.directions.orient(n, &search.rows);
+                let mut point = vec![None; n];
+                for c in [Number::new(1, 2), Number::new(2, 3), Number::new(1, 3)] {
+                    let Some(basis) = magnitudes.directions.plane(&mut point, c) else {
+                        break;
+                    };
+                    work.charge(search.cost)?;
+                    // Arbitrary orientations never exclude a real model.
+                    if let Sat(m) = search.validate(&point, Some(basis), work)? {
+                        return Ok(Sat(m));
+                    }
+                }
+            }
+            search.remaining = remaining / 4;
+            if let Sat(m) = search.sections(n, work)? {
+                return Ok(Sat(m));
+            }
+            search.extensions(n, remaining, work)
+        }
         other => Ok(other),
     }
 }

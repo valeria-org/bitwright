@@ -239,7 +239,6 @@ mod tests {
         let repair = Repair {
             model: complete(cx, es, &[]).unwrap(),
             fixed: vec![],
-            partial: false,
             steps,
         };
         match repair.by_coordinate(cx, es, es[0], stop).unwrap() {

@@ -7,8 +7,8 @@
 
 use super::equations::{Literal, Problem};
 use super::{
-    Atom, BinOp, Context, DecidedBy, Error, Expr, Form, HashMap, IdSet, Number, QuadraticModel, Rc,
-    Scalar, Solver, Status, Theory, Unknown, Width, Work, evaluate, large,
+    Atom, BinOp, Context, DecidedBy, Error, ExactModel, Expr, Form, HashMap, IdSet, Number, Rc,
+    Solver, Status, Theory, Unknown, Width, Work, evaluate, large,
 };
 use crate::{BitVec, CmpOpExt, SymbolKey};
 use std::borrow::Cow;
@@ -143,7 +143,7 @@ impl Theory {
     /// precisely the reachable products, including nested definitions.
     /// Unrelated terms may overflow and must not prevent a value query.
     pub(super) fn model_values(&self, row: &[(u32, Number)]) -> Result<Cow<'_, [Number]>, Error> {
-        if self.quadratic.is_some() {
+        if self.exact.is_some() {
             return Err(Error::Unsupported("a rational model is required".into()));
         }
         let Some(p) = &self.products else {
@@ -165,29 +165,31 @@ impl Theory {
         Ok(Cow::Owned(values))
     }
 
-    pub(super) fn quadratic_form(
+    pub(super) fn exact_form<V: Copy + Default>(
         &self,
-        model: &QuadraticModel,
+        stored: &[V],
         row: &[(u32, Number)],
         offset: Number,
-    ) -> Result<Scalar, Error> {
+        read: impl Fn(&[(u32, Number)], &[V], Number) -> Result<V, Error>,
+        product: impl Fn(V, V) -> Result<V, Error>,
+    ) -> Result<V, Error> {
         let p = self.products.as_ref().expect("real products");
         if !row.iter().any(|&(v, _)| {
-            v as usize >= model.values.len()
+            v as usize >= stored.len()
                 || (v as usize > p.ready && p.rows.binary_search_by_key(&v, |&(i, _)| i).is_ok())
         }) {
-            return Scalar::row(row, &model.values, offset);
+            return read(row, stored, offset);
         }
         let live = p.live(self.variables.len(), row.iter().map(|&(i, _)| i));
-        let mut values = model.values.clone();
-        values.resize(live.len(), Scalar::ZERO);
+        let mut values = stored.to_vec();
+        values.resize(live.len(), V::default());
         for (i, key) in &p.rows {
             if live[*i as usize] {
-                let term = |x: &Form| Scalar::row(&x.row, &values, x.offset);
-                values[*i as usize] = model.field.times(term(&key.0)?, term(&key.1)?)?;
+                let term = |x: &Form| read(&x.row, &values, x.offset);
+                values[*i as usize] = product(term(&key.0)?, term(&key.1)?)?;
             }
         }
-        Scalar::row(row, &values, offset)
+        read(row, &values, offset)
     }
 
     pub(super) fn multiply(&mut self, terms: &[Form], read: bool) -> Result<Form, Error> {
@@ -647,7 +649,7 @@ impl Query<'_> {
 
 enum RealModel {
     Rational(Vec<Number>),
-    Quadratic(Box<QuadraticModel>),
+    Exact(Box<ExactModel>),
 }
 
 impl Theory {
@@ -662,18 +664,18 @@ impl Theory {
     ) -> Result<Option<RealModel>, Unknown> {
         use relax::real::field::{Outcome, solve};
 
-        // An unconditional nonsquare forces every model to contain an
-        // irrational value. Try exhaustive roots before building a
-        // rational relaxation only for small, unrestricted checks.
+        // Try exhaustive single-field roots on small systems and a
+        // witness-only projection for coupled squares. Keep both
+        // shortcuts restricted to unrestricted polynomial checks.
         let eligible = self.only_zero_divisors(|i| !live[i]);
         if eligible
             && self.applications() == 0
             && work.limit == u64::MAX
             && work.deadline.is_none()
             && solver.config().prove.max_nodes >= 4096
-            && live.len() <= 64
-            && active.len() <= 64
-            && ps.len() <= 128
+            && live.len() <= 256
+            && active.len() <= 128
+            && ps.len() <= 256
         {
             match solve::<true>(cx, solver, ps, self, active, live, work) {
                 Ok(Outcome::Sat(m)) => return Ok(Some(m)),
@@ -691,11 +693,15 @@ impl Theory {
             return Ok(Some(RealModel::Rational(values)));
         }
         if eligible {
-            match solve::<false>(cx, solver, ps, self, active, live, work)? {
-                Outcome::Sat(m) => return Ok(Some(m)),
-                Outcome::Refuted => return Ok(None),
-                Outcome::Open => {}
+            match solve::<false>(cx, solver, ps, self, active, live, work) {
+                Ok(Outcome::Sat(m)) => return Ok(Some(m)),
+                Ok(Outcome::Refuted) => return Ok(None),
+                Ok(Outcome::Open) | Err(Unknown::Unsupported(_)) => {}
+                Err(why) => return Err(why),
             }
+        }
+        if relax::real::refute_products(cx, ps, self, live, work)? {
+            return Ok(None);
         }
         Err(reason)
     }
@@ -734,9 +740,9 @@ impl Theory {
                     self.products.as_mut().expect("products").validated(&live);
                     match model {
                         RealModel::Rational(values) => self.values = values,
-                        RealModel::Quadratic(m) => {
+                        RealModel::Exact(m) => {
                             self.values.clear();
-                            self.quadratic = Some(m);
+                            self.exact = Some(m);
                         }
                     }
                     Ok(Some(Status::Sat))

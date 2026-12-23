@@ -19,7 +19,8 @@ enum Task<'a> {
     Read(u32),
     Finish(u32, usize),
     Scope(Vec<&'a str>, u32),
-    Leave(Vec<(&'a str, Option<Id>)>),
+    Leave(Vec<(&'a str, Option<(Id, usize)>)>),
+    Name(u32, usize),
 }
 
 impl Theory {
@@ -34,11 +35,20 @@ impl Theory {
         let mut todo = vec![Task::Read(root)];
         let mut vals = Vec::new();
         let mut scope = HashMap::new();
+        let mut depth = 0;
+        let mut closed = 0;
         while let Some(task) = todo.pop() {
             match task {
                 Task::Read(id) => match sx.tok(id) {
                     Tok::Sym(name) => {
-                        if let Some(&v) = scope.get(name).or_else(|| self.names.get(name)) {
+                        if let Some(&(v, at)) = scope.get(name) {
+                            if at <= closed {
+                                return Err(sx.err(id, "a named term must be closed"));
+                            }
+                            vals.push(v);
+                            continue;
+                        }
+                        if let Some(&v) = self.names.get(name) {
                             vals.push(v);
                             continue;
                         }
@@ -69,14 +79,19 @@ impl Theory {
                         };
                         match (sx.sym(head), args) {
                             (Some("!"), [body, attrs @ ..]) => {
-                                if attrs.is_empty()
-                                    || attrs.len() % 2 != 0
-                                    || attrs.chunks(2).any(|p| {
+                                let (pairs, extra) = attrs.as_chunks::<2>();
+                                if pairs.is_empty()
+                                    || !extra.is_empty()
+                                    || pairs.iter().any(|p| {
                                         sx.sym(p[0]) != Some(":named") || sx.sym(p[1]).is_none()
                                     })
                                 {
                                     return Err(sx.err(id, "expected a named assertion"));
                                 }
+                                for pair in pairs.iter().rev() {
+                                    todo.push(Task::Name(pair[1], closed));
+                                }
+                                closed = depth;
                                 todo.push(Task::Read(*body));
                             }
                             (Some("let"), [defs, body]) => {
@@ -136,17 +151,23 @@ impl Theory {
                     let term = self.application(sx, head, args)?;
                     vals.push(term);
                 }
+                Task::Name(name, outer) => {
+                    self.bind(sx, name, *vals.last().expect("annotation body"), false)?;
+                    closed = outer;
+                }
                 Task::Scope(names, body) => {
+                    depth += 1;
                     let values = vals.split_off(vals.len() - names.len());
                     let old = names
                         .into_iter()
                         .zip(values)
-                        .map(|(name, v)| (name, scope.insert(name, v)))
+                        .map(|(name, v)| (name, scope.insert(name, (v, depth))))
                         .collect();
                     todo.push(Task::Leave(old));
                     todo.push(Task::Read(body));
                 }
                 Task::Leave(old) => {
+                    depth -= 1;
                     for (name, v) in old {
                         if let Some(v) = v {
                             scope.insert(name, v);

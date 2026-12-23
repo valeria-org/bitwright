@@ -119,15 +119,12 @@ impl Eval<'_> {
             }
             Op::Test(c) => {
                 let x = self.term(a[0], d)?;
-                Id::from(self.m.arena[x - 2].ctor == c)
+                Id::from(self.m.arena[x - 2].fields(c).is_some())
             }
             Op::Select(c, k) => {
                 let x = self.term(a[0], d)?;
                 let v = &self.m.arena[x - 2];
-                if v.ctor != c {
-                    return None;
-                }
-                v.fields[k]
+                v.fields(c)?[k]
             }
             Op::Equal if a.len() == 2 => Id::from(self.term(a[0], d)? == self.term(a[1], d)?),
             Op::Not => 1 - self.term(a[0], d)?,
@@ -170,8 +167,10 @@ impl Eval<'_> {
         }
         for (i, v) in self.m.arena.iter().enumerate().rev() {
             self.timer.tick().ok()?;
-            if keep[i + 2] {
-                for &j in &v.fields {
+            if keep[i + 2]
+                && let Ground::Term { fields, .. } = v
+            {
+                for &j in fields {
                     keep[j] = true;
                 }
             }
@@ -182,8 +181,13 @@ impl Eval<'_> {
         for (i, v) in self.m.arena.iter().enumerate() {
             self.timer.tick().ok()?;
             if keep[i + 2] {
-                let args = v.fields.iter().map(|&j| map[j]).collect();
-                map[i + 2] = out.make(v.ctor, args).ok()?;
+                map[i + 2] = match *v {
+                    Ground::Term { ctor, ref fields } => {
+                        let args = fields.iter().map(|&j| map[j]).collect();
+                        out.make(ctor, args).ok()?
+                    }
+                    Ground::Atom { ty, ordinal } => out.atom(ty, ordinal).ok()?,
+                };
             }
         }
         out.vars = self.m.vars.iter().map(|&v| map[v]).collect();
@@ -224,8 +228,10 @@ fn radii(links: &[Vec<Id>], i: Id) -> Vec<usize> {
 }
 
 fn next(m: &Model, field: &[Option<usize>], x: Id) -> Option<Id> {
-    let v = &m.arena[x.checked_sub(2)?];
-    Some(v.fields[field[v.ctor]?])
+    let Ground::Term { ctor, fields } = &m.arena[x.checked_sub(2)?] else {
+        return None;
+    };
+    Some(fields[field[*ctor]?])
 }
 
 fn possible(m: &Model, field: &[Option<usize>], mut x: Id, goal: &[Id], limit: usize) -> bool {

@@ -125,6 +125,42 @@ type Attrs = (Vec<(String, String)>, Vec<String>, String, bool);
 /// A compiled program: groups, rules, and non-error diagnostics.
 pub(crate) type Compiled = (Vec<Group>, Vec<Rule>, Vec<Diagnostic>);
 
+struct CheckedRule {
+    rule: Rule,
+    allows: Vec<String>,
+    probes: ProbeWidths,
+}
+
+/// Instances for the pattern diagnostic, in the same order as the checker.
+/// Record these during validation instead of checking all the widths again.
+#[derive(Default)]
+struct ProbeWidths {
+    small: Vec<Vec<u16>>,
+    first: Vec<Vec<u16>>,
+}
+
+impl ProbeWidths {
+    fn record(&mut self, n: usize, ws: &mut [u16]) {
+        let small = self.small.len() < 3 && ws[..n].iter().all(|&w| (4..=16).contains(&w));
+        if self.first.len() == 2 && !small {
+            return;
+        }
+        each_mode(n, ws, |values| {
+            if small && self.small.len() < 3 {
+                self.small.push(values.to_vec());
+            }
+            if self.first.len() < 2 {
+                self.first.push(values.to_vec());
+            }
+            self.first.len() < 2 || (small && self.small.len() < 3)
+        });
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[u16]> {
+        self.small.iter().chain(&self.first).map(Vec::as_slice)
+    }
+}
+
 struct RuleBuilder {
     width_vars: Vec<String>,
     /// Rounding-mode variables (`r: rm`).
@@ -1175,11 +1211,7 @@ impl Parser<'_> {
 
     /// Parses and finishes one rule. The flag says whether the error happened after the
     /// rule's closing brace (so the caller must not skip ahead to recover).
-    fn rule(
-        &mut self,
-        group: usize,
-        group_name: &str,
-    ) -> Result<(Rule, Vec<String>), (Diagnostic, bool)> {
+    fn rule(&mut self, group: usize, group_name: &str) -> Result<CheckedRule, (Diagnostic, bool)> {
         self.rule_inner(group, group_name)
     }
 
@@ -1187,12 +1219,25 @@ impl Parser<'_> {
         &mut self,
         group: usize,
         group_name: &str,
-    ) -> Result<(Rule, Vec<String>), (Diagnostic, bool)> {
+    ) -> Result<CheckedRule, (Diagnostic, bool)> {
         let parsed = self.rule_parse(group, group_name).map_err(|d| (d, false))?;
         let (b, fin, allows) = parsed;
-        let rule = finish_rule(b, fin, &self.limits, &mut self.work, self.trusted)
-            .map_err(|d| (d, true))?;
-        Ok((rule, allows))
+        let mut probes = ProbeWidths::default();
+        let diagnose = !self.trusted && !allows.iter().any(|a| a == "BW0402");
+        let rule = finish_rule(
+            b,
+            fin,
+            &self.limits,
+            &mut self.work,
+            self.trusted,
+            diagnose.then_some(&mut probes),
+        )
+        .map_err(|d| (d, true))?;
+        Ok(CheckedRule {
+            rule,
+            allows,
+            probes,
+        })
     }
 
     fn rule_parse(
@@ -1420,6 +1465,7 @@ fn finish_rule(
     limits: &CompileLimits,
     work: &mut u64,
     trusted: bool,
+    probes: Option<&mut ProbeWidths>,
 ) -> R<Rule> {
     if b.nodes.len() > limits.max_nodes {
         return Err(Diagnostic::error(
@@ -1557,11 +1603,9 @@ fn finish_rule(
     }
     // (A trusted source's rules over several widths: their validation admits no width set.)
     if !(trusted && rule.width_vars.len() >= 2) {
-        let mut assignments = 0u64;
-        for_each_assignment(&rule, |_| {
-            assignments += 1;
-            true
-        });
+        // Preserve the work limit in terms of all assignments, even
+        // though checking types only needs one visit per width tuple.
+        let assignments = assignment_count(&rule);
         let cost = (rule.nodes.len() as u64).saturating_mul(assignments);
         *work = work.saturating_add(cost.saturating_mul(2));
         if *work > limits.max_work {
@@ -1572,7 +1616,7 @@ fn finish_rule(
                 f.span,
             ));
         }
-        rule.admitted_widths = validate_widths(&rule, &b.spans)?;
+        rule.admitted_widths = validate_widths(&rule, &b.spans, probes)?;
     }
     rule.decreasing = kbo_greater(&rule, rule.lhs, rule.rhs);
     rule.id = rule_id(&rule);
@@ -2282,7 +2326,11 @@ fn compile_mode(
                 break;
             }
             match p.rule(gi, &gname) {
-                Ok((rule, allows)) => {
+                Ok(CheckedRule {
+                    rule,
+                    allows,
+                    probes,
+                }) => {
                     if let Some(prev) = names.insert(rule.name.clone(), rule.span) {
                         let _ = prev;
                         p.diags.push(Diagnostic::error(
@@ -2306,13 +2354,12 @@ fn compile_mode(
                             rule.span,
                         ));
                     }
-                    if !p.trusted
-                        && !allows.iter().any(|a| a == "BW0402")
-                        && !super::matcher::pattern_reachable(&rule)
+                    if !probes.first.is_empty()
+                        && !super::matcher::pattern_reachable(&rule, probes.iter())
                     {
                         p.diags.push(Diagnostic::warning(
                             "BW0402",
-                            "this pattern never matches: the builder always rewrites it first \
+                            "the pattern did not match the sampled builder output. Check its stored form \
                              (constants go on the right, `x - c` becomes `x + -c`, …)",
                             rule.span,
                         ));
@@ -2345,7 +2392,7 @@ fn compile_mode(
     Ok((groups, rules, p.diags))
 }
 
-/// The widths each width variable ranges over in compile-time validation and the checker:
+/// The sample for width variables without a fixed value in validation and the checker:
 /// every width for one variable; for two, every width to 64 plus boundary widths above; for
 /// three, every width to 16 plus boundary widths; for four, every width to 8 and a few
 /// boundary widths (the formats of a conversion's two sides). Validation is a diagnostic aid:
@@ -2369,9 +2416,9 @@ fn width_domain(vars: usize) -> Vec<u16> {
     d
 }
 
-/// The width assignments of the rule's variables over [`width_domain`] that satisfy the
-/// constraints, each with every assignment of its rounding-mode variables after the widths.
-#[cfg_attr(not(feature = "prove"), allow(dead_code))] // the prover's
+/// The sampled widths that satisfy the constraints, including any pinned widths outside
+/// [`width_domain`]. Each is followed by all assignments of the rounding-mode variables.
+#[cfg(any(test, feature = "check"))]
 pub(crate) fn width_assignments(rule: &Rule) -> Vec<Vec<u16>> {
     let mut out = Vec::new();
     for_each_assignment(rule, |ws| {
@@ -2383,47 +2430,94 @@ pub(crate) fn width_assignments(rule: &Rule) -> Vec<Vec<u16>> {
 
 /// Calls `f` on each of [`width_assignments`] in turn, without collecting them, until it
 /// returns `false`.
+#[cfg(any(test, feature = "check"))]
 pub(crate) fn for_each_assignment(rule: &Rule, mut f: impl FnMut(&[u16]) -> bool) {
+    for_each_width(rule, |ws| each_mode(rule.width_vars.len(), ws, &mut f));
+}
+
+/// The first mode variable varies fastest, just like the first width.
+pub(crate) fn each_mode(n: usize, ws: &mut [u16], mut f: impl FnMut(&[u16]) -> bool) -> bool {
+    let base = RoundingMode::ALL.len();
+    let modes = base.pow((ws.len() - n) as u32);
+    for k in 0..modes {
+        let mut k = k;
+        for slot in &mut ws[n..] {
+            *slot = (k % base) as u16;
+            k /= base;
+        }
+        if !f(ws) {
+            return false;
+        }
+    }
+    true
+}
+
+fn assignment_count(rule: &Rule) -> u64 {
     let n = rule.width_vars.len();
-    let m = rule.modes.len();
+    let widths = if rule.constraints.is_empty() {
+        (width_domain(n).len() as u64).pow(n as u32)
+    } else {
+        let mut count = 0;
+        for_each_width(rule, |_| {
+            count += 1;
+            true
+        });
+        count
+    };
+    widths * (RoundingMode::ALL.len() as u64).pow(rule.modes.len() as u32)
+}
+
+/// A direct equality fixes one width independently of the sample for the other axes.
+fn fixed_width(c: &WCons) -> Option<(usize, i64)> {
+    let WCons::Cmp(a, WCmp::Eq, b) = c else {
+        return None;
+    };
+    let (var, value) = match a.as_konst() {
+        Some(k) => (b, k),
+        None => (a, b.as_konst()?),
+    };
+    match (var.konst, var.terms.as_slice()) {
+        (0, &[(i, 1)]) => Some((usize::from(i), value)),
+        _ => None,
+    }
+}
+
+/// All width expressions and constraints refer only to the initial width
+/// slots. The callback may change the mode suffix, which does not affect typing.
+fn for_each_width(rule: &Rule, mut f: impl FnMut(&mut [u16]) -> bool) {
+    let n = rule.width_vars.len();
+    let mut cur = vec![0; n + rule.modes.len()];
+    for (slot, value) in rule.constraints.iter().filter_map(fixed_width) {
+        if !(1..=i64::from(crate::Width::MAX_BITS)).contains(&value) {
+            return;
+        }
+        cur[slot] = value as u16;
+    }
+    // Keep the original domain and order on free axes. Checking every constraint
+    // below also rejects contradictory pins. A fully pinned rule visits one tuple.
+    let mut free: Vec<_> = (0..n).filter(|&i| cur[i] == 0).map(|i| (i, 0)).collect();
     let domain = width_domain(n);
-    let mut idx = vec![0usize; n];
-    let mut cur: Vec<u16> = vec![0; n + m];
-    loop {
-        for (c, &i) in cur.iter_mut().zip(&idx) {
-            *c = domain[i];
+    for &(slot, _) in &free {
+        cur[slot] = domain[0];
+    }
+    'next: loop {
+        if rule.constraints.iter().all(|c| c.holds(&cur)) && !f(&mut cur) {
+            return;
         }
-        if rule.constraints.iter().all(|c| c.holds(&cur)) {
-            // Every mode assignment, as a number in base 5.
-            let modes = (RoundingMode::ALL.len() as u32).pow(m as u32);
-            for k in 0..modes {
-                let mut k = k;
-                for slot in &mut cur[n..] {
-                    *slot = (k % RoundingMode::ALL.len() as u32) as u16;
-                    k /= RoundingMode::ALL.len() as u32;
-                }
-                if !f(&cur) {
-                    return;
-                }
+        for (slot, index) in &mut free {
+            *index += 1;
+            if *index < domain.len() {
+                cur[*slot] = domain[*index];
+                continue 'next;
             }
+            *index = 0;
+            cur[*slot] = domain[0];
         }
-        let mut k = 0;
-        loop {
-            if k == n {
-                return;
-            }
-            if idx[k] + 1 < domain.len() {
-                idx[k] += 1;
-                break;
-            }
-            idx[k] = 0;
-            k += 1;
-        }
+        return;
     }
 }
 
 /// `widths` followed by each assignment of the rule's rounding-mode variables.
-#[cfg_attr(not(feature = "check"), allow(dead_code))] // the checker's
 pub(crate) fn with_modes(rule: &Rule, widths: Vec<u16>) -> Vec<Vec<u16>> {
     let mut out = vec![widths];
     for _ in &rule.modes {
@@ -2446,7 +2540,11 @@ pub(crate) fn with_modes(rule: &Rule, widths: Vec<u16>) -> Vec<Vec<u16>> {
 ///
 /// For a rule with at most one width variable and no rounding-mode variable, also the
 /// assignments at which it applies (see `Rule::admitted_widths`): the domain is every width.
-fn validate_widths(rule: &Rule, spans: &[(usize, usize)]) -> R<Option<Box<[u64; 9]>>> {
+fn validate_widths(
+    rule: &Rule,
+    spans: &[(usize, usize)],
+    mut probes: Option<&mut ProbeWidths>,
+) -> R<Option<Box<[u64; 9]>>> {
     use super::eval::well_formed_with;
     let mut stack = Vec::new();
     let mut well_formed =
@@ -2458,7 +2556,7 @@ fn validate_widths(rule: &Rule, spans: &[(usize, usize)]) -> R<Option<Box<[u64; 
     parts.extend(rule.guard);
     parts.extend(rule.lets.iter().map(|l| l.value));
     let mut failure = None;
-    for_each_assignment(rule, |ws| {
+    for_each_width(rule, |ws| {
         if well_formed(rule.lhs, ws, true).is_err() {
             return true;
         }
@@ -2486,6 +2584,9 @@ fn validate_widths(rule: &Rule, spans: &[(usize, usize)]) -> R<Option<Box<[u64; 
                 return false;
             }
         }
+        if let Some(p) = probes.as_deref_mut() {
+            p.record(rule.width_vars.len(), ws);
+        }
         true
     });
     if let Some(d) = failure {
@@ -2494,9 +2595,114 @@ fn validate_widths(rule: &Rule, spans: &[(usize, usize)]) -> R<Option<Box<[u64; 
     if matchable == 0 {
         return Err(Diagnostic::error(
             "BW0107",
-            "the pattern can never match at any width",
+            "no well-typed pattern instance in the validation sample",
             spans[rule.lhs as usize],
         ));
     }
     Ok(admitted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rules::{CompileOptions, RuleProgram};
+
+    #[test]
+    fn validation_keeps_mode_order_and_charges_the_full_product() {
+        for t in [11, 24, 237] {
+            let text = format!(
+                "bitwright 1;
+                 group tests {{
+                   rule back<E,S,F,T>(x: E + S, r: rm, q: rm)
+                       where E == 5, S == 8, F == 8, T == {t} {{
+                     fp.convert.r<F,T,E,S>(fp.convert.q<E,S,F,T>(x)) => x if fp.not_nan<E,S>(x)
+                   }}
+                 }}"
+            );
+            let program = RuleProgram::compile(&text).unwrap();
+            let rule = &program.rules()[0];
+            let mut probes = ProbeWidths::default();
+            let spans = vec![(0, 0); rule.nodes.len()];
+            validate_widths(rule, &spans, Some(&mut probes)).unwrap();
+            let all = width_assignments(rule);
+            assert_eq!(assignment_count(rule), 25);
+            assert_eq!(all.len(), 25);
+            for (i, ws) in all.iter().enumerate() {
+                assert_eq!(ws, &[5, 8, 8, t, (i % 5) as u16, (i / 5) as u16]);
+                assert!(rule.admits(ws));
+            }
+            assert_eq!(probes.first, all[..2]);
+            assert_eq!(probes.small, all[..if t <= 16 { 3 } else { 0 }]);
+            let mut options = CompileOptions::default();
+            options.limits.max_work = 2 * rule.nodes.len() as u64 * 25;
+            assert!(RuleProgram::compile_with(&text, &options).is_ok());
+            options.limits.max_work -= 1;
+            let err = RuleProgram::compile_with(&text, &options).unwrap_err();
+            assert!(err.diagnostics.iter().any(|d| d.code == "BW0100"));
+        }
+    }
+
+    #[test]
+    fn fixed_widths_do_not_expand_the_other_axes() {
+        let text = "bitwright 1;
+            group tests {
+                rule back<E,S,F,T>(x: E + S, r: rm, q: rm)
+                    where E == 8, 24 == S, F == 19, T >= 24 {
+                    fp.convert.r<F,T,E,S>(fp.convert.q<E,S,F,T>(x)) => x if fp.not_nan<E,S>(x)
+                }
+            }";
+        let program = RuleProgram::compile(text).unwrap();
+        let rule = &program.rules()[0];
+        let all = width_assignments(rule);
+        assert_eq!(assignment_count(rule), 4 * 25);
+        assert_eq!(all.len(), 4 * 25);
+        for (t, chunk) in [24, 53, 64, 113].into_iter().zip(all.chunks(25)) {
+            for ws in chunk {
+                assert_eq!(ws[..4], [8, 24, 19, t]);
+                assert!(rule.admits(ws));
+            }
+        }
+        let fixed = text.replace("T >= 24", "237 == T");
+        let p = RuleProgram::compile(&fixed).unwrap();
+        let r = &p.rules()[0];
+        assert_eq!(assignment_count(r), 25);
+        assert!(r.admits(&[8, 24, 19, 237, 4, 3]));
+        assert!(!r.admits(&[8, 24, 19, 113, 4, 3]));
+        for guard in [
+            "T == 0",
+            "T == 513",
+            "T == 237, T == 236",
+            "T == 237, T % 2 == 0",
+        ] {
+            let err = RuleProgram::compile(&text.replace("T >= 24", guard)).unwrap_err();
+            assert!(err.diagnostics.iter().any(|d| d.code == "BW0107"));
+        }
+    }
+
+    #[test]
+    fn pattern_probes_cover_modes_beyond_the_first_three() {
+        // With a negative zero addend the builder retains the FMA only under RTN.
+        let text = "bitwright 1;
+            group tests {
+                rule product(x: 5, y: 5, r: rm) {
+                    fp.fma.r<2,3>(x | 1, y | 1, fp.nzero<2,3>) => fp.mul.r<2,3>(x | 1, y | 1)
+                }
+            }";
+        let flagged = |src: &str| {
+            RuleProgram::compile(src)
+                .unwrap()
+                .diagnostics()
+                .iter()
+                .any(|d| d.code == "BW0402")
+        };
+        assert!(!flagged(text));
+        let fixed = text.replace(", r: rm", "");
+        assert!(!flagged(&fixed.replace(".r<", ".rtn<")));
+        assert!(flagged(&fixed.replace(".r<", ".rne<")));
+        let nested = text
+            .replace(", r: rm", ", r: rm, q: rm")
+            .replace("x | 1", "fp.mul.q<2,3>(x | 1, fp.one<2,3>)");
+        assert!(!flagged(&nested));
+        assert!(!flagged(&nested.replace("r: rm, q: rm", "q: rm, r: rm")));
+    }
 }

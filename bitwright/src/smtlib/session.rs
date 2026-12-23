@@ -5,6 +5,52 @@
 mod datatype;
 mod strings;
 
+/// Keep only the new nodes needed by the closed definitions introduced
+/// in a successful model query. Previously allocated IDs remain stable,
+/// including IDs saved by push. The returned map covers the new suffix.
+fn retain_query_terms<N: Clone + Eq + std::hash::Hash>(
+    nodes: &mut Vec<N>,
+    index: &mut std::collections::HashMap<N, usize>,
+    start: usize,
+    roots: impl Iterator<Item = usize>,
+    args: impl Fn(&N) -> &[usize],
+    args_mut: impl Fn(&mut N) -> &mut [usize],
+) -> Vec<usize> {
+    let mut map = vec![0; nodes.len() - start];
+    for id in roots {
+        if id >= start {
+            map[id - start] = 1;
+        }
+    }
+    // Clear the old keys before any remapped key can collide with them.
+    for (i, node) in nodes[start..].iter().enumerate().rev() {
+        index.remove(node);
+        if map[i] != 0 {
+            for &id in args(node) {
+                if id >= start {
+                    map[id - start] = 1;
+                }
+            }
+        }
+    }
+    let mut end = start;
+    for i in start..nodes.len() {
+        if map[i - start] != 0 {
+            for id in args_mut(&mut nodes[i]) {
+                if *id >= start {
+                    *id = map[*id - start];
+                }
+            }
+            map[i - start] = end;
+            index.insert(nodes[i].clone(), end);
+            nodes.swap(end, i);
+            end += 1;
+        }
+    }
+    nodes.truncate(end);
+    map
+}
+
 use core::fmt::{self, Write};
 
 use super::import::arithmetic::Work;
@@ -44,6 +90,11 @@ pub struct Summary {
 /// has no effect: models and cores are always available), `echo`, `reset`,
 /// `reset-assertions`, `get-assertions`, `get-option`, `get-proof` (after `unsat`: the core as
 /// a Lean 4 theorem for `lean` to prove again, in a string) and `exit`.
+///
+/// Select `QF_DT` for monomorphic free datatypes and `QF_UFDT` to combine
+/// them with uninterpreted functions and nullary uninterpreted sorts.
+/// Both logics support scoped declarations, assumptions and ground models.
+/// Every model is checked against the assertions and assumptions.
 ///
 /// An explicit `set-logic` before declarations selects integer or real difference
 /// constraints (`QF_IDL`, `QF_RDL`), linear arithmetic (`QF_LIA`, `QF_LRA`,
@@ -361,6 +412,7 @@ impl<'a> Session<'a> {
         let mut sx = Sx::default();
         let mut pos = 0;
         while let Some(top) = sx.read_form(text, &mut pos, self.strings.is_some())? {
+            self.env.begin_command();
             let env_mark = self.env.mark();
             let issued = self.env.arithmetic.as_ref().map_or(0, |t| t.issued_names());
             let said = self.command(&sx, top);
@@ -374,7 +426,7 @@ impl<'a> Session<'a> {
             {
                 // Numeric conditionals and wide addresses may use the current
                 // model. Their temporary bindings must stay local.
-                self.env.forget(&env_mark);
+                self.env.finish_query(env_mark);
             } else if said.is_ok() {
                 // What reading the command asserted besides what it says (rounding-mode
                 // bounds, UF congruence, array extensionality): of the current scope.
@@ -681,7 +733,10 @@ impl<'a> Session<'a> {
                     let mut state = State::new(self.cx, &mut self.env);
                     state.model = Some(&self.solver);
                     state.query_rows = indexed.then_some(&index);
-                    let val = state.term(sx, t)?;
+                    let val = match state.term(sx, t)? {
+                        Val::Rm(m) => Val::RmVar(state.mode_number(m, Width::new(3)?)?),
+                        value => value,
+                    };
                     if matches!(
                         val,
                         Val::Wide(..)

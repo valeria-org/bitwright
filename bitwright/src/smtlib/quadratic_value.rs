@@ -83,6 +83,41 @@ fn root_product(a: i128, b: i128) -> Option<i128> {
 }
 
 impl Field {
+    pub(super) fn radicand(self) -> Number {
+        self.d
+    }
+
+    /// Sufficient proof that a positive element is not a square here.
+    /// Failing to compute its root can also mean intermediate overflow.
+    pub(super) fn independent(self, x: Scalar) -> bool {
+        if x.b == Number::ZERO {
+            // root uses only exact integer square roots and reduced
+            // products whose roots fit whenever the inputs fit.
+            return x.a.num > 0 && self.root(x.a).is_none();
+        }
+        if !self.compare(x, Scalar::ZERO).is_gt() {
+            return false;
+        }
+        let Some(conjugate) = x.b.negate().ok().map(|b| Scalar { a: x.a, b }) else {
+            return false;
+        };
+        if self.compare(conjugate, Scalar::ZERO).is_lt() {
+            return true;
+        }
+        let Ok(norm) = self.times(x, conjugate) else {
+            return false;
+        };
+        let (Some(n), Some(d)) = (exact_root(norm.a.num), exact_root(norm.a.den)) else {
+            return true;
+        };
+        // Any square (u+v√d)² would require one of these to equal u².
+        [n, -n].into_iter().all(|t| {
+            x.a.plus(Number::new(t, d))
+                .and_then(|v| v.times(Number::new(1, 2)))
+                .is_ok_and(|v| exact_root(v.num).is_none() || exact_root(v.den).is_none())
+        })
+    }
+
     pub(super) fn new(d: Number) -> Option<Self> {
         (d.num > 0 && (exact_root(d.num).is_none() || exact_root(d.den).is_none()))
             .then_some(Self { d })

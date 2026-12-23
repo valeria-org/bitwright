@@ -958,7 +958,7 @@ group core.casts {
   constraints (`where W < U, U <= 2 * W`, and moduli such as `W % 8 == 0`).
 - **Literals are bidirectionally typed** from context; an ambiguous literal is an error ("write
   `1:W`"). A width expression in value position (`W - 1`) becomes a literal at the inferred width.
-  The compiler checks every width assignment the constraints admit: a rule that is ill-typed at any
+  The compiler checks the sampled width assignments that satisfy the constraints. A rule ill-typed at any
   of them (a literal or width value that does not fit, an extract out of range) is rejected
   (BW0107, "add a `where` constraint"). Nothing is silently truncated.
 - **Guards** (`if …`) combine, with `&&`, `||` and `!`:
@@ -1001,7 +1001,7 @@ group core.casts {
 ```text
 .bwr ─lex→ tokens ─parse→ RuleIr (names resolved, sorts unified, widths linear)
      ─check→ static checks (guard monotone, purity, identity restrictions, every parameter bound)
-     ─type→ every admitted width assignment well formed ─order→ KBO ─identify→ RuleId
+     ─type→ every sampled admitted width assignment well formed ─order→ KBO ─identify→ RuleId
      ─lint→ reachability through the construction canonicalizer, examples
      └─ RuleProgram (owned)   [CompileLimits bound untrusted text]
 ```
@@ -1016,12 +1016,13 @@ for built-in and user rules, and there is no generated code to keep in sync. If 
 time. Guards are evaluated directly over `RuleIr`; a bytecode form is introduced only if the engine
 measures the interpreter as a cost.
 
-**Width validation** (BW0107) runs over a representative domain: every width for a rule with one
-width variable; every width to 64 plus boundary widths up to 512 for two; every width to 16 plus
-boundary widths for three. Validation is a diagnostic aid, not the safety argument: the matcher
-refuses any width assignment at which the constraints fail or any part of the rule is not well
-formed (the same `admitted` test the checker uses), so a width the compiler did not visit can
-never produce a wrong rewrite. Validation work is bounded by `CompileLimits::max_work`, nesting
+**Width validation** (BW0107) checks all widths for one variable. For two, three or four
+variables it samples widths up to 64, 16 or 8 respectively, plus selected boundary widths.
+Direct equalities such as `where W == 75` or `75 == W` select that exact width even when it
+falls outside the sample, leaving the sample for other variables unchanged. Every selected
+tuple must satisfy all constraints. The matcher independently checks each actual assignment
+with the same `admitted` test the checker uses, including widths the compiler did not visit.
+Validation work is bounded by `CompileLimits::max_work`, nesting
 by the depth limits, width expressions by a magnitude bound, and diagnostics by
 `CompileLimits::max_diagnostics`. Every width variable must be determined by the pattern (BW0102);
 a `let` may use only earlier `let`s; conditions are values only under `&&`, `||` and `!`.
@@ -1100,7 +1101,7 @@ text, kind (rewrite, identity directed and searchable, or search-only identity) 
 | BW0100–BW0107 | error | limits, sort/width mismatch, unknown width variable, bad literal or parameter, misplaced or malformed predicate, impure mask or `let`, negated fact predicate, ill-typed at an admitted width |
 | BW0302 | error | a `rule` fails the order decrease or the variable condition (it could loop) |
 | BW0304 | error | an `identity` uses a guard, `let`, capture kind or extension op, or a variable on one side only |
-| BW0402 | warn, allowable | unreachable: construction canonicalization rewrites every instance of the pattern (constant on the left, `ugt`, all-constant, …) |
+| BW0402 | warn, allowable | no match among sampled builder outputs. Check canonicalization of constants, `ugt` and all-constant terms |
 | BW0407 | note, allowable | no `#[example]` (the built-in corpus has one for every rule) |
 | BW0409 | note | an identity that does not decrease the order is eqsat-only |
 

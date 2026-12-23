@@ -12,10 +12,10 @@
 //! `max_exhaustive_bits`, plus boundary-biased random sampling at wide widths, half of it
 //! steered toward values that satisfy the guard.
 //!
-//! This is testing, not proof: above the exhaustive widths a rule is only sampled. A verdict
-//! of [`Verdict::Sound`] therefore requires the guard to have held in *both* tiers (unless
-//! every width at which the rule applies was covered exhaustively), so a rule whose guard only
-//! holds at unsampled values cannot pass. Proof at wide widths is the SMT export's job.
+//! With default settings [`Verdict::Sound`] requires the guard to have held in both tiers
+//! unless exhaustive evaluation covered every admitted assignment. Sampling leaves inputs
+//! untested. The native prover can additionally prove selected assignments. Consult
+//! [`Evidence::complete`] to tell whether exhaustive evaluation covered the full domain.
 
 use core::fmt;
 use std::collections::BTreeMap;
@@ -35,11 +35,13 @@ use crate::{BitVec, Width};
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct CheckConfig {
-    /// Enumerate every width assignment with all widths up to this.
+    /// Width limit for exhaustive checks. See [`check_rule`] for the additional search
+    /// limits that apply to width tuples outside the compiler sample.
     pub max_exhaustive_width: u16,
     /// ... when the parameters have at most this many bits in total (at most 40 is used).
     pub max_exhaustive_bits: u32,
-    /// Widths used for sampling (each width variable ranges over these).
+    /// Widths used for sampling. The checker may also use an admitted width tuple
+    /// outside the compiler sample when testing a candidate for complete coverage.
     pub sample_widths: Vec<u16>,
     /// Random parameter tuples per sampled width assignment.
     pub samples: u32,
@@ -212,9 +214,10 @@ impl fmt::Display for Counterexample {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Verdict {
-    /// No counterexample, the guard held in the exhaustive tier, and either the exhaustive
-    /// tier covered every admitted width assignment or the guard also held in the sampled
-    /// tier. The evidence says how much was checked.
+    /// No counterexample and the configured evidence requirements were met. By default
+    /// the guard must fire in every required tier. For a rule with no small instances,
+    /// successful native proofs at every selected assignment can also suffice.
+    /// See [`Evidence::complete`] for exhaustive coverage.
     Sound,
     /// A counterexample.
     Unsound(Counterexample),
@@ -242,7 +245,7 @@ pub struct RuleCheck {
 }
 
 impl RuleCheck {
-    /// Whether the rule passed with exhaustive evidence.
+    /// Whether the rule met the configured evidence requirements.
     pub fn is_sound(&self) -> bool {
         self.verdict == Verdict::Sound
     }
@@ -589,16 +592,66 @@ fn steer(rule: &Rule, widths: &[u16], params: &mut [BitVec], rng: &mut Rng) {
     }
 }
 
-/// Checks one rule.
+/// All diagnostic domains are dense through width eight. For a larger custom
+/// exhaustive limit, visit omitted assignments explicitly. Bound the extra work
+/// separately so a large sparse domain cannot multiply the checker workload.
+fn supplement_widths(rule: &Rule, cfg: &CheckConfig, admitted_all: &mut Vec<Vec<u16>>) -> bool {
+    let n = rule.width_vars.len();
+    if n < 2 || cfg.max_exhaustive_width <= 8 {
+        return true;
+    }
+    let sampled: std::collections::BTreeSet<_> = admitted_all
+        .iter()
+        .filter(|ws| {
+            ws[n..].iter().all(|&m| m == 0)
+                && ws[..n].iter().all(|&w| w <= cfg.max_exhaustive_width)
+        })
+        .map(|ws| &ws[..n])
+        .collect();
+    let mut extra = Vec::new();
+    let mut slots = vec![0; n + rule.modes.len()];
+    let mut remaining = 1u64 << 20;
+    let covered = crate::rules::coverage::visit(rule, cfg.max_exhaustive_width, |prefix| {
+        if sampled.contains(prefix) {
+            return true;
+        }
+        let Some(pw) = param_widths(rule, prefix) else {
+            return false;
+        };
+        let bits: u32 = pw.iter().map(|w| u32::from(w.bits())).sum();
+        let cases = if bits <= cfg.max_exhaustive_bits.min(40) {
+            1u64 << bits
+        } else {
+            0
+        };
+        slots[..n].copy_from_slice(prefix);
+        crate::rules::compile::each_mode(n, &mut slots, |ws| {
+            if extra.len() == 1 << 16 || cases > remaining {
+                return false;
+            }
+            remaining -= cases;
+            extra.push(ws.to_vec());
+            true
+        })
+    });
+    admitted_all.extend(extra);
+    covered
+}
+
+/// Checks one rule. If the bounded search cannot establish coverage of the
+/// exhaustive tier, the result is inconclusive unless a counterexample is found.
+/// The checker adds at most 65,536 assignments and 1,048,576 exhaustive cases
+/// outside the compiler sample for custom exhaustive limits above eight.
 pub fn check_rule(rule: &Rule, cfg: &CheckConfig) -> RuleCheck {
     let mut ev = Evidence::default();
     let mut verdict = None;
-    let admitted_all: Vec<Vec<u16>> = crate::rules::width_assignments(rule)
+    let mut admitted_all: Vec<Vec<u16>> = crate::rules::width_assignments(rule)
         .into_iter()
         .filter(|ws| admitted(rule, ws))
         .collect();
     let max_bits = cfg.max_exhaustive_bits.min(40);
-    let mut complete = true;
+    let covered = supplement_widths(rule, cfg, &mut admitted_all);
+    let mut complete = covered;
     // Exhaustive.
     let nw = rule.width_vars.len();
     'exhaustive: for ws in &admitted_all {
@@ -607,8 +660,8 @@ pub fn check_rule(rule: &Rule, cfg: &CheckConfig) -> RuleCheck {
             continue;
         }
         let Some(pw) = param_widths(rule, ws) else {
-            complete = false;
-            continue;
+            verdict = Some(Verdict::Inconclusive("could not evaluate parameter widths"));
+            break;
         };
         let bits: u32 = pw.iter().map(|w| u32::from(w.bits())).sum();
         if bits > max_bits {
@@ -631,10 +684,16 @@ pub fn check_rule(rule: &Rule, cfg: &CheckConfig) -> RuleCheck {
                 *p = BitVec::wrapping_from_u64(*w, rest & ((1u64 << wb) - 1));
                 rest >>= wb;
             }
-            ev.exhaustive_cases += 1;
-            match check_case(rule, ws, &params) {
+            let outcome = check_case(rule, ws, &params);
+            ev.exhaustive_cases += u64::from(!matches!(outcome, Outcome::Skip));
+            match outcome {
                 Outcome::Ok { fired } => ev.exhaustive_fired += u64::from(fired),
-                Outcome::Skip => {}
+                Outcome::Skip => {
+                    verdict = Some(Verdict::Inconclusive(
+                        "could not evaluate an exhaustive case",
+                    ));
+                    break 'exhaustive;
+                }
                 Outcome::Mismatch(l, r) => {
                     verdict = Some(Verdict::Unsound(counterexample(rule, ws, &params, l, r)));
                     break 'exhaustive;
@@ -642,9 +701,35 @@ pub fn check_rule(rule: &Rule, cfg: &CheckConfig) -> RuleCheck {
             }
         }
     }
-    // A rule over fixed widths wider than the exhaustive tier, or with no width variables
-    // and no admitted assignment in the domain, is not complete.
-    ev.complete = complete && ev.exhaustive_instances > 0;
+    // A sparse compiler sample can miss every wide assignment. Before claiming
+    // completeness, either exclude all such widths or retain a concrete witness
+    // for the sampled and native proof tiers.
+    let mut witness = None;
+    let mut capped = !covered;
+    if verdict.is_none()
+        && complete
+        && ev.exhaustive_instances > 0
+        && nw > 1
+        && cfg.max_exhaustive_width < Width::MAX_BITS
+    {
+        complete = crate::rules::coverage::visit(rule, Width::MAX_BITS, |prefix| {
+            if prefix.iter().any(|&w| w > cfg.max_exhaustive_width) {
+                witness = Some(prefix.to_vec());
+                return false;
+            }
+            true
+        });
+        if let Some(prefix) = &witness {
+            let mut slots = prefix.clone();
+            slots.resize(nw + rule.modes.len(), 0);
+            crate::rules::compile::each_mode(nw, &mut slots, |ws| {
+                admitted_all.push(ws.to_vec());
+                true
+            });
+        } else if !complete {
+            capped = true;
+        }
+    }
     // Sampled.
     if verdict.is_none() {
         let mut rng = Rng(cfg.seed ^ rule.id.0[0]);
@@ -672,6 +757,9 @@ pub fn check_rule(rule: &Rule, cfg: &CheckConfig) -> RuleCheck {
                 }
             }
         }
+        if !cfg.sample_widths.is_empty() {
+            picks.extend(witness);
+        }
         picks.sort();
         picks.dedup();
         // Every rounding mode at each.
@@ -684,7 +772,8 @@ pub fn check_rule(rule: &Rule, cfg: &CheckConfig) -> RuleCheck {
                 continue;
             }
             let Some(pw) = param_widths(rule, &ws) else {
-                continue;
+                verdict = Some(Verdict::Inconclusive("could not evaluate parameter widths"));
+                break;
             };
             ev.sampled_instances += 1;
             for k in 0..cfg.samples {
@@ -692,10 +781,14 @@ pub fn check_rule(rule: &Rule, cfg: &CheckConfig) -> RuleCheck {
                 if !k.is_multiple_of(2) {
                     steer(rule, &ws, &mut params, &mut rng);
                 }
-                ev.sampled_cases += 1;
-                match check_case(rule, &ws, &params) {
+                let outcome = check_case(rule, &ws, &params);
+                ev.sampled_cases += u64::from(!matches!(outcome, Outcome::Skip));
+                match outcome {
                     Outcome::Ok { fired } => ev.sampled_fired += u64::from(fired),
-                    Outcome::Skip => {}
+                    Outcome::Skip => {
+                        verdict = Some(Verdict::Inconclusive("could not evaluate a sampled case"));
+                        break 'sampled;
+                    }
                     Outcome::Mismatch(l, r) => {
                         verdict = Some(Verdict::Unsound(counterexample(rule, &ws, &params, l, r)));
                         break 'sampled;
@@ -723,8 +816,11 @@ pub fn check_rule(rule: &Rule, cfg: &CheckConfig) -> RuleCheck {
             }
         }
     }
+    ev.complete = complete && verdict.is_none() && ev.exhaustive_instances > 0;
     let proved_all = ev.proved_instances > 0 && ev.unproved_instances == 0;
-    let verdict = verdict.unwrap_or(if cfg.require_proofs && ev.unproved_instances > 0 {
+    let verdict = verdict.unwrap_or(if capped {
+        Verdict::Inconclusive("width coverage search limit")
+    } else if cfg.require_proofs && ev.unproved_instances > 0 {
         Verdict::Inconclusive("the native prover left a width assignment undecided")
     } else if cfg.require_proofs && ev.proved_instances == 0 && !ev.complete {
         Verdict::Inconclusive("no width assignment was proved")

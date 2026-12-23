@@ -253,10 +253,15 @@ fn rational_power_endpoints_require_exact_roots() -> Result<(), Error> {
         (check-sat-assuming ((= (* x x x x) 16) (< x 0)))
         (get-value (x))
         (check-sat-assuming ((< (* x x x x) 0)))
-        (check-sat-assuming ((= (* x x x) 2)))")?;
+        (check-sat-assuming ((= (* x x x) 2)))
+        (get-value ((= (* x x x) 2) (> x 1) (< x 2) (< (* x x) 2)))
+        (check-sat-assuming ((= (* x x x) 2) (<= x 1)))
+        (check-sat-assuming ((= (* x x x) 2) (>= x 2)))")?;
     assert_eq!(
         out,
-        "sat\n((x (- (/ 2.0 3.0))))\nunsat\nsat\n((x (- 2.0)))\nunsat\nunknown\n"
+        "sat\n((x (- (/ 2.0 3.0))))\nunsat\nsat\n((x (- 2.0)))\nunsat\nsat\n\
+         (((= (* x x x) 2) true) ((> x 1) true) ((< x 2) true) ((< (* x x) 2) true))\n\
+         unsat\nunsat\n"
     );
     Ok(())
 }

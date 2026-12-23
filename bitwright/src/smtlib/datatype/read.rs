@@ -118,10 +118,11 @@ impl Theory {
                 let d = &self.sorts[ty];
                 if d.inhabitant.is_none()
                     && let Some(cid) = d.constructors.clone().find(|&c| {
-                        self.constructors[c]
-                            .fields
-                            .iter()
-                            .all(|&s| s == BOOL || self.sorts[s].inhabitant.is_some())
+                        self.constructors[c].fields.iter().all(|&s| {
+                            s == BOOL
+                                || self.sorts[s].uninterpreted()
+                                || self.sorts[s].inhabitant.is_some()
+                        })
                     })
                 {
                     self.sorts[ty].inhabitant = Some(cid);
@@ -167,6 +168,22 @@ impl Theory {
         args: &[u32],
     ) -> Result<(), Error> {
         match (op, args) {
+            ("declare-sort", [name, arity]) if self.uf => {
+                if sx.numeral(*arity)? != 0 || self.sorts.len() >= MAX_SORTS {
+                    return Err(sx.err(id, "expected a nullary sort within the sort limit"));
+                }
+                let name = self.register(sx, *name, self.sorts.len())?;
+                // Only finitely many distinct values can be observed in
+                // ground terms and their fields. MANY exceeds that bound.
+                self.sorts.push(Data {
+                    name,
+                    constructors: 0..0,
+                    fields: 0,
+                    inhabitant: None,
+                    growth: None,
+                    count: Some(MANY),
+                });
+            }
             ("declare-datatype", [name, body]) => self.group(sx, id, &[(*name, *body)])?,
             ("declare-datatypes", [names, bodies]) => {
                 let names = list(sx, *names)?;
@@ -188,6 +205,19 @@ impl Theory {
             }
             ("define-sort", [name, params, ty]) if list(sx, *params)?.is_empty() => {
                 self.register(sx, *name, self.sort(sx, *ty)?)?;
+            }
+            ("declare-fun", [name, params, ty]) if self.uf && !list(sx, *params)?.is_empty() => {
+                let params = list(sx, *params)?
+                    .iter()
+                    .map(|&i| self.sort(sx, i))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let result = self.sort(sx, *ty)?;
+                self.bind(sx, *name, Binding::Function(self.functions.len()))?;
+                self.functions.push(Function {
+                    name: sx.name(*name)?.into(),
+                    params,
+                    result,
+                });
             }
             ("declare-const", [name, ty]) | ("declare-fun", [name, _, ty]) => {
                 if op == "declare-fun" && !list(sx, args[1])?.is_empty() {
@@ -221,6 +251,8 @@ impl Theory {
                     sx,
                     timer: &Timer::default(),
                     calls: HashMap::new(),
+                    model_values: false,
+                    closed: 0,
                     locals,
                 }
                 .term(*body, 0)?;
@@ -239,7 +271,7 @@ impl Theory {
                 };
                 self.bind(sx, *f, binding)?;
             }
-            _ => return Err(sx.err(id, "unsupported or malformed QF_DT command")),
+            _ => return Err(sx.err(id, "unsupported or malformed datatype command")),
         }
         Ok(())
     }
@@ -257,6 +289,7 @@ impl Theory {
         roots: &mut Vec<Id>,
     ) -> Result<(), Error> {
         let mut reader = Reader::new(self, sx, timer);
+        reader.model_values = !assumptions;
         for &arg in terms {
             let at = reader.term(arg, 0)?;
             if assumptions && reader.t.nodes[at].sort != BOOL {
@@ -275,6 +308,9 @@ struct Reader<'a, 's> {
     // First formal ID and actual DAG arguments identify the same pure call.
     // A reader is local to one command, so no entry can survive scope rollback.
     calls: HashMap<(Id, Vec<Id>), Id>,
+    model_values: bool,
+    /// Locals before this position belong to an enclosing term.
+    closed: usize,
     locals: Vec<(&'s str, Id)>,
 }
 
@@ -285,6 +321,8 @@ impl<'a, 's> Reader<'a, 's> {
             sx,
             timer,
             calls: HashMap::new(),
+            model_values: false,
+            closed: 0,
             locals: Vec::new(),
         }
     }
@@ -297,8 +335,11 @@ impl<'a, 's> Reader<'a, 's> {
         }
         let Some(form) = sx.list(i) else {
             let n = sx.name(i)?;
-            if let Some(&(_, v)) = self.locals.iter().rev().find(|&&(k, _)| k == n) {
-                return Ok(v);
+            if let Some(pos) = self.locals.iter().rposition(|&(k, _)| k == n) {
+                if pos < self.closed {
+                    return Err(sx.err(i, "a named term must be closed"));
+                }
+                return Ok(self.locals[pos].1);
             }
             if n == "true" || n == "false" {
                 return self.t.node(BOOL, Op::Constant(n == "true"), vec![]);
@@ -311,7 +352,14 @@ impl<'a, 's> Reader<'a, 's> {
         let depth = depth + 1;
         match (sx.sym(head), args) {
             (Some("!"), [body, attrs @ ..]) if !attrs.is_empty() => {
+                let outer = (self.closed, self.model_values);
+                if attrs.iter().any(|&a| sx.sym(a) == Some(":named")) {
+                    self.closed = self.locals.len();
+                    // An abstract value belongs only to the current model.
+                    self.model_values = false;
+                }
                 let v = self.term(*body, depth)?;
+                (self.closed, self.model_values) = outer;
                 let mut next = 0;
                 let mut named = false;
                 while next < attrs.len() {
@@ -321,7 +369,7 @@ impl<'a, 's> Reader<'a, 's> {
                     }
                     next += 1;
                     if sx.sym(key) == Some(":named") {
-                        if named || !self.locals.is_empty() {
+                        if named {
                             return Err(sx.err(key, "expected one name for a closed term"));
                         }
                         let n = *attrs
@@ -340,8 +388,16 @@ impl<'a, 's> Reader<'a, 's> {
                 Ok(v)
             }
             (Some("as"), [f, ty]) if sx.sym(*f).is_some() => {
+                let sort = self.t.sort(sx, *ty)?;
+                if self.model_values
+                    && self.t.sorts[sort].uninterpreted()
+                    && let Some(Last::Sat(m)) = &self.t.last
+                    && let Some(v) = m.named_atom(sort, sx.name(*f)?)
+                {
+                    return self.t.node(sort, Op::ModelValue(v), vec![]);
+                }
                 let v = self.term(*f, depth)?;
-                self.typed(i, v, self.t.sort(sx, *ty)?)
+                self.typed(i, v, sort)
             }
             (Some("let"), [bindings, body]) => {
                 let at = self.locals.len();
@@ -420,6 +476,16 @@ impl<'a, 's> Reader<'a, 's> {
             return Err(sx.err(head, "a bound variable cannot be applied"));
         }
         let (sort, op) = match self.t.symbols.get(name).copied() {
+            Some(Binding::Function(f)) => {
+                let signature = &self.t.functions[f];
+                if args.len() != signature.params.len() {
+                    return Err(sx.err(i, "wrong number of function arguments"));
+                }
+                for (&v, &s) in args.iter().zip(&signature.params) {
+                    self.typed(i, v, s)?;
+                }
+                (signature.result, Op::Apply(f))
+            }
             Some(Binding::Definition {
                 first,
                 arity,
@@ -498,7 +564,7 @@ impl<'a, 's> Reader<'a, 's> {
                         "or" if args.len() >= 2 => Op::Or,
                         "xor" if args.len() >= 2 => Op::Xor,
                         "=>" if args.len() >= 2 => Op::Implies,
-                        _ => return Err(sx.err(head, "unknown symbol or wrong arity in QF_DT")),
+                        _ => return Err(sx.err(head, "unknown datatype symbol or wrong arity")),
                     };
                     for &v in &args {
                         self.typed(i, v, BOOL)?;
@@ -515,7 +581,7 @@ impl<'a, 's> Reader<'a, 's> {
     fn cases(&mut self, v: Id, i: u32, depth: usize) -> Result<Id, Error> {
         let sx = self.sx;
         let ty = self.t.nodes[v].sort;
-        if ty == BOOL {
+        if ty == BOOL || self.t.sorts[ty].uninterpreted() {
             return Err(sx.err(i, "expected datatype scrutinee"));
         }
         let mut covered = HashSet::new();

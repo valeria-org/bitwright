@@ -617,28 +617,72 @@ pub(crate) fn build_instance(
     build(cx, rule, rule.lhs, widths, values)
 }
 
-/// Whether the pattern can match anything the builder produces: some instance of it, built
-/// through the canonicalizing constructors, is matched by the pattern itself. A pattern the
-/// builder always rewrites (a constant on the left of `+`, `x - c`, `ugt`, …) never fires.
-pub(crate) fn pattern_reachable(rule: &Rule) -> bool {
-    use crate::BitVec;
-    // Prefer small-but-not-tiny widths, then the first few others.
-    let (mut small, mut first): (Vec<Vec<u16>>, Vec<Vec<u16>>) = (Vec::new(), Vec::new());
-    super::compile::for_each_assignment(rule, |ws| {
-        if admitted(rule, ws) {
-            let widths = &ws[..rule.width_vars.len()];
-            if small.len() < 3 && widths.iter().all(|&w| (4..=16).contains(&w)) {
-                small.push(ws.to_vec());
-            }
-            if first.len() < 2 {
-                first.push(ws.to_vec());
+/// Spend at most the original five assignments times twelve builds. A symbolic
+/// pattern has only one instance per assignment. Repeated constant assignments
+/// also have six identical fixed probes before their pseudorandom probes.
+fn probe_assignments<'a>(
+    rule: &Rule,
+    picks: impl Iterator<Item = &'a [u16]>,
+    mut probe: impl FnMut(&[u16], core::ops::Range<usize>) -> bool,
+) -> bool {
+    let count = if rule.params.iter().any(|p| p.kind == ParamKind::Const) {
+        12
+    } else {
+        1
+    };
+    let mut remaining = 5 * 12;
+    let mut seen = Vec::new();
+    for ws in picks.take(5) {
+        let start = if seen.contains(&ws) {
+            count.min(6)
+        } else {
+            seen.push(ws);
+            0
+        };
+        if start < count {
+            remaining -= count - start;
+            if probe(ws, start..count) {
+                return true;
             }
         }
-        small.len() < 3
-    });
-    let picks = small.iter().chain(&first);
+    }
+    if remaining == 0 || rule.modes.is_empty() {
+        return false;
+    }
+
+    // The initial probes always start a width tuple with the all-zero mode
+    // suffix. Reuse spare builds for other modes at those same widths.
+    let n = rule.width_vars.len();
+    for &ws in &seen {
+        if ws[n..].iter().any(|&v| v != 0) {
+            continue;
+        }
+        for mut row in super::compile::with_modes(rule, ws[..n].to_vec()) {
+            // Visit every mode of each parameter early, even under a partial budget.
+            if let [a, b] = &mut row[n..] {
+                *a = (*a + *b) % crate::RoundingMode::ALL.len() as u16;
+            }
+            if seen.contains(&row.as_slice()) {
+                continue;
+            }
+            if probe(&row, 0..1) {
+                return true;
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// Look for a pattern instance that survives the canonicalizing constructors
+/// and is matched by the pattern itself. A miss is only a diagnostic.
+pub(crate) fn pattern_reachable<'a>(rule: &Rule, picks: impl Iterator<Item = &'a [u16]>) -> bool {
+    use crate::BitVec;
     let mut seed = 0x51ed_u64;
-    for ws in picks {
+    probe_assignments(rule, picks, |ws, attempts| {
         let Some(pw): Option<Vec<Width>> = rule
             .params
             .iter()
@@ -649,9 +693,9 @@ pub(crate) fn pattern_reachable(rule: &Rule) -> bool {
             })
             .collect()
         else {
-            continue;
+            return false;
         };
-        for attempt in 0..12u64 {
+        for attempt in 0..attempts.end {
             let consts: Vec<BitVec> = pw
                 .iter()
                 .map(|&w| {
@@ -669,6 +713,10 @@ pub(crate) fn pattern_reachable(rule: &Rule) -> bool {
                     }
                 })
                 .collect();
+            // Advance the seed even when skipping duplicate fixed probes.
+            if attempt < attempts.start {
+                continue;
+            }
             let mut cx = Context::new();
             if let Some(root) = build_pattern(&mut cx, rule, ws, &consts)
                 && match_rule(&cx, rule, root).is_some()
@@ -676,13 +724,49 @@ pub(crate) fn pattern_reachable(rule: &Rule) -> bool {
                 return true;
             }
         }
-    }
-    false
+        false
+    })
 }
 
 #[cfg(test)]
 mod small_tests {
     use super::Small;
+
+    #[test]
+    fn pattern_probes_share_one_budget_across_modes() {
+        let picks = [[0, 0], [1, 0], [2, 0], [0, 0], [1, 0]];
+        for (kind, expected) in [("", 25), ("const ", 60)] {
+            let text = format!(
+                "bitwright 1;
+                 group tests {{
+                   rule mul(x: {kind}5, y: 5, r: rm, q: rm) {{
+                     fp.fma.r<2,3>(x, fp.mul.q<2,3>(y, fp.one<2,3>), fp.nzero<2,3>)
+                       => fp.mul.r<2,3>(x, fp.mul.q<2,3>(y, fp.one<2,3>))
+                     if fp.nonzero<2,3>(x) && fp.nonzero<2,3>(y)
+                   }}
+                 }}"
+            );
+            let program = crate::rules::RuleProgram::compile(&text).unwrap();
+            assert!(!program.diagnostics().iter().any(|d| d.code == "BW0402"));
+            let rule = &program.rules()[0];
+            let mut builds = 0;
+            let mut seen = [[false; 5]; 5];
+            let found =
+                super::probe_assignments(rule, picks.iter().map(|p| &p[..]), |ws, attempts| {
+                    builds += attempts.len();
+                    seen[ws[0] as usize][ws[1] as usize] = true;
+                    false
+                });
+            assert!(!found);
+            assert_eq!(builds, expected);
+            for (i, row) in seen.iter().enumerate() {
+                assert!(row[i]);
+                if kind.is_empty() {
+                    assert!(row.iter().all(|&b| b));
+                }
+            }
+        }
+    }
 
     /// Pushes and pops across the inline capacity, with writes through the slice on both sides,
     /// agree with a `Vec`.

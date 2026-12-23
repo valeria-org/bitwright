@@ -234,7 +234,8 @@ const EXPLANATIONS: &[(&str, &str)] = &[
         "Ill-typed at an admitted width. At some width assignment the constraints allow and \
          the pattern matches, a literal or width value does not fit, an extract is out of \
          range, or an extension narrows. Add a `where` constraint that excludes it. Also \
-         reported when the pattern can never match at any width.",
+         reported when no sampled width admits the pattern. For multiple width variables, \
+         use a direct equality like `where W == 75` to select a width outside the sample.",
     ),
     (
         "BW0302",
@@ -260,11 +261,10 @@ const EXPLANATIONS: &[(&str, &str)] = &[
     ),
     (
         "BW0402",
-        "Unreachable rule (allowable). Construction canonicalization already rewrites every \
-         instance of the pattern (a constant on the left, `ugt` stored as a swapped `ult`, an \
-         all-constant term folded), so the rule can never fire as written. Write the pattern \
-         in stored form, or allow it where the rule serves another purpose (equality \
-         saturation).",
+        "No sampled match (allowable). The pattern did not match the builder output in \
+         the sampled instances. The builder may move constants to the right, store `ugt` \
+         as a swapped `ult`, or fold an all-constant term. Check the stored form. Other \
+         instances may still match.",
     ),
     (
         "BW0407",

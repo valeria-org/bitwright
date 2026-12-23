@@ -1,20 +1,35 @@
 # Checking rules
 
-A rule is used only if it is proven. The checker (feature `check`, on by default) evaluates each
-rule's obligation, *if the guard holds then the pattern equals the template*, on concrete values:
+**Regenerate ledgers written before 0.53.0.** The previous checker could mark a
+rule as completely checked while missing widths allowed by its constraints.
+Reloading an old ledger would bypass the corrected checker. Recheck the source
+with `bitwright check my.bwr --ledger my.bwr.proof` and review any failed or
+inconclusive rules. The reader rejects v2 ledgers. Changing the header by hand
+would preserve the old evidence.
 
-- **exhaustively** at every admitted width assignment with widths up to 6, over every value of
+The default checker (feature `check`) tests a rule on concrete inputs. Whenever the
+guard holds, the pattern and the template must evaluate to the same value.
+The checker collects two kinds of evidence.
+
+- **Exhaustive checks** cover every admitted width assignment with widths up to 6, over every value of
   the parameters when they total at most 16 bits (and under every rounding mode of a rule's
   rounding-mode parameters, so a floating-point rule is checked in every format up to
-  `(6, 6)`);
-- **by sampling** at 22 widths up to 512 bits (7, 8, 9, 12, 16, 31, 32, 33, 63, 64, 65, …), with
+  `(6, 6)`).
+- **Sampling** uses 22 widths up to 512 bits (7, 8, 9, 12, 16, 31, 32, 33, 63, 64, 65, …), with
   boundary-biased values (0, 1, −1, the signed extremes, powers of two), half of them steered
   toward making the guard true.
 
-The verdict is `Sound` only when there is no counterexample and the guard actually held in the
+With the default settings the verdict is `Sound` only when there is no counterexample and the guard actually held in the
 exhaustive tier (and in the sampled tier, unless the exhaustive tier covered every admitted
 width). Otherwise it is `Unsound` with a counterexample, or `Inconclusive` with the missing tier
-named. This is testing, not proof: for proof at wide widths, ask the native prover (see
+named. The `complete` flag requires evaluation of every case at every admitted assignment.
+For a rule with multiple widths, a separate bounded search checks for assignments outside
+the compiler sample before setting that flag. A newly found wide tuple joins the sampling
+and native proof tiers. Custom exhaustive limits above eight allow up to 65,536 extra
+assignments and 1,048,576 extra cases beyond the compiler sample. A coverage limit or
+unavailable evaluation makes the check inconclusive unless a counterexample is found.
+A `Sound` verdict with `complete == false` leaves inputs untested. The proof
+ledger records the evidence collected. For proof at wide widths, ask the native prover (see
 [Proving rules](#proving-rules)) or export the obligations to an SMT solver (see
 [SMT-LIB](smtlib.md)).
 
@@ -42,10 +57,11 @@ match &checks[1].verdict {
 
 ## Proving rules
 
-`CheckConfig::with_proofs(n)` (`bitwright check --prove`, with `n` = 3) also proves each rule
-with bitwright's native prover at up to `n` width assignments too wide to enumerate: widths 8,
-32 and 64 for a rule over bit-vectors, binary16, binary32 and binary64 for a floating-point rule
-(each under every rounding mode), and every assignment of a rule over fixed widths. The prover
+`CheckConfig::with_proofs(n)` (`bitwright check --prove` uses `n` = 3) asks the native
+prover about up to `n` selected width assignments above the exhaustive width limit.
+It prefers widths 8, 32 and 64 for bit-vectors and binary16, binary32 and binary64
+for floating point. It checks every rounding mode for those assignments. For fixed
+widths it checks every admitted assignment. The prover
 bit-blasts the obligation, floating-point operations included, and decides it with its own SAT
 solver; a constant parameter under a guard (`c` a power of two) is split into the constants the
 guard admits when the whole question is too hard. A refutation is a counterexample, checked by
@@ -56,8 +72,11 @@ solver has a conflict budget, `with_proof_conflicts`).
 `prove::rule` asks about one assignment, with a certificate on request: the clauses and a DRUP
 proof, checked by an independent checker (`Certificate::lrat` gives the same proof as LRAT,
 each learned clause with the clauses it follows from, for a checker that does no search).
-`prove::rule_all_widths` proves every assignment up
-to a bound, and settles a rule of bitwise operations on its parameters and the constants 0 and
+`prove::rule_all_widths` considers every admitted assignment up to the requested bound.
+It stops on the first refutation, reports undecided proofs individually, and returns
+an error if the domain exceeds the search budget or 1,048,576 assignments including
+rounding modes. Use a smaller bound or `prove::rule` for specific assignments in that case.
+It can settle a rule of bitwise operations on its parameters and the constants 0 and
 all ones for every width at once: bit `i` of each side is one Boolean function of bit `i` of
 the parameters, the same at every position and every width, so width 1 decides it.
 

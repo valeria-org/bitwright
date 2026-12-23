@@ -753,8 +753,12 @@ impl CellSort {
 /// `let` bindings: each name's values, innermost last, and the names in binding order.
 #[derive(Default)]
 struct Scope<'s> {
-    values: HashMap<&'s str, Vec<Val>>,
+    /// A binder has no value while visiting the closed labels of an
+    /// unapplied function. Its name still hides any enclosing declaration.
+    values: HashMap<&'s str, Vec<Option<Val>>>,
     order: Vec<&'s str>,
+    /// A named term may introduce locals, but may not refer to an outer local.
+    closed: Option<usize>,
 }
 
 impl<'s> Scope<'s> {
@@ -763,6 +767,10 @@ impl<'s> Scope<'s> {
     }
 
     fn bind(&mut self, name: &'s str, v: Val) {
+        self.push(name, Some(v));
+    }
+
+    fn push(&mut self, name: &'s str, v: Option<Val>) {
         self.values.entry(name).or_default().push(v);
         self.order.push(name);
     }
@@ -781,7 +789,11 @@ impl<'s> Scope<'s> {
     }
 
     fn get(&self, name: &str) -> Option<Val> {
-        self.values.get(name).and_then(|vs| vs.last()).copied()
+        self.values
+            .get(name)
+            .and_then(|vs| vs.last())
+            .copied()
+            .flatten()
     }
 }
 
@@ -797,6 +809,9 @@ pub(super) struct Env {
     /// Defined functions with parameters, and their names in definition order.
     funs: HashMap<String, Rc<Fun>>,
     fun_journal: Vec<String>,
+    /// Inline definitions in model queries outlive the model that printed them.
+    #[cfg(feature = "prove")]
+    labels: QueryLabels,
     /// Declared functions with parameters (uninterpreted), their names in declaration order,
     /// and each application made so far: the symbol that stands for its result.
     pub(super) ufs: HashMap<String, Rc<Uf>>,
@@ -839,6 +854,28 @@ pub(super) struct Env {
     pub(super) out: Import,
 }
 
+#[cfg(feature = "prove")]
+#[derive(Default)]
+struct QueryLabels {
+    bodies: HashMap<String, Rc<ParsedBody>>,
+    names: Vec<String>,
+    /// A shared subexpression needs expanding at most once per command.
+    values: HashMap<String, Val>,
+}
+
+#[cfg(feature = "prove")]
+impl Env {
+    pub(super) fn begin_command(&mut self) {
+        self.labels.values.clear();
+    }
+
+    /// Keep a successful query's labels, discarding temporary model terms.
+    pub(super) fn finish_query(&mut self, mut mark: EnvMark) {
+        mark.labels = self.labels.names.len();
+        self.forget(&mark);
+    }
+}
+
 impl Env {
     pub(super) fn new(session: bool) -> Self {
         Env {
@@ -848,6 +885,8 @@ impl Env {
             journal: Vec::new(),
             funs: HashMap::new(),
             fun_journal: Vec::new(),
+            #[cfg(feature = "prove")]
+            labels: QueryLabels::default(),
             ufs: HashMap::new(),
             uf_journal: Vec::new(),
             apps: Vec::new(),
@@ -893,6 +932,8 @@ impl Env {
             arithmetic: self.arithmetic.as_ref().map(|t| t.mark()),
             globals: self.journal.len(),
             funs: self.fun_journal.len(),
+            #[cfg(feature = "prove")]
+            labels: self.labels.names.len(),
             ufs: self.uf_journal.len(),
             apps: self.apps.len(),
             arrs: self.arrs.len(),
@@ -914,6 +955,13 @@ impl Env {
     /// scope closing).
     #[cfg_attr(not(feature = "prove"), allow(dead_code))]
     pub(super) fn forget(&mut self, at: &EnvMark) {
+        #[cfg(feature = "prove")]
+        {
+            self.labels.values.clear();
+            for name in self.labels.names.drain(at.labels..) {
+                self.labels.bodies.remove(&name);
+            }
+        }
         #[cfg(feature = "prove")]
         if let Some(mark) = at.arithmetic {
             self.arithmetic
@@ -968,6 +1016,8 @@ pub(super) struct EnvMark {
     arithmetic: Option<arithmetic::Mark>,
     globals: usize,
     funs: usize,
+    #[cfg(feature = "prove")]
+    labels: usize,
     ufs: usize,
     apps: usize,
     arrs: usize,
@@ -1035,14 +1085,13 @@ pub(super) struct State<'a, 's> {
     pub(super) query_rows: Option<&'a std::cell::OnceCell<query_index::Rows>>,
     /// How many function bodies are being expanded, one in another.
     expanding: u32,
+    /// Closed annotations have already introduced their names.
+    replaying: bool,
     /// `let` bindings.
     scope: Scope<'s>,
     /// How many times the term being read is read: the product of the domains of the
     /// quantifiers around it that are expanded.
     readings: u64,
-    /// Operands (terms) read as a rounding mode each, innermost last: a term for a mode
-    /// that is not a constant is read once for each mode.
-    forced: Vec<(u32, RoundingMode)>,
 }
 
 /// The most bits of bound variables a quantifier is expanded over (one reading of its body
@@ -1070,9 +1119,9 @@ impl<'a, 's> State<'a, 's> {
             #[cfg(feature = "prove")]
             query_rows: None,
             expanding: 0,
+            replaying: false,
             scope: Scope::default(),
             readings: 1,
-            forced: Vec::new(),
         }
     }
 
@@ -1210,6 +1259,12 @@ impl<'a, 's> State<'a, 's> {
                         _ => return Err(sx.err(p, "expected (name sort)")),
                     }
                 }
+                if sx.text(args[3]).contains(":named") {
+                    self.function_labels(sx, args[1], args[3])?;
+                    if self.taken(name) {
+                        return Err(sx.err(args[0], "already declared"));
+                    }
+                }
                 let fun = Fun {
                     params,
                     result: self.sort(sx, args[2])?,
@@ -1297,9 +1352,14 @@ impl<'a, 's> State<'a, 's> {
                 (Some("=>"), args) if !positive && args.len() >= 2 => {
                     // `(=> a b c)` = `a => (b => c)` = `!a | !b | c`; under negation, premises are
                     // positive and conclusion is negative.
+                    // Read premises before the conclusion so it can refer
+                    // to inline definitions introduced by a premise.
+                    let mut premises = Vec::with_capacity(args.len() - 1);
+                    for &a in &args[..args.len() - 1] {
+                        premises.push(self.assertion(sx, a, true)?);
+                    }
                     let mut acc = self.assertion(sx, *args.last().unwrap(), false)?;
-                    for &a in args[..args.len() - 1].iter().rev() {
-                        let p = self.assertion(sx, a, true)?;
+                    for p in premises.into_iter().rev() {
                         let np = self.cx.un(UnOp::Not, p)?;
                         acc = self.cx.bin(BinOp::Or, np, acc)?;
                     }
@@ -1456,7 +1516,10 @@ impl<'a, 's> State<'a, 's> {
                 };
                 self.scope.bind(name, val);
             }
-            let r = self.term_in_scope(sx, body);
+            let replaying = self.replaying;
+            self.replaying |= point > 0;
+            let r = self.term(sx, body);
+            self.replaying = replaying;
             self.scope.truncate(outer);
             let Val::Bool(e) = r? else {
                 self.readings = prev_readings;
@@ -1481,6 +1544,10 @@ impl<'a, 's> State<'a, 's> {
 
     /// Whether `name` is declared or defined (as a constant or a function).
     fn taken(&self, name: &str) -> bool {
+        #[cfg(feature = "prove")]
+        if self.env.labels.bodies.contains_key(name) {
+            return true;
+        }
         #[cfg(feature = "prove")]
         if self
             .env
@@ -1926,9 +1993,9 @@ impl<'a, 's> State<'a, 's> {
             #[cfg(feature = "prove")]
             query_rows: self.query_rows,
             expanding: self.expanding + 1,
+            replaying: true,
             scope: Scope::default(),
             readings: self.readings,
-            forced: Vec::new(),
         };
         for ((name, _sort), &(_, v)) in fun.params.iter().zip(args) {
             #[cfg(feature = "prove")]
@@ -2042,8 +2109,7 @@ impl<'a, 's> State<'a, 's> {
             Sort::Free(_) => Width::W64,
             Sort::Fp(f) => f.width(),
             Sort::Rm => {
-                // A rounding mode is one of five: a 3-bit symbol below 5. An operation that
-                // reads it is read once for each mode (see `over_modes`).
+                // A rounding mode is a 3-bit number below five (see `rounded`).
                 let e = self.symbol_of(name, Width::new(3).unwrap_or(Width::W1))?;
                 let five = self
                     .cx
@@ -2300,90 +2366,68 @@ impl<'a, 's> State<'a, 's> {
         Ok(())
     }
 
-    /// The value of a name, without reading it.
-    fn peek(&self, name: &str) -> Option<Val> {
-        (self.scope.get(name)).or_else(|| self.env.globals.get(name).map(|&(v, _)| v))
-    }
-
-    /// The term `id`, an operand of which is the rounding-mode variable `name` (the 3-bit
-    /// `mode`): read with `name` standing for each of the five modes in turn, and the
-    /// reading that `mode` selects. Whatever the term does with the mode (round by it,
-    /// compare it, pass it on), it does with one of the five.
-    fn over_modes(
+    /// Only the rounding operation depends on the mode. Read its operands
+    /// once, so a symbolic mode neither repeats declarations in annotations
+    /// nor shadows names in the caller's scope.
+    fn rounded(
         &mut self,
         sx: &Sx<'s>,
         id: u32,
-        name: &'s str,
-        mode: Expr,
-    ) -> Result<Val, Error> {
-        let outer = self.scope.len();
-        let mut readings = Vec::with_capacity(MODES.len());
-        for m in MODES {
-            self.scope.bind(name, Val::Rm(m));
-            let r = self.term_in_scope(sx, id);
-            self.scope.truncate(outer);
-            readings.push(r?);
-        }
-        self.chosen_by_mode(&readings, mode)
-    }
-
-    /// The term `id`, whose operand `operand` is a rounding mode that is not a constant (the
-    /// 3-bit `mode`) and not a name: read with the operand standing for each mode in turn.
-    fn over_operand_modes(
-        &mut self,
-        sx: &Sx<'s>,
-        id: u32,
-        operand: u32,
-        mode: Expr,
-    ) -> Result<Val, Error> {
-        let mut readings = Vec::with_capacity(MODES.len());
-        for m in MODES {
-            self.forced.push((operand, m));
-            let r = self.term_in_scope(sx, id);
-            self.forced.pop();
-            readings.push(r?);
-        }
-        self.chosen_by_mode(&readings, mode)
-    }
-
-    /// Of the readings of a term for each of the five modes, the one `mode` selects.
-    fn chosen_by_mode(&mut self, readings: &[Val], mode: Expr) -> Result<Val, Error> {
-        let w = self.cx.width(mode)?;
-        // From the last mode back: `mode == k ? reading k : the rest`.
-        let mut acc = match readings[MODES.len() - 1] {
-            // A term that is itself a rounding mode: its number.
-            Val::Rm(m) => Val::RmVar(self.mode_number(m, w)?),
-            v => v,
-        };
-        for k in (0..MODES.len() - 1).rev() {
-            let number = self.cx.constant(&BitVec::wrapping_from_u64(w, k as u64))?;
-            let is = self.cx.cmp(CmpOpExt::Eq, mode, number)?;
-            let this = match readings[k] {
-                Val::Rm(m) => Val::RmVar(self.mode_number(m, w)?),
-                v => v,
-            };
-            acc = match (this, acc) {
-                (Val::Bool(a), Val::Bool(b)) => Val::Bool(self.cx.select(is, a, b)?),
-                (Val::Bv(a), Val::Bv(b)) => Val::Bv(self.cx.select(is, a, b)?),
-                (Val::Free(a, x), Val::Free(b, y)) if x == y => {
-                    Val::Free(self.cx.select(is, a, b)?, x)
+        mode: Val,
+        mut apply: impl FnMut(&mut Self, RoundingMode) -> Result<Expr, Error>,
+    ) -> Result<Expr, Error> {
+        match mode {
+            Val::Rm(m) => apply(self, m),
+            Val::RmVar(e) => {
+                if let Some(bits) = self.cx.as_const(e)?
+                    && let Some(n) = bits.to_u64()
+                    && let Some(&m) = MODES.get(n as usize)
+                {
+                    return apply(self, m);
                 }
-                (Val::RmVar(a), Val::RmVar(b)) => Val::RmVar(self.cx.select(is, a, b)?),
-                (Val::Fp(a, f), Val::Fp(b, g)) if f == g => Val::Fp(self.cx.select(is, a, b)?, f),
-                _ => {
-                    return Err(Error::Unsupported(
-                        "an array that depends on a rounding-mode variable".into(),
-                    ));
+                let w = self.cx.width(e)?;
+                // Keep round-to-nearest, ties-to-even on the shortest path.
+                let last = MODES.len() - 1;
+                let mut result = apply(self, MODES[last])?;
+                for &m in MODES[..last].iter().rev() {
+                    let number = self.mode_number(m, w)?;
+                    let is = self.cx.cmp(CmpOpExt::Eq, e, number)?;
+                    let value = apply(self, m)?;
+                    result = self.cx.select(is, value, result)?;
                 }
-            };
+                Ok(result)
+            }
+            _ => Err(sx.err(id, "expected a rounding mode")),
         }
-        Ok(acc)
     }
 
     /// A rounding mode as the number a variable has for it.
-    fn mode_number(&mut self, m: RoundingMode, w: Width) -> Result<Expr, Error> {
+    pub(super) fn mode_number(&mut self, m: RoundingMode, w: Width) -> Result<Expr, Error> {
         let k = MODES.iter().position(|&x| x == m).unwrap_or(0);
         self.cx.constant(&BitVec::wrapping_from_u64(w, k as u64))
+    }
+
+    /// Evaluate the original closed term in this command's interpretation.
+    /// A label can appear in both later model queries and later assertions.
+    /// Only the latter should introduce symbolic applications and witnesses.
+    #[cfg(feature = "prove")]
+    fn read_label(&mut self, name: &str, body: &ParsedBody) -> Result<Val, Error> {
+        if let Some(&v) = self.env.labels.values.get(name) {
+            return Ok(v);
+        }
+        let sx = body.as_sx();
+        if self.expanding >= MAX_EXPANSION {
+            return Err(sx.err(body.root, "inline definitions nested too deeply"));
+        }
+        let mut state = State::new(self.cx, self.env);
+        state.expanding = self.expanding + 1;
+        state.model = self.model;
+        state.query_rows = self.query_rows;
+        state.replaying = true;
+        state.readings = self.readings;
+        let v = state.term(&sx, body.root)?;
+        self.env.labels.values.insert(name.to_owned(), v);
+        Ok(v)
     }
 
     /// The value of a name a term reads, marking a global as read.
@@ -2411,9 +2455,6 @@ impl<'a, 's> State<'a, 's> {
     }
 
     pub(super) fn term(&mut self, sx: &Sx<'s>, id: u32) -> Result<Val, Error> {
-        if let Some(&(_, m)) = self.forced.iter().rev().find(|f| f.0 == id) {
-            return Ok(Val::Rm(m));
-        }
         if !matches!(sx.list(id), Some(&[head, ..]) if sx.sym(head) == Some("let")) {
             return self.term_in_scope(sx, id);
         }
@@ -2486,17 +2527,24 @@ impl<'a, 's> State<'a, 's> {
 
     /// A term that is not a `let`, in the current scope.
     fn term_in_scope(&mut self, sx: &Sx<'s>, id: u32) -> Result<Val, Error> {
-        if let Some(&(_, m)) = self.forced.iter().rev().find(|f| f.0 == id) {
-            return Ok(Val::Rm(m));
-        }
         match sx.tok(id) {
             Tok::Lit(s) => self.literal(sx, id, s),
             Tok::Sym(s) => match s {
                 "true" => Ok(Val::Bool(self.cx.bool(true)?)),
                 "false" => Ok(Val::Bool(self.cx.bool(false)?)),
                 _ => {
+                    if let Some(first) = self.scope.closed
+                        && self.scope.values.contains_key(s)
+                        && !self.scope.order[first..].contains(&s)
+                    {
+                        return Err(sx.err(id, "a named term must be closed"));
+                    }
                     if let Some(v) = self.lookup(s) {
                         return Ok(v);
+                    }
+                    #[cfg(feature = "prove")]
+                    if let Some(body) = self.env.labels.bodies.get(s).cloned() {
+                        return self.read_label(s, &body);
                     }
                     #[cfg(feature = "prove")]
                     if s.starts_with('@')
@@ -2542,42 +2590,6 @@ impl<'a, 's> State<'a, 's> {
                 } else {
                     args
                 };
-                // An operand that names a rounding-mode variable: the term once for each
-                // mode, the mode chosen by the variable.
-                for &a in args {
-                    if let Some(name) = sx.sym(a)
-                        && let Some(Val::RmVar(e)) = self.peek(name)
-                    {
-                        return self.over_modes(sx, id, name, e);
-                    }
-                }
-                // A first operand that is a term for a rounding mode, of an operator that
-                // rounds: likewise, the term once for each mode.
-                let rounds = match sx.list(head) {
-                    Some(h) => h.get(1).and_then(|&o| sx.sym(o)).is_some_and(|o| {
-                        matches!(o, "to_fp" | "to_fp_unsigned" | "fp.to_ubv" | "fp.to_sbv")
-                    }),
-                    None => matches!(
-                        sx.sym(head),
-                        Some(
-                            "fp.add"
-                                | "fp.sub"
-                                | "fp.mul"
-                                | "fp.div"
-                                | "fp.fma"
-                                | "fp.sqrt"
-                                | "fp.roundToIntegral"
-                        )
-                    ),
-                };
-                if rounds
-                    && let Some(&a) = args.first()
-                    && sx.list(a).is_some()
-                    && !self.forced.iter().any(|f| f.0 == a)
-                    && let Val::RmVar(e) = self.term(sx, a)?
-                {
-                    return self.over_operand_modes(sx, id, a, e);
-                }
                 if let Some(h) = sx.list(head) {
                     // A constant array: `((as const (Array I E)) v)`.
                     if let [a, c, sort] = *h
@@ -2648,13 +2660,87 @@ impl<'a, 's> State<'a, 's> {
         }
     }
 
+    /// Definitions with parameters are expanded lazily, but their closed
+    /// labels are visible as soon as the definition is read. Visit these
+    /// in source order without instantiating the rest of the function.
+    fn function_labels(&mut self, sx: &Sx<'s>, params: u32, body: u32) -> Result<(), Error> {
+        enum Visit {
+            Term(u32),
+            Binders(u32),
+            Leave(usize),
+        }
+        let mut stack = vec![
+            Visit::Leave(self.scope.len()),
+            Visit::Term(body),
+            Visit::Binders(params),
+        ];
+        while let Some(step) = stack.pop() {
+            let at = match step {
+                Visit::Term(at) => at,
+                Visit::Leave(n) => {
+                    self.scope.truncate(n);
+                    continue;
+                }
+                Visit::Binders(group) => {
+                    let bindings = sx
+                        .list(group)
+                        .ok_or_else(|| sx.err(group, "expected bindings"))?;
+                    for &binding in bindings {
+                        let Some(&[name, _]) = sx.list(binding) else {
+                            return Err(sx.err(binding, "expected a binding"));
+                        };
+                        self.scope.push(sx.name(name)?, None);
+                    }
+                    continue;
+                }
+            };
+            let Some((&head, args)) = sx.list(at).and_then(|k| k.split_first()) else {
+                continue;
+            };
+            match (sx.sym(head), args) {
+                (Some("!"), &[t, ref attrs @ ..]) => {
+                    if attrs.iter().any(|&a| sx.sym(a) == Some(":named")) {
+                        self.annotated(sx, at, args)?;
+                    } else {
+                        stack.push(Visit::Term(t));
+                    }
+                }
+                (Some(op @ ("let" | "forall" | "exists")), &[group, inner]) => {
+                    stack.push(Visit::Leave(self.scope.len()));
+                    stack.push(Visit::Term(inner));
+                    stack.push(Visit::Binders(group));
+                    // Parallel let bindings refer to the outer scope.
+                    if op == "let" {
+                        for &b in sx.list(group).unwrap_or_default().iter().rev() {
+                            if let Some(&[_, t]) = sx.list(b) {
+                                stack.push(Visit::Term(t));
+                            }
+                        }
+                    }
+                }
+                _ => stack.extend(args.iter().rev().copied().map(Visit::Term)),
+            }
+        }
+        Ok(())
+    }
+
     /// `(! t :named n …)`: `t`, and `n` a name for it from here on. Other attributes are
     /// read past.
     fn annotated(&mut self, sx: &Sx<'s>, id: u32, args: &[u32]) -> Result<Val, Error> {
         let Some((&t, attrs)) = args.split_first() else {
             return Err(sx.err(id, "an annotation needs a term"));
         };
-        let v = self.term(sx, t)?;
+        let closed = self.scope.closed;
+        if attrs.iter().any(|&a| sx.sym(a) == Some(":named")) {
+            self.scope.closed = Some(self.scope.len());
+        }
+        let value = self.term(sx, t);
+        self.scope.closed = closed;
+        let v = value?;
+        // Nested annotations were already bound in postorder on the first read.
+        if self.replaying {
+            return Ok(v);
+        }
         let mut k = 0;
         while k < attrs.len() {
             if sx.sym(attrs[k]) == Some(":named") {
@@ -2662,6 +2748,19 @@ impl<'a, 's> State<'a, 's> {
                     return Err(sx.err(id, ":named needs a name"));
                 };
                 let name = sx.name(n)?;
+                #[cfg(feature = "prove")]
+                if self.model.is_some() {
+                    if self.taken(name) {
+                        return Err(sx.err(n, "already declared"));
+                    }
+                    let body = ParsedBody::parse(sx.text(t).to_owned())?;
+                    let labels = &mut self.env.labels;
+                    labels.bodies.insert(name.to_owned(), Rc::new(body));
+                    labels.names.push(name.to_owned());
+                    labels.values.insert(name.to_owned(), v);
+                    k += 2;
+                    continue;
+                }
                 self.bind_global(sx, n, name, v)?;
                 if let Some(e) = v.expr() {
                     self.env.out.definitions.push((name.to_string(), e));
@@ -3389,13 +3488,6 @@ impl<'s> State<'_, 's> {
         FpFormat::new(eb, sb).map_err(|e| sx.err(id, &e.to_string()))
     }
 
-    fn rm(&mut self, sx: &Sx<'s>, id: u32) -> Result<RoundingMode, Error> {
-        match self.term(sx, id)? {
-            Val::Rm(m) => Ok(m),
-            _ => Err(sx.err(id, "expected a rounding mode")),
-        }
-    }
-
     fn float(&self, sx: &Sx<'s>, id: u32, v: Val) -> Result<(Expr, FpFormat), Error> {
         match v {
             Val::Fp(e, f) => Ok((e, f)),
@@ -3442,87 +3534,96 @@ impl<'s> State<'_, 's> {
             }
             ("to_fp" | "to_fp_unsigned", &[eb, sb], &[m, x]) => {
                 let f = fmt(eb, sb)?;
-                let rm = self.rm(sx, m)?;
+                let mode = self.term(sx, m)?;
                 if op == "to_fp"
                     && let Some((negative, num, den)) = real_value(sx, x)
                 {
-                    let v = f.round_rational(rm, negative, &num, &den).ok_or_else(|| {
-                        Error::Unsupported("a real constant too large to round exactly".into())
+                    let e = self.rounded(sx, m, mode, |state, rm| {
+                        let v = f.round_rational(rm, negative, &num, &den).ok_or_else(|| {
+                            Error::Unsupported("a real constant too large to round exactly".into())
+                        })?;
+                        state.cx.constant(&v)
                     })?;
-                    return Ok(Val::Fp(self.cx.constant(&v)?, f));
+                    return Ok(Val::Fp(e, f));
                 }
                 let v = self.term(sx, x)?;
-                let e = match (op, v) {
+                let e = self.rounded(sx, m, mode, |state, rm| match (op, v) {
                     ("to_fp", Val::Fp(e, from)) => {
-                        self.cx.fp(FpOp::Convert { to: f, rm }, from, &[e])?
+                        state.cx.fp(FpOp::Convert { to: f, rm }, from, &[e])
                     }
-                    ("to_fp", Val::Bv(e)) => self.cx.fp(FpOp::FromSInt(rm), f, &[e])?,
-                    ("to_fp_unsigned", Val::Bv(e)) => self.cx.fp(FpOp::FromUInt(rm), f, &[e])?,
-                    _ => return Err(sx.err(x, "expected a float, a bit-vector or a real")),
-                };
+                    ("to_fp", Val::Bv(e)) => state.cx.fp(FpOp::FromSInt(rm), f, &[e]),
+                    ("to_fp_unsigned", Val::Bv(e)) => state.cx.fp(FpOp::FromUInt(rm), f, &[e]),
+                    _ => Err(sx.err(x, "expected a float, a bit-vector or a real")),
+                })?;
                 Ok(Val::Fp(e, f))
             }
             ("fp.to_ubv" | "fp.to_sbv", &[m], &[r, x]) => {
                 let w = sx.width(id, m)?;
-                let rm = self.rm(sx, r)?;
+                let mode = self.term(sx, r)?;
                 let v = self.term(sx, x)?;
                 let (e, f) = self.float(sx, x, v)?;
-                let op = if op == "fp.to_sbv" {
-                    FpOp::ToSInt(rm, w)
-                } else {
-                    FpOp::ToUInt(rm, w)
-                };
-                let bits = self.cx.fp(op, f, &[e])?;
-                if !self.env.session {
-                    return Ok(Val::Bv(bits));
-                }
-                // SMT-LIB leaves the conversion of a NaN, an infinity or a value out of the
-                // target's range open: any value, functionally congruent across equal FP inputs.
-                let signed = matches!(op, FpOp::ToSInt(..));
-                let rounded = self.cx.fp(FpOp::RoundToIntegral(rm), f, &[e])?;
-                let n = u32::from(w.bits());
-                let mut ok = {
-                    let nan = self.cx.fp_test(f, FpTest::Nan, e)?;
-                    let inf = self.cx.fp_test(f, FpTest::Infinite, e)?;
-                    let either = self.cx.bin(BinOp::Or, nan, inf)?;
-                    self.cx.un(UnOp::Not, either)?
-                };
-                let low = if signed {
-                    power_of_two(f, n - 1, true)
-                } else {
-                    Some(f.zero(false))
-                };
-                let high_power = if signed { n - 1 } else { n };
-                // On tiny exponent ranges rounding a finite input to an integer can overflow
-                // the source format. Its mathematical magnitude is then exactly 2^(emax+1).
-                // This power is excluded by an equal upper bound, and included by an equal
-                // (negative) lower bound.
-                let high = power_of_two(f, high_power, false)
-                    .or_else(|| (high_power == 1u32 << (f.eb() - 1)).then(|| f.inf(false)));
-                let bounds = [(low, FpCmpOp::Ge), (high, FpCmpOp::Lt)];
-                for (bound, cmp) in bounds {
-                    // A bound beyond the format's largest finite value holds of every one.
-                    let Some(bound) = bound else { continue };
-                    let bound = self.cx.constant(&bound)?;
-                    let within = self.cx.fp_cmp(f, cmp, rounded, bound)?;
-                    ok = self.cx.bin(BinOp::And, ok, within)?;
-                }
-                let uf = Uf {
-                    params: vec![Sort::Fp(f)],
-                    result: Sort::Bv(w),
-                    table: None,
-                };
-                let Val::Bv(any) = self.apply_uf(
-                    sx,
-                    id,
-                    AppFunction::FpToInt(f, op),
-                    &uf,
-                    &[(id, Val::Fp(e, f))],
-                )?
-                else {
-                    unreachable!("to_sbv/to_ubv unspecified UF always returns Bv")
-                };
-                Ok(Val::Bv(self.cx.select(ok, bits, any)?))
+                let result = self.rounded(sx, r, mode, |state, rm| {
+                    let op = if op == "fp.to_sbv" {
+                        FpOp::ToSInt(rm, w)
+                    } else {
+                        FpOp::ToUInt(rm, w)
+                    };
+                    let bits = state.cx.fp(op, f, &[e])?;
+                    if !state.env.session {
+                        return Ok(bits);
+                    }
+                    // SMT-LIB leaves the conversion of a NaN, an infinity or a value out of the
+                    // target's range open: any value, functionally congruent across equal FP inputs.
+                    let signed = matches!(op, FpOp::ToSInt(..));
+                    let rounded = state.cx.fp(FpOp::RoundToIntegral(rm), f, &[e])?;
+                    let n = u32::from(w.bits());
+                    let mut ok = {
+                        let nan = state.cx.fp_test(f, FpTest::Nan, e)?;
+                        let inf = state.cx.fp_test(f, FpTest::Infinite, e)?;
+                        let either = state.cx.bin(BinOp::Or, nan, inf)?;
+                        state.cx.un(UnOp::Not, either)?
+                    };
+                    let low = if signed {
+                        power_of_two(f, n - 1, true)
+                    } else {
+                        Some(f.zero(false))
+                    };
+                    let high_power = if signed { n - 1 } else { n };
+                    // On tiny exponent ranges rounding a finite input to an integer can overflow
+                    // the source format. Its mathematical magnitude is then exactly 2^(emax+1).
+                    // This power is excluded by an equal upper bound, and included by an equal
+                    // (negative) lower bound.
+                    let high = power_of_two(f, high_power, false)
+                        .or_else(|| (high_power == 1u32 << (f.eb() - 1)).then(|| f.inf(false)));
+                    let bounds = [(low, FpCmpOp::Ge), (high, FpCmpOp::Lt)];
+                    for (bound, cmp) in bounds {
+                        // A bound beyond the format's largest finite value holds of every one.
+                        let Some(bound) = bound else { continue };
+                        let bound = state.cx.constant(&bound)?;
+                        let within = state.cx.fp_cmp(f, cmp, rounded, bound)?;
+                        ok = state.cx.bin(BinOp::And, ok, within)?;
+                    }
+                    if state.cx.as_const(ok)?.is_some_and(|b| !b.is_zero()) {
+                        return Ok(bits);
+                    }
+                    let uf = Uf {
+                        params: vec![Sort::Fp(f)],
+                        result: Sort::Bv(w),
+                        table: None,
+                    };
+                    let Val::Bv(any) = state.apply_uf(
+                        sx,
+                        id,
+                        AppFunction::FpToInt(f, op),
+                        &uf,
+                        &[(id, Val::Fp(e, f))],
+                    )?
+                    else {
+                        unreachable!("to_sbv/to_ubv unspecified UF always returns Bv")
+                    };
+                    state.cx.select(ok, bits, any)
+                })?;
+                Ok(Val::Bv(result))
             }
             _ => Err(sx.err(id, "wrong operands of a floating-point conversion")),
         }
@@ -3563,31 +3664,32 @@ impl<'s> State<'_, 's> {
             op,
             "fp.add" | "fp.sub" | "fp.mul" | "fp.div" | "fp.fma" | "fp.sqrt" | "fp.roundToIntegral"
         );
-        let (rm, rest) = if rounding {
+        if rounding {
             let Some((&(r, v), rest)) = args.split_first() else {
                 return Err(wrong());
             };
-            match v {
-                Val::Rm(m) => (m, rest),
-                _ => return Err(sx.err(r, "expected a rounding mode")),
-            }
-        } else {
-            (RoundingMode::Rne, args)
-        };
-        let (xs, f) = self.floats(sx, rest)?;
+            let (xs, f) = self.floats(sx, rest)?;
+            let e = self.rounded(sx, r, v, |state, rm| {
+                let operation = match (op, xs.len()) {
+                    ("fp.add", 2) => FpOp::Add(rm),
+                    ("fp.sub", 2) => return state.cx.fp_sub(f, rm, xs[0], xs[1]),
+                    ("fp.mul", 2) => FpOp::Mul(rm),
+                    ("fp.div", 2) => FpOp::Div(rm),
+                    ("fp.fma", 3) => FpOp::Fma(rm),
+                    ("fp.sqrt", 1) => FpOp::Sqrt(rm),
+                    ("fp.roundToIntegral", 1) => FpOp::RoundToIntegral(rm),
+                    _ => return Err(wrong()),
+                };
+                state.cx.fp(operation, f, &xs)
+            })?;
+            return Ok(Val::Fp(e, f));
+        }
+        let (xs, f) = self.floats(sx, args)?;
         let n = xs.len();
-        let float = |cx: &mut Context, o: FpOp, xs: &[Expr]| cx.fp(o, f, xs).map(|e| Val::Fp(e, f));
         match (op, n) {
             ("fp.abs", 1) => Ok(Val::Fp(self.cx.fp_abs(f, xs[0])?, f)),
             ("fp.neg", 1) => Ok(Val::Fp(self.cx.fp_neg(f, xs[0])?, f)),
-            ("fp.add", 2) => float(self.cx, FpOp::Add(rm), &xs),
-            ("fp.sub", 2) => Ok(Val::Fp(self.cx.fp_sub(f, rm, xs[0], xs[1])?, f)),
-            ("fp.mul", 2) => float(self.cx, FpOp::Mul(rm), &xs),
-            ("fp.div", 2) => float(self.cx, FpOp::Div(rm), &xs),
-            ("fp.fma", 3) => float(self.cx, FpOp::Fma(rm), &xs),
-            ("fp.sqrt", 1) => float(self.cx, FpOp::Sqrt(rm), &xs),
-            ("fp.roundToIntegral", 1) => float(self.cx, FpOp::RoundToIntegral(rm), &xs),
-            ("fp.rem", 2) => float(self.cx, FpOp::Rem, &xs),
+            ("fp.rem", 2) => Ok(Val::Fp(self.cx.fp(FpOp::Rem, f, &xs)?, f)),
             // SMT-LIB leaves the zero of min(+0, −0) open: bitwright's −0 < +0 is one choice.
             ("fp.min" | "fp.max", 2) => {
                 let o = if op == "fp.min" { FpOp::Min } else { FpOp::Max };

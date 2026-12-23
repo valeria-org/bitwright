@@ -1,4 +1,4 @@
-# bitwright proof ledger v2. Generated; do not edit.
+# bitwright proof ledger v3. Generated; do not edit.
 eqsat.assoc::add_assoc b7958d246a6490ce939b177e4dc7e38d identity exhaustive(inst=5,maxw=5,cases=37448,fired=37448) sampled(inst=22,cases=1408,fired=1408)
 eqsat.assoc::and_assoc 565a7b4f91c56d7fea5171409678475c identity exhaustive(inst=5,maxw=5,cases=37448,fired=37448) sampled(inst=22,cases=1408,fired=1408)
 eqsat.assoc::mul_assoc 0e12c8ca2cd4e6dcf956fd525cc45564 identity exhaustive(inst=5,maxw=5,cases=37448,fired=37448) sampled(inst=22,cases=1408,fired=1408)

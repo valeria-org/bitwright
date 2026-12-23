@@ -2,6 +2,7 @@
 //! words. Count every occurrence independently. Repeated occurrences can
 //! weaken the resulting bounds but cannot invalidate them.
 use super::*;
+mod rotations;
 
 fn sum(side: &[Atom], ranges: &[Length]) -> Length {
     let mut total = Length {
@@ -59,6 +60,9 @@ pub(super) fn consistent(
     ranges: &mut [Length],
     work: &mut Work<'_>,
 ) -> Result<bool, Unknown> {
+    if eqs.len() > 1 && !rotations::check(eqs, ranges, work)? {
+        return Ok(false);
+    }
     for _ in 0..4 {
         let mut changed = false;
         for (a, b) in eqs {

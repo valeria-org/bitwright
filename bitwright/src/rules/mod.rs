@@ -20,6 +20,7 @@
 pub(crate) mod apply;
 pub(crate) mod compile;
 pub(crate) mod corpus;
+pub(crate) mod coverage;
 mod diag;
 pub(crate) mod eval;
 pub mod ir;
@@ -48,7 +49,7 @@ pub fn builtin_sources() -> [(&'static str, &'static str, &'static str); 2] {
     ]
 }
 
-#[cfg(any(test, feature = "prove"))]
+#[cfg(any(test, feature = "check"))]
 pub(crate) use compile::width_assignments;
 
 /// Options for [`RuleProgram::compile_with`].

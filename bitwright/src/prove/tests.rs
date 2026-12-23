@@ -986,6 +986,58 @@ fn rule_obligations() {
     assert!(report.refuted.is_some());
 }
 
+#[test]
+fn rule_width_reports_include_unsampled_assignments() {
+    use crate::rules::RuleProgram;
+    let program = RuleProgram::compile(
+        "bitwright 1;
+         group sample {
+           rule hidden<W,U>(x: W) where W == 1, U % 64 == 2, U <= 66 {
+               extract<U - 2, W>(zext<U>(x) + 2:U) => x
+           }
+           rule spaced<W,U>(x: W) where W <= 3, U % 64 == 2, U > W, U < 200 {
+               trunc<W>(zext<U>(x)) => x
+           }
+           rule constant(x: 3) { x & x => x }
+           rule copy<W>(x: W) { x & x => x }
+         }",
+    )
+    .unwrap();
+    let [hidden, spaced, fixed, uniform] = program.rules() else {
+        panic!()
+    };
+    let config = Config::default();
+    let prior = rule_all_widths(hidden, 65, &config).unwrap();
+    assert_eq!(prior.proved, [vec![1, 2]]);
+    assert!(prior.refuted.is_none());
+    let report = rule_all_widths(hidden, 66, &config).unwrap();
+    assert_eq!(report.proved, prior.proved);
+    let (widths, params) = report.refuted.unwrap();
+    assert_eq!(widths, [1, 66]);
+    assert_eq!(params, [crate::BitVec::one(crate::Width::new(1).unwrap())]);
+    let report = rule_all_widths(spaced, u16::MAX, &config).unwrap();
+    let expected = vec![
+        vec![1, 2],
+        vec![1, 66],
+        vec![2, 66],
+        vec![3, 66],
+        vec![1, 130],
+        vec![2, 130],
+        vec![3, 130],
+        vec![1, 194],
+        vec![2, 194],
+        vec![3, 194],
+    ];
+    assert_eq!(report.proved, expected);
+    assert!(report.open.is_empty() && report.refuted.is_none());
+    let report = rule_all_widths(fixed, 0, &config).unwrap();
+    assert_eq!(report.proved, [Vec::<u16>::new()]);
+    let report = rule_all_widths(uniform, 0, &config).unwrap();
+    assert!(report.proved.is_empty() && !report.every_width);
+    let lean = crate::rules::lean::lean(&[&program], Some(66));
+    assert!(lean.contains("-- at W = 3, U = 66"), "{lean}");
+}
+
 /// Random 3-SAT near the threshold (`n` variables), and pigeonhole (`n + 1` pigeons).
 fn three_sat(rng: &mut Rng, n: u32) -> Vec<Vec<Lit>> {
     (0..(f64::from(n) * 4.26) as usize)

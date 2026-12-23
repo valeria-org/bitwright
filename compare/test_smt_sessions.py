@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from smt_sessions import (
     Session, arithmetic_sessions, array_sessions, capacity_sessions, closure_sessions, datatype_sessions,
-    string_sessions,
+    string_sessions, circuit_sessions, extension_sessions, ufdt_sessions, root_sessions, layout_sessions,
     discrete_sessions, division_sessions,
     function_sessions, measure, memory_sessions, mixed_sessions, nonlinear_sessions,
     numeric_sessions, quadratic_sessions, real_product_sessions, scheduling_sessions, sessions, trial,
@@ -52,6 +52,27 @@ class SmtSessions(unittest.TestCase):
             self.assertEqual(case.text().count("(check-sat"), len(case.expected()))
             self.assertLessEqual(set(case.answers), {"s", "u"})
 
+    def test_real_extensions_restore_witnesses_after_contradictions(self):
+        cases = list(extension_sessions())
+        self.assertEqual(len({case.name for case in cases}), 20)
+        for case in cases:
+            self.assertEqual(case.logic, "QF_NRA")
+            self.assertEqual(case.expected(), ["sat", "unsat", "sat"])
+            self.assertEqual(case.text().count("(check-sat"), 3)
+
+    def test_circuits_cover_word_equivalence_and_payload_patterns(self):
+        cases = list(circuit_sessions())
+        self.assertEqual(len({case.name for case in cases}), 12)
+        self.assertEqual(sum(len(case.answers) for case in cases), 24)
+        for case in cases:
+            self.assertEqual(case.logic, "QF_ABV")
+            self.assertEqual(case.text().count("(check-sat)"), len(case.answers))
+            if case.name.startswith("payload-"):
+                self.assertEqual(case.expected(), ["sat", "unsat", "sat"])
+                self.assertIn("(pop 1)", case.text())
+            else:
+                self.assertEqual(case.expected(), ["sat" if "mismatch" in case.name else "unsat"])
+
     def test_string_sessions_exercise_text_and_length_constraints(self):
         new = list(string_sessions())
         self.assertEqual(len(new), 20)
@@ -64,6 +85,35 @@ class SmtSessions(unittest.TestCase):
             self.assertEqual(text.count("(check-sat"), 3)
             self.assertEqual(text.count("(push 1)"), text.count("(pop 1)"))
 
+
+    def test_root_sessions_restore_an_exact_solution(self):
+        cases = list(root_sessions())
+        self.assertEqual(len(cases), 16)
+        self.assertEqual(len({case.name for case in cases}), len(cases))
+        for case in cases:
+            self.assertEqual((case.logic, case.answers), ("QF_NRA", "sus"))
+            self.assertEqual(case.text().count("(check-sat"), 3)
+            self.assertEqual(case.text().count("(push 1)"), case.text().count("(pop 1)"))
+
+    def test_layout_sessions_cover_rotations_and_fixed_gaps(self):
+        cases = list(layout_sessions())
+        self.assertEqual(len(cases), 8)
+        self.assertEqual(len({case.name for case in cases}), len(cases))
+        for case in cases:
+            self.assertEqual((case.logic, case.answers), ("QF_S", "us"))
+            self.assertEqual(case.text().count("(check-sat)"), 2)
+            self.assertEqual(case.text().count("(pop 1)"), 1)
+
+    def test_ufdt_sessions_cover_models_and_scoped_congruence(self):
+        cases = list(ufdt_sessions())
+        self.assertEqual(len(cases), 16)
+        self.assertEqual(len({case.name for case in cases}), len(cases))
+        for case in cases:
+            self.assertEqual(case.logic, "QF_UFDT")
+            self.assertEqual(case.text().count("(check-sat)"), len(case.expected()))
+            self.assertEqual(len(case.expected()), 3)
+            self.assertEqual(set(case.expected()), {"sat", "unsat"})
+            self.assertEqual(case.text().count("(push 1)"), case.text().count("(pop 1)"))
 
     def test_datatype_workloads_cover_recursion_selectors_and_cardinality(self):
         new = list(datatype_sessions())

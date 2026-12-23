@@ -375,7 +375,7 @@ pub(super) fn search(
     if size <= 2048 && (short || second.is_none()) {
         for c in first.into_iter().chain(second) {
             let blocked = runs::forbids(p, c, &uses)?;
-            if blocked.contains(&true) && runs::inconsistent(eqs, size, c, blocked, p.work)? {
+            if blocked.contains(&true) && runs::classify(eqs, size, c, blocked, p.work)?.is_none() {
                 return Ok(Verdict::Conflict);
             }
         }
@@ -395,17 +395,18 @@ pub(super) fn search(
     if matches!(outcome, Verdict::Open)
         && let (Some(a), Some(b)) = (first, second)
         && size <= 2048
-        && (runs::inconsistent(eqs, size, a, runs::forbids(p, a, &uses)?, p.work)?
-            || runs::inconsistent(eqs, size, b, runs::forbids(p, b, &uses)?, p.work)?)
     {
-        return Ok(Verdict::Conflict);
-    }
-    if matches!(outcome, Verdict::Open)
-        && let (Some(a), Some(b)) = (first, second)
-        && size <= 512
-        && sparse::witness(p, eqs, ranges, &uses, seeds, [a, b])?
-    {
-        return Ok(Verdict::Witness);
+        let mut choices = [(a, [false; VARS]), (b, [false; VARS])];
+        for (c, forced) in &mut choices {
+            let Some(mask) = runs::classify(eqs, size, *c, runs::forbids(p, *c, &uses)?, p.work)?
+            else {
+                return Ok(Verdict::Conflict);
+            };
+            *forced = mask;
+        }
+        if size <= 512 {
+            return sparse::solve(p, eqs, ranges, &uses, seeds, choices);
+        }
     }
     Ok(outcome)
 }

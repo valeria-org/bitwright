@@ -1,4 +1,4 @@
-# bitwright proof ledger v2. Generated; do not edit.
+# bitwright proof ledger v3. Generated; do not edit.
 core.arith::add_and_or 9fcf964ba343959f817b47b9f1e4b260 identity exhaustive(inst=6,maxw=6,cases=5460,fired=5460) sampled(inst=22,cases=1408,fired=1408)
 core.arith::add_disjoint a8b512a0230490810b9534d4acd1e9b8 rule exhaustive(inst=6,maxw=6,cases=5460,fired=1092) sampled(inst=22,cases=1408,fired=993)
 core.arith::add_or_const 042c4031a1d6c19ee77ae0eeb3ea459e rule exhaustive(inst=5,maxw=5,cases=37448,fired=1364) sampled(inst=22,cases=1408,fired=45)

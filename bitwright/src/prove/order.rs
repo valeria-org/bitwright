@@ -20,6 +20,8 @@ use crate::{
     memory::Memory,
 };
 
+mod membership;
+
 const MAX_CELLS: usize = 64;
 
 struct Goals {
@@ -638,6 +640,7 @@ pub(crate) fn refute(
     meter: &mut Meter<'_>,
 ) -> bool {
     attempt(cx, es, order, cfg, meter).unwrap_or(false)
+        || membership::refute(cx, es, order, cfg, meter).unwrap_or(false)
 }
 
 #[cfg(test)]

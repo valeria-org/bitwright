@@ -1,9 +1,10 @@
-//! Try rational points on disjoint diagonal quadrics. If a form has
+//! Try exact points on disjoint diagonal quadrics. If a form has
 //! c_i * (k_i*x_i + b_i)^2 summing to B, any unit vector u gives a
 //! corresponding point x_i = (sqrt(B/c_i)*u_i - b_i)/k_i. We require
 //! exact rational radii. These proposals never constrain the search.
 
-use super::{IdSet, Number, Result, sqrt};
+use super::super::super::super::{Field, Scalar};
+use super::{Factors, IdSet, Number, Result, sqrt};
 
 struct Axis {
     id: u32,
@@ -45,6 +46,62 @@ impl Directions {
 
     pub(super) fn is_empty(&self) -> bool {
         self.groups.is_empty()
+    }
+
+    /// A square of a two-variable expression often compares like
+    /// coordinates on different ellipses. Use its connected components
+    /// to choose a common frame despite arbitrary declaration order.
+    /// This only permutes candidate coordinates within each group.
+    pub(super) fn orient(&mut self, n: usize, rows: &[(usize, &Factors)]) {
+        let mut labels: Vec<_> = (0..n).collect();
+        for &(_, (a, b)) in rows {
+            if let [(i, _), (j, _)] = *a.row
+                && a == b
+            {
+                let x = labels[i as usize];
+                let y = labels[j as usize];
+                if x != y {
+                    for label in &mut labels {
+                        if *label == x {
+                            *label = y
+                        }
+                    }
+                }
+            }
+        }
+        for g in &mut self.groups {
+            g.sort_by_key(|a| labels[a.id as usize]);
+        }
+    }
+
+    /// A rational cosine c gives a rotation in Q(sqrt(1-c²)).
+    /// Applying it repeatedly to (1, 0) keeps every direction in that
+    /// field, even when no pair of rational coordinates works.
+    pub(super) fn plane(&self, point: &mut [Option<Scalar>], c: Number) -> Option<Field> {
+        if self.groups.len() < 2 || self.groups.iter().any(|g| g.len() != 2) {
+            return None;
+        }
+        let d = Number::ONE.add_product(c, c.negate().ok()?).ok()?;
+        let field = Field::new(d)?;
+        let s = field.root(d)?;
+        let (mut x, mut y) = (Scalar::ONE, Scalar::ZERO);
+        for group in &self.groups {
+            for (a, v) in group.iter().zip([x, y]) {
+                point[a.id as usize] =
+                    Some(Scalar::rational(a.center).add_scaled(a.radius, v).ok()?);
+            }
+            (x, y) = (
+                field
+                    .times(s, y)
+                    .ok()?
+                    .negate()
+                    .ok()?
+                    .add_scaled(c, x)
+                    .ok()?,
+                field.times(s, x).ok()?.add_scaled(c, y).ok()?,
+            );
+        }
+        Some(field)
     }
 
     /// Vary the direction between groups of the same dimension so that

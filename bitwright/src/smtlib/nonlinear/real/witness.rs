@@ -222,6 +222,69 @@ impl Facts {
         seeds
     }
 
+    /// The zero set of a product can lie on the boundary of an affine
+    /// constraint. A coordinate grid can miss that entire face, especially
+    /// for a slanted plane or a non-dyadic endpoint. Try one closed bound
+    /// at equality while respecting all the other affine bounds. As with
+    /// every proposal, rebuild the products and check the original query.
+    fn boundary(
+        &self,
+        question: &mut Check<'_>,
+        active: &[bool],
+        bools: &Assignment,
+        cost: usize,
+        work: &mut Work<'_>,
+    ) -> Result<Option<Vec<Number>>, Unknown> {
+        use crate::smtlib::import::arithmetic::linear;
+        let n = active.len();
+        if self.bounds.len() > 32
+            || question.rows.is_empty()
+            || !question.quotients.is_empty()
+            || !self.bounds.iter().any(|a| !a.strict)
+        {
+            return Ok(None);
+        }
+        let cap = (work.limit.saturating_sub(work.propagations) / 64).min(8192);
+        if cap <= (cost * 2) as u64 {
+            return Ok(None);
+        }
+        let mut trial = Work::new(cap, work.deadline);
+        let mut affine: Vec<_> = self
+            .bounds
+            .iter()
+            .filter(|a| !a.row.is_empty() && a.row.iter().all(|&(i, _)| active[i as usize]))
+            .cloned()
+            .collect();
+        if affine.is_empty() {
+            return Ok(None);
+        }
+        let mut result = None;
+        for i in 0..affine.len() {
+            let a = &affine[i];
+            if a.strict {
+                continue;
+            }
+            let opposite = Atom {
+                lower: !a.lower,
+                ..a.clone()
+            };
+            affine.push(opposite);
+            if trial.charge(cost).is_err() {
+                break;
+            }
+            let point = linear::real_point(n, &affine, &mut trial);
+            affine.pop();
+            if let Some(mut point) = point
+                && matches!(question.accept(&mut point, bools), Ok(true))
+            {
+                result = Some(point);
+                break;
+            }
+        }
+        work.charge(trial.propagations as usize)?;
+        Ok(result)
+    }
+
     pub(super) fn probe(
         &self,
         question: &mut Check<'_>,
@@ -270,6 +333,12 @@ impl Facts {
         }
         let grid = self.equations.is_empty();
         let mut vars: Vec<_> = (1..n).filter(|&v| active[v]).collect();
+        if grid
+            && vars.len() <= 12
+            && let Some(candidate) = self.boundary(question, &active, bools, cost, work)?
+        {
+            return Ok(Some(candidate));
+        }
         if !grid && vars.len() > 12 {
             return self.complete(question, &vars, bounds, bools, cost, work);
         }

@@ -29,6 +29,42 @@ mod symmetry;
 mod tableau;
 use tableau::{Bound, Tableau};
 
+/// Feasibility of a conjunction without Boolean search. All columns are
+/// real and zero-based, and every atom is a mandatory bound. Give each
+/// bound its own literal so the tableau can use the normal conflict path.
+fn check_conjunction(n: usize, atoms: &[Atom], work: &mut Work<'_>) -> Option<(Tableau, bool)> {
+    let mut tab = Tableau::new(n);
+    let mut rows = HashMap::new();
+    let mut bounds = Vec::with_capacity(2 * atoms.len());
+    let mut trail = Vec::with_capacity(atoms.len());
+    for a in atoms {
+        work.charge(a.row.len() + 1).ok()?;
+        let v = *rows
+            .entry(a.row.as_ref())
+            .or_insert_with(|| tab.add_row(&a.row));
+        trail.push(sat::Lit(bounds.len() as u32));
+        bounds.push(Some(Bound::new(v, a.lower, a.bound, a.strict)));
+        bounds.push(None);
+    }
+    let conflict = tab.check(&trail, 0, &bounds, work).ok()?.is_some();
+    Some((tab, conflict))
+}
+
+pub(super) fn inconsistent(n: usize, atoms: &[Atom], work: &mut Work<'_>) -> Option<bool> {
+    check_conjunction(n, atoms, work).map(|(_, conflict)| conflict)
+}
+
+/// A point satisfying the supplied linear constraints. An infeasible
+/// system and an unsupported tableau both yield no candidate.
+pub(super) fn real_point(n: usize, atoms: &[Atom], work: &mut Work<'_>) -> Option<Vec<Number>> {
+    let (tab, conflict) = check_conjunction(n, atoms, work)?;
+    if conflict {
+        return None;
+    }
+    work.charge(n + atoms.len()).ok()?;
+    tab.model(n, true).ok()
+}
+
 fn flatten(
     cx: &Context,
     mut todo: Vec<(u32, bool)>,

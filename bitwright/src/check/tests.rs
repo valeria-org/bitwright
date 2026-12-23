@@ -806,6 +806,8 @@ fn ledger_vouches_only_for_sound_rules() {
     let l = Ledger::from_checks(&checks);
     assert!(!l.vouches_for(&checks[0].name, checks[0].id));
     assert!(Ledger::parse("# bitwright proof ledger v1. Generated; do not edit.\n").is_err());
+    let stale = l.render().replacen("ledger v3", "ledger v2", 1);
+    assert!(Ledger::parse(&stale).unwrap_err().contains("Regenerate"));
 }
 
 #[test]
@@ -1484,4 +1486,113 @@ fn a_ledger_vouches_by_content() {
     let mut both = Ledger::default();
     both.merge(&ledger);
     assert!(both.vouches_for_content(checked.rules()[0].id));
+}
+
+// Width coverage controls.
+
+#[test]
+fn sparse_widths_cannot_masquerade_as_exhaustive() {
+    // At U=2 the low bit of x+2 is x. At U=66 the high bit is zero.
+    let body = "rule hidden<W,U>(x: W) where W == 1, U % 64 == 2, U <= 66 {
+        extract<U - 2, W>(zext<U>(x) + 2:U) => x
+    }";
+    let p = program(body);
+    let r = &p.rules()[0];
+    assert!(r.admits(&[1, 2]) && r.admits(&[1, 66]));
+    let quiet = CheckConfig::default()
+        .with_sample_widths(vec![])
+        .with_samples(0);
+    for cfg in [
+        CheckConfig::default(),
+        quiet.clone().with_proofs(1).with_require_proofs(true),
+        quiet.clone().with_max_exhaustive_width(66),
+    ] {
+        let c = check_rule(r, &cfg);
+        let Verdict::Unsound(ref cx) = c.verdict else {
+            panic!("expected a counterexample, got {c:?}");
+        };
+        assert_eq!(cx.widths[1].1, 66);
+        assert_eq!(cx.params[0].1.to_u64(), Some(1));
+        assert!(!c.evidence.complete);
+        assert!(!Ledger::from_checks(&[c]).vouches_for(&r.name, r.id));
+    }
+    let c = check_rule(r, &quiet);
+    assert!(matches!(c.verdict, Verdict::Inconclusive(_)));
+    assert!(!c.evidence.complete);
+
+    let good = program(&body.replace("U - 2, W", "0, W"));
+    let c = check_rule(&good.rules()[0], &CheckConfig::default());
+    assert!(c.is_sound() && !c.evidence.complete);
+    assert_eq!(c.evidence.sampled_instances, 1);
+    let c = check_rule(&good.rules()[0], &quiet.with_max_exhaustive_width(66));
+    assert!(c.is_sound() && c.evidence.complete);
+    assert_eq!(c.evidence.exhaustive_cases, 4);
+}
+
+#[test]
+fn omitted_widths_get_every_mode() {
+    let p = program(
+        "rule widen<E,S,F,T>(x: E + S, r: rm, q: rm)
+        where E == 2, S == 3, F == 3, T % 5 == 4, T <= 9 {
+            fp.convert.r<F,T,E,S>(fp.convert.q<E,S,F,T>(x)) => x if fp.not_nan<E,S>(x)
+        }",
+    );
+    let r = &p.rules()[0];
+    let cfg = CheckConfig::default().with_samples(1);
+    let c = check_rule(r, &cfg);
+    assert!(!c.evidence.complete);
+    assert_eq!(c.evidence.exhaustive_instances, 25);
+    assert_eq!(c.evidence.sampled_instances, 25);
+    let c = check_rule(r, &cfg.with_max_exhaustive_width(9).with_samples(0));
+    assert!(c.is_sound() && c.evidence.complete);
+    assert_eq!(c.evidence.exhaustive_instances, 50);
+    assert_eq!(c.evidence.exhaustive_cases, 50 * 32);
+}
+
+#[test]
+fn supplemental_case_limit_is_inconclusive() {
+    // U=46 needs two cases. U=66 needs more than the supplementary allowance.
+    let p = program(
+        "rule limited<W,U>(x: U - 45)
+        where W == 64, U >= 46, U <= 66, U % 20 == 6 {
+            extract<0,U - 45>(zext<W>(x)) => x
+        }",
+    );
+    let cfg = CheckConfig::default()
+        .with_max_exhaustive_width(66)
+        .with_max_exhaustive_bits(21);
+    let c = check_rule(&p.rules()[0], &cfg);
+    assert_eq!(
+        c.verdict,
+        Verdict::Inconclusive("width coverage search limit")
+    );
+    assert!(!c.evidence.complete);
+    assert_eq!(c.evidence.exhaustive_cases, 2);
+}
+
+#[test]
+fn interrupted_enumeration_is_incomplete() {
+    let bad = program("rule bad(x: 2) { x + 1 => x }");
+    let c = check_rule(&bad.rules()[0], &CheckConfig::default());
+    assert!(matches!(c.verdict, Verdict::Unsound(_)));
+    assert_eq!(c.evidence.exhaustive_cases, 1);
+    assert!(!c.evidence.complete);
+
+    // Simulate an unavailable evaluation after the first guard arm has succeeded.
+    let p = program("rule guarded(x: 2) { x & x => x if proves(x == 0) || proves(x == 1) }");
+    let mut r = p.rules()[0].clone();
+    let RNode::Or(_, b) = r.nodes[r.guard.unwrap() as usize] else {
+        panic!()
+    };
+    r.nodes[b as usize] = RNode::Let(u16::MAX);
+    let c = check_rule(&r, &CheckConfig::default());
+    assert!(matches!(c.verdict, Verdict::Inconclusive(_)));
+    assert_eq!(c.evidence.exhaustive_cases, 1);
+    assert_eq!(c.evidence.exhaustive_fired, 1);
+    assert!(!c.evidence.complete);
+    r.nodes[r.rhs as usize] = RNode::Let(u16::MAX);
+    let c = check_rule(&r, &CheckConfig::default().with_max_exhaustive_bits(0));
+    assert!(matches!(c.verdict, Verdict::Inconclusive(_)));
+    assert_eq!(c.evidence.sampled_cases, 0);
+    assert!(!c.evidence.complete);
 }

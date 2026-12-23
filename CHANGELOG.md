@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.53.0
+
+- Fix stack overflows in model repair for floating-point comparisons and deep expressions. Skip unsupported inverses immediately and undo only changed assignments when a branch fails.
+- **Regenerate rule ledgers** with `bitwright check my.bwr --ledger my.bwr.proof`. The checker could mark a rule complete after skipping widths allowed by its constraints. The v3 reader rejects earlier ledgers so the old verdict cannot be reused.
+- Search all admitted widths in `prove::rule_all_widths` and when selecting the widest Lean instance. Report a limit when the width search cannot finish. Explicit width equalities now work outside the compiler sample. Diagnose patterns with a wider range of rounding modes.
+- Fix incorrect SAT and UNSAT answers after a `get-value` command with a `:named` subterm. The name now denotes the original closed term in later checks, even when the query first read a function at a new argument. Rerun affected sessions.
+- Read symbolic rounding modes once per operand, including mode aliases and conditionals. Return rounding-mode constants in `get-value`. Read closed annotations in definitions before the first call and keep their names available after quantifier expansion.
+- Solve [datatype constraints with uninterpreted functions](book/src/smtlib.md) in `QF_UFDT`. Share equal calls, check finite ranges and return total function definitions for model queries.
+- Find exact [real models](book/src/smtlib.md) with two independent or nested square roots, related cube roots and isolated roots of univariate polynomials up to degree ten. Evaluate later queries in the same model. Return `unknown` when the required certificates or arithmetic exceed the supported bounds.
+- Search affine boundaries and low-degree sections for real solutions. Prove polynomial contradictions with products of known inequalities, signed squares and linear relaxation.
+- Prove families of word comparisons together with a reduced ordered binary decision diagram. Share control signals and reuse checks for repeated output bits.
+- Retain up to sixteen witness bits for small array proofs. Track array payloads through word operations so independent control registers can keep their full width. Check every candidate on the original words.
+- Prove membership in ordered lookup tables using signed or unsigned comparisons. Search small witnesses for guarded word updates and check matching reads at equal addresses.
+- Propagate fixed substrings at repeated characters in string equations and check feasible rotations of adjacent words, including overlapping matches and empty words.
+- Reuse type checks when compiling rules over multiple widths or rounding modes. Keep the work limit, diagnostic order and all mode assignments for proofs.
+- Extend the [SMT-LIB comparison](compare/README.md#smt-lib-session-comparison) with circuit, real arithmetic, datatype and string cases.
+
 ## 0.52.0
 
 - Solve [string constraints](book/src/smtlib.md#string-sessions) in `QF_S` and `QF_SLIA` sessions. Work with SMT-LIB code points, regular languages, string operations and integer lengths. Query values after a satisfying check.

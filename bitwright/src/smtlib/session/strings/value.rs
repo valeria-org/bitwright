@@ -141,7 +141,13 @@ pub(super) fn find(hay: &[u32], needle: &[u32]) -> Option<usize> {
     pos
 }
 
-fn matches(hay: &[u32], needle: &[u32], overlap: bool, mut emit: impl FnMut(usize) -> bool) {
+/// Match a nonempty pattern. Return false from the callback to stop.
+pub(super) fn matches(
+    hay: &[u32],
+    needle: &[u32],
+    overlap: bool,
+    mut emit: impl FnMut(usize) -> bool,
+) {
     if needle.len() > hay.len() {
         return;
     }

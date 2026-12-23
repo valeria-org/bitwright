@@ -320,8 +320,10 @@ fn an_unsound_equation_is_a_contract_violation() {
     let rule = &p.rules()[0];
     assert!(!crate::check::check_rule(rule, &crate::check::CheckConfig::default()).is_sound());
     let text = format!(
-        "# bitwright proof ledger v2. Generated; do not edit.\n{} {} rule forged\n",
-        rule.name, rule.id
+        "{}\n{} {} rule forged\n",
+        Ledger::HEADER,
+        rule.name,
+        rule.id
     );
     let l = Ledger::parse(&text).unwrap();
     let (s, report) = Saturator::new(&[(&p, &l)], &[], SaturateConfig::default()).unwrap();

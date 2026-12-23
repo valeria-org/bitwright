@@ -2,6 +2,7 @@
 //! directly instead of first generating every pair of inequalities.
 
 use super::*;
+use std::borrow::Cow;
 
 // If a recursive constructor carries a finite label, use its digits
 // to distinguish many short values. For example, n Boolean lists
@@ -80,6 +81,48 @@ impl Words {
     }
 }
 
+// If every application of the same symbol agrees on all but one
+// argument, distinct results require distinct values at that position.
+// Equality here is restricted to classes of required equalities. In
+// particular, equalities in a disjunction do not license a projection.
+fn project(
+    t: &Theory,
+    row: &[Id],
+    classes: &[Id],
+    budget: &mut usize,
+    timer: &Timer<'_>,
+) -> Result<Option<Vec<Id>>, Error> {
+    let head = &t.nodes[row[0]];
+    if !matches!(head.op, Op::Apply(_)) || head.args.is_empty() {
+        return Ok(None);
+    }
+    let Some(left) = budget.checked_sub(head.args.len().saturating_mul(row.len())) else {
+        return Ok(None);
+    };
+    *budget = left;
+    let mut slot = None;
+    for &i in &row[1..] {
+        let call = &t.nodes[i];
+        if head.op != call.op {
+            return Ok(None);
+        }
+        for (k, (&x, &y)) in head.args.iter().zip(&call.args).enumerate() {
+            timer.tick()?;
+            if classes[x] != classes[y] && slot.replace(k).is_some_and(|j| j != k) {
+                return Ok(None);
+            }
+        }
+    }
+    // With no varying argument every input column already repeats.
+    let k = slot.unwrap_or(0);
+    let mut inputs = Vec::with_capacity(row.len());
+    for &i in row {
+        timer.tick()?;
+        inputs.push(t.nodes[i].args[k]);
+    }
+    Ok(Some(inputs))
+}
+
 impl Model {
     pub(in super::super) fn separate(
         t: &Theory,
@@ -103,7 +146,7 @@ impl Model {
             active[r] = true;
         }
         let mut classes = (0..size).collect::<Vec<_>>();
-        let mut rows = Vec::new();
+        let mut rows: Vec<Cow<'_, [Id]>> = Vec::new();
         for (i, n) in t.nodes.iter().enumerate().rev() {
             if !active[i] {
                 continue;
@@ -129,17 +172,17 @@ impl Model {
                     {
                         return Some(None);
                     }
-                    rows.push(i);
+                    rows.push(Cow::Borrowed(&n.args));
                 }
                 _ => {}
             }
         }
-        if !rows.iter().any(|&i| t.nodes[i].args.len() >= 8) {
+        if !rows.iter().any(|a| a.len() >= 8) {
             return None;
         }
         let mut m = Self::initial(t, timer).ok()?;
         let mut values = vec![None; size];
-        let mut variable = vec![false; size];
+        let mut assignable = vec![false; size];
         for (i, n) in t.nodes.iter().enumerate() {
             if !live[i] {
                 continue;
@@ -148,8 +191,8 @@ impl Model {
             let at = distance::root(&mut classes, i);
             classes[i] = at;
             let v = match n.op {
-                Op::Variable(_) => {
-                    variable[at] = true;
+                Op::Variable(_) | Op::Apply(_) => {
+                    assignable[at] = true;
                     continue;
                 }
                 Op::Constant(b) => Id::from(b),
@@ -171,12 +214,25 @@ impl Model {
                 return Some(None);
             }
         }
+        let mut budget = MAX_UF_NODES;
+        let mut cursor = 0;
+        while cursor < rows.len() && budget > 0 && !t.functions.is_empty() {
+            timer.tick().ok()?;
+            if let Some(inputs) = project(t, &rows[cursor], &classes, &mut budget, timer).ok()? {
+                let ty = t.nodes[inputs[0]].sort;
+                if t.sorts[ty].count.is_some_and(|k| k < inputs.len() as u64) {
+                    return Some(None);
+                }
+                rows.push(Cow::Owned(inputs));
+            }
+            cursor += 1;
+        }
         let mut used = HashSet::new();
         let mut seen = HashSet::new();
-        for &i in &rows {
+        for row in &rows {
             used.clear();
             seen.clear();
-            for &j in &t.nodes[i].args {
+            for &j in row.iter() {
                 timer.tick().ok()?;
                 let x = classes[j];
                 if !seen.insert(x) || values[x].is_some_and(|v| !used.insert(v)) {
@@ -190,8 +246,8 @@ impl Model {
         // sends the original input to the ordinary solver.
         let mut finite = Values::new();
         let mut depths = HashMap::new();
-        for i in rows {
-            let args = &t.nodes[i].args;
+        for row in &rows {
+            let args = row.as_ref();
             let ty = t.nodes[args[0]].sort;
             let mut k = 0;
             let mut words = Words::new(t, ty);
@@ -207,7 +263,7 @@ impl Model {
                 if values[x].is_some() {
                     continue;
                 }
-                if !variable[x] {
+                if !assignable[x] {
                     return None;
                 }
                 loop {
@@ -229,6 +285,15 @@ impl Model {
                     }
                 }
             }
+        }
+        if !t.functions.is_empty() {
+            // Each class representative maps to itself. Spread the proposed
+            // values to calls and variables before replaying the assertions.
+            for (i, &class) in classes.iter().enumerate() {
+                timer.tick().ok()?;
+                values[i] = values[class];
+            }
+            return m.trial(t, roots, live, timer, &values).map(Some);
         }
         for (i, n) in t.nodes.iter().enumerate() {
             if let Op::Variable(k) = n.op

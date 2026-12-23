@@ -149,6 +149,7 @@ struct Assertion {
     text: String,
     name: Option<String>,
 }
+#[derive(Copy, Clone)]
 struct Mark {
     terms: usize,
     bindings: usize,
@@ -259,17 +260,60 @@ impl Theory {
             variables: self.variables.len(),
         }
     }
+    fn restore(&mut self, mark: Mark) {
+        for b in self.bindings.drain(mark.bindings..) {
+            self.names.remove(&b.name);
+        }
+        self.assertions.truncate(mark.assertions);
+        self.variables.truncate(mark.variables);
+        self.terms.truncate(mark.terms);
+    }
+
     fn pop(&mut self, n: usize) {
         let at = self.scopes.len() - n;
-        if let Some(mark) = self.scopes.get(at) {
-            for b in self.bindings.drain(mark.bindings..) {
-                self.names.remove(&b.name);
-            }
-            self.assertions.truncate(mark.assertions);
-            self.variables.truncate(mark.variables);
-            self.terms.truncate(mark.terms);
+        if let Some(&mark) = self.scopes.get(at) {
+            self.restore(mark);
             self.scopes.truncate(at);
         }
+    }
+
+    fn finish_query(&mut self, mark: Mark) {
+        let labels = &mut self.bindings[mark.bindings..];
+        if labels.is_empty() {
+            self.terms.truncate(mark.terms);
+            return;
+        }
+        let map = super::retain_query_terms(
+            &mut self.terms.nodes,
+            &mut self.terms.known,
+            mark.terms,
+            labels.iter().map(|b| b.term),
+            |n| &n.args,
+            |n| Arc::make_mut(&mut n.args),
+        );
+        for b in labels {
+            if b.term >= mark.terms {
+                b.term = map[b.term - mark.terms];
+                self.names.insert(b.name.clone(), b.term);
+            }
+        }
+    }
+
+    fn bind(&mut self, sx: &Sx<'_>, at: u32, term: Id, declared: bool) -> Result<(), Error> {
+        let name = sx.name(at)?;
+        if self.names.contains_key(name)
+            || matches!(name, "true" | "false" | "re.none" | "re.all" | "re.allchar")
+        {
+            return Err(sx.err(at, "name is already bound"));
+        }
+        self.bindings.push(Binding {
+            name: name.into(),
+            text: sx.text(at).into(),
+            term,
+            declared,
+        });
+        self.names.insert(name.into(), term);
+        Ok(())
     }
 
     // A definition can use any earlier term, including a subterm of an
@@ -321,10 +365,12 @@ impl Theory {
         command: &str,
         args: &[u32],
     ) -> Result<Option<String>, Error> {
-        let before = self.terms.nodes.len();
+        let before = self.mark();
         let reply = self.run(sx, id, command, args);
-        if reply.is_err() || command == "get-value" {
-            self.terms.truncate(before);
+        if reply.is_err() {
+            self.restore(before);
+        } else if command == "get-value" {
+            self.finish_query(before);
         }
         reply
     }
@@ -344,19 +390,6 @@ impl Theory {
                 if args.len() > 2 && sx.list(args[1]) != Some(&[]) {
                     return Err(sx.err(id, "only nullary string bindings are supported"));
                 }
-                let symbol = sx.name(*name)?;
-                if self.names.contains_key(symbol)
-                    || self
-                        .assertions
-                        .iter()
-                        .any(|a| a.name.as_deref() == Some(symbol))
-                    || matches!(
-                        symbol,
-                        "true" | "false" | "re.none" | "re.all" | "re.allchar"
-                    )
-                {
-                    return Err(sx.err(*name, "name is already bound"));
-                }
                 let sort = read::sort(sx, *kind)?;
                 let term = if command == "define-fun" {
                     let body = self.read(sx, args[3])?;
@@ -370,24 +403,12 @@ impl Theory {
                     self.variables.push(term);
                     term
                 };
-                self.bindings.push(Binding {
-                    name: symbol.into(),
-                    text: sx.text(*name).into(),
-                    term,
-                    declared: command != "define-fun",
-                });
-                self.names.insert(symbol.into(), term);
+                self.bind(sx, *name, term, command != "define-fun")?;
             }
             ("assert", [expr]) => {
                 let term = self.read(sx, *expr)?;
                 self.expect(sx, *expr, term, Sort::Bool)?;
                 let name = named(sx, *expr);
-                if let Some(n) = name
-                    && (self.assertions.iter().any(|a| a.name.as_deref() == Some(n))
-                        || self.names.contains_key(n))
-                {
-                    return Err(sx.err(*expr, "name is already bound"));
-                }
                 self.assertions.push(Assertion {
                     term,
                     name: name.map(str::to_string),
@@ -522,7 +543,7 @@ impl Theory {
                 .ok_or_else(|| sx.err(*xs, "expected assumptions"))?,
             _ => return Err(sx.err(id, "wrong number of arguments")),
         };
-        let before = self.terms.nodes.len();
+        let before = self.mark();
         let mut roots = self.assertions.iter().map(|a| a.term).collect::<Vec<_>>();
         let mut assumptions = Vec::new();
         for &x in expressions {
@@ -535,7 +556,7 @@ impl Theory {
                     assumptions.push(sx.text(x).to_string());
                 }
                 Err(e) => {
-                    self.terms.truncate(before);
+                    self.restore(before);
                     return Err(e);
                 }
             }
@@ -545,7 +566,7 @@ impl Theory {
             work.spend(0)?;
             Ok(r)
         });
-        self.terms.truncate(before);
+        self.restore(before);
         self.invalidate();
         self.assumptions = assumptions;
         let status = match outcome {

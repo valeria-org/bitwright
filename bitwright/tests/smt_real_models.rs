@@ -100,7 +100,8 @@ fn one_field_supports_related_roots_and_exact_conjugates() -> Result<(), Error> 
 fn unsupported_combinations_do_not_return_a_rational_projection() -> Result<(), Error> {
     for s in [
         "(set-logic QF_NRA) (declare-const x Real) (declare-const y Real)
-         (assert (= (* x x) 2)) (assert (= (* y y) 3))",
+         (declare-const z Real) (assert (= (* x x) 2))
+         (assert (= (* y y) 3)) (assert (= (* z z) 5))",
         "(set-logic QF_UFNRA) (declare-const x Real)
          (declare-fun f (Real) Real) (assert (= (f x) 1)) (assert (= (* x x) 2))",
         "(set-logic QF_NRA) (declare-const x Real)

@@ -1,5 +1,5 @@
 //! Quantifier-free monomorphic free datatypes. Sorts, terms and models
-//! live only in a session that explicitly selected QF_DT.
+//! live only in a session that explicitly selected QF_DT or QF_UFDT.
 
 use super::{Context, Deadline, Error, Session, Solver, Status, Sx, Symbol};
 use crate::prove::Unknown;
@@ -21,6 +21,9 @@ type Sort = usize;
 type Id = usize;
 const BOOL: Sort = 0;
 const MAX_NODES: usize = 100_000;
+// Ground predicate and function tables can contain many independent
+// tests. Keep the existing limit for ordinary datatype sessions.
+const MAX_UF_NODES: usize = 250_000;
 const MAX_SORTS: usize = 128;
 // More than the total number of ground names admitted in one reduction.
 const MANY: u64 = 1 << 32;
@@ -67,9 +70,21 @@ struct Data {
 }
 
 impl Data {
-    fn enumeration(&self) -> bool {
-        self.fields == 0
+    // Bool has cardinality two. A declared abstract sort has no
+    // constructors and can accommodate every observed ground name.
+    fn uninterpreted(&self) -> bool {
+        self.constructors.is_empty() && self.count == Some(MANY)
     }
+
+    fn enumeration(&self) -> bool {
+        self.fields == 0 && !self.uninterpreted()
+    }
+}
+
+struct Function {
+    name: String,
+    params: Vec<Sort>,
+    result: Sort,
 }
 
 struct Constructor {
@@ -83,6 +98,7 @@ struct Constructor {
 #[derive(Clone, Copy)]
 enum Binding {
     Value(Id),
+    Function(usize),
     // A definition's formal parameters precede its body DAG.
     Definition {
         first: Id,
@@ -99,6 +115,9 @@ enum Op {
     Constant(bool),
     Variable(usize),
     Parameter(usize),
+    Apply(usize),
+    // A qualified abstract value is valid only for a get-value request.
+    ModelValue(Id),
     Construct(usize),
     Select(usize, usize),
     Test(usize),
@@ -137,6 +156,7 @@ struct Mark {
     constructors: usize,
     names: usize,
     variables: usize,
+    functions: usize,
     nodes: usize,
     assertions: usize,
 }
@@ -149,6 +169,8 @@ pub(super) struct Theory {
     symbols: HashMap<String, Binding>,
     journal: Vec<(bool, String)>,
     variables: Vec<(String, Sort)>,
+    uf: bool,
+    functions: Vec<Function>,
     nodes: Vec<Node>,
     ids: HashMap<Node, Id>,
     assertions: Vec<Assertion>,
@@ -159,8 +181,11 @@ pub(super) struct Theory {
 }
 
 impl Theory {
-    fn new() -> Self {
-        let mut t = Self::default();
+    fn new(uf: bool) -> Self {
+        let mut t = Self {
+            uf,
+            ..Self::default()
+        };
         t.types.insert("Bool".into(), BOOL);
         t.sorts.push(Data {
             name: "Bool".into(),
@@ -179,6 +204,7 @@ impl Theory {
             constructors: self.constructors.len(),
             names: self.journal.len(),
             variables: self.variables.len(),
+            functions: self.functions.len(),
             nodes: self.nodes.len(),
             assertions: self.assertions.len(),
         }
@@ -196,7 +222,37 @@ impl Theory {
         self.sorts.truncate(m.sorts);
         self.constructors.truncate(m.constructors);
         self.variables.truncate(m.variables);
+        self.functions.truncate(m.functions);
         self.assertions.truncate(m.assertions);
+    }
+
+    fn finish_query(&mut self, mark: Mark) {
+        let labels = &self.journal[mark.names..];
+        if labels.is_empty() {
+            self.truncate(mark.nodes);
+            return;
+        }
+        let roots = labels.iter().map(|(_, name)| {
+            let Binding::Value(id) = self.symbols[name] else {
+                unreachable!("only closed terms are declared in a query");
+            };
+            id
+        });
+        let map = super::retain_query_terms(
+            &mut self.nodes,
+            &mut self.ids,
+            mark.nodes,
+            roots,
+            |n| &n.args,
+            |n| &mut n.args,
+        );
+        for (_, name) in labels {
+            if let Some(Binding::Value(v)) = self.symbols.get_mut(name)
+                && *v >= mark.nodes
+            {
+                *v = map[*v - mark.nodes];
+            }
+        }
     }
 
     fn truncate(&mut self, keep: usize) {
@@ -282,7 +338,8 @@ impl Theory {
             return Ok(v);
         }
         let i = self.nodes.len();
-        if i >= MAX_NODES {
+        let limit = if self.uf { MAX_UF_NODES } else { MAX_NODES };
+        if i >= limit {
             return Err(Error::Unsupported("datatype term limit".into()));
         }
         self.ids.insert(n.clone(), i);
@@ -507,7 +564,11 @@ impl Session<'_> {
     ) -> Option<Result<Option<String>, Error>> {
         let op = sx.sym(head).unwrap_or("");
         if self.datatypes.is_none() {
-            if op != "set-logic" || args.first().and_then(|&a| sx.sym(a)) != Some("QF_DT") {
+            if op != "set-logic" {
+                return None;
+            }
+            let logic = sx.sym(*args.first()?)?;
+            if !matches!(logic, "QF_DT" | "QF_UFDT") {
                 return None;
             }
             if args.len() != 1
@@ -519,11 +580,11 @@ impl Session<'_> {
             {
                 return Some(Err(sx.err(
                     id,
-                    "select QF_DT before declarations, scopes and assertions",
+                    &format!("select {logic} before declarations, scopes and assertions"),
                 )));
             }
             self.solver.reset();
-            self.datatypes = Some(Box::new(Theory::new()));
+            self.datatypes = Some(Box::new(Theory::new(logic == "QF_UFDT")));
             return Some(Ok(None));
         }
         // A successful declaration or stack update invalidates the datatype
@@ -568,8 +629,10 @@ impl Session<'_> {
         }
         let depth = t.scopes.len();
         let result = t.query(sx, id, op, args);
-        if result.is_err() || op == "get-value" {
+        if result.is_err() {
             t.restore(mark);
+        } else if op == "get-value" {
+            t.finish_query(mark);
         }
         if result.is_ok() && (op == "reset-assertions" || t.scopes.len() < depth) {
             if let Err(e) = t.release(self.cx, &mut self.solver) {

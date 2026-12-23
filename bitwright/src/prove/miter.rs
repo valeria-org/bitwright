@@ -1,8 +1,11 @@
-//! Refute disjunctions of output mismatches one output at a time.
+//! Refute disjunctions of output mismatches under a shared abstraction.
 //! Give distinct reads and wide arithmetic operations independent
 //! arbitrary words. Shared terms still have a single value. This drops
-//! consistency requirements, so only a refutation carries over. Each
-//! proof is unconditional and the shared circuit retains learned clauses.
+//! consistency requirements, so only a refutation carries over. The
+//! shared circuit supports SAT checks by output, or a decision diagram for
+//! large families of comparisons controlled by a few inputs.
+mod diagram;
+
 use super::{
     Blaster, Config,
     aig::{Aig, Cnf, FALSE, L, TRUE},
@@ -47,56 +50,90 @@ fn outputs(cx: &Context, root: Expr, meter: &mut Meter<'_>) -> Option<Vec<u32>> 
 struct Matcher {
     stamp: u32,
     images: Vec<(u32, L)>,
+    // Cache only cones that a complete match visited identically. Every
+    // input in such a cone is protected against subsequent renaming.
+    fixed: Vec<u32>,
+    reuse: Option<(L, u32)>,
     pending: Vec<(L, L)>,
 }
 
 impl Matcher {
     fn instance(&mut self, g: &Aig, pattern: L, target: L, meter: &mut Meter<'_>) -> Option<bool> {
-        self.stamp = self.stamp.checked_add(1)?;
-        self.images.resize(g.len(), (0, 0));
-        self.pending.clear();
-        self.pending.push((pattern, target));
-        let mut work = 0u64;
-        let mut valid = true;
-        while let Some((p, q)) = self.pending.pop() {
-            work += 1;
-            if work.is_multiple_of(16_384) {
-                meter.deadline_now().ok()?;
-            }
-            let at = (p >> 1) as usize;
-            let t = q ^ (p & 1);
-            let image = &mut self.images[at];
-            if image.0 == self.stamp {
-                if image.1 != t {
-                    valid = false;
-                    break;
-                }
-                continue;
-            }
-            *image = (self.stamp, t);
-            if g.is_input(at) {
-                continue;
-            }
-            if p <= TRUE {
-                if p != q {
-                    valid = false;
-                    break;
-                }
-                continue;
-            }
-            let (a, b) = g.gate(at)?;
-            let Some((c, d)) = g.gate((t >> 1) as usize).filter(|_| t & 1 == 0) else {
-                valid = false;
-                break;
+        // A shared input of an earlier lane may be renamed in a later
+        // lane. If an old protection blocks it, try once without reuse.
+        // Taking the saved epoch before walking bounds this to two tries.
+        loop {
+            self.stamp = self.stamp.checked_add(1)?;
+            self.images.resize(g.len(), (0, 0));
+            self.fixed.resize(g.len(), 0);
+            // Keep the cache disabled if the walk fails or is interrupted.
+            // An identical root may have been seen before all its inputs.
+            let epoch = match self.reuse.take() {
+                Some((prior, epoch)) if pattern == prior => epoch,
+                _ => self.stamp,
             };
-            if a == d || b == c {
-                self.pending.extend([(a, d), (b, c)]);
-            } else {
-                self.pending.extend([(a, c), (b, d)]);
+            self.pending.clear();
+            self.pending.push((pattern, target));
+            let mut work = 0u64;
+            let mut valid = true;
+            let mut retry = false;
+            while let Some((p, q)) = self.pending.pop() {
+                work += 1;
+                if work.is_multiple_of(16_384) {
+                    meter.deadline_now().ok()?;
+                }
+                let at = (p >> 1) as usize;
+                let t = q ^ (p & 1);
+                if self.fixed[at] == epoch {
+                    if p == q {
+                        continue;
+                    }
+                    if g.is_input(at) {
+                        retry = epoch != self.stamp;
+                        valid = false;
+                        break;
+                    }
+                } else if p == q {
+                    self.fixed[at] = epoch;
+                }
+                let image = &mut self.images[at];
+                if image.0 == self.stamp {
+                    if image.1 != t {
+                        valid = false;
+                        break;
+                    }
+                    continue;
+                }
+                *image = (self.stamp, t);
+                if g.is_input(at) {
+                    continue;
+                }
+                if p <= TRUE {
+                    if p != q {
+                        valid = false;
+                        break;
+                    }
+                    continue;
+                }
+                let (a, b) = g.gate(at)?;
+                let Some((c, d)) = g.gate((t >> 1) as usize).filter(|_| t & 1 == 0) else {
+                    valid = false;
+                    break;
+                };
+                if a == d || b == c {
+                    self.pending.extend([(a, d), (b, c)]);
+                } else {
+                    self.pending.extend([(a, c), (b, d)]);
+                }
+            }
+            meter.charge(Counter::PassWork, work).ok()?;
+            if valid {
+                self.reuse = Some((pattern, epoch));
+            }
+            if !retry {
+                return Some(valid);
             }
         }
-        meter.charge(Counter::PassWork, work).ok()?;
-        Some(valid)
     }
 }
 
@@ -119,7 +156,14 @@ pub(crate) fn refute(
         return false;
     };
     leaves.sort_by_key(|&id| (cx.node(cx.node(id).a).width, cx.meta[id as usize].height));
-    let cap = cfg.max_nodes.min(500_000);
+    // A long sequence of word comparisons may share a small set of
+    // controls. Build all these cones before choosing a proof strategy.
+    let batch = leaves.len() >= 64 && order.len() >= 1024 && cfg.max_propagations >= 1_000_000;
+    let cap = cfg.max_nodes.min(if batch { 800_000 } else { 500_000 });
+    let cap = cap.min(usize::try_from(meter.left_in(|b| b.pass_work)).unwrap_or(usize::MAX));
+    if meter.deadline_now().is_err() {
+        return false;
+    }
     let mut b = Blaster::new(cx, cap);
     b.g.limit_nodes(cap);
     for &id in order {
@@ -153,12 +197,34 @@ pub(crate) fn refute(
     let mut solver = sat::Solver::new();
     let conflicts = (cfg.max_conflicts / 4).min(50_000);
     let propagations = (cfg.max_propagations / 4).min(100_000_000);
+    let mut solve = |g: &Aig, roots: &[L], meter: &mut Meter<'_>| -> Option<()> {
+        meter.deadline_now().ok()?;
+        cnf.extend(g, roots, &mut solver, false);
+        for &bit in roots {
+            meter.deadline_now().ok()?;
+            let limits = sat::Limits {
+                conflicts: conflicts.saturating_sub(solver.conflicts),
+                propagations: propagations
+                    .saturating_sub(solver.propagations)
+                    .min(1_000_000),
+            };
+            if !matches!(
+                solver.solve_assuming(&[cnf.lit(bit)], limits),
+                sat::Answer::Unsat
+            ) {
+                return None;
+            }
+        }
+        Some(())
+    };
     let mut charged = 0;
+    let mut deferred = Vec::new();
     let mut check = |id| -> Option<()> {
         meter.deadline_now().ok()?;
         let n = b.cx.node(id);
         let x = b.blast(n.a).ok()?;
         let y = b.blast(n.b).ok()?;
+        matcher.reuse = None;
         let mut roots = Vec::new();
         for (u, v) in x.into_iter().zip(y) {
             let bit = b.g.xor(u, v);
@@ -187,28 +253,29 @@ pub(crate) fn refute(
         if roots.is_empty() {
             return Some(());
         }
-        cnf.extend(&b.g, &roots, &mut solver, false);
-        for bit in roots {
-            meter.deadline_now().ok()?;
-            let limits = sat::Limits {
-                conflicts: conflicts.saturating_sub(solver.conflicts),
-                propagations: propagations
-                    .saturating_sub(solver.propagations)
-                    .min(1_000_000),
-            };
-            if !matches!(
-                solver.solve_assuming(&[cnf.lit(bit)], limits),
-                sat::Answer::Unsat
-            ) {
-                return None;
-            }
+        if batch {
+            deferred.extend(roots);
+            Some(())
+        } else {
+            solve(&b.g, &roots, meter)
         }
-        Some(())
     };
-    let proved = leaves.into_iter().all(|id| check(id).is_some());
+    let ready = leaves.into_iter().all(|id| check(id).is_some());
+    let proved = ready
+        && (deferred.is_empty()
+            || match diagram::refute(
+                &b.g,
+                &deferred,
+                cfg.max_nodes,
+                cfg.max_propagations / 2,
+                meter,
+            ) {
+                Some(result) => result,
+                None => solve(&b.g, &deferred, meter).is_some(),
+            });
     cfg.max_conflicts = cfg.max_conflicts.saturating_sub(solver.conflicts);
     cfg.max_propagations = cfg.max_propagations.saturating_sub(solver.propagations);
-    proved
+    proved && meter.deadline_now().is_ok()
 }
 
 #[cfg(test)]
@@ -297,5 +364,105 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn batch_checks_all_words_including_the_last_mismatch() -> Result<(), Error> {
+        let mut cx = Context::new();
+        let w = Width::W8;
+        let mut different = cx.bool(false)?;
+        let x = cx.symbol("x", w)?;
+        let y = cx.symbol("y", w)?;
+        // A nontrivial equality per word, with the same two shared
+        // controls. The number of reachable expressions selects batching.
+        for i in 0..192 {
+            let z = cx.symbol(format!("z{i}"), w)?;
+            let p = cx.and(x, z)?;
+            let q = cx.and(y, z)?;
+            let lhs = cx.or(p, q)?;
+            let xy = cx.or(x, y)?;
+            let rhs = cx.and(xy, z)?;
+            let diff = cx.ne(lhs, rhs)?;
+            different = cx.or(different, diff)?;
+        }
+        assert!(cx.post_order_ids(&[different.index()]).len() >= 1024);
+        let mut cfg = Config::default();
+        assert!(attempt(&mut cx, &[different], &mut cfg));
+        let actual = cx.ne(x, y)?;
+        let possible = cx.or(different, actual)?;
+        assert!(!attempt(&mut cx, &[possible], &mut cfg));
+        Ok(())
+    }
+
+    #[test]
+    fn cached_lanes_keep_their_shared_inputs_fixed() {
+        let mut g = Aig::new();
+        let a = g.input();
+        let b = g.input();
+        let c = g.input();
+        let d = g.input();
+        let fixed = g.and(a, b);
+        let mut family = g.and(a ^ 1, c);
+        let mut sibling = g.and(a ^ 1, d);
+        let other = g.input();
+        let mut wrong = g.and(d ^ 1, other);
+        for _ in 0..4 {
+            let k = g.input();
+            family = g.and(family, k);
+            sibling = g.and(sibling, k);
+            wrong = g.and(wrong, k);
+        }
+        let pattern = g.and(fixed, family);
+        let aligned = g.and(fixed, sibling);
+        let conflict = g.and(other, d);
+        let changed = g.and(fixed, conflict);
+        let altered = g.and(fixed, wrong);
+        let mut matcher = Matcher::default();
+        let mut meter = Meter::new(Config::default().simplify_budget, None);
+        assert_eq!(
+            matcher.instance(&g, pattern, aligned, &mut meter),
+            Some(true)
+        );
+        assert!(matcher.reuse.is_some());
+        // Both lanes share a subgraph. Replacing the second use of a
+        // changes its polarity relationship with that shared cone.
+        assert_eq!(
+            matcher.instance(&g, pattern, altered, &mut meter),
+            Some(false)
+        );
+        assert!(matcher.reuse.is_none());
+        assert_eq!(
+            matcher.instance(&g, pattern, changed, &mut meter),
+            Some(false)
+        );
+        let mut empty = Meter::new(crate::engine::Budget::ZERO, None);
+        assert_eq!(matcher.instance(&g, pattern, aligned, &mut empty), None);
+        assert!(matcher.reuse.is_none());
+        assert_eq!(
+            matcher.instance(&g, pattern, altered, &mut meter),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn protection_from_an_earlier_lane_can_be_reconsidered() {
+        let mut g = Aig::new();
+        let a = g.input();
+        let b = g.input();
+        let c = g.input();
+        let pattern = g.and(a, b);
+        let target = g.and(a, c);
+        let mut meter = Meter::new(Config::default().simplify_budget, None);
+        let mut matcher = Matcher::default();
+        assert_eq!(
+            matcher.instance(&g, pattern, pattern, &mut meter),
+            Some(true)
+        );
+        let before = meter.spent.pass_work;
+        assert_eq!(
+            matcher.instance(&g, pattern, target, &mut meter),
+            Some(true)
+        );
+        assert!(meter.spent.pass_work - before > 3);
     }
 }

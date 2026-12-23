@@ -6,6 +6,8 @@ use super::sparse::{Key, Sparse};
 use super::{Expr, Factors, Literal, Number, Problem, Unknown, Work};
 use std::collections::BTreeMap;
 
+#[path = "lifted.rs"]
+mod lifted;
 #[path = "residual.rs"]
 mod residual;
 
@@ -543,6 +545,7 @@ fn prove(
     products: &[(usize, &Factors)],
     room: &mut usize,
     expired: &impl Fn() -> bool,
+    finish: impl Fn(Vec<Row>, usize, &mut usize) -> Option<bool>,
 ) -> Option<bool> {
     // Give each input its own key. Products are evaluated in creation
     // order, so a failed expansion leaves an absent column, never an
@@ -640,7 +643,7 @@ fn prove(
                 }
             }
             count += 1;
-            if count > 8 {
+            if count > 64 {
                 return None;
             }
             *room = room.checked_sub(
@@ -648,7 +651,7 @@ fn prove(
             )?;
             branches.push((vec![b], choices.clone(), rows.clone(), guards.clone()));
             branches.push((vec![a], choices, rows, guards));
-        } else if !impossible(rows, axes as usize, room, expired)? {
+        } else if !finish(rows, axes as usize, room)? {
             return Some(false);
         }
     }
@@ -672,12 +675,61 @@ pub(super) fn refutes(
     }
     // Share one cap among all branches. Even a failed proof leaves
     // at least fifteen sixteenths of the caller's remaining allowance.
-    let cap = ((work.limit.saturating_sub(work.propagations) / 16).min(CAP as u64)) as usize;
+    let cap = (work.limit.saturating_sub(work.propagations) / 16).min(CAP as u64) as usize;
     if cap < 4096 {
         return Ok(false);
     }
     let mut room = cap;
-    let result = prove(problem, roots, n, products, &mut room, &|| work.expired());
+    let timer = || work.expired();
+    let result = prove(
+        problem,
+        roots,
+        n,
+        products,
+        &mut room,
+        &timer,
+        |r, n, room| impossible(r, n, room, &timer),
+    );
+    work.charge(cap - room)?;
+    if work.expired() {
+        return Err(Unknown::Deadline);
+    }
+    Ok(result == Some(true))
+}
+
+/// A linear relaxation is more expensive than the sparse proof. Run it
+/// only after the usual witnesses and product refinements have failed.
+/// Rebuild all branches from the input. A partial formula from the
+/// earlier search cannot serve as a premise.
+pub(super) fn lifted_refutation(
+    problem: Problem<'_>,
+    roots: &[Expr],
+    n: usize,
+    products: &[(usize, &Factors)],
+    work: &mut Work<'_>,
+) -> Result<bool, Unknown> {
+    if n > 512
+        || n.saturating_sub(products.len()) > 48
+        || roots.len() > 64
+        || products.is_empty()
+        || work.expired()
+    {
+        return Ok(false);
+    }
+    let cap = work.limit.saturating_sub(work.propagations).min(4_000_000) as usize;
+    if cap < 4096 {
+        return Ok(false);
+    }
+    let mut room = cap;
+    let result = prove(
+        problem,
+        roots,
+        n,
+        products,
+        &mut room,
+        &|| work.expired(),
+        |r, n, room| lifted::refute(&r, n, room, work.deadline),
+    );
     work.charge(cap - room)?;
     if work.expired() {
         return Err(Unknown::Deadline);

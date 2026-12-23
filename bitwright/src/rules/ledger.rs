@@ -17,7 +17,7 @@ impl Ledger {
         Ledger { entries }
     }
 
-    pub(crate) const HEADER: &'static str = "# bitwright proof ledger v2. Generated; do not edit.";
+    pub(crate) const HEADER: &'static str = "# bitwright proof ledger v3. Generated; do not edit.";
 
     /// Renders the ledger text.
     pub fn render(&self) -> String {
@@ -29,10 +29,19 @@ impl Ledger {
         s
     }
 
-    /// Parses ledger text.
+    /// Parses a ledger from the current checker. Regenerate older ledgers from the rule
+    /// source. A v2 checker could report complete coverage after skipping admitted widths.
     pub fn parse(text: &str) -> Result<Ledger, String> {
         let mut entries = BTreeMap::new();
-        if text.lines().next().map(str::trim) != Some(Self::HEADER) {
+        let header = text.lines().next().map(str::trim);
+        if header == Some("# bitwright proof ledger v2. Generated; do not edit.") {
+            return Err(
+                "line 1: the v2 checker could skip widths. Regenerate the ledger from the rules \
+                 with `bitwright check <file.bwr> --ledger <file.bwr>.proof`"
+                    .into(),
+            );
+        }
+        if header != Some(Self::HEADER) {
             return Err(format!("line 1: expected `{}`", Self::HEADER));
         }
         for (i, line) in text.lines().enumerate() {

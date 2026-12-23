@@ -38,6 +38,77 @@ fn forced(t: &Theory, roots: &[Id], timer: &Timer<'_>) -> Result<Vec<(Id, Id)>, 
     Ok(equal)
 }
 
+// Track small ground applications under the classes of their arguments.
+// On a union, only applications using the smaller class change signature.
+// The full table check in the solver still covers calls outside this index.
+struct Calls {
+    users: HashMap<Id, Vec<Id>>,
+    terms: HashMap<Node, Id>,
+}
+
+impl Calls {
+    fn new(t: &Theory, live: &[bool], timer: &Timer<'_>) -> Result<Self, Error> {
+        let mut users = HashMap::<Id, Vec<Id>>::new();
+        let mut terms = HashMap::new();
+        let mut remaining = 65_536;
+        if t.uf {
+            for (i, n) in t.nodes.iter().enumerate() {
+                timer.tick()?;
+                if !live[i] || !matches!(n.op, Op::Apply(_)) || !(1..=8).contains(&n.args.len()) {
+                    continue;
+                }
+                if remaining < n.args.len() {
+                    break;
+                }
+                remaining -= n.args.len();
+                for &j in &n.args {
+                    users.entry(j).or_default().push(i);
+                }
+                terms.insert(n.clone(), i);
+            }
+        }
+        Ok(Self { users, terms })
+    }
+
+    fn merge(
+        &mut self,
+        t: &Theory,
+        parent: &mut [Id],
+        [x, y]: [Id; 2],
+        equal: &mut Vec<(Id, Id)>,
+        timer: &Timer<'_>,
+    ) -> Result<(), Error> {
+        let Some(mut changed) = self.users.remove(&y) else {
+            parent[y] = x;
+            return Ok(());
+        };
+        let term = |i: Id, classes: &mut [Id]| {
+            let mut n = t.nodes[i].clone();
+            for a in &mut n.args {
+                *a = root(classes, *a);
+            }
+            n
+        };
+        // A signature that contains y cannot be used after the union.
+        // Remove all the old keys first, including any repeated argument.
+        for &i in &changed {
+            timer.tick()?;
+            self.terms.remove(&term(i, parent));
+        }
+        parent[y] = x;
+        for &i in &changed {
+            timer.tick()?;
+            if let Some(j) = self.terms.insert(term(i, parent), i)
+                && root(parent, i) != root(parent, j)
+            {
+                equal.push((i, j));
+            }
+        }
+        self.users.entry(x).or_default().append(&mut changed);
+        Ok(())
+    }
+}
+
 pub(super) fn classes(
     t: &Theory,
     live: &[bool],
@@ -49,7 +120,7 @@ pub(super) fn classes(
         .nodes
         .iter()
         .zip(live)
-        .any(|(n, &used)| used && matches!(n.op, Op::Select(..)))
+        .any(|(n, &used)| used && matches!(n.op, Op::Select(..) | Op::Apply(_)))
     {
         return Ok(parent);
     }
@@ -81,6 +152,10 @@ pub(super) fn classes(
     }
     // Move the smaller class into the larger one. Matching fields generate
     // further equalities without rescanning the DAG after each union.
+    if equal.is_empty() {
+        return Ok(parent);
+    }
+    let mut calls = Calls::new(t, live, timer)?;
     let mut size = vec![1; t.nodes.len()];
     while let Some((i, j)) = equal.pop() {
         timer.tick()?;
@@ -94,7 +169,7 @@ pub(super) fn classes(
             std::mem::swap(&mut x, &mut y);
         }
         size[x] += size[y];
-        parent[y] = x;
+        calls.merge(t, &mut parent, [x, y], &mut equal, timer)?;
         if let Some(src) = by_term.remove(&y) {
             let dst = by_term.entry(x).or_default();
             for (key, a) in src {

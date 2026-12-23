@@ -36,7 +36,6 @@ impl<'s> State<'_, 's> {
             || !self.env.ufs.is_empty()
             || !self.env.funs.is_empty()
             || self.scope.len() != 0
-            || !self.forced.is_empty()
         {
             return None;
         }

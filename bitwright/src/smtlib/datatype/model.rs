@@ -1,22 +1,35 @@
 //! Construct finite ground terms, then check every input assertion by
 //! structural evaluation. No bit-vector codes survive into a model.
 
+#[path = "coloring.rs"]
+mod coloring;
 #[path = "distinct.rs"]
 mod distinct;
+#[path = "functions.rs"]
+mod functions;
 #[path = "image.rs"]
 pub(super) mod image;
 
 use super::{encode::Row, *};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_PRINT: usize = 4 * 1024 * 1024;
 type Key = (Sort, u64);
 type Values = HashMap<Key, Id>;
 
 #[derive(Clone, Hash, PartialEq, Eq)]
-struct Ground {
-    ctor: usize,
-    fields: Box<[Id]>,
+enum Ground {
+    Term { ctor: usize, fields: Box<[Id]> },
+    Atom { ty: Sort, ordinal: u64 },
+}
+
+impl Ground {
+    fn fields(&self, c: usize) -> Option<&[Id]> {
+        match self {
+            Self::Term { ctor, fields } if c == *ctor => Some(fields),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -26,6 +39,8 @@ pub(super) struct Model {
     index: HashMap<Ground, Id>,
     defaults: Vec<Id>,
     vars: Vec<Id>,
+    // Ground tuple keys survive temporary assumptions being discarded.
+    tables: Vec<BTreeMap<Vec<Id>, Id>>,
     off: HashMap<(usize, usize, Id), Id>,
     room: usize,
 }
@@ -36,16 +51,22 @@ fn incomplete() -> Error {
 
 impl Model {
     fn make(&mut self, ctor: usize, args: Vec<Id>) -> Result<Id, Error> {
-        let term = Ground {
+        self.intern(Ground::Term {
             ctor,
             fields: args.into_boxed_slice(),
-        };
+        })
+    }
+
+    fn intern(&mut self, term: Ground) -> Result<Id, Error> {
         if let Some(&v) = self.index.get(&term) {
             return Ok(v);
         }
         self.room = self
             .room
-            .checked_sub(1 + term.fields.len())
+            .checked_sub(match &term {
+                Ground::Term { fields, .. } => 1 + fields.len(),
+                Ground::Atom { .. } => 1,
+            })
             .ok_or_else(incomplete)?;
         let v = self.arena.len() + 2;
         self.index.insert(term.clone(), v);
@@ -56,10 +77,16 @@ impl Model {
     fn initial(t: &Theory, timer: &Timer<'_>) -> Result<Self, Error> {
         let mut m = Self {
             defaults: vec![usize::MAX; t.sorts.len()],
+            tables: vec![BTreeMap::new(); t.functions.len()],
             room: 4 * MAX_NODES,
             ..Self::default()
         };
         m.defaults[BOOL] = 0;
+        for (s, d) in t.sorts.iter().enumerate() {
+            if d.uninterpreted() {
+                m.defaults[s] = m.atom(s, 0)?;
+            }
+        }
         for _ in 1..t.sorts.len() {
             let mut changed = false;
             for (s, d) in t.sorts.iter().enumerate().skip(1) {
@@ -98,6 +125,9 @@ impl Model {
     ) -> Result<Id, Error> {
         if ty == BOOL {
             return Ok(k as Id);
+        }
+        if t.sorts[ty].uninterpreted() {
+            return self.atom(ty, k);
         }
         if let Some(&v) = cache.get(&(ty, k)) {
             return Ok(v);
@@ -332,9 +362,23 @@ impl Model {
                 }
                 match n.op {
                     Op::Variable(k) => m.vars[k] = ground(i)?,
+                    Op::Apply(f) => {
+                        let mut args = Vec::with_capacity(n.args.len());
+                        for &j in &n.args {
+                            timer.tick()?;
+                            args.push(ground(j)?);
+                        }
+                        let out = ground(i)?;
+                        if let Some(old) = m.tables[f].insert(args, out)
+                            && old != out
+                        {
+                            conflict = true;
+                            break;
+                        }
+                    }
                     Op::Select(c, k) => {
                         let arg = ground(n.args[0])?;
-                        if m.arena[arg - 2].ctor != c {
+                        if m.arena[arg - 2].fields(c).is_none() {
                             let out = ground(i)?;
                             if let Some(old) = m.off.insert((c, k, arg), out)
                                 && old != out
@@ -371,6 +415,36 @@ impl Model {
         live: &[bool],
         timer: &Timer<'_>,
     ) -> Result<Vec<Id>, Error> {
+        self.evaluate(t, roots, live, timer, &[])
+    }
+
+    // Build a candidate function table from proposals for individual
+    // applications. A tuple may be observed before a later call fills it.
+    // Always replay all roots with the completed, fixed interpretation.
+    fn trial(
+        mut self,
+        t: &Theory,
+        roots: &[Id],
+        live: &[bool],
+        timer: &Timer<'_>,
+        choices: &[Option<Id>],
+    ) -> Option<Model> {
+        self.evaluate(t, roots, live, timer, choices).ok()?;
+        self.eval_live(t, roots, live, timer)
+            .ok()?
+            .iter()
+            .all(|&b| b == 1)
+            .then_some(self)
+    }
+
+    fn evaluate(
+        &mut self,
+        t: &Theory,
+        roots: &[Id],
+        live: &[bool],
+        timer: &Timer<'_>,
+        choices: &[Option<Id>],
+    ) -> Result<Vec<Id>, Error> {
         let mut values = vec![0; t.nodes.len()];
         for (i, n) in t.nodes.iter().enumerate() {
             timer.tick()?;
@@ -381,19 +455,41 @@ impl Model {
             let mut args = n.args.iter().map(|&j| timer.tick().map(|()| values[j]));
             values[i] = match n.op {
                 Op::Constant(b) => Id::from(b),
+                Op::ModelValue(v) => v,
                 Op::Parameter(_) => {
                     return Err(Error::Unsupported(
                         "uninstantiated datatype parameter".into(),
                     ));
                 }
-                Op::Variable(k) => self.vars[k],
+                Op::Variable(k) => {
+                    if let Some(&Some(v)) = choices.get(i) {
+                        self.vars[k] = v;
+                    }
+                    self.vars[k]
+                }
+                Op::Apply(f) => {
+                    let tuple = args.collect::<Result<Vec<_>, _>>()?;
+                    if let Some(&Some(v)) = choices.get(i) {
+                        if let Some(old) = self.tables[f].insert(tuple, v)
+                            && old != v
+                        {
+                            return Err(incomplete());
+                        }
+                        v
+                    } else {
+                        self.tables[f]
+                            .get(&tuple)
+                            .copied()
+                            .unwrap_or(self.defaults[t.functions[f].result])
+                    }
+                }
                 Op::Construct(c) => self.make(c, args.collect::<Result<_, _>>()?)?,
-                Op::Test(c) => Id::from(self.arena[arg(0) - 2].ctor == c),
+                Op::Test(c) => Id::from(self.arena[arg(0) - 2].fields(c).is_some()),
                 Op::Select(c, k) => {
                     let v = arg(0);
                     let x = &self.arena[v - 2];
-                    if x.ctor == c {
-                        x.fields[k]
+                    if let Some(fields) = x.fields(c) {
+                        fields[k]
                     } else {
                         self.off
                             .get(&(c, k, v))
@@ -416,6 +512,9 @@ impl Model {
                     } else {
                         arg(2)
                     }
+                }
+                Op::Equal | Op::Distinct if n.args.len() == 2 => {
+                    Id::from((arg(0) == arg(1)) == (n.op == Op::Equal))
                 }
                 Op::Equal | Op::Distinct => {
                     let mut seen = HashSet::new();
@@ -454,14 +553,24 @@ impl Model {
             } else if v < 2 {
                 out.push_str(if v == 0 { "false" } else { "true" });
             } else {
-                let g = &self.arena[v - 2];
-                if !g.fields.is_empty() {
-                    out.push('(');
-                }
-                let _ = write!(out, "{}", Symbol(&t.constructors[g.ctor].name));
-                if !g.fields.is_empty() {
-                    stack.push((usize::MAX, false));
-                    stack.extend(g.fields.iter().rev().map(|&j| (j, true)));
+                match &self.arena[v - 2] {
+                    Ground::Atom { ty, ordinal } => {
+                        let _ = write!(
+                            out,
+                            "(as @bw!{ty}!{ordinal} {})",
+                            Symbol(&t.sorts[*ty].name)
+                        );
+                    }
+                    Ground::Term { ctor, fields } => {
+                        if !fields.is_empty() {
+                            out.push('(');
+                        }
+                        let _ = write!(out, "{}", Symbol(&t.constructors[*ctor].name));
+                        if !fields.is_empty() {
+                            stack.push((usize::MAX, false));
+                            stack.extend(fields.iter().rev().map(|&j| (j, true)));
+                        }
+                    }
                 }
             }
         }
@@ -480,6 +589,7 @@ impl Model {
             self.print(t, v, &mut out)?;
             out.push(')');
         }
+        self.print_functions(t, &mut out)?;
         out.push_str("\n)");
         Ok(out)
     }

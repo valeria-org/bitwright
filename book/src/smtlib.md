@@ -90,6 +90,23 @@ For bit-vector questions the session uses the stages described in
 [Solving](solving.md). It can reuse a circuit and earlier assignments between
 checks. An unsatisfiable core can contain redundant assertions.
 
+A `:named` annotation gives a closed term a name for the rest of the
+current scope. This also applies inside `get-value`. For example, the
+last check below is unsatisfiable whatever the first model printed.
+The name `answer` still means `(f x)` when new assertions change the model.
+
+```smt2
+(declare-const x Bool)
+(declare-fun f (Bool) Bool)
+(check-sat)
+(get-value ((! (f x) :named answer)))
+(assert (distinct answer (f x)))
+(check-sat)
+```
+
+The term may include its own `let` bindings. It cannot depend on a
+variable bound outside the annotation.
+
 - **Uninterpreted functions and sorts** (`QF_UF`, `QF_UFBV` and `QF_AUFBV`).
   Each `(declare-sort U 0)` introduces a distinct sort. Its elements have
   opaque 64-bit identifiers inside the solver. A `define-sort` alias keeps
@@ -125,6 +142,18 @@ checks. An unsatisfiable core can contain redundant assertions.
   replace a read by a constant and a weighted sum of bits. It first
   checks the most recent write to every possible index and verifies
   the sum at each one, with arithmetic modulo the element width.
+  For a value known to be present in a finite table, the solver can
+  also check whether a sequence of lookups could miss that value.
+  It considers each possible position. A required miss makes a
+  non-strict comparison with the key strict, which can determine
+  the next address. The proof must exclude every possible position.
+  Signed and unsigned order are tracked separately.
+  For large sets of guarded updates, the solver can try small values
+  for free inputs and table reads. Whenever it finds two reads of
+  the same table at the same address with different results, it adds
+  an implication requiring them to agree. A candidate has to pass
+  the original full-width constraints. Failure to find a candidate
+  leaves the question open for the regular solver.
 - **Optimization objectives**: `(minimize <term>)` and `(maximize <term>)` register unsigned
   bit-vector objectives solved by `Solver::minimize` / `Solver::maximize` on `check-sat`, with
   optimal values reported by `(get-objectives)` (and pushed/popped with the assertion stack).
@@ -146,12 +175,23 @@ checks. An unsatisfiable core can contain redundant assertions.
   bits significant even for addresses that agree in the low 512 bits.
 
   For small arrays with bitwise operations on data, the solver can
-  keep all address and control bits while projecting each element onto
-  one common bit. It checks any resulting model on the original words
-  and arrays. A projected contradiction can rule out the original script
-  only if a single bit can witness every required difference. For instance,
-  two different word comparisons may need separate bits, in which case
-  a failed projection leaves the problem open for other methods.
+  keep the addresses and controls while working with a few bits of each
+  word. Different comparisons may require different bits. For example,
+  the bits where `x & y` is nonzero and the bits where `x & ~y`
+  is nonzero are disjoint. The solver can retain up to sixteen positions
+  to cover the required differences. It uses a contradiction only if the
+  positions suffice to represent any possible solution. It checks each
+  candidate model on the original words and arrays. The solver follows
+  data through word operations and comparisons. An unrelated counter
+  can keep its full width even when it is as wide as the stored data.
+
+  When a query asks whether any of many outputs can differ, the solver
+  can also check them together. It builds a reduced ordered binary
+  decision diagram for the Boolean circuit and verifies that every
+  mismatch reduces to false. The diagram can treat reads as independent
+  inputs. A proof then holds for all readings of the arrays. A mismatch
+  in this abstraction still requires a check with the actual arrays.
+  If a diagram grows too large the solver can try SAT instead.
 
   `get-model` and `get-value` print wide values whole. Quantifiers over wide
   words remain unsupported. A native value still holds at most 512 bits, so
@@ -219,6 +259,14 @@ points. Positions start at zero.
 
 String search is incomplete. Bitwright propagates length intervals,
 compares word boundaries and counts, and uses regular-language derivatives.
+For example, if `x` is surrounded by runs of `a` and the entire string
+equals `"aaabaaabaa"`, both `b` characters must occur in `x` with exactly
+three `a` characters between them. The solver can reuse that information
+in other equations. If both `x ++ y` and `y ++ x` are fixed strings, the
+second must be a rotation of the first. The solver can find possible
+splits by looking for the second string in two copies of the first,
+including overlapping occurrences and both endpoints.
+
 It checks proposed models against the original assertions and assumptions.
 Failure to find a model within a search bound leaves a check `unknown`
 unless the solver has an independent contradiction. Integer computation
@@ -228,10 +276,12 @@ nonminimal cores and unsatisfiable assumptions. It does not emit proofs.
 
 ### Free datatypes
 
-Select `QF_DT` before declarations, assertions or scopes. A datatype
-value is a finite tree of constructors. Constructor names distinguish
-alternatives and each field has a selector. This script checks whether a
-list can contain itself as a proper tail.
+Select `QF_DT` for free datatypes or `QF_UFDT` to include
+uninterpreted functions and sorts. Select the logic before declarations,
+assertions or scopes. A datatype value is a finite tree of constructors.
+Constructor names distinguish alternatives and each field has a
+selector. This script checks whether a list can contain itself as a
+proper tail.
 
 ```smt2
 (set-logic QF_DT)
@@ -255,18 +305,50 @@ right sort, and must return the same result for equal inputs in that
 model.
 
 Use `declare-datatype` for a single type or `declare-datatypes` for
-mutually recursive types. Fields can refer to `Bool` or declared
-datatypes. Each type needs a finite inhabitant. Definitions with
-`define-fun` must be nonrecursive. Type parameters, uninterpreted
-functions of positive arity and combinations with other theories
-are unsupported. Use `reset` before switching to another logic.
+mutually recursive types. Each type needs a finite inhabitant. Fields
+can refer to `Bool` or declared datatypes and, in `QF_UFDT`, to
+uninterpreted sorts. Definitions with `define-fun` must be nonrecursive.
+Type parameters and combinations with other theories are unsupported.
+Use `reset` before switching to another logic.
+
+A function can take several arguments and return a datatype, a Boolean
+or a member of an uninterpreted sort. In this example the first check
+requires the same call to return two different colors.
+
+```smt2
+(set-logic QF_UFDT)
+(declare-sort Site 0)
+(declare-datatype Color ((red) (blue)))
+(declare-const a Site)
+(declare-const b Site)
+(declare-fun paint (Site Bool) Color)
+(assert (= (paint a true) red))
+(assert (= (paint b true) blue))
+(check-sat-assuming ((= a b)))
+(check-sat)
+(get-value ((paint a true) (paint b true)))
+(get-model)
+```
+
+The answers are `unsat` and `sat`. The values are `red` and `blue`.
+The second check can choose distinct sites. In `get-model`, abstract
+elements carry their nominal sort. A function definition gives a total
+interpretation, including a default for unobserved arguments. The same
+interpretation answers subsequent `get-value` requests. You can use a
+qualified abstract value from this model as an argument in those requests.
 
 The solver shares codes for terms known to be equal, tracks constructor
 tags and orders observed recursive fields below their parents. It checks
-finite domain sizes and can assign distinct values directly. When a
-proposed model gives inconsistent selector values, it adds constraints and
-tries again. Each reported model has passed evaluation of the original
-assertions and assumptions. Resource limits, including a limit on
+finite domain sizes and can assign distinct values directly. If calls to
+one function must have distinct results and all arguments except one
+are fixed, the remaining arguments must also be distinct. A shared
+index propagates equalities through nested calls. When a
+proposed model gives different results for equal selector or function
+arguments, it adds congruence constraints and tries again. For large
+sets of disequalities over enumerations, it can also look for a group of
+pairwise distinct terms too large for the domain, or try a coloring.
+The solver checks every model against the original assertions and
+assumptions. Resource limits, including a limit on
 refinement rounds, can leave a check `unknown`. Datatype sessions do
 not emit proofs. Cores and unsatisfiable assumptions can include
 redundant entries.
@@ -660,17 +742,61 @@ output, `(get-value ((< 0.707 @bw_real_1_0 0.708)))` returns true. The
 identifier belongs to this model only. It cannot be used in assertions
 or carried across solver checks. Its spelling can change.
 
-A quadratic model represents every real coordinate as `a + b√d` with
-rational coefficients and a single positive rational `d` shared by the
-model. This covers related roots such as `√2` and `√8`. Independent
-roots such as `√2` and `√3`, higher-degree equations and combinations
-with uninterpreted functions can still return `unknown`.
+A model can use two successive square roots. For example, the following
+query needs both `√2` and `√3`. The second check asks whether their
+product has square 6.
+
+```smt2
+(set-logic QF_NRA)
+(declare-const x Real)
+(declare-const y Real)
+(assert (= (* x x) 2))
+(assert (= (* y y) 3))
+(assert (and (> x 0) (> y 0)))
+(check-sat)
+(get-value ((= (* x x y y) 6)))
+```
+
+The answers are `sat` and `(((= (* x x y y) 6) true))`. More generally
+the solver can represent `u + v√e`, where `u`, `v` and `e` have the form
+`a + b√d` with rational coefficients and one positive rational `d`.
+This also covers nested roots such as `√(1 + √2)`. It only introduces
+a second generator after checking that the new square root is real
+and independent of the first one.
+
+The solver can also use an isolated real root of a single polynomial
+of degree up to ten. For example, the following system has a solution
+with `x = ∛2` and `y = 1/x`.
+
+```smt2
+(set-logic QF_NRA)
+(declare-const x Real)
+(declare-const y Real)
+(assert (= (* x x x) 2))
+(assert (= (* x y) 1))
+(check-sat)
+(get-value ((< 1 x 2) (= (* y y y) 0.5)))
+```
+
+The result is `sat` and both comparisons are true. A polynomial and a
+rational interval identify the root. Bitwright checks the polynomial
+and isolates the chosen root before using it. It can also represent
+up to two independent real cube roots of small rationals and express
+related roots, such as `∛6 = ∛2 · ∛3`, using the same two generators.
+
+Search is incomplete. Failure to certify a root, large coefficients,
+and combinations with uninterpreted functions can still leave a query
+`unknown`.
 
 For proofs, Bitwright can eliminate variables using mandatory equations,
 check all roots of a univariate quadratic, or bound polynomials by signs,
 intervals and exact coefficients over a box. It can also bound quadratic
-forms on certain three-dimensional cones. Sampling is useful for finding
-witnesses. Exhausting a set of samples never establishes `unsat`.
+forms on certain three-dimensional cones. When those methods are
+inconclusive, it can multiply nonnegative inequalities and use bounds
+from squares. Replacing each distinct monomial with a free real variable
+gives a linear relaxation. If that relaxation is infeasible, the original
+system is infeasible too. A feasible point still has to satisfy the original
+polynomials. Exhausting a set of samples never establishes `unsat`.
 
 #### Mixed integers and reals
 

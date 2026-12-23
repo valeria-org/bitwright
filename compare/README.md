@@ -337,7 +337,25 @@ Use `--suite strings` for twenty scripts with 60 checks. They exercise
 word equations, regular-language intersection, replacements, character
 codes and length bounds. The suite needs v0.52.0 or later.
 
-`--suite all` runs all seventeen groups. Numeric sessions require v0.38.0 or
+Use `--suite circuits` for twelve scripts with 24 checks. They exercise
+equivalent and differing multiplexer outputs and array comparisons
+that require distinct bit patterns.
+
+Use `--suite extensions` for twenty real arithmetic scripts with 60 checks.
+They exercise independent and nested square roots, products of affine
+bounds, rational boundary solutions and signed squares. Each script
+checks that the solver restores a satisfiable query after a contradiction.
+
+Use `--suite ufdt` for sixteen scripts with 48 checks. They exercise
+finite function ranges, distinct arguments, chains of equalities and
+queries about selectors. These scripts require v0.53.0 or later.
+
+Use `--suite roots` for sixteen scripts with 48 checks. They use isolated
+roots of univariate polynomials, inverses, and independent and dependent
+cube roots. Use `--suite layouts` for eight scripts with 16 checks on the
+order of characters in repeated words and on rotations.
+
+`--suite all` runs all twenty-two groups. Numeric sessions require v0.38.0 or
 later. Use v0.39.0 or later as a baseline for the function sessions and
 v0.40.0 or later for integer arrays. Mixed integer and real sessions
 require v0.41.0 or later.

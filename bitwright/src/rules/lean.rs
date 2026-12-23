@@ -550,7 +550,8 @@ pub fn rule_instance(rule: &Rule, widths: &[u16]) -> Option<String> {
 /// rule is a theorem for every width whose proof is left to write (`sorry`). With `at`, each
 /// rule is a theorem at fixed widths that `bv_decide` proves: the widest assignment the rule
 /// admits with every width variable at most `at` (the largest total). Rules Lean's core
-/// `BitVec` cannot state, or that admit no such assignment, are left out with a comment.
+/// `BitVec` cannot state, that admit no such assignment, or that exceed the width search
+/// limit are left out with a comment.
 pub fn lean(programs: &[&RuleProgram], at: Option<u16>) -> String {
     let mut s = match at {
         None => String::from(
@@ -582,12 +583,20 @@ pub fn lean(programs: &[&RuleProgram], at: Option<u16>) -> String {
 
 /// A rule at the widest assignment it admits with every width at most `width`.
 fn instance_at(rule: &Rule, width: u16) -> String {
-    let best = super::compile::width_assignments(rule)
-        .into_iter()
-        .filter(|ws| {
-            ws.len() == rule.width_vars.len() && ws.iter().all(|&w| w <= width) && rule.admits(ws)
+    let mut best = None;
+    let mut largest = 0;
+    if rule.modes.is_empty()
+        && !super::coverage::visit(rule, width, |ws| {
+            let total: u32 = ws.iter().map(|&w| u32::from(w)).sum();
+            if total >= largest {
+                best = Some(ws.to_vec());
+                largest = total;
+            }
+            true
         })
-        .max_by_key(|ws| ws.iter().map(|&w| u32::from(w)).sum::<u32>());
+    {
+        return format!("-- {}: not stated (width search limit)\n", rule.name);
+    }
     let Some((ws, t)) = best.and_then(|ws| rule_instance(rule, &ws).map(|t| (ws, t))) else {
         return format!("-- {}: not stated\n", rule.name);
     };

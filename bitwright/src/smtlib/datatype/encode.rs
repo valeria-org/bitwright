@@ -51,6 +51,7 @@ struct Reduction<'a> {
     terms: Vec<Expr>,
     rows: Vec<Row<Expr>>,
     lookup: HashMap<(Sort, Expr), usize>,
+    calls: HashMap<(usize, Vec<Expr>), Expr>,
     side: Vec<Expr>,
     names: u64,
     rank: Width,
@@ -210,10 +211,29 @@ impl Reduction<'_> {
         let d = &self.t.sorts[n.sort];
         match n.op {
             Op::Constant(b) => self.cx.bool(b),
+            Op::ModelValue(_) => Err(Error::Unsupported(
+                "abstract value outside a model request".into(),
+            )),
             Op::Parameter(_) => Err(Error::Unsupported(
                 "uninstantiated datatype parameter".into(),
             )),
             Op::Variable(_) => self.fresh(n.sort),
+            Op::Apply(f) => {
+                // Already merged arguments share a result immediately.
+                // Other calls may coincide only in a proposed model.
+                let mut args = Vec::with_capacity(a.len());
+                for &j in a {
+                    self.timer.tick()?;
+                    args.push(self.terms[j]);
+                }
+                let key = (f, args);
+                if let Some(&v) = self.calls.get(&key) {
+                    return Ok(v);
+                }
+                let value = self.fresh(n.sort)?;
+                self.calls.insert(key, value);
+                Ok(value)
+            }
             Op::Construct(c) if d.enumeration() => constant(self.cx, d, c),
             Op::Construct(c) => {
                 let v = self.fresh(n.sort)?;
@@ -360,6 +380,93 @@ impl Reduction<'_> {
         Ok(Some(Sample { terms, rows }))
     }
 
+    // A long comparison f(g(...x...)) = f(g(...y...)) can expose just
+    // one violated pair per round. Descend through the common context
+    // and add one implication from equality of its holes. This needs
+    // only congruence, never injectivity of an uninterpreted function.
+    fn aligned(&mut self, live: &[bool]) -> Result<(), Error> {
+        let t = self.t;
+        let mut budget = 4096;
+        let mut pending = Vec::new();
+        let mut seen = HashSet::new();
+        for (n, &on) in t.nodes.iter().zip(live) {
+            self.timer.tick()?;
+            if !on || !matches!(n.op, Op::Equal | Op::Distinct) {
+                continue;
+            }
+            let &[left, right] = n.args.as_ref() else {
+                continue;
+            };
+            let op = t.nodes[left].op;
+            if !matches!(op, Op::Apply(_))
+                || op != t.nodes[right].op
+                || self.terms[left] == self.terms[right]
+            {
+                continue;
+            }
+            seen.clear();
+            pending.push((left, right));
+            let mut guard = self.cx.bool(true)?;
+            while let Some((i, j)) = pending.pop() {
+                self.timer.tick()?;
+                if self.terms[i] == self.terms[j] || !seen.insert((i, j)) {
+                    continue;
+                }
+                let (x, y) = (&t.nodes[i], &t.nodes[j]);
+                if x.op == y.op
+                    && matches!(
+                        x.op,
+                        Op::Apply(_) | Op::Construct(_) | Op::Select(..) | Op::Test(_)
+                    )
+                {
+                    if x.args.len() > budget {
+                        return Ok(());
+                    }
+                    budget -= x.args.len();
+                    pending.extend(x.args.iter().copied().zip(y.args.iter().copied()));
+                } else {
+                    let same = self.cx.eq(self.terms[i], self.terms[j])?;
+                    guard = self.cx.and(guard, same)?;
+                }
+            }
+            let result = self.cx.eq(self.terms[left], self.terms[right])?;
+            self.side.push(imply(self.cx, guard, result)?);
+        }
+        Ok(())
+    }
+
+    // An interpretation must be single valued on each tuple of argument
+    // values. Each violated pair adds a universally valid ground instance
+    // of congruence. Keep those lemmas local to the current check.
+    fn functions(&mut self, applications: &[Id], words: &[u64]) -> Result<bool, Error> {
+        let mut seen = HashMap::new();
+        let mut changed = false;
+        for &i in applications {
+            self.timer.tick()?;
+            let n = &self.t.nodes[i];
+            let mut tuple = Vec::with_capacity(n.args.len());
+            for &j in &n.args {
+                self.timer.tick()?;
+                tuple.push(words[j]);
+            }
+            let j = *seen.entry((n.op, tuple)).or_insert(i);
+            if words[i] == words[j] {
+                continue;
+            }
+            self.charge(1 + n.args.len())?;
+            let mut guard = self.cx.bool(true)?;
+            for (&x, &y) in n.args.iter().zip(&self.t.nodes[j].args) {
+                self.timer.tick()?;
+                let same = self.cx.eq(self.terms[x], self.terms[y])?;
+                guard = self.cx.and(guard, same)?;
+            }
+            let result = self.cx.eq(self.terms[i], self.terms[j])?;
+            self.side.push(imply(self.cx, guard, result)?);
+            changed = true;
+        }
+        Ok(changed)
+    }
+
     fn refine(&mut self, rows: &[Row<u64>]) -> Result<bool, Error> {
         let mut codes = HashMap::new();
         let mut shapes = HashMap::new();
@@ -417,7 +524,8 @@ pub(super) fn solve(
     if !analysis.conflict
         && analysis.model.is_none()
         && !timer.expired()
-        && let Some(m) = Model::separate(t, &live, roots, &timer)
+        && let Some(m) = Model::color(t, &live, roots, &timer)
+            .or_else(|| Model::separate(t, &live, roots, &timer))
     {
         analysis.conflict = m.is_none();
         analysis.model = m;
@@ -489,18 +597,23 @@ pub(super) fn solve(
         terms: vec![zero; t.nodes.len()],
         rows: vec![],
         lookup: HashMap::new(),
+        calls: HashMap::new(),
         side: vec![],
         names: names as u64,
         rank,
         rank_offset,
         remaining: MAX_SLOTS,
     };
+    let mut applications = Vec::new();
     let aliases = aliases::classes(t, &live, roots, &timer).map_err(unsupported)?;
     for (i, n) in t.nodes.iter().enumerate() {
         if i % 256 == 0 && timer.expired() {
             return Err(Unknown::Deadline);
         }
         if live[i] {
+            if matches!(n.op, Op::Apply(_)) {
+                applications.push(i);
+            }
             let j = aliases[i];
             if i == j {
                 r.terms[i] = r.term(n).map_err(unsupported)?;
@@ -516,6 +629,9 @@ pub(super) fn solve(
                 }
             }
         }
+    }
+    if applications.len() >= 2 {
+        r.aligned(&live).map_err(unsupported)?;
     }
     for (x, y) in analysis.fixed {
         r.side
@@ -538,7 +654,9 @@ pub(super) fn solve(
             .sample(solver, deadline)
             .map_err(unsupported)?
             .ok_or(Unknown::Deadline)?;
-        if !r.refine(&rows).map_err(unsupported)? {
+        let rows_changed = r.refine(&rows).map_err(unsupported)?;
+        let calls_changed = r.functions(&applications, &terms).map_err(unsupported)?;
+        if !rows_changed && !calls_changed {
             let m = Model::checked(t, &live, &terms, &rows, roots, &timer).map_err(unsupported)?;
             return if timer.expired() {
                 Err(Unknown::Deadline)

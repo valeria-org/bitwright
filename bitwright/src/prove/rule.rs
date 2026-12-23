@@ -588,15 +588,15 @@ fn bitwise_uniform(rule: &Rule) -> bool {
 /// Proves `rule` at every admitted assignment whose widths are at most `max_width` (every
 /// width variable), smallest first, stopping at the first refutation; and, for a rule whose
 /// shape makes width irrelevant, at every width at once.
+///
+/// The search includes widths outside the compiler's diagnostic sample. It returns
+/// [`Error::Unsupported`] when the bounded width search runs out of work or the report
+/// would require more than 1,048,576 assignments (including rounding modes). A smaller
+/// bound or individual [`rule`] calls can cover a subset of a large domain.
 pub fn rule_all_widths(rule: &Rule, max_width: u16, cfg: &Config) -> Result<WidthReport, Error> {
     let mut report = WidthReport::default();
     let nw = rule.width_vars.len();
-    let mut assignments: Vec<Vec<u16>> = crate::rules::width_assignments(rule)
-        .into_iter()
-        .filter(|ws| ws[..nw].iter().all(|&w| w <= max_width) && rule.admits(ws))
-        .collect();
-    assignments.sort_by_key(|ws| ws[..nw].iter().copied().max().unwrap_or(0));
-    if bitwise_uniform(rule) {
+    if max_width != 0 && bitwise_uniform(rule) {
         // Width 1 decides every width.
         let one: Vec<u16> = vec![1; nw];
         if rule.admits(&one) {
@@ -614,6 +614,24 @@ pub fn rule_all_widths(rule: &Rule, max_width: u16, cfg: &Config) -> Result<Widt
             }
         }
     }
+    let mut assignments = Vec::new();
+    let mut slots = vec![0; nw + rule.modes.len()];
+    let complete = crate::rules::coverage::visit(rule, max_width, |prefix| {
+        slots[..nw].copy_from_slice(prefix);
+        crate::rules::compile::each_mode(nw, &mut slots, |ws| {
+            if assignments.len() == 1 << 20 {
+                return false;
+            }
+            assignments.push(ws.to_vec());
+            true
+        })
+    });
+    if !complete {
+        return Err(Error::Unsupported(
+            "width search exceeds the work or assignment limit".into(),
+        ));
+    }
+    assignments.sort_by_key(|ws| ws[..nw].iter().copied().max().unwrap_or(0));
     for ws in assignments {
         match self::rule(rule, &ws, cfg)? {
             RuleOutcome::Proved(_) => report.proved.push(ws),

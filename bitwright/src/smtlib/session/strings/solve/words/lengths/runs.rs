@@ -3,7 +3,7 @@
 use super::*;
 mod overlap;
 
-type Forced = [bool; VARS];
+pub(super) type Forced = [bool; VARS];
 
 // Prefixes with identical numbers of literals and of each variable
 // always have equal length. Each such pair must be equal independently.
@@ -130,7 +130,7 @@ fn prefix<'a>(
     None
 }
 
-fn impossible(row: &Row) -> bool {
+pub(super) fn impossible(row: &Row) -> bool {
     let rhs = row[VARS];
     if rhs == 0 {
         return false;
@@ -187,15 +187,15 @@ pub(super) fn forbids(
     Ok(forbidden)
 }
 
-pub(super) fn inconsistent(
+pub(super) fn classify(
     eqs: &[Pair],
     size: usize,
     c: u32,
     forbidden: Forced,
     work: &mut Work<'_>,
-) -> Result<bool, Unknown> {
+) -> Result<Option<Forced>, Unknown> {
     if size > 2048 {
-        return Ok(false);
+        return Ok(Some([false; VARS]));
     }
     work.spend(size * 128)?;
     let reverse: Vec<Pair> = eqs
@@ -228,11 +228,22 @@ pub(super) fn inconsistent(
         .iter()
         .zip(forbidden)
         .any(|(&unary, blocked)| unary && blocked)
+        || inconsistent(eqs, c, &pieces, &forced, work)?
     {
-        return Ok(true);
+        return Ok(None);
     }
+    Ok(Some(forced))
+}
+
+fn inconsistent(
+    eqs: &[Pair],
+    c: u32,
+    pieces: &[(&[Atom], &[Atom])],
+    forced: &Forced,
+    work: &mut Work<'_>,
+) -> Result<bool, Unknown> {
     if !forced.contains(&true) {
-        return overlap::inconsistent(eqs, c, &forced, &[], work);
+        return overlap::inconsistent(eqs, c, forced, &[], work);
     }
     let Some(mut rows) = rows(eqs, None) else {
         return Ok(false);
@@ -241,8 +252,8 @@ pub(super) fn inconsistent(
         let (mut l, mut r) = (a.iter(), b.iter());
         loop {
             let mut row = [0; VARS + 1];
-            let x = prefix(&mut l, &mut row, 1, c, &forced);
-            let y = prefix(&mut r, &mut row, -1, c, &forced);
+            let x = prefix(&mut l, &mut row, 1, c, forced);
+            let y = prefix(&mut r, &mut row, -1, c, forced);
             if matches!(x, Some(V(_))) || matches!(y, Some(V(_))) {
                 break;
             }
@@ -269,7 +280,7 @@ pub(super) fn inconsistent(
     {
         return Ok(true);
     }
-    overlap::inconsistent(eqs, c, &forced, &rows, work)
+    overlap::inconsistent(eqs, c, forced, &rows, work)
 }
 
 #[cfg(test)]
@@ -336,8 +347,8 @@ mod tests {
         ];
         let mut work = Work::new(u64::MAX, None);
         assert!(matches!(
-            inconsistent(&eqs, 10, 97, [false; VARS], &mut work),
-            Ok(false)
+            classify(&eqs, 10, 97, [false; VARS], &mut work),
+            Ok(Some(_))
         ));
     }
 }

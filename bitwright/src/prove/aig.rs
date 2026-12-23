@@ -331,7 +331,7 @@ impl Aig {
         }
     }
 
-    fn mux_children(&self, l: L) -> Option<(L, L, L)> {
+    pub(super) fn mux_children(&self, l: L) -> Option<(L, L, L)> {
         let Node::And(a, b) = self.nodes[(l >> 1) as usize] else {
             return None;
         };

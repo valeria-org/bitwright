@@ -7,6 +7,7 @@
 
 mod arrays;
 mod closure;
+mod guarded;
 mod images;
 mod projection;
 mod symmetry;
@@ -513,6 +514,9 @@ pub(super) fn attempt(
                 retry_trial = true;
                 writes::trial(cx, &order, &mut meter)
             });
+        }
+        if let Some(answer) = guarded::trial(cx, es, &order, cfg, &mut meter, deadline) {
+            return Some(answer);
         }
         if arrays && prove::miter::refute(cx, es, &order, cfg, &mut meter) {
             return Some((prove::IncrementalAnswer::Unsat(vec![0]), None));
