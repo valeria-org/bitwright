@@ -1596,3 +1596,71 @@ fn interrupted_enumeration_is_incomplete() {
     assert_eq!(c.evidence.sampled_cases, 0);
     assert!(!c.evidence.complete);
 }
+
+#[test]
+fn proof_limits_count_widths_and_keep_mode_order() {
+    let source = "bitwright 1;
+        group choose {
+            rule pair<E,S>(x: E + S, r: rm, q: rm) where E <= 11, S <= 53 {
+                fp.mul.r<E,S>(fp.mul.q<E,S>(x,fp.one<E,S>),fp.one<E,S>) => x if fp.not_nan<E,S>(x)
+            }
+            rule back<E,S,F,T>(x: E + S, r: rm, q: rm)
+                where E == 2, F == 3, S >= 11, T >= 11, S <= T {
+                fp.convert.r<F,T,E,S>(fp.convert.q<E,S,F,T>(x)) => x if fp.not_nan<E,S>(x)
+            }
+        }";
+    let p = RuleProgram::compile(source).unwrap();
+    let cfg = CheckConfig::default().with_proofs(2);
+    for (r, wanted) in p.rules().iter().zip([
+        vec![vec![5, 11], vec![8, 24]],
+        vec![vec![2, 11, 3, 11], vec![2, 11, 3, 15]],
+    ]) {
+        let modes = mode_suffixes(r);
+        let rows = admitted_groups(r, modes.len());
+        let select =
+            |cfg: &CheckConfig| proof_assignments(r, &rows, &modes, cfg).collect::<Vec<_>>();
+        let mut expected = Vec::new();
+        for prefix in wanted {
+            for q in 0..5 {
+                for rm in 0..5 {
+                    let mut row = prefix.clone();
+                    row.extend([rm, q]);
+                    expected.push(row);
+                }
+            }
+        }
+        assert_eq!(select(&cfg), expected);
+        let all_narrow = cfg.clone().with_max_exhaustive_width(512);
+        assert!(select(&all_narrow).is_empty());
+    }
+}
+
+#[test]
+fn supplemental_budgets_retain_partial_mode_groups() {
+    let source = "bitwright 1;
+        group choose {
+            rule cases<E,S,F,T>(x: E + S, r: rm, q: rm)
+                where E == 8, S == 9, F == 11, T % 13 == 11, T >= 24, T <= 37 {
+                fp.convert.r<F,T,E,S>(fp.convert.q<E,S,F,T>(x)) => x if fp.not_nan<E,S>(x)
+            }
+            rule rows<E,S,F,T>(x: E + S, r: rm, q: rm) {
+                fp.convert.r<F,T,E,S>(fp.convert.q<E,S,F,T>(x)) => x if fp.not_nan<E,S>(x)
+            }
+        }";
+    let p = RuleProgram::compile(source).unwrap();
+    // Seventeen input bits leave space for eight of the 25 rounding pairs.
+    // With no exhaustive budget the independent row limit leaves eleven.
+    for (r, (bits, limit, count)) in p.rules().iter().zip([(17, 37, 8), (0, 13, 11)]) {
+        let cfg = CheckConfig::default()
+            .with_max_exhaustive_bits(bits)
+            .with_max_exhaustive_width(limit);
+        let modes = mode_suffixes(r);
+        assert_eq!(modes.len(), 25);
+        let mut rows = admitted_groups(r, modes.len());
+        let before = rows.len();
+        assert!(!supplement_widths(r, &cfg, modes.len(), &mut rows));
+        assert_eq!(rows.last().unwrap().count, count);
+        let added: usize = rows[before..].iter().map(|g| g.count).sum();
+        assert_eq!(added, if bits == 0 { 1 << 16 } else { 8 });
+    }
+}

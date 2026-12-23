@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.54.0
+
+- Solve [nested array queries](book/src/smtlib.md#solving) with Boolean or bit-vector outer indices. Compare rows extensionally and return models for later reads. Reuse repeated stores and conditional rows within the current scope.
+- Allow floating-point elements in arrays. Equality of arrays distinguishes the two signs of zero and treats all NaN encodings of the same format as a single value.
+- Simplify projected array comparisons by substituting equal and complementary bits before SAT solving. Preserve defining constraints and check each model on the original words.
+- Improve reasoning about rounded comparisons and conversions through integers. Search bounded floating-point ranges for witnesses and check them against the complete query. Preserve unspecified results for out-of-range conversions.
+- Add `smtlib::rule_assignments` and use it in `bitwright smt`. When standard samples miss all admitted widths, use the rule compiler's validation sample. Explicit `--widths` requests remain exact. Check types once per width tuple and share the rounding-mode combinations across tuples. Select entire width groups for native proofs in one pass.
+- Add nested arrays and floating-point rounding to the [SMT-LIB comparison](compare/README.md#smt-lib-session-comparison).
+
 ## 0.53.0
 
 - Fix stack overflows in model repair for floating-point comparisons and deep expressions. Skip unsupported inverses immediately and undo only changed assignments when a branch fails.

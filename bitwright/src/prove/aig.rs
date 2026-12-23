@@ -312,7 +312,7 @@ impl Aig {
 
     /// The operands of a literal which is structurally an exclusive or. Sharing its inner
     /// gates does not change this identity; encoding still decides which gates may be hidden.
-    fn xor_children(&self, l: L) -> Option<(L, L)> {
+    pub(super) fn xor_children(&self, l: L) -> Option<(L, L)> {
         let Node::And(a, b) = self.nodes[(l >> 1) as usize] else {
             return None;
         };

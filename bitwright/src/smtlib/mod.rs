@@ -38,7 +38,7 @@ mod session;
 mod tests;
 
 pub use import::{Import, import};
-pub use obligation::rule_obligation;
+pub use obligation::{rule_assignments, rule_obligation};
 #[cfg(feature = "prove")]
 pub use session::{Session, Summary, run, run_within};
 

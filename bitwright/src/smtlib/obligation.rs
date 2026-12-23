@@ -10,6 +10,64 @@ use crate::expr::OpCode;
 use crate::rules::eval::{literal as lit_value, width_of};
 use crate::rules::ir::{ConstPred, FactPred, NodeId, RNode, Rule, Sort};
 
+/// Widths and rounding modes for [`rule_obligation`], in the order used by
+/// `bitwright smt`. Each row has the widths in declaration order, then the
+/// rounding-mode indices. The first width varies fastest among widths and
+/// the last rounding mode varies fastest within each width tuple.
+///
+/// `Some(widths)` takes only width values. It returns that tuple with each
+/// admitted combination of rounding modes appended. An empty result
+/// means the tuple has the wrong length, is outside 1..=512, or is inadmissible.
+///
+/// `None` selects all admitted tuples over 8, 32 and 64. If there are none,
+/// it takes up to three from 1..=16, 24, 32, 48, 64, 128, 256 and 512. If
+/// that also fails, it takes up to three from the compiler's validation sample,
+/// including literal width equalities. An empty result means no sample was
+/// admitted. [`RuleProgram::compile`](crate::rules::RuleProgram::compile)
+/// requires at least one such witness.
+///
+/// Each selected tuple gets every rounding-mode combination. The current limits
+/// of four width variables and two mode variables give at most 81 tuples and
+/// 25 rows per tuple. Success on these obligations need not cover every width.
+pub fn rule_assignments(rule: &Rule, widths: Option<&[u16]>) -> Vec<Vec<u16>> {
+    use crate::rules::compile::{for_each_width, with_modes};
+
+    let n = rule.width_vars.len();
+    if let Some(widths) = widths {
+        if widths.len() != n {
+            return Vec::new();
+        }
+        let mut ws = widths.to_vec();
+        ws.resize(n + rule.modes.len(), 0);
+        if !rule.admits(&ws) {
+            return Vec::new();
+        }
+        return with_modes(rule, widths.to_vec());
+    }
+
+    const USUAL: &[u16] = &[8, 32, 64];
+    const OTHER: &[u16] = &[
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 32, 48, 64, 128, 256, 512,
+    ];
+    let mut out = Vec::new();
+    for (domain, cap) in [(Some(USUAL), usize::MAX), (Some(OTHER), 3), (None, 3)] {
+        let mut count = 0;
+        for_each_width(rule, domain, |ws| {
+            // The zero mode suffix suffices for typing. Expand the mode product
+            // only after admission, using the existing SMT output order.
+            if rule.admits(ws) {
+                out.extend(with_modes(rule, ws[..n].to_vec()));
+                count += 1;
+            }
+            count < cap
+        });
+        if !out.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
 /// The obligation of `rule` at `widths` (one per [`Rule::width_vars`], in order, then each of
 /// [`Rule::modes`] as its index in [`RoundingMode::ALL`](crate::fp::RoundingMode::ALL)) as a
 /// complete QF_BV script (QF_BVFP for a rule with floating-point operations): every parameter

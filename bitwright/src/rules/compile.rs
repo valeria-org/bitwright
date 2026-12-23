@@ -2418,7 +2418,7 @@ fn width_domain(vars: usize) -> Vec<u16> {
 
 /// The sampled widths that satisfy the constraints, including any pinned widths outside
 /// [`width_domain`]. Each is followed by all assignments of the rounding-mode variables.
-#[cfg(any(test, feature = "check"))]
+#[cfg(test)]
 pub(crate) fn width_assignments(rule: &Rule) -> Vec<Vec<u16>> {
     let mut out = Vec::new();
     for_each_assignment(rule, |ws| {
@@ -2428,11 +2428,13 @@ pub(crate) fn width_assignments(rule: &Rule) -> Vec<Vec<u16>> {
     out
 }
 
-/// Calls `f` on each of [`width_assignments`] in turn, without collecting them, until it
+/// Calls `f` on each sampled assignment in turn, without collecting them, until it
 /// returns `false`.
 #[cfg(any(test, feature = "check"))]
 pub(crate) fn for_each_assignment(rule: &Rule, mut f: impl FnMut(&[u16]) -> bool) {
-    for_each_width(rule, |ws| each_mode(rule.width_vars.len(), ws, &mut f));
+    for_each_width(rule, None, |ws| {
+        each_mode(rule.width_vars.len(), ws, &mut f)
+    });
 }
 
 /// The first mode variable varies fastest, just like the first width.
@@ -2458,7 +2460,7 @@ fn assignment_count(rule: &Rule) -> u64 {
         (width_domain(n).len() as u64).pow(n as u32)
     } else {
         let mut count = 0;
-        for_each_width(rule, |_| {
+        for_each_width(rule, None, |_| {
             count += 1;
             true
         });
@@ -2484,7 +2486,13 @@ fn fixed_width(c: &WCons) -> Option<(usize, i64)> {
 
 /// All width expressions and constraints refer only to the initial width
 /// slots. The callback may change the mode suffix, which does not affect typing.
-fn for_each_width(rule: &Rule, mut f: impl FnMut(&mut [u16]) -> bool) {
+/// With an explicit domain, skip even a pinned width outside it. Without one,
+/// use the validation sample on free axes and allow any valid pinned width.
+pub(crate) fn for_each_width(
+    rule: &Rule,
+    domain: Option<&[u16]>,
+    mut f: impl FnMut(&mut [u16]) -> bool,
+) {
     let n = rule.width_vars.len();
     let mut cur = vec![0; n + rule.modes.len()];
     for (slot, value) in rule.constraints.iter().filter_map(fixed_width) {
@@ -2492,11 +2500,22 @@ fn for_each_width(rule: &Rule, mut f: impl FnMut(&mut [u16]) -> bool) {
             return;
         }
         cur[slot] = value as u16;
+        if domain.is_some_and(|d| !d.contains(&cur[slot])) {
+            return;
+        }
     }
     // Keep the original domain and order on free axes. Checking every constraint
     // below also rejects contradictory pins. A fully pinned rule visits one tuple.
     let mut free: Vec<_> = (0..n).filter(|&i| cur[i] == 0).map(|i| (i, 0)).collect();
-    let domain = width_domain(n);
+    let sample;
+    let domain = match domain {
+        Some([]) => return,
+        Some(d) => d,
+        None => {
+            sample = width_domain(n);
+            &sample
+        }
+    };
     for &(slot, _) in &free {
         cur[slot] = domain[0];
     }
@@ -2556,7 +2575,7 @@ fn validate_widths(
     parts.extend(rule.guard);
     parts.extend(rule.lets.iter().map(|l| l.value));
     let mut failure = None;
-    for_each_width(rule, |ws| {
+    for_each_width(rule, None, |ws| {
         if well_formed(rule.lhs, ws, true).is_err() {
             return true;
         }

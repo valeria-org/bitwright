@@ -16,7 +16,9 @@ use crate::hash::{IdMap, IdSet};
 use crate::{Context, Expr, prove};
 
 mod affine;
+mod chain;
 mod interval;
+mod project;
 
 enum Trial {
     Conflict,
@@ -336,7 +338,12 @@ struct Test {
     op: FpOp,
     asserted: bool,
 }
-fn check(cx: &Context, es: &[Expr], meter: &mut Meter<'_>) -> Option<Trial> {
+fn check(
+    cx: &Context,
+    es: &[Expr],
+    meter: &mut Meter<'_>,
+    deferred: Option<&mut Vec<Test>>,
+) -> Option<Trial> {
     let mut stack: Vec<_> = es.iter().map(|e| (e.index(), true)).collect();
     let mut seen = IdSet::default();
     let mut limits = Bounds::default();
@@ -415,6 +422,13 @@ fn check(cx: &Context, es: &[Expr], meter: &mut Meter<'_>) -> Option<Trial> {
     let proposal = affine::attempt(&mut proof, &tests);
     if matches!(proposal, Some(Trial::Conflict)) || interval::conflict(&mut proof, &tests) {
         Some(Trial::Conflict)
+    } else if let Some(deferred) = deferred {
+        // Keep the comparisons already collected, without another DAG
+        // walk. A projected refutation never consumes model proposals.
+        *deferred = tests;
+        chain::boundary(&mut proof, deferred, es)
+            .map(Trial::Candidate)
+            .or(proposal)
     } else {
         proposal
     }
@@ -425,6 +439,7 @@ fn analyze(
     es: &[Expr],
     cfg: &mut prove::Config,
     deadline: Option<Deadline<'_>>,
+    deferred: &mut Vec<Test>,
 ) -> Option<Trial> {
     if !cfg.simplify || cfg.certificate || cfg.strict || cfg.proved_words || es.len() > MAX_ATOMS {
         return None;
@@ -450,7 +465,7 @@ fn analyze(
         return None;
     }
     let mut meter = Meter::new(cfg.simplify_budget, deadline);
-    let result = check(cx, es, &mut meter);
+    let result = check(cx, es, &mut meter, Some(deferred));
     cfg.simplify_budget = cfg.simplify_budget.saturating_sub(&meter.spent);
     result
 }
@@ -461,18 +476,43 @@ pub(super) fn trial(
     cfg: &mut prove::Config,
     deadline: Option<Deadline<'_>>,
 ) -> Result<Option<prove::IncrementalAnswer>, crate::Error> {
-    match analyze(cx, es, cfg, deadline) {
-        Some(Trial::Conflict) => Ok(Some(prove::IncrementalAnswer::Unsat(
-            (0..es.len()).collect(),
-        ))),
-        Some(Trial::Candidate(m)) => {
-            let m = super::complete(cx, es, &m)?;
-            if super::holds_with_arrays_until(cx, es, &m, &[], deadline)? == Some(true) {
-                return Ok(Some(prove::IncrementalAnswer::Sat(m)));
-            }
-            Ok(None)
+    let mut deferred = Vec::new();
+    let candidate = match analyze(cx, es, cfg, deadline, &mut deferred) {
+        Some(Trial::Conflict) => {
+            return Ok(Some(prove::IncrementalAnswer::Unsat(
+                (0..es.len()).collect(),
+            )));
         }
-        None => Ok(None),
+        Some(Trial::Candidate(m)) => Some(m),
+        None => chain::attempt(cx, es, cfg, deadline),
+    };
+    if let Some(m) = candidate
+        && let Some(sat) = replay(cx, es, m, deadline)?
+    {
+        return Ok(Some(sat));
+    }
+    if project::conflict(cx, es, cfg, deadline) {
+        return Ok(Some(prove::IncrementalAnswer::Unsat(
+            (0..es.len()).collect(),
+        )));
+    }
+    if let Some(m) = chain::bounded(cx, es, &deferred, cfg, deadline) {
+        return replay(cx, es, m, deadline);
+    }
+    Ok(None)
+}
+
+fn replay(
+    cx: &mut Context,
+    es: &[Expr],
+    model: prove::Model,
+    deadline: Option<Deadline<'_>>,
+) -> Result<Option<prove::IncrementalAnswer>, crate::Error> {
+    let m = super::complete(cx, es, &model)?;
+    if super::holds_with_arrays_until(cx, es, &m, &[], deadline)? == Some(true) {
+        Ok(Some(prove::IncrementalAnswer::Sat(m)))
+    } else {
+        Ok(None)
     }
 }
 
@@ -483,7 +523,10 @@ fn conflict(
     cfg: &mut prove::Config,
     deadline: Option<Deadline<'_>>,
 ) -> bool {
-    matches!(analyze(cx, es, cfg, deadline), Some(Trial::Conflict))
+    matches!(
+        analyze(cx, es, cfg, deadline, &mut Vec::new()),
+        Some(Trial::Conflict)
+    )
 }
 
 // Sample adjacent significands near explicit bounds. Values near zero or
@@ -640,16 +683,50 @@ mod tests {
         for rm in RoundingMode::ALL {
             let wide = gap(&mut cx, f, rm, 0x3f80_0000, 0x3800_0000)?;
             assert!(conflict(&cx, &wide, &mut prove::Config::default(), None));
+            // Toward zero, addition and subtraction of finite numbers
+            // stay finite even on overflow. The full-box enclosure can
+            // prove the largest finite tolerance in this mode alone.
+            // One step lower, (-max, -max, max) has delta exactly max.
+            let saturated = gap(&mut cx, f, rm, 0x7f7f_ffff, 0x7f7f_ffff)?;
+            assert_eq!(
+                conflict(&cx, &saturated, &mut prove::Config::default(), None),
+                rm == RoundingMode::Rtz,
+                "{rm:?}",
+            );
             for (bound, tolerance) in [
                 (0x3f80_0000, 0),
-                (0x7f7f_ffff, 0x7f7f_ffff),
+                (0x7f7f_ffff, 0x7f7f_fffe),
                 (0x7f80_0000, 0x7f7f_ffff),
                 (0x7fc0_0000, 0x7f7f_ffff),
             ] {
                 let es = gap(&mut cx, f, rm, bound, tolerance)?;
-                assert!(!conflict(&cx, &es, &mut prove::Config::default(), None));
+                assert!(
+                    !conflict(&cx, &es, &mut prove::Config::default(), None),
+                    "{rm:?} bound={bound:x} tolerance={tolerance:x}",
+                );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_saturation_witness_replays_the_complete_question() -> Result<(), Error> {
+        let mut cx = Context::new();
+        let mut es = gap(
+            &mut cx,
+            FpFormat::F32,
+            RoundingMode::Rtz,
+            0x7f7f_ffff,
+            0x7f7f_fffe,
+        )?;
+        let Some(prove::IncrementalAnswer::Sat(m)) =
+            trial(&mut cx, &es, &mut prove::Config::default(), None)?
+        else {
+            panic!("expected a finite overflow witness");
+        };
+        assert!(cx.eval(&es, &m[..])?.iter().all(|v| !v.is_zero()));
+        es.push(cx.bool(false)?);
+        assert!(trial(&mut cx, &es, &mut prove::Config::default(), None)?.is_none());
         Ok(())
     }
 

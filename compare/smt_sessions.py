@@ -846,6 +846,81 @@ def root_sessions():
         ], "sus")
 
 
+def row_sessions():
+    """Compare nested stores and distinguish equality of arrays from fp.eq."""
+    for width in (1, 2, 8, 32):
+        index = f"(_ BitVec {width})"
+        for elem in ("Bool", "(_ BitVec 8)"):
+            # Only address j changes. If i and j coincide, a already has
+            # the row being stored and the asserted difference is impossible.
+            row = f"(Array Bool {elem})"
+            kind = "bits" if elem == "Bool" else "bytes"
+            yield Session(f"update-{kind}-{width}", "ALL", [
+                f"(declare-const a (Array {index} {row}))",
+                f"(declare-const r {row})",
+                f"(declare-const i {index})",
+                f"(declare-const j {index})",
+                "(assert (= (select a i) r))",
+                "(assert (distinct a (store a j r)))",
+                "(check-sat)", "(push 1)",
+                "(assert (= i j))", "(check-sat)", "(pop 1)",
+                "(check-sat)",
+            ], "sus")
+        for eb, sb in ((5, 11), (8, 24)):
+            # Opposite signs of zero compare equal under fp.eq. The cells
+            # are different floating-point values under array equality.
+            fp = f"(_ FloatingPoint {eb} {sb})"
+            yield Session(f"zero-rows-{eb}-{sb}-{width}", "ALL", [
+                f"(declare-const a (Array {index} (Array Bool {fp})))",
+                f"(declare-const i {index})",
+                "(define-const r (Array Bool " + fp + ") (select a i))",
+                f"(define-const x {fp} (select r false))",
+                f"(define-const y {fp} (_ -zero {eb} {sb}))",
+                f"(assert (= x (_ +zero {eb} {sb})))",
+                "(assert (fp.eq x y))",
+                "(check-sat)", "(push 1)",
+                "(assert (= a (store a i (store r false y))))",
+                "(check-sat)", "(pop 1)", "(check-sat)",
+            ], "sus")
+
+
+def rounded_sessions():
+    """Signed halfway cases and products on short floating-point intervals."""
+    for mode in ("RNE", "RNA", "RTP", "RTN", "RTZ"):
+        for sign in (-1, 1):
+            # Two and three bracket the exact magnitude. Select three
+            # only on a tie away from zero or a directed step away.
+            away = mode in ("RNA", "RTP" if sign == 1 else "RTN")
+            value = (3 if away else 2) * sign
+            half = "(/ 5 2)" if sign == 1 else "(- (/ 5 2))"
+            yield Session(f"halfway-{mode}-{sign}", "ALL", [
+                "(declare-const x Float32)",
+                f"(assert (= x ((_ to_fp 8 24) RNE {half})))",
+                f"(define-const i (_ BitVec 8) ((_ fp.to_sbv 8) {mode} x))",
+                "(check-sat)", "(push 1)",
+                f"(assert (distinct i {bv(value % 256, 8)}))",
+                "(check-sat)", "(pop 1)",
+                f"(assert (= i {bv(value % 256, 8)}))", "(check-sat)",
+            ], "sus")
+        for eb, sb in ((5, 11), (8, 24)):
+            # The next float above one has square > 1 in every mode.
+            # The strict bound then forces x to this unique successor.
+            bits = eb + sb
+            first = (2 ** (eb - 1) - 1) << (sb - 1)
+            one = f"((_ to_fp {eb} {sb}) {bv(first, bits)})"
+            next_up = f"((_ to_fp {eb} {sb}) {bv(first + 1, bits)})"
+            yield Session(f"successor-{mode}-{bits}", "QF_BVFP", [
+                f"(declare-const x (_ FloatingPoint {eb} {sb}))",
+                f"(assert (fp.leq {one} x))",
+                f"(assert (fp.leq x {next_up}))",
+                f"(assert (fp.lt {one} (fp.mul {mode} x x)))",
+                "(check-sat)", "(push 1)",
+                f"(assert (distinct x {next_up}))",
+                "(check-sat)", "(pop 1)", "(check-sat)",
+            ], "sus")
+
+
+
 def layout_sessions():
     """Interior runs and repeated variables in a unary context."""
     context = [f"(declare-const {v} String)" for v in "uvwxzy"]
@@ -1276,7 +1351,7 @@ def main():
     parser.add_argument("--z3", help="Optional reference executable")
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--timeout", type=float, default=5)
-    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "scheduling", "discrete", "closure", "memory", "real-products", "numeric", "quadratic", "datatypes", "strings", "circuits", "extensions", "ufdt", "roots", "layouts", "all"], default="default")
+    parser.add_argument("--suite", choices=["default", "arithmetic", "functions", "arrays", "mixed", "capacity", "nonlinear", "division", "scheduling", "discrete", "closure", "memory", "real-products", "numeric", "quadratic", "datatypes", "strings", "circuits", "extensions", "ufdt", "roots", "layouts", "rows", "rounded", "all"], default="default")
     parser.add_argument("--cpu", action="store_true", help="Use child process CPU seconds on Linux")
     parser.add_argument("--jsonl", type=Path)
     args = parser.parse_args()
@@ -1329,6 +1404,10 @@ def main():
         cases.extend(root_sessions())
     if args.suite in ("layouts", "all"):
         cases.extend(layout_sessions())
+    if args.suite in ("rows", "all"):
+        cases.extend(row_sessions())
+    if args.suite in ("rounded", "all"):
+        cases.extend(rounded_sessions())
     commands = {"candidate": [args.candidate, "solve"]}
     if args.baseline:
         commands["baseline"] = [args.baseline, "solve"]

@@ -54,6 +54,7 @@ fn retain_query_terms<N: Clone + Eq + std::hash::Hash>(
 use core::fmt::{self, Write};
 
 use super::import::arithmetic::Work;
+use super::import::rows::Shape as RowShape;
 use super::import::wide_arrays::{Part, Shape as WideShape, Validation};
 use super::import::{
     AppFunction, ArraySort, CellSort, Env, EnvMark, Sort, State, Sx, Tok, Val, check,
@@ -417,7 +418,9 @@ impl<'a> Session<'a> {
             let issued = self.env.arithmetic.as_ref().map_or(0, |t| t.issued_names());
             let said = self.command(&sx, top);
             if said.is_ok()
-                && (self.env.arithmetic.is_some() || self.env.wide_arrays.query_read)
+                && (self.env.arithmetic.is_some()
+                    || self.env.wide_arrays.query_read
+                    || self.env.rows.in_use())
                 && sx
                     .list(top)
                     .and_then(|k| k.first())
@@ -700,6 +703,15 @@ impl<'a> Session<'a> {
                         );
                     }
                 }
+                for (name, at, shape) in self.env.rows.symbols.clone() {
+                    let value = self.rows_text(at, shape)?;
+                    let _ = write!(
+                        text,
+                        "\n  (define-fun {} () {} {value})",
+                        Symbol(&name),
+                        SortText(Sort::Rows(shape), &self.env.sort_journal)
+                    );
+                }
                 for (name, at, shape) in self.env.wide_arrays.symbols.clone() {
                     let value = self.wide_array_text(at, shape)?;
                     let _ = write!(
@@ -741,6 +753,7 @@ impl<'a> Session<'a> {
                         val,
                         Val::Wide(..)
                             | Val::ArrNode(..)
+                            | Val::Rows(..)
                             | Val::WideArray(..)
                             | Val::Arithmetic(_)
                             | Val::Abstract(..)
@@ -832,6 +845,11 @@ impl<'a> Session<'a> {
                         let (limbs, tail) = values.split_at(count);
                         values = tail;
                         let value = Self::literal(limbs);
+                        parts.push(format!("({} {value})", sx.text(t)));
+                        continue;
+                    }
+                    if let Val::Rows(at, shape) = val {
+                        let value = self.rows_text(at, shape)?;
                         parts.push(format!("({} {value})", sx.text(t)));
                         continue;
                     }
@@ -1061,6 +1079,38 @@ impl<'a> Session<'a> {
             text.extend(bits.iter().rev().map(|&b| if b { '1' } else { '0' }));
         }
         text
+    }
+
+    fn rows_text(&mut self, at: u32, shape: RowShape) -> Result<String, Error> {
+        let mut state = State::new(self.cx, &mut self.env);
+        state.model = Some(&self.solver);
+        let rows = state.model_rows(shape, at)?;
+        let missing = || Error::Unsupported("no array model".into());
+        let default = self
+            .array_text(rows.default, shape.row)?
+            .ok_or_else(missing)?;
+        let mut entries = Vec::new();
+        for (index, row) in rows.entries {
+            let value = self.array_text(row, shape.row)?.ok_or_else(missing)?;
+            if value != default {
+                entries.push((index, value));
+            }
+        }
+        let names = &self.env.sort_journal;
+        let mut result = "(store ".repeat(entries.len());
+        let _ = write!(
+            result,
+            "((as const {}) {default})",
+            SortText(Sort::Rows(shape), names)
+        );
+        for (key, value) in entries {
+            let _ = write!(
+                result,
+                " {} {value})",
+                Value(shape.index.sort(), &key, names)
+            );
+        }
+        Ok(result)
     }
 
     fn wide_array_text(&mut self, at: u32, shape: WideShape) -> Result<String, Error> {
@@ -1353,6 +1403,15 @@ impl<'a> Session<'a> {
         let mut rest = values.as_slice();
         let names = &self.env.sort_journal;
         let default = match uf.result {
+            Sort::Rows(shape) => {
+                let zero = BitVec::zero(shape.row.element.width());
+                format!(
+                    "((as const {}) ((as const {}) {}))",
+                    SortText(uf.result, names),
+                    SortText(Sort::Array(shape.row), names),
+                    Value(shape.row.element.sort(), &zero, names)
+                )
+            }
             Sort::WideArray(shape) => {
                 let zero = match shape.element {
                     Part::Native(cell) => {
@@ -1382,6 +1441,7 @@ impl<'a> Session<'a> {
         let mut arrays = std::collections::HashMap::new();
         let mut text = |value: Val, sort| -> Result<String, Error> {
             match value {
+                Val::Rows(i, shape) => self.rows_text(i, shape),
                 Val::WideArray(i, shape) => self.wide_array_text(i, shape),
                 Val::ArrNode(arr, shape) => {
                     // The same native node can encode Bool and BV1 arrays.
@@ -1491,12 +1551,12 @@ impl<'a> Session<'a> {
             return Ok(Some(text));
         }
 
-        if uf
-            .params
-            .iter()
-            .chain([&uf.result])
-            .any(|s| matches!(s, Sort::Array(_) | Sort::Wide(_) | Sort::WideArray(_)))
-        {
+        if uf.params.iter().chain([&uf.result]).any(|s| {
+            matches!(
+                s,
+                Sort::Rows(_) | Sort::Array(_) | Sort::Wide(_) | Sort::WideArray(_)
+            )
+        }) {
             let body = self.composite_body(name, &uf)?;
             return Ok(Some(format!(
                 "(define-fun {} ({params_str}) {ret_str} {body})",
@@ -1649,6 +1709,12 @@ impl fmt::Display for SortText<'_> {
                 "(Array {} {})",
                 SortText(shape.index.sort(), self.1),
                 SortText(shape.element.sort(), self.1)
+            ),
+            Sort::Rows(shape) => write!(
+                f,
+                "(Array {} {})",
+                SortText(shape.index.sort(), self.1),
+                SortText(Sort::Array(shape.row), self.1)
             ),
             Sort::Array(shape) => write!(
                 f,

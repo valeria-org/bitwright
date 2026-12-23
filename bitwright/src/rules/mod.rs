@@ -49,7 +49,7 @@ pub fn builtin_sources() -> [(&'static str, &'static str, &'static str); 2] {
     ]
 }
 
-#[cfg(any(test, feature = "check"))]
+#[cfg(test)]
 pub(crate) use compile::width_assignments;
 
 /// Options for [`RuleProgram::compile_with`].

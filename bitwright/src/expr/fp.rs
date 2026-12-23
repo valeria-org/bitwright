@@ -67,7 +67,30 @@ impl Context {
         if let Some(i) = self.fp_identity(d, &kids[..args.len()])? {
             return Ok(i);
         }
-        let (aux, attr) = d.encode();
+        // A lossless conversion has the same result under all five
+        // rounding modes. Keep the conversion itself so NaN payloads
+        // still become the format's canonical NaN. A symbolic mode
+        // then selects five identical nodes and the select disappears.
+        let op = match d.op {
+            FpOp::Convert { to, .. } if d.format.eb() <= to.eb() && d.format.sb() <= to.sb() => {
+                FpOp::Convert {
+                    to,
+                    rm: RoundingMode::Rne,
+                }
+            }
+            FpOp::FromSInt(_) | FpOp::FromUInt(_) => {
+                let signed = matches!(d.op, FpOp::FromSInt(_));
+                if !Self::exact_int_fit(d.format, signed, u32::from(self.wid(kids[0]))) {
+                    d.op
+                } else if signed {
+                    FpOp::FromSInt(RoundingMode::Rne)
+                } else {
+                    FpOp::FromUInt(RoundingMode::Rne)
+                }
+            }
+            op => op,
+        };
+        let (aux, attr) = Desc { op, ..d }.encode();
         let mut n = Node::new(kind.opcode(), d.width(), kids[0], kids[1], kids[2]);
         n.aux = aux;
         if kind == Kind::Convert {
@@ -257,7 +280,7 @@ impl Context {
                         &[a0, b0],
                     )?)
                 } else {
-                    None
+                    self.fp_threshold(d, k)?
                 }
             }
             // Already integral: a rounded value; or a converted integer (exact, or rounded to a
@@ -357,6 +380,67 @@ impl Context {
             _ => None,
         };
         Ok(r)
+    }
+
+    /// Compare a lossless widening against a constant in the original
+    /// format. For x in that format, x < c iff x < ceil(c), whereas
+    /// x ≤ c iff x ≤ floor(c). Swapping the operands swaps the rounding
+    /// directions. This includes infinities, underflow to signed zero,
+    /// and unordered NaNs. Equality additionally needs c to be exact.
+    fn fp_threshold(&mut self, d: Desc, k: &[u32]) -> Result<Option<u32>, Error> {
+        use super::OpCode::{FConvert, FRound};
+        let i = usize::from(!matches!(self.node(k[0]).op, FConvert | FRound));
+        let x = self.node(k[i]);
+        if !matches!(x.op, FConvert | FRound) {
+            return Ok(None);
+        }
+        let Some(c) = self.const_val(k[1 - i]) else {
+            return Ok(None);
+        };
+        let Some(inner) = self.fp_desc(k[i]) else {
+            return Ok(None);
+        };
+        let (from, to) = (inner.format, d.format);
+        // Keep this a local rewrite. Rebuilding the comparison must not
+        // recurse through arbitrarily many casts, rounds or sign flips.
+        if matches!(self.node(x.a).op, FConvert | FRound) || self.fneg_of(from, x.a).is_some() {
+            return Ok(None);
+        }
+        if x.op == FRound && from == to {
+            // Every nonintegral float has magnitude below 2^(p-1).
+            // Neither it nor its rounded value can reach a finite
+            // threshold of magnitude >= 2^p. In such a format, rounding
+            // to an integer cannot overflow. NaNs stay unordered.
+            let exp = c.extract((from.sb() - 1) as u16, Width::new(from.eb() as u16)?)?;
+            let bias = (1u64 << (from.eb() - 1)) - 1;
+            if exp
+                .to_u64()
+                .is_some_and(|e| e >= bias + u64::from(from.sb()) && e <= bias * 2)
+            {
+                let mut args = [k[0], k[1]];
+                args[i] = x.a;
+                return Ok(Some(self.c_fp(d, &args)?));
+            }
+            return Ok(None);
+        }
+        if !matches!(inner.op, FpOp::Convert { to: f, .. } if f == to)
+            || from == to
+            || from.eb() > to.eb()
+            || from.sb() > to.sb()
+        {
+            return Ok(None);
+        }
+        let rm = match (d.op, i) {
+            (FpOp::Lt, 0) | (FpOp::Le, 1) => RoundingMode::Rtp,
+            _ => RoundingMode::Rtn,
+        };
+        let projected = to.convert(from, rm, &c)?;
+        if d.op == FpOp::Eq && from.convert(to, RoundingMode::Rne, &projected)? != c {
+            return Ok(Some(self.mk_const(&BitVec::from_bool(false))?));
+        }
+        let mut args = [x.a; 2];
+        args[1 - i] = self.mk_const(&projected)?;
+        Ok(Some(self.c_fp(Desc { format: from, ..d }, &args)?))
     }
 
     /// Whether every `m`-bit signed or unsigned integer is exactly representable in `f`.

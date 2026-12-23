@@ -12,10 +12,12 @@
 //! replay the resulting model against the original assertions in
 //! `solve::equality`. Never use such a restricted search to refute.
 
+mod aliases;
+
 use super::{
     Blaster, Config, IncrementalAnswer,
     aig::{Aig, Cnf, FALSE, L, TRUE},
-    blast, model_word, sat,
+    blast, sat,
 };
 use crate::{
     BitVec, ConcreteArray, Context, Expr, SymbolId,
@@ -107,16 +109,22 @@ impl Projection {
         order: &[u32],
         cnf: &Cnf,
         solution: &[bool],
+        reduced: Option<&aliases::Reduced>,
         meter: &mut Meter<'_>,
     ) -> Option<(IncrementalAnswer, Option<crate::ArrayModel>)> {
         // A definition can remove the last use of a gate from the CNF.
         // Re-evaluate the whole projected DAG to recover such array cells.
         meter.charge(Counter::PassWork, 2 * b.g.len() as u64).ok()?;
-        let inputs: Vec<_> = (0..b.g.len())
-            .filter(|&j| b.g.is_input(j))
+        let graph = reduced.map_or(&b.g, |r| &r.graph);
+        let inputs: Vec<_> = (0..graph.len())
+            .filter(|&j| graph.is_input(j))
             .map(|j| cnf.value((j as u32) << 1, solution))
             .collect();
-        let values = b.g.eval_all(|k| inputs[k as usize]);
+        let mut values = graph.eval_all(|k| inputs[k as usize]);
+        if let Some(r) = reduced {
+            meter.charge(Counter::PassWork, b.g.len() as u64).ok()?;
+            values = r.lift(&values);
+        }
         let mut words = Vec::new();
         let mut arrays = Vec::new();
         for &id in order {
@@ -131,12 +139,14 @@ impl Projection {
                             .ok()?;
                         self.lift(width, &values, |lane| lane.payloads.get(&id).copied())?
                     } else {
-                        model_word(
-                            cnf,
-                            solution,
-                            width,
-                            b.bits.get(&id).map(Vec::as_slice).unwrap_or_default(),
-                        )
+                        let bits = b.bits.get(&id).map(Vec::as_slice).unwrap_or_default();
+                        let mut limbs = [0; crate::value::wide::MAX_LIMBS];
+                        for (j, &l) in bits.iter().enumerate() {
+                            if Aig::value(&values, l) {
+                                limbs[j / 64] |= 1 << (j % 64);
+                            }
+                        }
+                        BitVec::wrapping_from_limbs(width, &limbs)
                     };
                     words.push((b.cx.symbol_key(SymbolId(n.a))?.clone(), value));
                 }
@@ -717,9 +727,30 @@ pub(crate) fn attempt(
             .charge(Counter::NodeVisits, b.symbols.len() as u64)
             .ok()?;
     }
+    // Preserve native control phases in candidate-only search. On a
+    // replicated graph with little room for restarts, changing the order
+    // of shared inputs can consume the whole conflict allowance.
+    // A completed fold visits each root, scans every nonconstant
+    // node twice for its dependencies, then rebuilds every node.
+    // Do not spend the remaining model recovery budget on an attempt
+    // that cannot finish even the first pass.
+    let minimum = 3 * b.g.len() - 2 + projection.roots.len();
+    let reduced = if projection.can_refute
+        && (projection.lanes.len() == 1 || limits.conflicts >= 256)
+        && meter.left_in(|b| b.node_visits) >= minimum as u64
+    {
+        let trial = aliases::reduce(&b.g, &projection.roots, cap, meter);
+        meter.deadline_now().ok()?;
+        trial
+    } else {
+        None
+    };
+    let (graph, roots) = reduced
+        .as_ref()
+        .map_or((&b.g, &projection.roots), |r| (&r.graph, &r.roots));
     let mut solver = sat::Solver::new();
-    let mut cnf = Cnf::encode(&b.g, &projection.roots, &mut solver, false);
-    for &root in &projection.roots {
+    let mut cnf = Cnf::encode(graph, roots, &mut solver, false);
+    for &root in roots {
         cnf.assert(root, &mut solver);
     }
     if !projection.can_refute {
@@ -748,7 +779,9 @@ pub(crate) fn attempt(
         sat::Answer::Unsat if projection.can_refute => {
             Some((IncrementalAnswer::Unsat((0..es.len()).collect()), None))
         }
-        sat::Answer::Sat(bits) => projection.witness(&b, order, &cnf, &bits, meter),
+        sat::Answer::Sat(bits) => {
+            projection.witness(&b, order, &cnf, &bits, reduced.as_ref(), meter)
+        }
         _ => None,
     }
 }

@@ -591,6 +591,24 @@ fn smt_never_checks_nothing_quietly() {
 }
 
 #[test]
+fn smt_falls_back_to_compiler_widths_only_without_explicit_widths() {
+    let path = file(
+        "sparse.bwr",
+        "bitwright 1;\ngroup g {\n    rule r<W>(x: W) where W == 37 { x | 0 => x }\n}\n",
+    );
+    let (code, out, err) = run(&["smt", &path]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("; g::r at W = 37"), "{out}");
+    assert_eq!(out.matches("(check-sat)").count(), 1);
+    let (code, explicit, _) = run(&["smt", &path, "--widths", "37"]);
+    assert_eq!(code, 0);
+    assert_eq!(explicit, out);
+    let (code, skipped, _) = run(&["smt", &path, "--widths", "32"]);
+    assert_eq!(code, 1);
+    assert!(skipped.contains("SKIPPED g::r"), "{skipped}");
+}
+
+#[test]
 fn a_double_dash_ends_the_options() {
     let (code, out, err) = run(&["simplify", "--width", "8", "--", "--x"]);
     assert_eq!(code, 0, "{err}");

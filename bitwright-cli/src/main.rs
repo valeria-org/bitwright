@@ -60,8 +60,8 @@ commands:
         print each rule's soundness obligation as SMT-LIB 2.6, separated by (reset), for
         example `bitwright smt rules.bwr | z3 -in` or `| bitwuzla`: every answer must be
         `unsat`. --widths gives one width per width variable of the rules; without it, every
-        admitted assignment of 8, 32 and 64 (or, for a rule admitted at none of those, three
-        other admitted ones).
+        admitted assignment of 8, 32 and 64. If none apply, try up to three from common
+        widths, then the compiler sample if necessary. Include every rounding mode.
         A rule with no obligation prints a SKIPPED line a solver echoes, and exits 1.
   catalog [<file.bwr>]
         a Markdown catalog of the rules (the built-in rules without a file).
@@ -488,79 +488,6 @@ fn lint(rest: &[String]) -> Result<String, Fail> {
     Ok(out)
 }
 
-/// `widths` followed by each assignment of the rule's rounding-mode variables (an index in
-/// `RoundingMode::ALL` each).
-fn with_modes(rule: &Rule, widths: &[u16]) -> Vec<Vec<u16>> {
-    let mut out = vec![widths.to_vec()];
-    for _ in &rule.modes {
-        out = out
-            .into_iter()
-            .flat_map(|ws| {
-                (0..bitwright::fp::RoundingMode::ALL.len() as u16).map(move |m| {
-                    let mut v = ws.clone();
-                    v.push(m);
-                    v
-                })
-            })
-            .collect();
-    }
-    out
-}
-
-/// Every assignment of `domain` to the rule's width variables that the rule admits (each with
-/// every rounding mode of its mode variables), in order, at most `cap` width assignments.
-fn admitted_over(rule: &Rule, domain: &[u16], cap: usize) -> Vec<Vec<u16>> {
-    let n = rule.width_vars.len();
-    let mut out = Vec::new();
-    let mut found = 0;
-    let mut idx = vec![0usize; n];
-    loop {
-        let ws: Vec<u16> = idx.iter().map(|&i| domain[i]).collect();
-        let admitted: Vec<Vec<u16>> = with_modes(rule, &ws)
-            .into_iter()
-            .filter(|w| rule.admits(w))
-            .collect();
-        if !admitted.is_empty() {
-            out.extend(admitted);
-            found += 1;
-            if found >= cap {
-                return out;
-            }
-        }
-        let mut k = 0;
-        loop {
-            if k == n {
-                return out;
-            }
-            idx[k] += 1;
-            if idx[k] < domain.len() {
-                break;
-            }
-            idx[k] = 0;
-            k += 1;
-        }
-    }
-}
-
-/// The width assignments to prove `rule` at: the given one, or every admitted assignment of
-/// 8, 32 and 64, or (for a rule admitted at none of those) the first three admitted ones over
-/// widths 1..=16 and a few wide ones.
-fn assignments(rule: &Rule, given: Option<&[u16]>) -> Vec<Vec<u16>> {
-    if let Some(g) = given {
-        return with_modes(rule, g)
-            .into_iter()
-            .filter(|w| rule.admits(w))
-            .collect();
-    }
-    let usual = admitted_over(rule, &[8, 32, 64], usize::MAX);
-    if !usual.is_empty() {
-        return usual;
-    }
-    let mut domain: Vec<u16> = (1..=16).collect();
-    domain.extend([24, 32, 48, 64, 128, 256, 512]);
-    admitted_over(rule, &domain, 3)
-}
-
 fn solve(rest: &[String]) -> Result<String, Fail> {
     let a = Args::parse(
         rest,
@@ -826,7 +753,7 @@ fn smt(rest: &[String]) -> Result<String, Fail> {
     let mut count = 0;
     let mut skipped = Vec::new();
     for rule in rules {
-        let ws = assignments(rule, widths.as_deref());
+        let ws = smtlib::rule_assignments(rule, widths.as_deref());
         if ws.is_empty() {
             // A solver echoes this instead of answering, so a pipeline that expects only
             // `unsat` sees it.

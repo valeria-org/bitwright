@@ -131,7 +131,11 @@ variable bound outside the annotation.
   names preserves every clause, including the assumptions. An unfinished
   search leaves the question to the ordinary equality solver.
 - **Arrays** (`QF_AX` and `QF_ABV`). Indices and elements may be Boolean,
-  bit-vector or declared sorts. The session handles `select`, `store`,
+  bit-vector or declared sorts. Elements can also be floating-point values.
+  For example, `(Array Bool Float32)` has two single-precision cells. Equality
+  of arrays uses SMT-LIB value equality. Two NaNs of the same format are
+  equal, and `+0` and `-0` are distinct. Use `fp.eq` on selected cells for
+  floating-point comparison. The session handles `select`, `store`,
   equality, `distinct` and `ite`. Extensional equality requires agreement
   at every relevant index. Disequality needs a witness where the two
   arrays differ. A constant array written with `as const` needs a Boolean
@@ -154,6 +158,36 @@ variable bound outside the annotation.
   an implication requiring them to agree. A candidate has to pass
   the original full-width constraints. Failure to find a candidate
   leaves the question open for the regular solver.
+
+  A session can also use an array of rows. The outer index must be Boolean
+  or a bit-vector of at most 512 bits. The row is a native array, so it can
+  have a declared index sort or floating-point elements. For example, the
+  following check is unsatisfiable. At equal indices the stored row is
+  already present, and every other row stays unchanged.
+
+  ```smt2
+  (define-sort Row () (Array Bool (_ BitVec 8)))
+  (declare-const a (Array (_ BitVec 32) Row))
+  (declare-const i (_ BitVec 32))
+  (declare-const j (_ BitVec 32))
+  (assert (= i j))
+  (assert (distinct a (store a j (select a i))))
+  (check-sat)
+  ```
+
+  Equal tables agree at each observed address, including addresses read
+  after the equality was asserted. A disequality requires a row where the
+  tables differ. When stores cover every possible address, a difference in
+  the original default rows is immaterial. The session reuses repeated
+  stores and conditional rows until their scope ends. Nested array
+  declarations require a solver session.
+- **Floating-point arithmetic.** Comparisons can bound the set of possible
+  values of each operand. On short intervals the solver tries endpoints
+  and interior values as witnesses, then checks the original constraints.
+  It can also prove relations between a rounded value and a conversion
+  through an integer when the entire interval satisfies the conversion's
+  range check. NaNs and out-of-range inputs can leave the integer result
+  unspecified. The solver preserves those choices across model queries.
 - **Optimization objectives**: `(minimize <term>)` and `(maximize <term>)` register unsigned
   bit-vector objectives solved by `Solver::minimize` / `Solver::maximize` on `check-sat`, with
   optimal values reported by `(get-objectives)` (and pushed/popped with the assertion stack).
@@ -182,7 +216,9 @@ variable bound outside the annotation.
   to cover the required differences. It uses a contradiction only if the
   positions suffice to represent any possible solution. It checks each
   candidate model on the original words and arrays. The solver follows
-  data through word operations and comparisons. An unrelated counter
+  data through word operations and comparisons. It can substitute equal
+  or complementary input bits before generating clauses. Equations that
+  define the same bit twice or form cycles remain constraints. An unrelated counter
   can keep its full width even when it is as wide as the stored data.
 
   When a query asks whether any of many outputs can differ, the solver

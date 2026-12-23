@@ -355,7 +355,14 @@ roots of univariate polynomials, inverses, and independent and dependent
 cube roots. Use `--suite layouts` for eight scripts with 16 checks on the
 order of characters in repeated words and on rotations.
 
-`--suite all` runs all twenty-two groups. Numeric sessions require v0.38.0 or
+Use `--suite rows` for 16 nested array scripts with 48 checks, including
+the two signs of zero in floating-point cells. Use `--suite rounded` for
+20 scripts with 60 checks on integer conversions and narrow floating-point
+intervals. Each script checks its initial state, a conflicting assertion in
+a nested scope and the original state after a pop. Use v0.54.0 or later
+for these two groups.
+
+`--suite all` runs all twenty-four groups. Numeric sessions require v0.38.0 or
 later. Use v0.39.0 or later as a baseline for the function sessions and
 v0.40.0 or later for integer arrays. Mixed integer and real sessions
 require v0.41.0 or later.

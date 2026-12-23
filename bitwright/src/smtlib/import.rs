@@ -13,6 +13,8 @@ use crate::{BitVec, SymbolKey, Width};
 #[cfg(feature = "prove")]
 #[path = "arithmetic.rs"]
 pub(super) mod arithmetic;
+#[path = "fp_relations.rs"]
+mod fp_relations;
 #[path = "int.rs"]
 mod int;
 #[cfg(feature = "prove")]
@@ -20,6 +22,8 @@ pub(super) use int::decimal;
 #[cfg(feature = "prove")]
 #[path = "query_index.rs"]
 mod query_index;
+#[path = "rows.rs"]
+pub(super) mod rows;
 #[path = "wide.rs"]
 mod wide;
 #[path = "wide_arrays.rs"]
@@ -579,13 +583,26 @@ impl<'s> Sx<'s> {
                 CellSort::of(sort).ok_or_else(|| {
                     self.err(
                         at,
-                        "array indices and elements must be Boolean, bit-vectors or declared sorts",
+                        "expected a Boolean, bit-vector or declared sort, or a floating-point element",
                     )
                 })
             };
+            if let Sort::Array(row) = element {
+                if !matches!(index, Sort::Bv(_) | Sort::Bool) {
+                    return Err(self.err(k[1], "expected a Boolean or bit-vector outer index"));
+                }
+                return Ok(Sort::Rows(rows::Shape {
+                    index: cell(k[1], index)?,
+                    row,
+                }));
+            }
+            let element = match element {
+                Sort::Fp(f) => CellSort::Fp(f),
+                _ => cell(k[2], element)?,
+            };
             return Ok(Sort::Array(ArraySort {
                 index: cell(k[1], index)?,
-                element: cell(k[2], element)?,
+                element,
             }));
         }
         Err(self.err(
@@ -617,6 +634,8 @@ pub(super) enum Val {
     Arr(u32, ArraySort),
     /// A native `QF_ABV` array node in the expression context (used in solver sessions).
     ArrNode(crate::ArrayExpr, ArraySort),
+    /// An array of native arrays. The outer dimension is reduced to observed rows.
+    Rows(u32, rows::Shape),
     /// A native array for each limb of a wide element, sharing an address space.
     WideArray(u32, WideShape),
     /// A bit-vector above 512 bits (a [`Wide`] of the environment): limbs.
@@ -665,6 +684,7 @@ impl Val {
             | Val::Array(..)
             | Val::Arr(..)
             | Val::ArrNode(..)
+            | Val::Rows(..)
             | Val::WideArray(..)
             | Val::Wide(_) => None,
             #[cfg(feature = "prove")]
@@ -690,6 +710,7 @@ pub(super) enum Sort {
     Fp(FpFormat),
     Rm,
     Array(ArraySort),
+    Rows(rows::Shape),
     WideArray(WideShape),
     IntArray,
     /// A bit-vector above 512 bits, of this many.
@@ -713,6 +734,9 @@ pub(super) enum CellSort {
     Bool,
     Bv(Width),
     Free(u32),
+    // Accepted as a payload. Indices and function keys need an
+    // injective encoding, which raw NaN representations do not have.
+    Fp(FpFormat),
 }
 
 impl CellSort {
@@ -730,6 +754,7 @@ impl CellSort {
             Self::Bool => Sort::Bool,
             Self::Bv(w) => Sort::Bv(w),
             Self::Free(id) => Sort::Free(id),
+            Self::Fp(f) => Sort::Fp(f),
         }
     }
 
@@ -738,6 +763,7 @@ impl CellSort {
             Self::Bool => Width::W1,
             Self::Bv(w) => w,
             Self::Free(_) => Width::W64,
+            Self::Fp(f) => f.width(),
         }
     }
 
@@ -746,6 +772,7 @@ impl CellSort {
             Self::Bool => Val::Bool(e),
             Self::Bv(_) => Val::Bv(e),
             Self::Free(id) => Val::Free(e, id),
+            Self::Fp(f) => Val::Fp(e, f),
         }
     }
 }
@@ -830,11 +857,16 @@ pub(super) struct Env {
     /// Only declared arrays belong in a session's model, even when a
     /// definition or a named term refers to the same array node.
     pub(super) array_symbols: Vec<(String, crate::ArrayExpr, ArraySort)>,
+    pub(super) rows: rows::Arrays,
     pub(super) wide_arrays: wide_arrays::Arrays,
     /// The bit-vectors above 512 bits made so far, and the declared ones by name.
     pub(super) wides: Vec<Wide>,
     pub(super) wide_symbols: Vec<(String, u32)>,
     array_eqs: Vec<(Expr, Val, Val)>,
+    /// One semantic disequality witness per unordered pair of floating
+    /// arrays and format. The same raw array may have several typed views.
+    fp_pairs: HashSet<(crate::ArrayExpr, crate::ArrayExpr, FpFormat)>,
+    fp_pair_journal: Vec<(crate::ArrayExpr, crate::ArrayExpr, FpFormat)>,
     indices: Vec<Expr>,
     index_set: HashSet<Expr>,
     /// Counter for symbols private to the import.
@@ -894,10 +926,13 @@ impl Env {
             read_cache: HashMap::new(),
             wide_div_cache: HashMap::new(),
             array_symbols: Vec::new(),
+            rows: rows::Arrays::default(),
             wide_arrays: wide_arrays::Arrays::default(),
             wides: Vec::new(),
             wide_symbols: Vec::new(),
             array_eqs: Vec::new(),
+            fp_pairs: HashSet::new(),
+            fp_pair_journal: Vec::new(),
             indices: Vec::new(),
             index_set: HashSet::new(),
             next_private: 0,
@@ -938,10 +973,12 @@ impl Env {
             apps: self.apps.len(),
             arrs: self.arrs.len(),
             array_symbols: self.array_symbols.len(),
+            rows: self.rows.mark(),
             wide_arrays: self.wide_arrays.mark(),
             wides: self.wides.len(),
             wide_symbols: self.wide_symbols.len(),
             array_eqs: self.array_eqs.len(),
+            fp_pairs: self.fp_pair_journal.len(),
             indices: self.indices.len(),
             sorts: self.sort_journal.len(),
             symbols: self.out.symbols.len(),
@@ -990,12 +1027,16 @@ impl Env {
         self.read_cache.clear();
         self.wide_div_cache.clear();
         self.array_symbols.truncate(at.array_symbols);
+        self.rows.forget(&at.rows);
         self.wide_arrays.forget(at.wide_arrays);
         self.wides.truncate(at.wides);
         self.wide_symbols.truncate(at.wide_symbols);
         // So does an equality of arrays, and an index: what they said of each other was
         // asserted in the scope.
         self.array_eqs.truncate(at.array_eqs);
+        for pair in self.fp_pair_journal.drain(at.fp_pairs..) {
+            self.fp_pairs.remove(&pair);
+        }
         for i in self.indices.drain(at.indices.min(self.indices.len())..) {
             self.index_set.remove(&i);
         }
@@ -1022,10 +1063,12 @@ pub(super) struct EnvMark {
     apps: usize,
     arrs: usize,
     array_symbols: usize,
+    rows: rows::Mark,
     wide_arrays: (usize, usize, usize),
     wides: usize,
     wide_symbols: usize,
     array_eqs: usize,
+    fp_pairs: usize,
     indices: usize,
     sorts: usize,
     symbols: usize,
@@ -1180,7 +1223,9 @@ impl<'a, 's> State<'a, 's> {
                     }
                     match sort {
                         Sort::Bool | Sort::Bv(_) | Sort::Fp(_) | Sort::Free(_) => Ok(sort),
-                        Sort::Array(_) | Sort::Wide(_) | Sort::WideArray(_) if self.env.session => {
+                        Sort::Rows(_) | Sort::Array(_) | Sort::Wide(_) | Sort::WideArray(_)
+                            if self.env.session =>
+                        {
                             Ok(sort)
                         }
                         _ => Err(Error::Unsupported(
@@ -1427,7 +1472,8 @@ impl<'a, 's> State<'a, 's> {
                 Sort::Bv(w) => BoundSort::Bv(w),
                 Sort::Fp(f) => BoundSort::Fp(f),
                 Sort::Rm => BoundSort::Rm,
-                Sort::Array(..)
+                Sort::Rows(_)
+                | Sort::Array(..)
                 | Sort::WideArray(_)
                 | Sort::Wide(_)
                 | Sort::Int
@@ -1736,7 +1782,10 @@ impl<'a, 's> State<'a, 's> {
             // output limb. Equal earlier rows agree by congruence, so
             // any match suffices. Without a match, the original private
             // array remains unconstrained as required by the semantics.
-            if matches!(uf.result, Sort::Array(_) | Sort::WideArray(_)) {
+            if matches!(
+                uf.result,
+                Sort::Rows(_) | Sort::Array(_) | Sort::WideArray(_)
+            ) {
                 result = self.function_select(same, other, result)?;
                 continue;
             }
@@ -1784,6 +1833,14 @@ impl<'a, 's> State<'a, 's> {
             }
         };
         match sort {
+            Sort::Rows(shape) => {
+                if zero {
+                    let row = self.empty_row(shape.row)?;
+                    self.constant_rows(shape, Val::ArrNode(row, shape.row))
+                } else {
+                    Ok(self.env.rows.symbol(shape, None))
+                }
+            }
             Sort::WideArray(shape) => self.private_wide_array(shape, zero),
             Sort::Array(shape) => {
                 let (index, elem) = (shape.index.width(), shape.element.width());
@@ -1816,6 +1873,7 @@ impl<'a, 's> State<'a, 's> {
             return Ok(if value.is_zero() { no } else { yes });
         }
         match (yes, no) {
+            (Val::Rows(a, shape), Val::Rows(b, _)) => Ok(self.env.rows.ite(shape, guard, a, b)),
             (Val::WideArray(a, shape), Val::WideArray(b, _)) => {
                 self.choose_wide_array(guard, a, b, shape)
             }
@@ -1884,8 +1942,9 @@ impl<'a, 's> State<'a, 's> {
     /// NaNs are one value.
     fn same_value(&mut self, x: Val, y: Val) -> Result<Expr, Error> {
         match (x, y) {
+            (Val::Rows(a, shape), Val::Rows(b, _)) => self.equal_rows(shape, a, b),
             (Val::WideArray(a, _), Val::WideArray(b, _)) => self.equal_wide_arrays(a, b),
-            (Val::ArrNode(a, _), Val::ArrNode(b, _)) => self.cx.array_eq(a, b),
+            (Val::ArrNode(..), Val::ArrNode(..)) => self.array_equal(x, y),
             (Val::Wide(a), Val::Wide(b)) => {
                 let a = self.env.wides[a as usize].clone();
                 let b = self.env.wides[b as usize].clone();
@@ -2050,6 +2109,15 @@ impl<'a, 's> State<'a, 's> {
             };
             return self.bind_global(sx, name_id, name, v);
         }
+        if let Sort::Rows(shape) = sort {
+            if !self.env.session {
+                return Err(Error::Unsupported(
+                    "arrays of arrays require a solver session".into(),
+                ));
+            }
+            let v = self.env.rows.symbol(shape, Some(name));
+            return self.bind_global(sx, name_id, name, v);
+        }
         if let Sort::WideArray(shape) = sort {
             let v = self.declare_wide_array(name, shape)?;
             return self.bind_global(sx, name_id, name, v);
@@ -2120,7 +2188,8 @@ impl<'a, 's> State<'a, 's> {
                 self.env.out.symbols.push((name.to_string(), e));
                 return Ok(());
             }
-            Sort::Array(..)
+            Sort::Rows(_)
+            | Sort::Array(..)
             | Sort::WideArray(_)
             | Sort::Wide(_)
             | Sort::Int
@@ -2160,6 +2229,7 @@ impl<'a, 's> State<'a, 's> {
                 .arithmetic
                 .as_ref()
                 .is_some_and(|t| t.accepts(i, sort)),
+            (Val::Rows(_, s), Sort::Rows(t)) => s == t,
             (v, Sort::Array(shape)) => v.array_sort() == Some(shape),
             _ => false,
         };
@@ -2170,14 +2240,25 @@ impl<'a, 's> State<'a, 's> {
         }
     }
 
-    fn cell(&self, sx: &Sx<'s>, (at, v): (u32, Val), sort: CellSort) -> Result<Expr, Error> {
+    fn cell(&mut self, sx: &Sx<'s>, (at, v): (u32, Val), sort: CellSort) -> Result<Expr, Error> {
         self.check_sort(sx, at, v, sort.sort())?;
-        v.expr().ok_or_else(|| sx.err(at, "expected a scalar"))
+        let bits = v.expr().ok_or_else(|| sx.err(at, "expected a scalar"))?;
+        self.canonical_cell(bits, sort)
     }
 
-    /// Read through derived arrays in postorder. The same array can
-    /// occur on both sides of a choice, so consult the cache on entry
-    /// and fill it as soon as the result for this index is available.
+    // Write only one representation per value. In particular every
+    // constant array and store uses the same representation for NaN.
+    fn canonical_cell(&mut self, bits: Expr, sort: CellSort) -> Result<Expr, Error> {
+        let CellSort::Fp(f) = sort else {
+            return Ok(bits);
+        };
+        let nan = self.cx.fp_test(f, FpTest::Nan, bits)?;
+        let canonical = self.cx.constant(&f.nan())?;
+        self.cx.select(nan, canonical, bits)
+    }
+
+    /// Read through constant, conditional and updated arrays without
+    /// recursing over the store chain.
     fn read(&mut self, a: Val, i: Expr) -> Result<Expr, Error> {
         enum Step {
             Read(Val),
@@ -2190,9 +2271,10 @@ impl<'a, 's> State<'a, 's> {
         let mut current = Step::Read(a);
         loop {
             let v = match current {
-                Step::Read(Val::Array(m, at, _)) => {
+                Step::Read(Val::Array(m, at, shape)) => {
                     let mem = &mut self.env.out.arrays[m as usize].1;
-                    mem.load(self.cx, at, i, 1)?
+                    let x = mem.load(self.cx, at, i, 1)?;
+                    self.canonical_cell(x, shape.element)?
                 }
                 Step::Read(Val::Arr(k, _)) => {
                     if let Some(&cached) = self.env.read_cache.get(&(k, i.index())) {
@@ -2279,8 +2361,62 @@ impl<'a, 's> State<'a, 's> {
         if a == b {
             return self.cx.bool(true);
         }
-        if let (Val::ArrNode(aa, _), Val::ArrNode(bb, _)) = (a, b) {
-            return self.cx.array_eq(aa, bb);
+        if let (Val::ArrNode(aa, shape), Val::ArrNode(bb, _)) = (a, b) {
+            let CellSort::Fp(f) = shape.element else {
+                return self.cx.array_eq(aa, bb);
+            };
+            // A new comparison in get-value must not introduce a witness
+            // and change the selected model. Compare its actual arrays.
+            #[cfg(feature = "prove")]
+            if let Some(model) = self.model {
+                let mut normalized = |arr| {
+                    let mut value = model
+                        .array_value(self.cx, arr)?
+                        .ok_or_else(|| Error::Unsupported("no array model".into()))?;
+                    for bits in
+                        core::iter::once(&mut value.default).chain(value.entries.values_mut())
+                    {
+                        if f.test(FpTest::Nan, bits)? {
+                            *bits = f.nan();
+                        }
+                    }
+                    Ok::<_, Error>(value)
+                };
+                let equal = normalized(aa)?.extensional_eq(&normalized(bb)?);
+                return self.cx.bool(equal);
+            }
+
+            // On a two- or four-cell table a direct comparison is cheaper
+            // than a second index, a witness constraint and extensionality.
+            let w = shape.index.width();
+            if w.bits() <= 2 {
+                let mut same = self.cx.bool(true)?;
+                for k in 0..1_u64 << w.bits() {
+                    let i = self.cx.constant(&BitVec::wrapping_from_u64(w, k))?;
+                    let x = self.cx.array_select(aa, i)?;
+                    let y = self.cx.array_select(bb, i)?;
+                    let e = self.same_value(Val::Fp(x, f), Val::Fp(y, f))?;
+                    same = self.cx.bin(BinOp::And, same, e)?;
+                }
+                return Ok(same);
+            }
+            // Equality of raw arrays implies semantic equality. Conversely,
+            // a native disequality must have an index whose values differ
+            // even after identifying all NaNs. Every float model has a
+            // canonical representative, so these constraints lose no model.
+            let equal = self.cx.array_eq(aa, bb)?;
+            if self.env.fp_pairs.contains(&(bb, aa, f)) || !self.env.fp_pairs.insert((aa, bb, f)) {
+                return Ok(equal);
+            }
+            self.env.fp_pair_journal.push((aa, bb, f));
+            let index = self.private_symbol(shape.index.width())?;
+            let x = self.cx.array_select(aa, index)?;
+            let y = self.cx.array_select(bb, index)?;
+            let same = self.same_value(Val::Fp(x, f), Val::Fp(y, f))?;
+            let differ = self.cx.un(UnOp::Not, same)?;
+            let check = self.cx.bin(BinOp::Or, equal, differ)?;
+            self.env.out.assertions.push(check);
+            return Ok(equal);
         }
         if let Some(&(e, ..)) =
             (self.env.array_eqs.iter()).find(|&&(_, x, y)| (x == a && y == b) || (x == b && y == a))
@@ -2610,6 +2746,13 @@ impl<'a, 's> State<'a, 's> {
                                 .constant_array(value);
                         }
                         let shape = self.sort(sx, sort)?;
+                        if let Sort::Rows(shape) = shape {
+                            let [v] = *args else {
+                                return Err(sx.err(id, "wrong number of operands"));
+                            };
+                            let value = self.term(sx, v)?;
+                            return self.constant_rows(shape, value);
+                        }
                         if let Sort::WideArray(shape) = shape {
                             let [v] = *args else {
                                 return Err(sx.err(id, "wrong number of operands"));
@@ -3025,6 +3168,9 @@ impl<'a, 's> State<'a, 's> {
         if op == "select" || op == "store" {
             arity(n == if op == "select" { 2 } else { 3 })?;
             let array = args[0].1;
+            if let Val::Rows(a, shape) = array {
+                return self.rows_operator(sx, args, a, shape);
+            }
             let Some(shape) = array.array_sort() else {
                 return Err(sx.err(args[0].0, "expected an array"));
             };
@@ -3199,6 +3345,7 @@ impl<'a, 's> State<'a, 's> {
                     Val::Wide(_) => 5,
                     Val::Int(_) => 6,
                     Val::Free(..) => 7,
+                    Val::Rows(..) => 8,
                     #[cfg(feature = "prove")]
                     Val::Arithmetic(_) | Val::Abstract(..) | Val::IntArray(_) => {
                         unreachable!("handled with the integer operators")
@@ -3211,6 +3358,19 @@ impl<'a, 's> State<'a, 's> {
                     for &(at, v) in &args[1..] {
                         self.check_sort(sx, at, v, Sort::Free(id))?;
                     }
+                }
+                if let Val::Rows(_, shape) = args[0].1 {
+                    for &(at, v) in &args[1..] {
+                        self.check_sort(sx, at, v, Sort::Rows(shape))?;
+                    }
+                    return self.comparisons(n, op == "distinct", |this, i, j| {
+                        let same = this.same_value(args[i].1, args[j].1)?;
+                        if op == "distinct" {
+                            this.cx.un(UnOp::Not, same)
+                        } else {
+                            Ok(same)
+                        }
+                    });
                 }
                 if let Some(sort) = args[0].1.array_sort() {
                     for &(a, v) in &args[1..] {
@@ -3311,6 +3471,9 @@ impl<'a, 's> State<'a, 's> {
                 let c = self.boolean(sx, args[0].0, args[0].1)?;
                 let (t, f) = (args[1].1, args[2].1);
                 match (t, f) {
+                    (Val::Rows(a, x), Val::Rows(b, y)) if x == y => {
+                        Ok(self.env.rows.ite(x, c, a, b))
+                    }
                     (Val::Bv(a), Val::Bv(b)) => Ok(Val::Bv(self.cx.select(c, a, b)?)),
                     (Val::Free(a, x), Val::Free(b, y)) if x == y => {
                         Ok(Val::Free(self.cx.select(c, a, b)?, x))
@@ -3740,7 +3903,7 @@ impl<'s> State<'_, 's> {
                 };
                 let mut acc: Option<Expr> = None;
                 for pair in xs.windows(2) {
-                    let t = self.cx.fp_cmp(f, c, pair[0], pair[1])?;
+                    let t = fp_relations::compare(self.cx, f, c, pair[0], pair[1])?;
                     acc = Some(match acc {
                         Some(a) => self.cx.bin(BinOp::And, a, t)?,
                         None => t,

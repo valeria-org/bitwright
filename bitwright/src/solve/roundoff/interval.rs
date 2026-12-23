@@ -23,7 +23,7 @@ pub(super) fn rank(f: FpFormat, x: &BitVec) -> Option<i64> {
     Some(if bits & sign == 0 { i } else { -i })
 }
 
-fn bits(f: FpFormat, x: i64) -> BitVec {
+pub(super) fn bits(f: FpFormat, x: i64) -> BitVec {
     let sign = u64::from(x < 0) << (f.width().bits() - 1);
     BitVec::wrapping_from_u64(f.width(), x.unsigned_abs() | sign)
 }
@@ -94,7 +94,9 @@ impl Range {
 enum Step {
     Input,
     Constant(i64),
+    Fixed(Range),
     Neg(usize),
+    Choice(FpOp, usize, usize, usize, usize),
     Apply(FpFormat, FpOp, usize, usize, usize),
 }
 
@@ -103,7 +105,33 @@ impl Step {
         let (f, op, a, b, c) = match self {
             Self::Input => return Some(input),
             Self::Constant(k) => return Some(Range::point(k)),
+            Self::Fixed(range) => return Some(range),
             Self::Neg(a) => return Some(values[a].neg()),
+            Self::Choice(op, a, b, yes, no) => {
+                // Both comparison operands are known finite. Unless the
+                // entire box selects one branch, enclose both alternatives.
+                let (x, y) = (values[a], values[b]);
+                let (take, skip) = match op {
+                    FpOp::Lt => (x.hi < y.lo, x.lo >= y.hi),
+                    FpOp::Le => (x.hi <= y.lo, x.lo > y.hi),
+                    FpOp::Eq => (
+                        x.lo == x.hi && y.lo == y.hi && x.lo == y.lo,
+                        x.hi < y.lo || y.hi < x.lo,
+                    ),
+                    _ => return None,
+                };
+                let (u, v) = (values[yes], values[no]);
+                return Some(if take {
+                    u
+                } else if skip {
+                    v
+                } else {
+                    Range {
+                        lo: u.lo.min(v.lo),
+                        hi: u.hi.max(v.hi),
+                    }
+                });
+            }
             Self::Apply(f, op, a, b, c) => (f, op, a, b, c),
         };
         let xs = values[a];
@@ -165,13 +193,14 @@ impl Step {
 }
 
 #[derive(Default)]
-struct Plan {
+struct Plan<'a> {
     input: Option<Key>,
+    fixed: Option<&'a [Test]>,
     steps: Vec<Step>,
     known: IdMap<Key, usize>,
 }
 
-impl Plan {
+impl Plan<'_> {
     fn node(&mut self, cx: &Context, key: Key, depth: usize) -> Option<usize> {
         if let Some(i) = self.known.get(&key) {
             return Some(*i);
@@ -181,14 +210,33 @@ impl Plan {
             return None;
         }
         let n = cx.node(id);
-        let step = if let Some(k) = cx.const_val(id) {
+        let step = if self.input == Some(key) {
+            Step::Input
+        } else if let Some(k) = cx.const_val(id) {
             Step::Constant(rank(f, &k)?)
+        } else if n.op == OpCode::Sym
+            && let Some(bounds) = self.fixed
+        {
+            Step::Fixed(domain(key, bounds)?)
         } else if n.op == OpCode::Sym {
             if self.input.is_some_and(|x| x != key) {
                 return None;
             }
             self.input = Some(key);
             Step::Input
+        } else if n.op == OpCode::Select {
+            let d = cx.fp_desc(n.a)?;
+            if !matches!(d.op, FpOp::Lt | FpOp::Le | FpOp::Eq) {
+                return None;
+            }
+            let p = cx.node(n.a);
+            Step::Choice(
+                d.op,
+                self.node(cx, (p.a, d.format), depth + 1)?,
+                self.node(cx, (p.b, d.format), depth + 1)?,
+                self.node(cx, (n.b, f), depth + 1)?,
+                self.node(cx, (n.c, f), depth + 1)?,
+            )
         } else if let Some(x) = super::opposite(cx, id, f) {
             Step::Neg(self.node(cx, (x, f), depth + 1)?)
         } else {
@@ -273,11 +321,91 @@ fn domain(key: Key, tests: &[Test]) -> Option<Range> {
     (lo != i64::MIN && hi != i64::MAX && lo <= hi).then_some(Range { lo, hi })
 }
 
+/// Finite inclusive ranks, with strict endpoints advanced by one value.
+pub(super) fn endpoints(key: Key, tests: &[Test]) -> Option<[i64; 2]> {
+    let r = domain(key, tests)?;
+    Some([r.lo, r.hi])
+}
+
+// SAT-only seed for the other coordinates of a rounding-boundary trial.
+pub(super) fn edge(key: Key, tests: &[Test]) -> Option<BitVec> {
+    let r = domain(key, tests)?;
+    Some(bits(
+        key.1,
+        if r.lo > 0 {
+            r.hi
+        } else if r.hi < 0 {
+            r.lo
+        } else {
+            0
+        },
+    ))
+}
+
+// If every variable reaches a comparison through the same intermediate
+// value, its enclosing range suffices. Prove the whole expression again
+// with that value as the only input. A remaining free variable causes
+// node() to reject the substitution, even if its width matches the cut.
+fn intermediate(
+    proof: &mut Proof<'_, '_, '_>,
+    tests: &[Test],
+    test: &Test,
+    left: &mut usize,
+) -> Option<()> {
+    let cx = proof.cx;
+    let mut boxed = Plan {
+        fixed: Some(tests),
+        ..Plan::default()
+    };
+    boxed.node(cx, test.key, 0)?;
+    let cost = boxed.steps.len();
+    *left = left.checked_sub(cost)?;
+    proof
+        .meter
+        .charge(Counter::PassWork, 8 * cost as u64)
+        .ok()?;
+    let mut values = Vec::with_capacity(cost);
+    for &step in &boxed.steps {
+        let Some(range) = step.enclose(Range::point(0), &values) else {
+            break;
+        };
+        values.push(range);
+    }
+    if values.len() == cost && values.last()?.excludes(test) {
+        return Some(());
+    }
+    let mut candidates = Vec::new();
+    for (&key, &i) in &boxed.known {
+        if i < values.len()
+            && key != test.key
+            && matches!(boxed.steps[i], Step::Apply(..) | Step::Choice(..))
+        {
+            candidates.push((i, key));
+        }
+    }
+    candidates.sort_unstable();
+    for (i, key) in candidates.into_iter().take(16) {
+        proof
+            .meter
+            .charge(Counter::PassWork, 4 * cost as u64)
+            .ok()?;
+        let mut cut = Plan {
+            input: Some(key),
+            ..Plan::default()
+        };
+        if cut.node(cx, test.key, 0).is_some() {
+            return cut.excludes(values[i], key.1, test, proof.meter, left);
+        }
+    }
+    None
+}
+
 pub(super) fn conflict(proof: &mut Proof<'_, '_, '_>, tests: &[Test]) -> bool {
     if tests.len() < 3 || tests.len() > 32 {
         return false;
     }
     let mut left = 49_152;
+    let mut multiple = Vec::new();
     for test in tests {
         if proof.cx.node(test.key.0).op == OpCode::Sym {
             continue;
@@ -286,13 +414,23 @@ pub(super) fn conflict(proof: &mut Proof<'_, '_, '_>, tests: &[Test]) -> bool {
             return false;
         }
         let mut plan = Plan::default();
-        if plan.node(proof.cx, test.key, 0).is_some()
-            && let Some(key) = plan.input
+        if plan.node(proof.cx, test.key, 0).is_none() {
+            if plan.input.is_some() {
+                multiple.push(test);
+            }
+            continue;
+        }
+        if let Some(key) = plan.input
             && let Some(domain) = domain(key, tests)
             && plan
                 .excludes(domain, key.1, test, proof.meter, &mut left)
                 .is_some()
         {
+            return true;
+        }
+    }
+    for test in multiple.into_iter().take(4) {
+        if intermediate(proof, tests, test, &mut left).is_some() {
             return true;
         }
     }
@@ -358,6 +496,65 @@ mod tests {
             assert!(!proves(&[includes_zero, upper, small]));
             assert!(!proves(&[upper, small]));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn interval_choices_hull_both_sides_and_respect_ties() -> Result<(), Error> {
+        use crate::fp::FpCmpOp;
+        let f = FpFormat::F32;
+        let mut cx = Context::new();
+        let x = cx.symbol("x", f.width())?;
+        let zero = cx.constant(&BitVec::from_f32(-0.0))?;
+        let one = cx.constant(&BitVec::from_f32(1.0))?;
+        let two = cx.constant(&BitVec::from_f32(2.0))?;
+        let left = cx.constant(&BitVec::from_f32(-1.0))?;
+        let lo = cx.fp_cmp(f, FpCmpOp::Le, left, x)?;
+        let hi = cx.fp_cmp(f, FpCmpOp::Le, x, one)?;
+        let nonpositive = cx.fp_cmp(f, FpCmpOp::Le, x, zero)?;
+        let nonnegative = cx.fp_cmp(f, FpCmpOp::Le, zero, x)?;
+        for op in [FpCmpOp::Lt, FpCmpOp::Le, FpCmpOp::Eq] {
+            let test = cx.fp_cmp(f, op, x, zero)?;
+            let y = cx.select(test, one, two)?;
+            let bad = cx.fp_cmp(f, FpCmpOp::Gt, y, two)?;
+            let high = cx.fp_cmp(f, FpCmpOp::Gt, y, one)?;
+            let conflict =
+                |es: &[_]| super::super::conflict(&cx, es, &mut prove::Config::default(), None);
+            assert!(conflict(&[lo, hi, bad]));
+            assert!(!conflict(&[lo, hi, high]));
+            assert_eq!(
+                conflict(&[nonnegative, nonpositive, high]),
+                op != FpCmpOp::Lt
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn intermediate_ranges_need_all_inputs_bounded_and_no_bypass() -> Result<(), Error> {
+        use crate::RoundingMode::Rne;
+        use crate::fp::{FpCmpOp, FpOp};
+        let f = FpFormat::F32;
+        let mut cx = Context::new();
+        let x = cx.symbol("x", f.width())?;
+        let y = cx.symbol("y", f.width())?;
+        let one = cx.constant(&BitVec::from_f32(1.0))?;
+        let four = cx.constant(&BitVec::from_f32(4.0))?;
+        let lo = cx.fp_cmp(f, FpCmpOp::Le, one, x)?;
+        let hi = cx.fp_cmp(f, FpCmpOp::Le, x, four)?;
+        let a = cx.fp_cmp(f, FpCmpOp::Le, one, y)?;
+        let b = cx.fp_cmp(f, FpCmpOp::Le, y, four)?;
+        let t = cx.fp(FpOp::Mul(Rne), f, &[x, y])?;
+        let ratio = cx.fp(FpOp::Div(Rne), f, &[t, t])?;
+        let bypass = cx.fp(FpOp::Div(Rne), f, &[t, x])?;
+        let two = cx.constant(&BitVec::from_f32(2.0))?;
+        let bad = cx.fp_cmp(f, FpCmpOp::Gt, ratio, two)?;
+        let open = cx.fp_cmp(f, FpCmpOp::Gt, bypass, two)?;
+        let conflict =
+            |es: &[_]| super::super::conflict(&cx, es, &mut prove::Config::default(), None);
+        assert!(conflict(&[lo, hi, a, b, bad]));
+        assert!(!conflict(&[lo, hi, a, b, open]));
+        assert!(!conflict(&[lo, hi, a, bad]));
         Ok(())
     }
 }

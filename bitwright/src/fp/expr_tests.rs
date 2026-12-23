@@ -730,3 +730,169 @@ fn construction_identities_fire() {
         assert!(cx.display(e).to_string().starts_with("fp.to_"), "{src}");
     }
 }
+
+#[test]
+fn exact_conversions_share_nodes_across_rounding_modes_only_when_lossless() {
+    let mut cx = Context::new();
+    let f = FpFormat::new(3, 4).unwrap();
+    let x = cx.symbol("x", f.width()).unwrap();
+    for (to, exact) in [
+        (f, true),
+        (FpFormat::new(3, 5).unwrap(), true),
+        (FpFormat::new(4, 4).unwrap(), true),
+        (FpFormat::new(4, 3).unwrap(), false),
+        (FpFormat::new(2, 5).unwrap(), false),
+    ] {
+        let mut convert = |rm| cx.fp(FpOp::Convert { to, rm }, f, &[x]).unwrap();
+        let same = convert(RoundingMode::Rne);
+        for rm in RoundingMode::ALL {
+            assert_eq!(convert(rm) == same, exact || rm == RoundingMode::Rne);
+        }
+        let env = |v| [(SymbolKey::from("x"), v)];
+        if exact {
+            for i in 0..1 << f.width().bits() {
+                let a = BitVec::wrapping_from_u64(f.width(), i);
+                let actual = &cx.eval(&[same], &env(a)[..]).unwrap()[0];
+                for rm in RoundingMode::ALL {
+                    assert_eq!(*actual, f.convert(to, rm, &a).unwrap());
+                }
+            }
+        }
+    }
+
+    // For e=3, p=4, every signed and unsigned 4-bit input fits. A
+    // signed 5-bit input may overflow even though its precision fits.
+    for (name, m) in [("i4", 4), ("i5", 5)] {
+        let i = cx.symbol(name, Width::new(m).unwrap()).unwrap();
+        for signed in [false, true] {
+            let mut convert = |rm| {
+                let op = if signed {
+                    FpOp::FromSInt(rm)
+                } else {
+                    FpOp::FromUInt(rm)
+                };
+                cx.fp(op, f, &[i]).unwrap()
+            };
+            let first = convert(RoundingMode::Rne);
+            for rm in RoundingMode::ALL {
+                assert_eq!(convert(rm) == first, m == 4 || rm == RoundingMode::Rne);
+            }
+        }
+    }
+}
+
+#[test]
+fn widening_thresholds_preserve_all_comparisons_in_both_orders() {
+    for ((a, b), (c, d)) in [
+        ((2, 2), (3, 3)),
+        ((2, 3), (2, 5)),
+        ((3, 2), (5, 2)),
+        ((3, 3), (3, 3)),
+    ] {
+        let from = FpFormat::new(a, b).unwrap();
+        let to = FpFormat::new(c, d).unwrap();
+        let mut cx = Context::new();
+        let x = cx.symbol("x", from.width()).unwrap();
+        let widened = cx
+            .fp(
+                FpOp::Convert {
+                    to,
+                    rm: RoundingMode::Rtz,
+                },
+                from,
+                &[x],
+            )
+            .unwrap();
+        let mut checks = vec![];
+        let mut terms = vec![];
+        for bits in 0..1 << to.width().bits() {
+            let value = BitVec::wrapping_from_u64(to.width(), bits);
+            let constant = cx.constant(&value).unwrap();
+            for op in [
+                FpCmpOp::Eq,
+                FpCmpOp::Lt,
+                FpCmpOp::Le,
+                FpCmpOp::Gt,
+                FpCmpOp::Ge,
+            ] {
+                checks.push((op, value));
+                terms.push(cx.fp_cmp(to, op, widened, constant).unwrap());
+            }
+        }
+        for bits in 0..1 << from.width().bits() {
+            let input = BitVec::wrapping_from_u64(from.width(), bits);
+            let y = from.convert(to, RoundingMode::Rtz, &input).unwrap();
+            let results = cx
+                .eval(&terms, &[(SymbolKey::from("x"), input)][..])
+                .unwrap();
+            for ((op, c), actual) in checks.iter().zip(results) {
+                let expected = to.cmp(*op, &y, c).unwrap();
+                assert_eq!(
+                    actual,
+                    BitVec::from_bool(expected),
+                    "{from:?} to {to:?} at {input:?} {op:?} {c:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn distant_integral_comparison_thresholds_skip_the_round() {
+    let f = FpFormat::new(4, 3).unwrap();
+    let mut cx = Context::new();
+    let x = cx.symbol("x", f.width()).unwrap();
+    let eight = f.from_uint(RoundingMode::Rne, &BitVec::wrapping_from_u64(Width::W8, 8));
+    let minus = f.neg(&eight).unwrap();
+    for rm in RoundingMode::ALL {
+        let y = cx.fp(FpOp::RoundToIntegral(rm), f, &[x]).unwrap();
+        for v in [eight, minus] {
+            let k = cx.constant(&v).unwrap();
+            for op in [
+                FpCmpOp::Eq,
+                FpCmpOp::Lt,
+                FpCmpOp::Le,
+                FpCmpOp::Gt,
+                FpCmpOp::Ge,
+            ] {
+                assert_eq!(
+                    cx.fp_cmp(f, op, y, k).unwrap(),
+                    cx.fp_cmp(f, op, x, k).unwrap()
+                );
+                for i in 0..1 << f.width().bits() {
+                    let a = BitVec::wrapping_from_u64(f.width(), i);
+                    let b = f.round_to_integral(rm, &a).unwrap();
+                    assert_eq!(f.cmp(op, &a, &v).unwrap(), f.cmp(op, &b, &v).unwrap());
+                }
+            }
+        }
+        let one = f.from_uint(rm, &BitVec::one(Width::W8));
+        let k = cx.constant(&one).unwrap();
+        assert_ne!(
+            cx.fp_cmp(f, FpCmpOp::Eq, y, k).unwrap(),
+            cx.fp_cmp(f, FpCmpOp::Eq, x, k).unwrap()
+        );
+    }
+}
+
+#[test]
+fn distant_thresholds_do_not_recurse_through_alternating_signs_and_rounds() {
+    let f = FpFormat::F32;
+    let mut cx = Context::new();
+    let mut x = cx.symbol("x", f.width()).unwrap();
+    let k = cx.constant(&BitVec::from_f32(3.0e16)).unwrap();
+    for _ in 0..4096 {
+        let y = cx
+            .fp(FpOp::RoundToIntegral(RoundingMode::Rtz), f, &[x])
+            .unwrap();
+        x = cx.fp_neg(f, y).unwrap();
+    }
+    let test = cx.fp_cmp(f, FpCmpOp::Le, x, k).unwrap();
+    for (a, expected) in [(0.25, true), (4.0e16, false), (f32::NAN, false)] {
+        let env = [(SymbolKey::from("x"), BitVec::from_f32(a))];
+        assert_eq!(
+            cx.eval(&[test], &env[..]).unwrap(),
+            [BitVec::from_bool(expected)]
+        );
+    }
+}

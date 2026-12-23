@@ -10,6 +10,7 @@ from unittest.mock import patch
 from smt_sessions import (
     Session, arithmetic_sessions, array_sessions, capacity_sessions, closure_sessions, datatype_sessions,
     string_sessions, circuit_sessions, extension_sessions, ufdt_sessions, root_sessions, layout_sessions,
+    row_sessions, rounded_sessions,
     discrete_sessions, division_sessions,
     function_sessions, measure, memory_sessions, mixed_sessions, nonlinear_sessions,
     numeric_sessions, quadratic_sessions, real_product_sessions, scheduling_sessions, sessions, trial,
@@ -94,6 +95,17 @@ class SmtSessions(unittest.TestCase):
             self.assertEqual((case.logic, case.answers), ("QF_NRA", "sus"))
             self.assertEqual(case.text().count("(check-sat"), 3)
             self.assertEqual(case.text().count("(push 1)"), case.text().count("(pop 1)"))
+
+    def test_row_and_rounding_sessions_restore_the_original_problem(self):
+        for suite, count in [(row_sessions, 16), (rounded_sessions, 20)]:
+            cases = list(suite())
+            self.assertEqual(len(cases), count)
+            self.assertEqual(len({case.name for case in cases}), len(cases))
+            for case in cases:
+                self.assertEqual(case.expected(), ["sat", "unsat", "sat"])
+                self.assertEqual(case.text().count("(check-sat)"), 3)
+                self.assertEqual(case.text().count("(push 1)"), 1)
+                self.assertEqual(case.text().count("(pop 1)"), 1)
 
     def test_layout_sessions_cover_rotations_and_fixed_gaps(self):
         cases = list(layout_sessions())

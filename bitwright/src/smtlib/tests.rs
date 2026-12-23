@@ -1104,6 +1104,58 @@ fn bitwuzla_proves_the_built_in_rules() {
     solver_proves_the_built_in_rules(Solver::Bitwuzla);
 }
 
+#[test]
+fn rule_samples_preserve_width_order_and_explicit_requests() {
+    let program = RuleProgram::compile(
+        "bitwright 1;
+         group samples {
+             rule pair<W,U>(x: W) { trunc<W>(zext<U>(x)) => x }
+             rule fixed<W,U>(x: W) where W == 3 { trunc<W>(zext<U>(x)) => x }
+             rule sparse<W>(x: W) where W % 31 == 18 { x | 0 => x }
+             rule constant(x: 8) { x | 0 => x }
+         }",
+    )
+    .unwrap();
+    let rules = program.rules();
+    assert_eq!(
+        rule_assignments(&rules[0], None),
+        [[8, 32], [8, 64], [32, 64]]
+    );
+    assert_eq!(rule_assignments(&rules[1], None), [[3, 4], [3, 5], [3, 6]]);
+    assert_eq!(rule_assignments(&rules[2], None), [[18], [49], [80]]);
+    assert_eq!(rule_assignments(&rules[2], Some(&[111])), [[111]]);
+    for invalid in [&[][..], &[8], &[0], &[513], &[18, 1]] {
+        assert!(rule_assignments(&rules[2], Some(invalid)).is_empty());
+    }
+    let empty = vec![Vec::<u16>::new()];
+    assert_eq!(rule_assignments(&rules[3], None), empty);
+    assert_eq!(rule_assignments(&rules[3], Some(&[])), empty);
+}
+
+#[test]
+fn sparse_pins_export_every_rounding_pair() {
+    let program = RuleProgram::compile(
+        "bitwright 1;
+         group samples {
+             rule back<E,S,F,T>(x: E + S, r: rm, q: rm)
+                where E == 8, S == 24, F == 19, 237 == T {
+                 fp.convert.r<F,T,E,S>(fp.convert.q<E,S,F,T>(x)) => x if fp.not_nan<E,S>(x)
+             }
+         }",
+    )
+    .unwrap();
+    let rule = &program.rules()[0];
+    let expected: Vec<_> = (0..5)
+        .flat_map(|r| (0..5).map(move |q| vec![8, 24, 19, 237, r, q]))
+        .collect();
+    assert_eq!(rule_assignments(rule, None), expected);
+    assert_eq!(rule_assignments(rule, Some(&[8, 24, 19, 237])), expected);
+    assert!(rule_assignments(rule, Some(&[8, 24, 19, 236])).is_empty());
+    for ws in expected {
+        assert!(rule_obligation(rule, &ws).is_ok());
+    }
+}
+
 /// A program of floating-point rules: sound ones, then one that is not.
 const FP_RULES: &str = "bitwright 1;
 group fp {

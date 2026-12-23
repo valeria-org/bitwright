@@ -592,24 +592,57 @@ fn steer(rule: &Rule, widths: &[u16], params: &mut [BitVec], rng: &mut Rng) {
     }
 }
 
+/// Width constraints and typing are independent of rounding modes. Keep one
+/// prefix per admissible width tuple and share the ordered mode suffixes.
+/// A supplemental budget may stop partway through the final group.
+struct WidthGroup {
+    prefix: Vec<u16>,
+    count: usize,
+}
+
+fn mode_suffixes(rule: &Rule) -> Vec<Vec<u16>> {
+    let mut modes = Vec::new();
+    crate::rules::compile::each_mode(0, &mut vec![0; rule.modes.len()], |suffix| {
+        modes.push(suffix.to_vec());
+        true
+    });
+    modes
+}
+
+fn admitted_groups(rule: &Rule, count: usize) -> Vec<WidthGroup> {
+    let mut groups = Vec::new();
+    crate::rules::compile::for_each_width(rule, None, |ws| {
+        if admitted(rule, ws) {
+            groups.push(WidthGroup {
+                prefix: ws[..rule.width_vars.len()].to_vec(),
+                count,
+            });
+        }
+        true
+    });
+    groups
+}
+
 /// All diagnostic domains are dense through width eight. For a larger custom
 /// exhaustive limit, visit omitted assignments explicitly. Bound the extra work
 /// separately so a large sparse domain cannot multiply the checker workload.
-fn supplement_widths(rule: &Rule, cfg: &CheckConfig, admitted_all: &mut Vec<Vec<u16>>) -> bool {
+fn supplement_widths(
+    rule: &Rule,
+    cfg: &CheckConfig,
+    mode_count: usize,
+    admitted_all: &mut Vec<WidthGroup>,
+) -> bool {
     let n = rule.width_vars.len();
     if n < 2 || cfg.max_exhaustive_width <= 8 {
         return true;
     }
     let sampled: std::collections::BTreeSet<_> = admitted_all
         .iter()
-        .filter(|ws| {
-            ws[n..].iter().all(|&m| m == 0)
-                && ws[..n].iter().all(|&w| w <= cfg.max_exhaustive_width)
-        })
-        .map(|ws| &ws[..n])
+        .map(|group| group.prefix.as_slice())
+        .filter(|ws| ws.iter().all(|&w| w <= cfg.max_exhaustive_width))
         .collect();
     let mut extra = Vec::new();
-    let mut slots = vec![0; n + rule.modes.len()];
+    let mut rows = 1usize << 16;
     let mut remaining = 1u64 << 20;
     let covered = crate::rules::coverage::visit(rule, cfg.max_exhaustive_width, |prefix| {
         if sampled.contains(prefix) {
@@ -624,15 +657,19 @@ fn supplement_widths(rule: &Rule, cfg: &CheckConfig, admitted_all: &mut Vec<Vec<
         } else {
             0
         };
-        slots[..n].copy_from_slice(prefix);
-        crate::rules::compile::each_mode(n, &mut slots, |ws| {
-            if extra.len() == 1 << 16 || cases > remaining {
-                return false;
-            }
-            remaining -= cases;
-            extra.push(ws.to_vec());
-            true
-        })
+        let mut count = rows.min(mode_count);
+        if let Some(budget) = remaining.checked_div(cases) {
+            count = count.min(budget as usize);
+        }
+        if count > 0 {
+            extra.push(WidthGroup {
+                prefix: prefix.to_vec(),
+                count,
+            });
+            rows -= count;
+            remaining -= cases * count as u64;
+        }
+        count == mode_count
     });
     admitted_all.extend(extra);
     covered
@@ -645,17 +682,21 @@ fn supplement_widths(rule: &Rule, cfg: &CheckConfig, admitted_all: &mut Vec<Vec<
 pub fn check_rule(rule: &Rule, cfg: &CheckConfig) -> RuleCheck {
     let mut ev = Evidence::default();
     let mut verdict = None;
-    let mut admitted_all: Vec<Vec<u16>> = crate::rules::width_assignments(rule)
-        .into_iter()
-        .filter(|ws| admitted(rule, ws))
-        .collect();
+    let modes: &[Vec<u16>] = if rule.modes.is_empty() {
+        &[Vec::new()]
+    } else {
+        &mode_suffixes(rule)
+    };
+    let mut admitted_all = admitted_groups(rule, modes.len());
     let max_bits = cfg.max_exhaustive_bits.min(40);
-    let covered = supplement_widths(rule, cfg, &mut admitted_all);
+    let covered = supplement_widths(rule, cfg, modes.len(), &mut admitted_all);
     let mut complete = covered;
     // Exhaustive.
     let nw = rule.width_vars.len();
-    'exhaustive: for ws in &admitted_all {
-        if ws[..nw].iter().any(|&w| w > cfg.max_exhaustive_width) {
+    let mut slots = Vec::new();
+    'exhaustive: for group in &admitted_all {
+        let ws = group.prefix.as_slice();
+        if ws.iter().any(|&w| w > cfg.max_exhaustive_width) {
             complete = false;
             continue;
         }
@@ -668,8 +709,7 @@ pub fn check_rule(rule: &Rule, cfg: &CheckConfig) -> RuleCheck {
             complete = false;
             continue;
         }
-        ev.exhaustive_instances += 1;
-        let maxw = ws[..nw]
+        let maxw = ws
             .iter()
             .copied()
             .chain(Some(width_of(rule, rule.lhs, ws).map_or(0, |w| w.bits())))
@@ -677,26 +717,37 @@ pub fn check_rule(rule: &Rule, cfg: &CheckConfig) -> RuleCheck {
             .unwrap_or(0);
         ev.exhaustive_max_width = ev.exhaustive_max_width.max(maxw);
         let mut params: Vec<BitVec> = pw.iter().map(|&w| BitVec::zero(w)).collect();
-        for k in 0u64..(1u64 << bits) {
-            let mut rest = k;
-            for (p, w) in params.iter_mut().zip(&pw) {
-                let wb = w.bits();
-                *p = BitVec::wrapping_from_u64(*w, rest & ((1u64 << wb) - 1));
-                rest >>= wb;
-            }
-            let outcome = check_case(rule, ws, &params);
-            ev.exhaustive_cases += u64::from(!matches!(outcome, Outcome::Skip));
-            match outcome {
-                Outcome::Ok { fired } => ev.exhaustive_fired += u64::from(fired),
-                Outcome::Skip => {
-                    verdict = Some(Verdict::Inconclusive(
-                        "could not evaluate an exhaustive case",
-                    ));
-                    break 'exhaustive;
+        for suffix in &modes[..group.count] {
+            let ws = if suffix.is_empty() {
+                ws
+            } else {
+                slots.clear();
+                slots.extend_from_slice(ws);
+                slots.extend_from_slice(suffix);
+                slots.as_slice()
+            };
+            ev.exhaustive_instances += 1;
+            for k in 0u64..(1u64 << bits) {
+                let mut rest = k;
+                for (p, w) in params.iter_mut().zip(&pw) {
+                    let wb = w.bits();
+                    *p = BitVec::wrapping_from_u64(*w, rest & ((1u64 << wb) - 1));
+                    rest >>= wb;
                 }
-                Outcome::Mismatch(l, r) => {
-                    verdict = Some(Verdict::Unsound(counterexample(rule, ws, &params, l, r)));
-                    break 'exhaustive;
+                let outcome = check_case(rule, ws, &params);
+                ev.exhaustive_cases += u64::from(!matches!(outcome, Outcome::Skip));
+                match outcome {
+                    Outcome::Ok { fired } => ev.exhaustive_fired += u64::from(fired),
+                    Outcome::Skip => {
+                        verdict = Some(Verdict::Inconclusive(
+                            "could not evaluate an exhaustive case",
+                        ));
+                        break 'exhaustive;
+                    }
+                    Outcome::Mismatch(l, r) => {
+                        verdict = Some(Verdict::Unsound(counterexample(rule, ws, &params, l, r)));
+                        break 'exhaustive;
+                    }
                 }
             }
         }
@@ -720,11 +771,9 @@ pub fn check_rule(rule: &Rule, cfg: &CheckConfig) -> RuleCheck {
             true
         });
         if let Some(prefix) = &witness {
-            let mut slots = prefix.clone();
-            slots.resize(nw + rule.modes.len(), 0);
-            crate::rules::compile::each_mode(nw, &mut slots, |ws| {
-                admitted_all.push(ws.to_vec());
-                true
+            admitted_all.push(WidthGroup {
+                prefix: prefix.clone(),
+                count: modes.len(),
             });
         } else if !complete {
             capped = true;
@@ -751,9 +800,15 @@ pub fn check_rule(rule: &Rule, cfg: &CheckConfig) -> RuleCheck {
             }
             // Also the admitted assignments nearest to the constraints' boundaries: those
             // whose first width is in the list.
-            for ws in &admitted_all {
-                if cfg.sample_widths.contains(&ws[0]) && picks.len() < 400 {
-                    picks.push(ws[..n].to_vec());
+            // Charge the same pre-deduplication row budget as before grouping.
+            let mut remaining = 400usize.saturating_sub(picks.len());
+            for group in &admitted_all {
+                if remaining == 0 {
+                    break;
+                }
+                if cfg.sample_widths.contains(&group.prefix[0]) {
+                    picks.push(group.prefix.clone());
+                    remaining = remaining.saturating_sub(group.count);
                 }
             }
         }
@@ -800,7 +855,7 @@ pub fn check_rule(rule: &Rule, cfg: &CheckConfig) -> RuleCheck {
     // Native proofs at assignments too wide to enumerate.
     if verdict.is_none() && cfg.proofs > 0 {
         let pcfg = crate::prove::Config::default().with_max_conflicts(cfg.proof_conflicts);
-        for ws in proof_assignments(rule, &admitted_all, cfg) {
+        for ws in proof_assignments(rule, &admitted_all, modes, cfg) {
             match crate::prove::rule(rule, &ws, &pcfg) {
                 Ok(crate::prove::RuleOutcome::Proved(_)) => ev.proved_instances += 1,
                 Ok(crate::prove::RuleOutcome::Refuted(params)) => {
@@ -849,14 +904,17 @@ pub fn check_rule(rule: &Rule, cfg: &CheckConfig) -> RuleCheck {
 /// a rule over fixed widths; else those wider than the exhaustive tier at widths 8, 32 and 64
 /// (standard formats, binary16, binary32 and binary64, for floating-point rules), or the first
 /// wider ones; at most `proofs` width assignments, each with every rounding mode.
-fn proof_assignments(rule: &Rule, admitted_all: &[Vec<u16>], cfg: &CheckConfig) -> Vec<Vec<u16>> {
+fn proof_assignments<'a>(
+    rule: &Rule,
+    admitted_all: &'a [WidthGroup],
+    modes: &'a [Vec<u16>],
+    cfg: &CheckConfig,
+) -> impl Iterator<Item = Vec<u16>> + 'a {
     let nw = rule.width_vars.len();
-    if nw == 0 {
-        return admitted_all.to_vec();
-    }
-    let wide = |ws: &[u16]| ws[..nw].iter().any(|&w| w > cfg.max_exhaustive_width);
+    let limit = cfg.max_exhaustive_width;
+    let wide = move |group: &WidthGroup| group.prefix.iter().any(|&w| w > limit);
     let float = rule.nodes.iter().any(|n| matches!(n, RNode::Fp(_)));
-    let standard = |ws: &[u16]| {
+    let standard = move |ws: &[u16]| {
         if float {
             let formats = [(5u16, 11u16), (8, 24), (11, 53)];
             ws[..nw]
@@ -866,25 +924,23 @@ fn proof_assignments(rule: &Rule, admitted_all: &[Vec<u16>], cfg: &CheckConfig) 
             ws[..nw].iter().all(|w| [8, 32, 64].contains(w))
         }
     };
-    let mut widths: Vec<Vec<u16>> = Vec::new();
-    for ws in admitted_all.iter().filter(|ws| wide(ws) && standard(ws)) {
-        if !widths.contains(&ws[..nw].to_vec()) {
-            widths.push(ws[..nw].to_vec());
-        }
-    }
-    if widths.is_empty() {
-        for ws in admitted_all.iter().filter(|ws| wide(ws)) {
-            if !widths.contains(&ws[..nw].to_vec()) {
-                widths.push(ws[..nw].to_vec());
-            }
-        }
-    }
-    widths.truncate(cfg.proofs as usize);
+    let preferred = admitted_all.iter().any(|g| wide(g) && standard(&g.prefix));
+    let take = if nw == 0 {
+        usize::MAX
+    } else {
+        cfg.proofs as usize
+    };
     admitted_all
         .iter()
-        .filter(|ws| widths.contains(&ws[..nw].to_vec()))
-        .cloned()
-        .collect()
+        .filter(move |g| nw == 0 || (wide(g) && (!preferred || standard(&g.prefix))))
+        .take(take)
+        .flat_map(move |g| {
+            modes[..g.count].iter().map(move |suffix| {
+                let mut ws = g.prefix.clone();
+                ws.extend_from_slice(suffix);
+                ws
+            })
+        })
 }
 
 /// Checks every rule of a program, in parallel across threads.
