@@ -75,6 +75,20 @@ says which:
    must exclude a solution before that comparison proves a contradiction.
    If a denominator may be zero, the solver subdivides or falls back.
 
+   A numerical equality can also propagate through negation, addition
+   and multiplication. This step treats the two zeros as equal and
+   preserves the possibility of NaN. It stops before operations such as
+   division that observe the sign of a zero. For a small absolute
+   residual the solver can try inputs near a change of sign. The result
+   still has to satisfy the original floating-point operations exactly.
+
+   A strict interval between adjacent representable numbers is empty.
+   The solver can also use integer counters in a floating-point
+   comparison if the active bounds guarantee exact conversion and
+   exact intermediate operations. It checks both the significant bits
+   and the exponent range. A bound on just one arm of a conditional
+   cannot justify a conversion on another arm.
+
    These checks apply to formats of at most 64 bits with at most 15
    exponent bits. They use the simplification budget and are skipped in
    strict and certificate modes.
@@ -122,7 +136,9 @@ says which:
 8. **Boolean clauses** in a large conjunction can go directly to the native
    SAT solver. When positive clauses need one choice each and pairwise
    exclusions group the choices into mutually exclusive sets, the solver can
-   assign each clause a distinct resource by bipartite matching.
+   assign each clause a distinct resource by bipartite matching. When
+   exclusions overlap, the solver can try a local assignment and check
+   the resulting model. Failure of this search leaves the clauses for SAT.
 9. **A few assignments** (`Config::probes`, four by default), before any circuit. First the
    last model repaired at the level of words: a predicate that is false there is made true
    by solving it for one symbol through the operators that can be undone (an equality to

@@ -418,3 +418,260 @@ fn the_generator_cap_does_not_depend_on_the_assertion_order() -> Result<(), Erro
     }
     Ok(())
 }
+
+#[test]
+fn independent_square_and_cube_roots_keep_distinct_model_values() -> Result<(), Error> {
+    let out = run(&format!(
+        "{CUBE}
+        (declare-const y Real)(assert (= (* y y) 2))
+        (push 1)(assert (> y x))
+        (check-sat)(get-value (x y (* x y)))
+        (get-value ((= (* @bw_real_1_0 @bw_real_1_1) @bw_real_1_2)
+                    (< 1 x y (* x y) 2)
+                    (= (/ 1 (* x y)) (/ (* x x y) 4))
+                    (= (* y y) (* x x x))
+                    (= (- (* (+ x y) (- x y)) (* x x)) (- 2))))
+        (pop 1)(assert (< y 0))(check-sat)
+        (get-value (@bw_real_1_1))(get-value ((< y 0 x) (< (* x y) y)))"
+    ))?;
+    let lines: Vec<_> = out.lines().collect();
+    assert_eq!(lines.len(), 6, "{out}");
+    assert_eq!(lines[0], "sat");
+    assert_eq!(lines[1].matches("(as @bw_real_1_").count(), 3, "{out}");
+    assert_eq!(lines[2].matches(" true)").count(), 5, "{out}");
+    assert_eq!(lines[3], "sat");
+    assert!(lines[4].starts_with("(error "), "{out}");
+    assert_eq!(lines[5].matches(" true)").count(), 2, "{out}");
+    Ok(())
+}
+
+#[test]
+fn shifted_quadratic_pairs_with_each_real_root_of_a_cubic() -> Result<(), Error> {
+    for (l, r) in [("(- 2)", "(- 1)"), ("0", "1"), ("1", "2")] {
+        for direction in ["<", ">"] {
+            let out = run(&format!(
+                "(set-logic QF_NRA)
+                (declare-const a Real)(declare-const b Real)
+                (assert (= (+ (* b b b) 1) (* 3 b)))
+                (assert (< {l} b {r}))
+                (assert (= (+ (* 2 a a) 2) (+ (* 4 a) 5)))
+                (assert ({direction} a 1))
+                (check-sat)
+                (get-value ((= (* (- a 1) (- a 1)) (/ 5 2))
+                            ({direction} a 1) (< {l} b {r})
+                            (= (/ 1 b) (- 3 (* b b)))
+                            (= (* (/ a b) b) a)))"
+            ))?;
+            assert!(out.starts_with("sat\n"), "{out}");
+            assert_eq!(out.matches(" true)").count(), 5, "{out}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fifth_degree_and_square_root_queries_use_the_tenth_degree_basis() -> Result<(), Error> {
+    let out = run("(set-logic QF_NRA)
+        (declare-const u Real)(declare-const v Real)
+        (assert (= (* u u u u u) 2))(assert (= (* v v) 3))(assert (> v 0))
+        (define-const z Real (* u v))
+        (check-sat)
+        (get-value ((= (* z z z z z z z z z z) 972)
+                    (= (* (/ 1 z) z) 1) (< 1 u v z 2)
+                    (= (/ (* z z z z z) 18) v)
+                    (= (/ (* z z z z z z) 54) u)))")?;
+    assert!(out.starts_with("sat\n"), "{out}");
+    assert_eq!(out.matches(" true)").count(), 5, "{out}");
+    Ok(())
+}
+
+#[test]
+fn rational_companion_and_contradiction_do_not_require_a_new_field() -> Result<(), Error> {
+    let out = run(&format!(
+        "{CUBE}
+        (declare-const y Real)
+        (assert (= (* 9 y y) 4))(assert (< y 0))
+        (check-sat)(get-value ((= (* 3 y) (- 2)) (= (/ x y) (* (/ (- 3) 2) x))))"
+    ))?;
+    assert!(out.starts_with("sat\n"), "{out}");
+    assert_eq!(out.matches(" true)").count(), 2, "{out}");
+    for extra in [
+        "(< (* y y) 0)",
+        "(= (+ (* x x) (* y y)) 2)",
+        "(= (* x y) 0)",
+    ] {
+        let out = run(&format!(
+            "{CUBE}
+            (declare-const y Real)(assert (= (* y y) 2))
+            (assert {extra})(check-sat)"
+        ))?;
+        assert!(matches!(out.as_str(), "unsat\n" | "unknown\n"), "{out}");
+    }
+    Ok(())
+}
+
+#[test]
+fn scaled_square_and_high_degree_factors_keep_their_coordinates() -> Result<(), Error> {
+    for eq in [
+        "(= (* x x x x x) 2)",
+        "(= (* (- (* x x x) 2) (- (* x x x) 2)) 0)",
+        "(= (* (+ x 1) (- (* x x x) 2)) 0)",
+    ] {
+        for d in ["(/ 1 2199023255552)", "2199023255552", "3"] {
+            let out = run(&format!(
+                "(set-logic QF_NRA)
+                (declare-const x Real)(declare-const y Real)
+                (assert {eq})(assert (= (* y y) {d}))(assert (< y 0 1 x))
+                (check-sat)
+                (get-value ({eq} (= (* y y) {d}) (< y 0 1 x)
+                    (= (* (/ x y) y) x) (= (* (/ 1 x) x) 1)))"
+            ))?;
+            assert!(out.starts_with("sat\n"), "{eq} {d} {out}");
+            assert_eq!(out.matches(" true)").count(), 5, "{eq} {d} {out}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_quadratic_contributes_a_checked_square_proposal() -> Result<(), Error> {
+    for bound in ["(< y 0)", "(> y 0)"] {
+        let out = run(&format!(
+            "{CUBE}
+            (declare-const y Real)
+            (assert (= (* (- (* y y) 3) (- (* y y) 3)) 0))
+            (assert {bound})(check-sat)
+            (get-value ((= (* y y) 3) (= (* x x x) 2)
+                        {bound} (= (* (/ y x) x) y)))"
+        ))?;
+        assert!(out.starts_with("sat\n"), "{out}");
+        assert_eq!(out.matches(" true)").count(), 4, "{out}");
+    }
+    Ok(())
+}
+
+#[test]
+fn removable_factors_allow_a_quadratic_companion() -> Result<(), Error> {
+    for factor in ["(+ y 1)", "(* (+ y 1) (+ y 2))"] {
+        let out = run(&format!(
+            "{CUBE}
+            (declare-const y Real)
+            (assert (= (* (- (* y y) 3) {factor}) 0))
+            (assert (> y 0))(check-sat)
+            (get-value ((= (* y y) 3) (= (* x x x) 2) (< 1 x y 2)))"
+        ))?;
+        assert!(out.starts_with("sat\n"), "{out}");
+        assert_eq!(out.matches(" true)").count(), 3, "{out}");
+    }
+    Ok(())
+}
+
+#[test]
+fn paired_proposals_are_replayed_against_their_boolean_branch() -> Result<(), Error> {
+    let out = run("(set-logic QF_NRA)
+        (declare-const x Real)(declare-const y Real)(declare-const g Bool)
+        (define-const a Real (* x x x))
+        (define-const b Real (* y y))
+        (assert (or (and g (= a 2) (= b 3)) (and (not g) (= a 5) (= b 7))))
+        (assert (> y 0))
+        (check-sat-assuming (g))
+        (get-value ((= a 2) (= b 3) g))
+        (check-sat-assuming ((not g)))
+        (get-value ((= a 5) (= b 7) (not g)))")?;
+    assert_eq!(out.lines().filter(|s| *s == "sat").count(), 2, "{out}");
+    assert_eq!(out.matches(" true)").count(), 6, "{out}");
+    Ok(())
+}
+
+#[test]
+fn opposite_scales_preserve_a_small_product_generator() -> Result<(), Error> {
+    for (p, q) in [
+        ("562949953421312", "(/ 1 8589934592)"),
+        ("(/ 1 562949953421312)", "8589934592"),
+    ] {
+        let out = run(&format!(
+            "(set-logic QF_NRA)
+            (declare-const x Real)(declare-const y Real)
+            (assert (= (* x x x) {p}))(assert (= (* y y) {q}))
+            (assert (> x 0))(assert (> y 0))(check-sat)
+            (get-value ((= (* x x x) {p}) (= (* y y) {q}) (> x 0) (> y 0)))"
+        ))?;
+        assert!(out.starts_with("sat\n"), "{out}");
+        assert_eq!(out.matches(" true)").count(), 4, "{out}");
+    }
+    let out = run("(set-logic QF_NRA)
+        (declare-const x Real)(declare-const y Real)
+        (assert (= (* x x x x x) (/ 1 562949953421312)))
+        (assert (= (* y y) 524288))(assert (> x 0))(assert (> y 0))
+        (define-const z Real (* x y))
+        (check-sat)
+        (get-value ((= (* z z z z z z z z z z) (/ 1 8))))")?;
+    assert!(out.starts_with("sat\n") && out.contains(" true)"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn guarded_products_skip_incompatible_embeddings_before_replay() -> Result<(), Error> {
+    for (choices, x, y, product) in [
+        ("8 32 128 512", 2, 128, 8_388_608),
+        ("23 29 31 37", 5, 29, 609_725),
+    ] {
+        let options = choices
+            .split_whitespace()
+            .map(|n| format!("(= b {n})"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let out = run(&format!(
+            "(set-logic QF_NRA)
+            (declare-const x Real)(declare-const y Real)
+            (define-const a Real (* x x x))(define-const b Real (* y y))
+            (define-const p Real (* x y))
+            (assert (> x 0))(assert (> p 0))
+            (assert (or {options}))
+            (assert (or (= a 2) (= a 3) (= a 5) (= a 7)))
+            (assert (= (* p p p p p p) {product}))
+            (check-sat)(get-value ((= a {x}) (= b {y}) (< 0 x y)))"
+        ))?;
+        assert!(out.starts_with("sat\n"), "{out}");
+        assert_eq!(out.matches(" true)").count(), 3, "{out}");
+    }
+    Ok(())
+}
+
+#[test]
+fn guarded_companions_after_direct_attempts_are_visible() -> Result<(), Error> {
+    for skip in ["", "(push 1)(assert (= x 13))(assert (= y 17))(pop 1)"] {
+        let out = run(&format!(
+            "(set-logic QF_NRA)
+            (declare-const x Real)(declare-const y Real)
+            {skip}
+            (define-const a Real (* x x x))
+            (define-const b Real (* y y))
+            (assert (> x 0))(assert (> y 0))
+            (assert (or (= b 23) (= b 29) (= b 31) (= b 37)))
+            (assert (or (= a 2) (= a 3) (= a 5) (= a 7) (= a 11) (= a 13) (= a 17) (= a 19)))
+            (assert (= (* a b) 74))
+            (check-sat)(get-value ((= a 2) (= b 37) (< 0 x y)))"
+        ))?;
+        assert!(out.starts_with("sat\n"), "{out}");
+        assert_eq!(out.matches(" true)").count(), 3, "{out}");
+    }
+    Ok(())
+}
+
+#[test]
+fn powered_product_filters_paired_guards() -> Result<(), Error> {
+    let out = run("(set-logic QF_NRA)
+        (declare-const x Real)(declare-const y Real)
+        (define-const a Real (* x x x x x))
+        (define-const b Real (* y y))
+        (define-const p Real (* x y))
+        (assert (> x 0))(assert (> y 0))
+        (assert (or (= b 2) (= b 8) (= b 32) (= b 128) (= b 512) (= b 2048) (= b 8192) (= b 32768)))
+        (assert (or (= a 2) (= a 3) (= a 5) (= a 7) (= a 11) (= a 13) (= a 17) (= a 19)))
+        (assert (= (* p p p p p p p p p p) 128))
+        (check-sat)(get-value ((= a 2) (= b 2) (= (* p p p p p p p p p p) 128)))")?;
+    assert!(out.starts_with("sat\n"), "{out}");
+    assert_eq!(out.matches(" true)").count(), 3, "{out}");
+    Ok(())
+}

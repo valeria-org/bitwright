@@ -470,6 +470,53 @@ fn analyze(
     result
 }
 
+/// A projection can also refute array formulas. Each opaque word (including
+/// a read or a concatenation of reads) becomes an independent float for its
+/// exact interpretation. Forgetting aliasing can only add assignments.
+/// No model of that relaxation is used to answer the original question.
+pub(super) fn refutation(
+    cx: &Context,
+    es: &[Expr],
+    cfg: &mut prove::Config,
+    deadline: Option<Deadline<'_>>,
+) -> Option<prove::IncrementalAnswer> {
+    project::conflict(cx, es, cfg, deadline)
+        .then(|| prove::IncrementalAnswer::Unsat((0..es.len()).collect()))
+}
+
+type Decision = (prove::IncrementalAnswer, Option<crate::ArrayModel>);
+
+/// Existing numerical proofs have priority. A residual sign change is
+/// only a search hint, including under discontinuous branch choices.
+/// Report a candidate only after evaluating all original assertions.
+pub(super) fn attempt(
+    cx: &mut Context,
+    es: &[Expr],
+    cfg: &mut prove::Config,
+    deadline: Option<Deadline<'_>>,
+    has_arrays: bool,
+) -> Result<Option<Decision>, crate::Error> {
+    let previous = if has_arrays {
+        refutation(cx, es, cfg, deadline)
+    } else {
+        trial(cx, es, cfg, deadline)?
+    };
+    if let Some(answer) = previous {
+        return Ok(Some((answer, None)));
+    }
+    let Some((proposal, arrays)) = chain::residual::candidate(cx, es, cfg, deadline) else {
+        return Ok(None);
+    };
+    let model = super::complete(cx, es, &proposal)?;
+    if super::holds_with_arrays_until(cx, es, &model, &arrays, deadline)? != Some(true) {
+        return Ok(None);
+    }
+    Ok(Some((
+        prove::IncrementalAnswer::Sat(model),
+        (!arrays.is_empty()).then_some(arrays),
+    )))
+}
+
 pub(super) fn trial(
     cx: &mut Context,
     es: &[Expr],
@@ -491,10 +538,8 @@ pub(super) fn trial(
     {
         return Ok(Some(sat));
     }
-    if project::conflict(cx, es, cfg, deadline) {
-        return Ok(Some(prove::IncrementalAnswer::Unsat(
-            (0..es.len()).collect(),
-        )));
+    if let Some(answer) = refutation(cx, es, cfg, deadline) {
+        return Ok(Some(answer));
     }
     if let Some(m) = chain::bounded(cx, es, &deferred, cfg, deadline) {
         return replay(cx, es, m, deadline);
@@ -626,6 +671,74 @@ pub(super) fn balanced(
 mod tests {
     use super::*;
     use crate::{BitVec, Error};
+
+    #[test]
+    fn projected_read_bounds_keep_indices_formats_and_proof_modes_separate() -> Result<(), Error> {
+        use crate::Width;
+        let mut cx = Context::new();
+        let f = FpFormat::new(4, 3)?;
+        let g = FpFormat::new(3, 4)?;
+        let a = cx.array_symbol("a", Width::W1, f.width())?;
+        let i = cx.symbol("i", Width::W1)?;
+        let j = cx.symbol("j", Width::W1)?;
+        let x = cx.array_select(a, i)?;
+        let y = cx.array_select(a, j)?;
+        let zero = cx.constant(&f.zero(false))?;
+        let one = cx.constant_u64(f.width(), 28)?;
+        let two = cx.constant_u64(g.width(), 32)?;
+        let lo = cx.fp(FpOp::Le, f, &[zero, x])?;
+        let hi = cx.fp(FpOp::Le, f, &[x, one])?;
+        for rm in RoundingMode::ALL {
+            let square = cx.fp(FpOp::Mul(rm), f, &[x, x])?;
+            let impossible = cx.fp(FpOp::Lt, f, &[one, square])?;
+            let roots = [lo, hi, impossible];
+            let check = |cfg: &mut prove::Config| refutation(&cx, &roots, cfg, None);
+            assert!(matches!(
+                check(&mut prove::Config::default()),
+                Some(prove::IncrementalAnswer::Unsat(_))
+            ));
+            for mut cfg in [
+                prove::Config {
+                    strict: true,
+                    ..Default::default()
+                },
+                prove::Config {
+                    certificate: true,
+                    ..Default::default()
+                },
+                prove::Config {
+                    proved_words: true,
+                    ..Default::default()
+                },
+                prove::Config {
+                    simplify: false,
+                    ..Default::default()
+                },
+                prove::Config {
+                    simplify_budget: crate::engine::Budget::ZERO,
+                    ..Default::default()
+                },
+            ] {
+                assert!(check(&mut cfg).is_none());
+            }
+            // The second index may be different, and the same raw word
+            // 28 encodes 1 in f but 1.5 in g.
+            for (fmt, v, k) in [(f, y, one), (g, x, two)] {
+                let s = cx.fp(FpOp::Mul(rm), fmt, &[v, v])?;
+                let possible = cx.fp(FpOp::Lt, fmt, &[k, s])?;
+                assert!(
+                    refutation(
+                        &cx,
+                        &[lo, hi, possible],
+                        &mut prove::Config::default(),
+                        None
+                    )
+                    .is_none()
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn rounded_up_even_across_a_binade_and_at_a_large_exponent_gap() {

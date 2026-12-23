@@ -8,6 +8,8 @@ use super::{
 };
 use crate::BitVec;
 
+pub(super) mod residual;
+
 const LIMIT: usize = 512;
 const SAMPLES: usize = 32;
 
@@ -75,7 +77,7 @@ impl Chain {
             let root = self.root(x);
             self.rhs.entry(root).or_insert(y);
         }
-        (!self.rhs.is_empty()).then_some(())
+        Some(())
     }
 
     fn sample(&mut self, cx: &Context, x: u32, f: FpFormat, k: BitVec) {
@@ -181,6 +183,9 @@ impl Chain {
 
     fn run(&mut self, cx: &Context, es: &[Expr], meter: &mut Meter<'_>) -> Option<prove::Model> {
         self.collect(cx, es, meter)?;
+        if self.rhs.is_empty() {
+            return None;
+        }
         for index in 0..=SAMPLES {
             let seed = match index {
                 0 => Seed::Zero,

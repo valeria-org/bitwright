@@ -122,6 +122,11 @@ impl Facts {
         add(&mut seeds, Number::ONE);
         if self.equations.is_empty() {
             add(&mut seeds, Number::MINUS_ONE);
+            // A product can force the finite endpoint of a half-line.
+            // Keep it reachable before enumerating interior fractions.
+            if let (Some(edge), None) | (None, Some(edge)) = (r.lo, r.hi) {
+                add(&mut seeds, edge);
+            }
             if let (Some(a), Some(b)) = (r.lo, r.hi) {
                 if let Ok(mid) = a.plus(b).and_then(|s| s.times(Number::new(1, 2))) {
                     add(&mut seeds, mid);

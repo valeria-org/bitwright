@@ -761,7 +761,7 @@ pub(in super::super::super) fn solve<const DIRECT: bool>(
         roots,
         n,
         &mut magnitudes,
-        &mut Domains::default(),
+        (&mut Domains::default(), None),
         &mut facts,
         work,
     )?;

@@ -6,6 +6,8 @@ use super::{Answer, Packing, Rng, Unknown, Work};
 
 const MAX_DISPLACEMENT: usize = 24;
 const MAX_TASKS: usize = 768;
+// Small instances can cheaply rebuild their canonical traversal.
+const REPAIR_MIN: usize = 320;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Moves {
@@ -34,6 +36,11 @@ struct Jobs {
     machine: Vec<[usize; 2]>,
     dist: Vec<[i32; 2]>,
     degree: Vec<u8>,
+    changing: [usize; 2],
+    marked: Vec<u8>,
+    endpoints: Vec<usize>,
+    rank: Vec<usize>,
+    shifted: Vec<usize>,
     order: Vec<usize>,
     // Deprioritize restoring a recently reversed pair until this step,
     // unless the move could improve the best known schedule.
@@ -68,12 +75,24 @@ impl Jobs {
             .collect();
         delay.push([0; 2]);
         Some(Self {
-            duration,
-            delay,
-            job,
             machine: vec![[n; 2]; n + 1],
             dist: vec![[0; 2]; n + 1],
             degree: vec![0; n],
+            changing: [0, n],
+            marked: vec![0; n + 1],
+            // A successor that already includes this tail delay
+            // dominates its predecessor in the makespan calculation.
+            endpoints: (0..n)
+                .filter(|&v| {
+                    let succ = job[v][1];
+                    succ == n || delay[v][1] > delay[succ][1] + duration[succ]
+                })
+                .collect(),
+            rank: vec![n; n + 1],
+            duration,
+            delay,
+            job,
+            shifted: Vec::with_capacity(n),
             order: Vec::with_capacity(n),
             tabu: vec![0; n * n],
         })
@@ -92,6 +111,7 @@ impl Jobs {
         let n = d.tasks.len();
         let mut ends = vec![n; d.resources.len()];
         let mut open: Vec<_> = (0..n).filter(|&i| self.job[i][0] == n).collect();
+        self.order.clear();
         self.machine.fill([n; 2]);
         work.charge(self.tabu.len())?;
         self.tabu.fill(0);
@@ -157,33 +177,81 @@ impl Jobs {
     /// No topological ordering means this particular schedule is cyclic.
     fn paths(&mut self) -> Option<i32> {
         let n = self.degree.len();
-        self.order.clear();
-        for v in 0..n {
-            self.degree[v] = u8::from(self.job[v][0] != n) + u8::from(self.machine[v][0] != n);
-            if self.degree[v] == 0 {
-                self.order.push(v);
+        // A seed or a restored order needs a full topological sort.
+        // Afterwards only one interval of the order can have changed.
+        if self.order.is_empty() {
+            self.changing = [0, n];
+            for v in 0..n {
+                self.degree[v] = u8::from(self.job[v][0] != n) + u8::from(self.machine[v][0] != n);
+                if self.degree[v] == 0 {
+                    self.order.push(v);
+                }
             }
-        }
-        for k in 0..n {
-            let &i = self.order.get(k)?;
-            self.dist[i][0] =
-                self.cost(i, 0).max(self.dist[self.machine[i][0]][0]) + self.duration[i];
-            for v in [self.job[i][1], self.machine[i][1]] {
-                if v != n {
-                    self.degree[v] -= 1;
-                    if self.degree[v] == 0 {
-                        self.order.push(v);
+            for k in 0..n {
+                let &i = self.order.get(k)?;
+                self.rank[i] = k;
+                self.dist[i][0] =
+                    self.cost(i, 0).max(self.dist[self.machine[i][0]][0]) + self.duration[i];
+                for v in [self.job[i][1], self.machine[i][1]] {
+                    if v != n {
+                        self.degree[v] -= 1;
+                        if self.degree[v] == 0 {
+                            self.order.push(v);
+                        }
                     }
                 }
             }
+        } else {
+            // Predecessors before the splice and successors beyond it
+            // retain their old longest path in the corresponding direction.
+            for &i in &self.order[self.changing[0]..] {
+                self.dist[i][0] =
+                    self.cost(i, 0).max(self.dist[self.machine[i][0]][0]) + self.duration[i];
+            }
         }
-        let mut span = 0;
-        for &i in self.order.iter().rev() {
+        for &i in self.order[..self.changing[1]].iter().rev() {
             self.dist[i][1] =
                 self.cost(i, 1).max(self.dist[self.machine[i][1]][1]) + self.duration[i];
-            span = span.max(self.dist[i][0] + self.delay[i][1]);
         }
-        Some(span)
+        self.endpoints
+            .iter()
+            .map(|&i| self.dist[i][0] + self.delay[i][1])
+            .max()
+    }
+
+    /// After moving a past b, only the new dependency b -> a points
+    /// backwards in the previous order. Move a and all its descendants
+    /// in this interval just after b. Encountering b again means a cycle.
+    fn repair(&mut self, a: usize, b: usize) -> bool {
+        let first = self.rank[a];
+        let last = self.rank[b];
+        self.changing = [first, last + 1];
+        self.shifted.clear();
+        let mut dest = first;
+        self.marked[a] = 1;
+        for i in first..=last {
+            let v = self.order[i];
+            if (self.marked[v] | self.marked[self.job[v][0]] | self.marked[self.machine[v][0]]) != 0
+            {
+                self.marked[v] = 1;
+                self.shifted.push(v);
+            } else {
+                self.order[dest] = v;
+                self.rank[v] = dest;
+                dest += 1;
+            }
+        }
+        let ok = self.marked[b] == 0;
+        for &v in &self.shifted {
+            self.marked[v] = 0;
+            self.rank[v] = dest;
+            self.order[dest] = v;
+            dest += 1;
+        }
+        if !ok {
+            self.order.clear();
+        }
+        ok
     }
 
     /// Splice the resource list in either traversal direction.
@@ -217,7 +285,9 @@ impl Jobs {
         let mut best = (true, i32::MAX, u64::MAX);
         let mut choose = None;
         let mut visits = 0;
-        for &u in &self.order {
+        let indexed = n >= REPAIR_MIN && moves == Moves::First;
+        for (index, &v) in self.order.iter().enumerate() {
+            let u = if indexed { index } else { v };
             if self.dist[u][0] + self.dist[u][1] - self.duration[u] != span {
                 continue;
             }
@@ -290,7 +360,9 @@ impl Jobs {
         };
         let tail = 1 - head;
         let mut x = u;
-        let until = if moves == Moves::First {
+        let until = if moves == Moves::First && n >= REPAIR_MIN {
+            step + 19 + rng.pick(9) as u32
+        } else if moves == Moves::First {
             step + 12 + rng.pick(8) as u32
         } else {
             step + 7 + rng.pick(9) as u32
@@ -306,7 +378,13 @@ impl Jobs {
         self.tie(pred, next, head);
         self.tie(v, u, head);
         self.tie(u, after, head);
-        Ok(true)
+        if n < REPAIR_MIN {
+            self.order.clear();
+            return Ok(true);
+        }
+        let (a, b) = if head == 0 { (u, v) } else { (v, u) };
+        work.charge(self.rank[b] - self.rank[a] + 1)?;
+        Ok(self.repair(a, b))
     }
 }
 
@@ -326,7 +404,7 @@ pub(super) fn solve(d: &Packing, work: &mut Work<'_>, stage: Stage) -> Result<An
         return Ok(Answer::Pass);
     }
     let seed_cost = (3 * n * n) as u64;
-    let step_cost = ((6 + 2 * MAX_DISPLACEMENT) * n) as u64;
+    let step_cost = ((7 + 2 * MAX_DISPLACEMENT) * n) as u64;
     let allowance = work.limit.saturating_sub(work.propagations) / 4;
     if allowance < seed_cost + step_cost {
         return Ok(Answer::Pass);
@@ -338,13 +416,21 @@ pub(super) fn solve(d: &Packing, work: &mut Work<'_>, stage: Stage) -> Result<An
     // Pause before the expensive retries if exact search is available.
     // Otherwise retry near misses (within an eighth of the horizon).
     // Bound the extra moves by the number of tasks visited per iteration.
-    let extra = 72_000_000 / n;
+    let large = n >= REPAIR_MIN;
+    // Updating only the affected paths leaves room to try more
+    // displacements from the incumbent on large schedules.
+    let extra = (if large { 120_000_000 } else { 72_000_000 }) / n;
     let mut closest = i32::MAX;
     let mut saved = Vec::new();
     for (moves, steps) in [
         (Moves::Local, 42_000),
         (Moves::Across, extra.min(100_000)),
-        (Moves::First, extra.saturating_sub(100_000).min(120_000)),
+        (
+            Moves::First,
+            extra
+                .saturating_sub(100_000)
+                .min(if large { 140_000 } else { 120_000 }),
+        ),
     ] {
         if stage == Stage::Retry && moves == Moves::Local {
             continue;
@@ -362,7 +448,11 @@ pub(super) fn solve(d: &Packing, work: &mut Work<'_>, stage: Stage) -> Result<An
         let mut runs = 0;
         let mut attempts = 0;
         let mut perturb_until = 0;
-        let patience = if moves == Moves::First { 4200 } else { 5200 };
+        let patience = match (large, moves) {
+            (true, Moves::First) => 4000,
+            (_, Moves::First) => 4200,
+            _ => 5200,
+        };
         // The limit on n also bounds sums of two paths and a 24-task
         // displacement in i32 (each duration is at most 1,000,000).
         for step in 0..steps as u32 {
@@ -373,10 +463,12 @@ pub(super) fn solve(d: &Packing, work: &mut Work<'_>, stage: Stage) -> Result<An
                 if runs == 32 || stop.saturating_sub(work.propagations) < seed_cost + step_cost {
                     break;
                 }
-                if moves == Moves::First && best < i32::MAX && attempts < 3 {
+                if moves == Moves::First && best < i32::MAX && attempts < if large { 15 } else { 3 }
+                {
                     // Resume at the incumbent with a few random legal moves
                     // before switching back to cost minimization.
                     work.charge(jobs.machine.len() + jobs.tabu.len())?;
+                    jobs.order.clear();
                     jobs.machine.clone_from(&saved);
                     jobs.tabu.fill(0);
                     record = best;
@@ -419,6 +511,8 @@ pub(super) fn solve(d: &Packing, work: &mut Work<'_>, stage: Stage) -> Result<An
             remaining -= 1;
             let odds = if step < perturb_until {
                 100
+            } else if large && moves == Moves::First {
+                1
             } else if moves == Moves::Local {
                 7
             } else {
@@ -444,6 +538,12 @@ mod tests {
 
     #[test]
     fn longer_moves_preserve_chains_and_resource_orders() {
+        for chains in [10, 44] {
+            exercise(chains);
+        }
+    }
+
+    fn exercise(chains: usize) {
         let mut rng = Rng(44081);
         let mut d = Packing {
             tasks: Vec::new(),
@@ -459,7 +559,7 @@ mod tests {
                 })
                 .collect(),
         };
-        for _ in 0..10 {
+        for _ in 0..chains {
             let mut machines: Vec<_> = (0..8).collect();
             for op in 0..8 {
                 let m = machines.swap_remove(rng.pick(machines.len()));
@@ -486,6 +586,18 @@ mod tests {
             for step in 0..200 {
                 let span = jobs.paths().expect("acyclic order");
                 best = best.min(span);
+                if chains > 10 {
+                    // Compare the repaired order with a fresh full sort.
+                    let mut full = Jobs::new(&d).unwrap();
+                    full.machine.clone_from(&jobs.machine);
+                    assert_eq!(full.paths(), Some(span));
+                    assert_eq!(full.dist, jobs.dist);
+                    for i in 0..d.tasks.len() {
+                        assert_eq!(jobs.order[jobs.rank[i]], i);
+                        assert!(jobs.rank[i] < jobs.rank[jobs.job[i][1]]);
+                        assert!(jobs.rank[i] < jobs.rank[jobs.machine[i][1]]);
+                    }
+                }
                 let start = |i: usize| jobs.dist[i][0] - jobs.duration[i];
                 for &(a, b, delay) in &d.links {
                     assert!(start(a) + delay <= start(b));

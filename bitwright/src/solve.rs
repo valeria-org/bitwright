@@ -1117,11 +1117,11 @@ impl Solver {
             return Ok((Err(Unknown::Deadline), None, DecidedBy::Cache, None, None));
         }
         let mut own = self.cfg.prove;
-        if !has_arrays
-            && self.cfg.backend.is_none()
+        if self.cfg.backend.is_none()
             && self.cfg.simplifier.is_none()
             && !self.cfg.quick.is_some_and(|q| q.certificate)
-            && let Some(answer) = roundoff::trial(cx, es, &mut own, deadline)?
+            && let Some((answer, arrays)) =
+                roundoff::attempt(cx, es, &mut own, deadline, has_arrays)?
         {
             if passed(deadline) {
                 return Ok((
@@ -1139,7 +1139,7 @@ impl Solver {
                 key,
                 named,
                 answer,
-                None,
+                arrays,
                 DecidedBy::Roundoff,
                 Tier::Simplifier,
             );

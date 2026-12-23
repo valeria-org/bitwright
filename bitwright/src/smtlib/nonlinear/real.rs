@@ -22,6 +22,8 @@ mod cone;
 mod directions;
 #[path = "real/field.rs"]
 pub(in super::super) mod field;
+#[path = "real/finite_power.rs"]
+mod finite_power;
 #[path = "real/interval.rs"]
 mod interval;
 #[path = "real/magnitude.rs"]
@@ -123,12 +125,13 @@ impl Range {
         roots: &[Expr],
         n: usize,
         magnitudes: &mut Magnitudes,
-        domains: &mut Domains,
+        (domains, guarded): (&mut Domains, Option<&mut Domains>),
         facts: &mut witness::Facts,
         work: &mut Work<'_>,
     ) -> std::result::Result<(Vec<Self>, Aliases), Unknown> {
         let mut ranges = vec![Self::default(); n];
         let mut aliases = Aliases::default();
+        let mut pending = Vec::new();
         let mut seen = IdSet::default();
         let mut waiting = IdMap::<u64, Vec<Literal>>::default();
         let key = |Literal(id, positive)| u64::from(id) * 2 + u64::from(positive);
@@ -187,6 +190,8 @@ impl Range {
                     if choices.len() <= 16 {
                         domains.insert(v as u32, choices);
                     }
+                } else if guarded.is_some() && n <= 256 && pending.len() < 8 {
+                    pending.push(l);
                 }
             } else if let Some(a) = problem.bound(l) {
                 // Interval proofs consume these bounds. Keep only facts
@@ -232,6 +237,67 @@ impl Range {
                     form.row = terms.into();
                     form.offset = a.bound;
                     aliases.insert(*i, form);
+                }
+            }
+        }
+        // A known-false guard may be buried inside a balanced disjunction.
+        // Retry only after unit propagation, with no change to the ranges
+        // or domains used to propose models or build the relaxation.
+        if let Some(table) = guarded
+            && !facts.bounds.is_empty()
+            && (!pending.is_empty() || !domains.is_empty())
+            && domains.len() < 8
+            && work.limit.saturating_sub(work.propagations) >= 65_536
+        {
+            // Project unconditional enclosures through the product DAG.
+            // Ignore missing endpoints and retain every boundary value,
+            // even where an input inequality was strict.
+            work.charge(ranges.len() + 16 * domains.len())?;
+            let mut projected = ranges.clone();
+            let products = problem.t.products.as_ref().expect("products");
+            for (i, pair) in products.rows.iter().take(64) {
+                let (x, y) = &**pair;
+                if x.row.len() > 8 || y.row.len() > 8 {
+                    continue;
+                }
+                work.charge(6 + x.row.len() + y.row.len())?;
+                projected[*i as usize] =
+                    interval::product(Self::affine(x, &projected), Self::affine(y, &projected));
+            }
+            let outside = |v: u32, c: Number| {
+                let r = projected[v as usize];
+                r.lo.is_some_and(|l| c < l) || r.hi.is_some_and(|h| c > h)
+            };
+            for (&v, options) in domains.iter() {
+                if options.iter().any(|&c| outside(v, c)) && options.iter().any(|&c| !outside(v, c))
+                {
+                    if table.is_empty() {
+                        table.clone_from(domains);
+                    }
+                    table
+                        .get_mut(&v)
+                        .expect("domain")
+                        .retain(|&c| !outside(v, c));
+                }
+            }
+            for l in pending {
+                let excluded = |d| {
+                    seen.contains(&(key(problem.signed(d)) ^ 1))
+                        || problem.equation(d).is_some_and(
+                            |eq| matches!(&*eq.row, [(v, Number::ONE)] if outside(*v, eq.bound)),
+                        )
+                };
+                if let Some((v, choices)) = problem.domain_except(l, work, excluded)
+                    && choices.len() <= 16
+                    && !domains.contains_key(&(v as u32))
+                {
+                    if table.is_empty() {
+                        table.clone_from(domains);
+                    }
+                    table.insert(v as u32, choices);
+                    if table.len() == 8 {
+                        break;
+                    }
                 }
             }
         }
@@ -628,12 +694,13 @@ pub(in super::super) fn attempt(
     let mut magnitudes = Magnitudes::default();
     let mut domains = Domains::default();
     let mut facts = witness::Facts::default();
+    let mut guarded = Domains::default();
     let (bounds, aliases) = Range::asserted(
         Problem { cx, t: theory },
         roots,
         n,
         &mut magnitudes,
-        &mut domains,
+        (&mut domains, Some(&mut guarded)),
         &mut facts,
         work,
     )?;
@@ -646,10 +713,15 @@ pub(in super::super) fn attempt(
     if quadratic::refutes(&facts.bounds, &bounds, products, work)? {
         return Ok(None);
     }
-    // Substitution uses only equations, inequalities and polynomial
+    // These proofs use only equations, inequalities and polynomial
     // products. Leave symbolic division to the existing relaxation.
     if !theory.real_quotients().any(|(i, _, _)| live[i])
-        && (cone::refutes(&facts, live, &rows, work)?
+        && (finite_power::refutes(&facts.bounds, &domains, live, &rows, work)?
+            // Extra guarded axes can exceed a tuple cap, so always try
+            // the original finite table independently first.
+            || (!guarded.is_empty()
+                && finite_power::refutes(&facts.bounds, &guarded, live, &rows, work)?)
+            || cone::refutes(&facts, live, &rows, work)?
             || substitution::refutes(Problem { cx, t: theory }, roots, n, &rows, work)?)
     {
         return Ok(None);

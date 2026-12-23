@@ -534,7 +534,9 @@ assertions.
 A bound `x - y <= c` gives a directed edge from `y` to `x` of weight `c`.
 A negative cycle proves that the inequalities cannot hold together.
 Otherwise distances give an integer model after translating the origin
-to zero. A clause with two alternatives can leave the other bound open
+to zero. Bitwright orders the first scan by traversing the edges in
+reverse postorder. On an acyclic graph this puts each predecessor before
+its successors, even if a script declares a long chain backwards. A clause with two alternatives can leave the other bound open
 when one holds. For more general Boolean structure, Bitwright learns a
 clause excluding each inconsistent set of comparisons and searches again.
 Cores refer to the original assertions and assumptions. Integer values
@@ -577,8 +579,12 @@ ignore extra constraints, so a schedule that fits the available capacity
 still needs to satisfy the original formula. If even the relaxed problem
 is infeasible, the original one is infeasible too.
 
-When the solver improves a schedule by moving jobs along a critical path,
-an unsuccessful attempt leaves the question open. A search that pauses
+For chains of tasks that each use one machine, the solver can move a
+task along a critical path. On large schedules, only the part of the task
+order affected by the move needs to be sorted again. If a move creates a
+cycle, the solver discards that order. A successful schedule must still
+pass the original constraints. An unsuccessful attempt leaves the question
+open. A search that pauses
 to try a different ordering keeps its pending branches. Running out of
 search budget cannot establish infeasibility.
 
@@ -608,6 +614,21 @@ For bounded integers, the solver can also try assigning an endpoint of
 a range and propagating its consequences. It checks a complete assignment
 before accepting it. Failure to find a model this way leaves the question
 open because an interior point may still work.
+
+Two simple checks can resolve a set of requests competing for slots.
+Adding the mandatory demand and capacity inequalities may cancel all
+variables and leave an impossible inequality. For example, three requests
+that each need a slot cannot share two slots of capacity one. If total
+capacity suffices, a subset of requests might still share too few slots.
+With disjoint unit requests and disjoint capacity rows over binary
+variables, Bitwright can find a matching or prove such a local shortage.
+Extra constraints are checked on the actual assignment.
+
+The same counting argument can apply to a block of time. For each task
+with several possible starts, count the least load it places inside a
+chosen interval. If the combined minimum exceeds capacity in that
+interval, the schedule is impossible. A nearly full interval can also
+rule out just one start and force a later task to move.
 
 #### Linear constraints
 
@@ -669,6 +690,21 @@ fragment, an unrepresentable literal or an oversized intermediate can
 produce a command error or `unknown`. Integer search can also reach
 a work limit. A limit never proves infeasibility. Use
 `(get-info :reason-unknown)` after an inconclusive check.
+
+A Boolean choice can also determine which real value precedes another.
+Ignoring distances gives a simpler problem that still requires every
+strict ordering to be respected. For example, `a + 3 <= b` implies
+`a < b`. If every choice leads to a contradiction even with the distances
+removed, the original question is unsatisfiable. Otherwise, the arithmetic
+solver still has to check the distances.
+
+In real linear problems, several choices made by Boolean variables can
+jointly control a resource bound. For disjoint groups the solver can count
+how many true or false choices each group needs. It can also propose
+assignments by balancing the groups or routing demands through a network
+where several shipments can share an activation cost. It accepts a
+candidate only after exact checks on the original rows. Failed searches
+leave the regular linear solver available.
 
 #### Integer products and symbolic divisors
 
@@ -820,6 +856,30 @@ and isolates the chosen root before using it. It can also represent
 up to two independent real cube roots of small rationals and express
 related roots, such as `∛6 = ∛2 · ∛3`, using the same two generators.
 
+Some systems involve both an odd-degree root and a square root.
+Two coordinates can use the same square root at different scales and
+with opposite signs. The solver tries the signs and checks every
+assertion using exact arithmetic. A later query can compare these
+coordinates or divide by a coordinate already known to be nonzero.
+
+```smt2
+(set-logic QF_NRA)
+(set-option :produce-models true)
+(declare-const x Real)
+(declare-const a Real)
+(declare-const b Real)
+(assert (= (* x x x x x) 2))
+(assert (= (* a a) 1000003))
+(assert (= (* b b) 9000027))
+(assert (< a 0))
+(assert (> b 0))
+(check-sat)
+(get-value ((= (/ (* x b) (* x a)) (- 3))))
+```
+
+Here the ratio is exactly `-3`. The fifth root cancels because the
+same nonzero factor appears above and below the fraction bar.
+
 Search is incomplete. Failure to certify a root, large coefficients,
 and combinations with uninterpreted functions can still leave a query
 `unknown`.
@@ -833,6 +893,25 @@ from squares. Replacing each distinct monomial with a free real variable
 gives a linear relaxation. If that relaxation is infeasible, the original
 system is infeasible too. A feasible point still has to satisfy the original
 polynomials. Exhausting a set of samples never establishes `unsat`.
+
+The solver can eliminate a shared variable from two inequalities when
+the signs of the polynomial coefficients justify the direction of the
+comparison. It can also use finite sets of powers directly. In the
+example below, the only possible products of the two squares are
+6, 10, 12 and 20. No approximation to a square root is needed.
+
+```smt2
+(set-logic QF_NRA)
+(declare-const x Real)
+(declare-const y Real)
+(assert (or (= (* x x) 2) (= (* x x) 4)))
+(assert (or (= (* y y) 3) (= (* y y) 5)))
+(assert (= (* x x y y) 8))
+(check-sat)
+```
+
+To prove `unsat` this way, the solver must exclude every combination.
+If a tuple survives, other constraints may still rule it out.
 
 #### Mixed integers and reals
 

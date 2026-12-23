@@ -54,11 +54,30 @@ pub(super) fn check(
 
     let mut queued = seen;
     let mut distance = vec![0i128; n];
-    let mut parent = vec![None; n];
+    let mut parent = vec![None::<usize>; n];
     let mut depth = vec![0; n];
     while let Some(v) = queue.pop_front() {
         work.step()?;
         queued[v] = false;
+        // A short negative cycle through a vertex with many outgoing
+        // edges can otherwise scan those edges thousands of times.
+        // Probe for a return to this vertex before scanning, spending
+        // at most one step per 32 outgoing edges. Still require the
+        // same exact negative-weight certificate as the depth check.
+        if depth[v] > 1 && out[v].len() >= 128 {
+            let mut u = v;
+            for _ in 0..(out[v].len() / 32).min(64) {
+                work.step()?;
+                let Some(i) = parent[u] else { break };
+                u = edges[i].from as usize;
+                if u == v {
+                    if let Some(cycle) = negative_cycle(v, &parent, edges, work)? {
+                        return Ok(ResultOfCheck::Conflict(cycle));
+                    }
+                    break;
+                }
+            }
+        }
         for &i in &out[v] {
             work.step()?;
             let e = edges[i];
@@ -182,6 +201,52 @@ mod tests {
             }
         }
         assert!(cases.into_iter().all(|n| n > 1000));
+    }
+
+    #[test]
+    fn short_cycle_through_a_busy_vertex() {
+        let n = 4096;
+        let mut edges: Vec<_> = (7..14)
+            .map(|from| Edge {
+                from,
+                to: from + 1,
+                bound: 0,
+            })
+            .collect();
+        edges.push(Edge {
+            from: 14,
+            to: 7,
+            bound: -1,
+        });
+        edges.extend((16..n).map(|to| Edge {
+            from: 7,
+            to,
+            bound: 2,
+        }));
+        let solve = |es: &[Edge]| check(n as usize, es, &mut work(12 * n as u64)).unwrap();
+        let ResultOfCheck::Conflict(cycle) = solve(&edges) else {
+            panic!()
+        };
+        assert_eq!(cycle.len(), 8);
+        let mut v = edges[cycle[0]].to;
+        let mut sum = 0;
+        for &i in &cycle {
+            assert_eq!(v, edges[i].to);
+            v = edges[i].from;
+            sum += edges[i].bound;
+        }
+        assert_eq!(v, edges[cycle[0]].to);
+        assert_eq!(sum, -1);
+
+        edges[7].bound = 0;
+        let ResultOfCheck::Model(m) = solve(&edges) else {
+            panic!()
+        };
+        assert!(
+            edges
+                .iter()
+                .all(|e| m[e.to as usize] <= m[e.from as usize] + e.bound)
+        );
     }
 
     #[test]

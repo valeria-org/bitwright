@@ -10,6 +10,8 @@
 use super::{Context, Counter, FpFormat, FpOp, IdMap, Key, Meter, OpCode, Proof, Test};
 use crate::BitVec;
 
+mod side;
+
 /// Consecutive finite numerical values have consecutive ranks in this
 /// signed ordering. Accepted formats have at most 63 magnitude bits.
 pub(super) fn rank(f: FpFormat, x: &BitVec) -> Option<i64> {
@@ -96,6 +98,7 @@ enum Step {
     Constant(i64),
     Fixed(Range),
     Neg(usize),
+    Between(usize, usize, usize),
     Choice(FpOp, usize, usize, usize, usize),
     Apply(FpFormat, FpOp, usize, usize, usize),
 }
@@ -107,6 +110,12 @@ impl Step {
             Self::Constant(k) => return Some(Range::point(k)),
             Self::Fixed(range) => return Some(range),
             Self::Neg(a) => return Some(values[a].neg()),
+            Self::Between(sum, x, y) => {
+                let (s, a, b) = (values[sum], values[x], values[y]);
+                let lo = s.lo.max(a.lo.min(b.lo));
+                let hi = s.hi.min(a.hi.max(b.hi));
+                return (lo <= hi).then_some(Range { lo, hi });
+            }
             Self::Choice(op, a, b, yes, no) => {
                 // Both comparison operands are known finite. Unless the
                 // entire box selects one branch, enclose both alternatives.
@@ -185,6 +194,11 @@ impl Step {
                         out.hi = out.hi.max(hi);
                     }
                 }
+                // The diagonal of a square cannot attain a negative
+                // cross product, even when the box spans zero.
+                if matches!(op, FpOp::Mul(_)) && a == b {
+                    out.lo = out.lo.max(0);
+                }
                 Some(out)
             }
             _ => None,
@@ -201,6 +215,38 @@ struct Plan<'a> {
 }
 
 impl Plan<'_> {
+    // Recognize x + ((y - x) / c), c >= 2, using the *evaluated* steps.
+    // Replacing an intermediate by a fresh input must break the pattern.
+    // The full expression is still evaluated, so all operands, including
+    // the rounded difference, must be finite.
+    //
+    // For d = |y - x| > 0 let p be the largest representable value <= d.
+    // Every finite float is a multiple of the least subnormal, so p > 0.
+    // Adjacent positive floats differ by a factor at most two. Hence the
+    // rounded difference has magnitude <= 2p in every rounding mode.
+    // The exact quotient then has magnitude <= p, and monotone rounding
+    // preserves this bound and the direction toward y. The resulting sum
+    // stays between x and y, even after rounding. At d = 0 both numerical
+    // zeros agree. No conclusion about a raw sign bit is drawn.
+    fn toward(&self, x: usize, delta: usize) -> Option<usize> {
+        let Step::Apply(f, FpOp::Div(_), difference, k, _) = self.steps[delta] else {
+            return None;
+        };
+        let Step::Constant(c) = self.steps[k] else {
+            return None;
+        };
+        // The biased exponent of two is 2^(eb - 1).
+        if c < 1i64 << (f.width().bits() - 2) {
+            return None;
+        }
+        let Step::Apply(_, FpOp::Add(_), a, b, _) = self.steps[difference] else {
+            return None;
+        };
+        [(a, b), (b, a)]
+            .into_iter()
+            .find_map(|(neg, y)| matches!(self.steps[neg], Step::Neg(i) if i == x).then_some(y))
+    }
+
     fn node(&mut self, cx: &Context, key: Key, depth: usize) -> Option<usize> {
         if let Some(i) = self.known.get(&key) {
             return Some(*i);
@@ -260,7 +306,18 @@ impl Plan<'_> {
             } else {
                 0
             };
-            Step::Apply(g, d.op, a, b, c)
+            let sum = Step::Apply(g, d.op, a, b, c);
+            if matches!(d.op, FpOp::Add(_))
+                && let Some((x, y)) = [(a, b), (b, a)]
+                    .into_iter()
+                    .find_map(|(x, delta)| self.toward(x, delta).map(|y| (x, y)))
+            {
+                let i = self.steps.len();
+                self.steps.push(sum);
+                Step::Between(i, x, y)
+            } else {
+                sum
+            }
         };
         let i = self.steps.len();
         self.known.insert(key, i);
@@ -378,7 +435,10 @@ fn intermediate(
     for (&key, &i) in &boxed.known {
         if i < values.len()
             && key != test.key
-            && matches!(boxed.steps[i], Step::Apply(..) | Step::Choice(..))
+            && matches!(
+                boxed.steps[i],
+                Step::Apply(..) | Step::Choice(..) | Step::Between(..)
+            )
         {
             candidates.push((i, key));
         }
@@ -401,7 +461,13 @@ fn intermediate(
 }
 
 pub(super) fn conflict(proof: &mut Proof<'_, '_, '_>, tests: &[Test]) -> bool {
-    if tests.len() < 3 || tests.len() > 32 {
+    if tests.len() < 2 || tests.len() > 32 {
+        return false;
+    }
+    if side::conflict(proof, tests) {
+        return true;
+    }
+    if tests.len() < 3 {
         return false;
     }
     let mut left = 49_152;

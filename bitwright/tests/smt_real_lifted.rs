@@ -98,3 +98,67 @@ fn the_only_rational_face_has_a_non_dyadic_endpoint() -> Result<(), Error> {
     );
     Ok(())
 }
+
+#[test]
+fn signed_projection_requires_a_nonnegative_multiplier() -> Result<(), Error> {
+    // Multiplying the first inequality by x cancels y*z. The claim is
+    // impossible on the unit interval. The endpoint and both excluded
+    // sides have witnesses when strictness or a premise changes.
+    let src = "(set-logic QF_NRA)
+        (declare-const x Real)(declare-const y Real)(declare-const z Real)
+        (define-const m Real (- 1 x))
+        (assert (>= (- 1 (* y y) (* 2 y z m)) 0))
+        (define-const delta Real (- (+ (* x x y y) (* 2 x m y (+ 1 z))) 1))
+        (push 1)
+        (assert (<= 0 x 1))
+        (assert (> delta 0))
+        (check-sat)
+        (pop 1)
+        (push 1)
+        (assert (<= 0 x 1))
+        (assert (>= delta 0))
+        (assert (= x 1))
+        (assert (= y 1))
+        (check-sat)
+        (pop 1)
+        (push 1)
+        (assert (= x 2))
+        (assert (= y 2))
+        (assert (= z (/ 3 4)))
+        (assert (> delta 0))
+        (check-sat)
+        (pop 1)
+        (push 1)
+        (assert (= x (- 1)))
+        (assert (= y (- 1)))
+        (assert (= z 0))
+        (assert (> delta 0))
+        (check-sat)
+        (pop 1)";
+    assert_eq!(check(src, &Config::default())?, "unsat\nsat\nsat\nsat\n");
+    Ok(())
+}
+
+#[test]
+fn product_forces_the_only_finite_endpoint() -> Result<(), Error> {
+    // The expanded product -f*h must be nonnegative despite h < 0
+    // and f <= 0. Only the endpoint y = -1/3 can work.
+    let src = "(set-logic QF_NRA)
+        (declare-const x Real)
+        (declare-const y Real)
+        (declare-const z Real)
+        (define-fun f () Real (- (* (- 3) y) 1))
+        (define-fun a () Real (+ (* (+ y 1) x) 1))
+        (define-fun b () Real (+ (* x y) 3))
+        (define-fun h () Real (+ (* z a) b))
+        (assert (>= (+ (* (- f) a z) (* (- b) f)) 0))
+        (assert (< h 0))
+        (assert (<= f 0))
+        (check-sat)
+        (get-value ((= f 0) (= (* 3 y) (- 1))))";
+    assert_eq!(
+        check(src, &Config::default())?,
+        "sat\n(((= f 0) true) ((= (* 3 y) (- 1)) true))\n"
+    );
+    Ok(())
+}

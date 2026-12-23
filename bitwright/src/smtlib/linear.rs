@@ -21,6 +21,8 @@ mod interval;
 mod lattice;
 #[path = "linear/layers.rs"]
 mod layers;
+#[path = "linear/order.rs"]
+mod order;
 #[path = "linear/projection.rs"]
 mod projection;
 #[path = "linear/symmetry.rs"]
@@ -159,6 +161,14 @@ pub(super) fn solve(
     } else {
         None
     };
+    if let Some(plan) = &plan
+        && let Some(answer) = plan.direct(cx, cap, names.is_some(), work)?
+    {
+        return Ok(match answer {
+            channels::Direct::Conflict => None,
+            channels::Direct::Candidate(model) => Some(model),
+        });
+    }
     loop {
         let plan = plan.as_ref().filter(|_| !limits.retried);
         let roots = plan.map_or(ps, |p| &p.roots);
@@ -167,6 +177,14 @@ pub(super) fn solve(
                 "unsupported Boolean structure in arithmetic".into(),
             ));
         };
+        if plan.is_none()
+            && names.is_some()
+            && matches!(domain, Domain::Real)
+            && order::candidate(cx, ps, active, n, work, max_conflicts)
+            && order::attempt(&encoding, active, n, work, cap, max_conflicts)?
+        {
+            return Ok(None);
+        }
         if let Some(names) = names
             && matches!(domain, Domain::Integer)
             && !symmetry::reduce(cx, ps, active, names, &mut encoding, cap, work)?

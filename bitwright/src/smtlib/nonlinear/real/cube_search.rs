@@ -109,7 +109,7 @@ impl Search<'_> {
                     continue;
                 }
                 point[x] = Some(Value::rational(c));
-                if linear(rows, &mut point, None, &mut budget.room, work).is_none() {
+                if linear(rows, &mut point, None, budget, work).is_none() {
                     continue;
                 }
             }
@@ -127,7 +127,7 @@ impl Search<'_> {
                 if let Sat(m) = self.complete(&f, point, rows, budget, work)? {
                     return Ok(Sat(m));
                 }
-            } else if linear(rows, &mut point, None, &mut budget.room, work).is_some() {
+            } else if linear(rows, &mut point, None, budget, work).is_some() {
                 budget.remaining -= 1;
                 budget.charge(work)?;
                 let xs: Vec<_> = point

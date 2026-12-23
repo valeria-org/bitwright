@@ -11,6 +11,10 @@ use super::{
 use crate::BitVec;
 
 mod cast;
+mod congruence;
+mod counters;
+mod differences;
+mod midpoint;
 
 #[derive(Default)]
 struct Links {
@@ -43,6 +47,44 @@ fn magnitude(cx: &Context, inf: u32, mag: u32) -> Option<Key> {
         .into_iter()
         .find(|&(a, _)| cx.const_val(a) == Some(mask))
         .map(|(_, x)| (x, f))
+}
+
+// x < k or isNaN(x) is !(k <= x) for a finite constant k,
+// including at NaN. Also recognize the De Morgan spelling. Require
+// the same operand and floating-point format in the comparison and guard.
+fn unordered(cx: &Context, id: u32, positive: bool) -> Option<(FpOp, Key, Key)> {
+    let n = cx.node(id);
+    if n.op != if positive { OpCode::Or } else { OpCode::And } {
+        return None;
+    }
+    for (test, guard) in [(n.a, n.b), (n.b, n.a)] {
+        let g = cx.node(guard);
+        let t = cx.node(test);
+        let (cmp, (x, f)) = match (positive, t.op, g.op) {
+            (true, _, OpCode::Ult) => (test, nan(cx, guard)?),
+            (false, OpCode::Not, OpCode::Ule) => (t.a, magnitude(cx, g.b, g.a)?),
+            _ => continue,
+        };
+        let d = cx.fp_desc(cmp)?;
+        let p = cx.node(cmp);
+        let k = if p.a == x {
+            p.b
+        } else if p.b == x {
+            p.a
+        } else {
+            return None;
+        };
+        if d.format != f || super::literal(cx, k, f).is_none() {
+            return None;
+        }
+        let op = match d.op {
+            FpOp::Lt => FpOp::Le,
+            FpOp::Le => FpOp::Lt,
+            _ => return None,
+        };
+        return Some((op, (p.b, f), (p.a, f)));
+    }
+    None
 }
 
 // Bit equality or two NaNs, with the *same* two arguments and format.
@@ -132,10 +174,60 @@ struct Projection<'a, 'b, 'c> {
     links: Links,
     out: Context,
     memo: IdMap<Key, Expr>,
+    selector: Option<u32>,
+    case: Option<u64>,
     meter: &'b mut Meter<'c>,
 }
 
 impl Projection<'_, '_, '_> {
+    // A compact selector (for example a rounding mode) often guards an
+    // entire expression. Choose one such word only. All other unknown
+    // selectors remain opaque, even when their widths happen to agree.
+    fn guard(&mut self, id: u32) -> Option<bool> {
+        if let Some(value) = self.links.truth(self.cx, id) {
+            return Some(value);
+        }
+        let n = self.cx.node(id);
+        if !matches!(n.op, OpCode::Eq | OpCode::Ne) {
+            return None;
+        }
+        for (x, k) in [(n.a, n.b), (n.b, n.a)] {
+            if self.cx.node(x).op == OpCode::Sym
+                && self.cx.wid(x) <= 3
+                && let Some(literal) = self.cx.const_val(k)
+                && *self.selector.get_or_insert(x) == x
+            {
+                return Some((self.case? == literal.to_u64()?) == (n.op == OpCode::Eq));
+            }
+        }
+        None
+    }
+
+    // Every bit pattern is covered, including out-of-range codes. Rebuild
+    // the term map under each hypothesis. The meter and deadline are
+    // shared by all cases, so abandoning any branch is inconclusive.
+    fn covers(&mut self, atoms: &[(u32, bool)]) -> bool {
+        if self.refutes(atoms) {
+            return true;
+        }
+        let Some(x) = self.selector else { return false };
+        for pattern in 0..(1 << self.cx.wid(x)) {
+            if self
+                .meter
+                .charge(Counter::PassWork, 16 * atoms.len() as u64)
+                .is_err()
+            {
+                return false;
+            }
+            self.memo.clear();
+            self.case = Some(pattern);
+            if !self.refutes(atoms) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn term(&mut self, key: Key, depth: usize) -> Option<Expr> {
         self.meter.charge(Counter::PassWork, 16).ok()?;
         if depth >= 64 || self.memo.len() >= 512 || !super::small(key.1) {
@@ -152,7 +244,7 @@ impl Projection<'_, '_, '_> {
         } else if let Some(c) = self.cx.const_val(*self.links.fixed.get(&id).unwrap_or(&id)) {
             self.out.constant(&c).ok()?
         } else if n.op == OpCode::Select
-            && let Some(p) = self.links.truth(self.cx, n.a)
+            && let Some(p) = self.guard(n.a)
         {
             self.term((if p { n.b } else { n.c }, f), depth + 1)?
         } else if let Some(x) = super::opposite(self.cx, id, f) {
@@ -208,6 +300,15 @@ impl Projection<'_, '_, '_> {
         let mut split = None;
         for &(id, pos) in atoms {
             let n = self.cx.node(id);
+            if let Some((op, x, y)) = unordered(self.cx, id, pos) {
+                if let (Some(a), Some(b)) = (self.term(x, 0), self.term(y, 0))
+                    && let Ok(cmp) = self.out.fp(op, x.1, &[a, b])
+                    && let Ok(violation) = self.out.not(cmp)
+                {
+                    roots.push(violation);
+                }
+                continue;
+            }
             if n.op == if pos { OpCode::Or } else { OpCode::And } && split.is_none() {
                 if let (Some(a), Some(b)) = (self.test(n.a, pos), self.test(n.b, pos)) {
                     split = Some([a, b]);
@@ -280,13 +381,30 @@ fn project(cx: &Context, es: &[Expr], meter: &mut Meter<'_>) -> Option<bool> {
     meter
         .charge(Counter::PassWork, 16 * atoms.len() as u64)
         .ok()?;
+    if counters::conflict(cx, &atoms, meter) == Some(true) {
+        return Some(true);
+    }
+    if differences::conflict(cx, &atoms, meter)? {
+        return Some(true);
+    }
     links.collect(cx, &atoms);
+    if congruence::conflict(cx, &atoms, &links, meter) == Some(true) {
+        return Some(true);
+    }
+    if midpoint::conflict(cx, &atoms, &links, meter) == Some(true) {
+        return Some(true);
+    }
     if links.rhs.is_empty()
+        && !es.iter().any(|e| {
+            cx.has_arrays(e.index())
+                || cx.meta[e.index() as usize].ops & (1 << OpCode::Select as u8) != 0
+        })
         && !atoms.iter().any(|&(i, pos)| {
             let n = cx.node(i);
-            n.op == (if pos { OpCode::Or } else { OpCode::And })
-                && cx.fp_desc(n.a).is_some()
-                && cx.fp_desc(n.b).is_some()
+            unordered(cx, i, pos).is_some()
+                || n.op == (if pos { OpCode::Or } else { OpCode::And })
+                    && cx.fp_desc(n.a).is_some()
+                    && cx.fp_desc(n.b).is_some()
         })
     {
         return None;
@@ -312,9 +430,11 @@ fn project(cx: &Context, es: &[Expr], meter: &mut Meter<'_>) -> Option<bool> {
         links,
         out: Context::new(),
         memo: IdMap::default(),
+        selector: None,
+        case: None,
         meter,
     };
-    Some(proof.refutes(&atoms))
+    Some(proof.covers(&atoms))
 }
 
 pub(super) fn conflict(
@@ -361,6 +481,94 @@ mod tests {
         let b = cx.fp_test(f, FpTest::Nan, z)?;
         let exceptional = cx.and(a, b)?;
         cx.or(bits, exceptional)
+    }
+
+    #[test]
+    fn rounded_updates_need_the_same_base_and_a_matching_nan_guard() -> Result<(), Error> {
+        let f = FpFormat::F32;
+        let mut cx = Context::new();
+        let x = cx.symbol("x", f.width())?;
+        let y = cx.symbol("y", f.width())?;
+        let z = cx.symbol("z", f.width())?;
+        let zero = cx.constant(&f.zero(false))?;
+        let half = cx.constant(&BitVec::from_f32(0.5))?;
+        let one = cx.constant(&BitVec::from_f32(1.0))?;
+        let two = cx.constant(&BitVec::from_f32(2.0))?;
+        let mut es = Vec::new();
+        for v in [x, y] {
+            es.push(cx.fp(FpOp::Le, f, &[one, v])?);
+            es.push(cx.fp(FpOp::Le, f, &[v, two])?);
+        }
+        let check = |cx: &Context, es: &[Expr]| {
+            super::conflict(cx, es, &mut prove::Config::default(), None)
+        };
+        for rm in RoundingMode::ALL {
+            for (base, divisor, guard, expected) in [
+                (x, two, false, true),
+                (x, half, false, false),
+                (z, two, false, false),
+                (x, two, true, false),
+            ] {
+                let diff = cx.fp_sub(f, rm, y, base)?;
+                let delta = cx.fp(FpOp::Div(rm), f, &[diff, divisor])?;
+                let sum = cx.fp(FpOp::Add(rm), f, &[x, delta])?;
+                let small = cx.fp(FpOp::Lt, f, &[sum, one])?;
+                let not_small = cx.not(small)?;
+                let nan = cx.fp_test(f, FpTest::Nan, if guard { z } else { sum })?;
+                let ordered = cx.not(nan)?;
+                let normal = cx.and(not_small, ordered)?;
+                es.push(cx.not(normal)?);
+                assert_eq!(check(&cx, &es), expected);
+                es.pop();
+                es.push(cx.or(small, nan)?);
+                assert_eq!(check(&cx, &es), expected);
+                es.pop();
+            }
+            // A difference of bounded variables can span zero. Its
+            // squared image cannot be negative.
+            let diff = cx.fp_sub(f, rm, x, y)?;
+            let square = cx.fp(FpOp::Mul(rm), f, &[diff, diff])?;
+            let negative = cx.fp(FpOp::Lt, f, &[square, zero])?;
+            let is_nan = cx.fp_test(f, FpTest::Nan, square)?;
+            let valid = cx.not(is_nan)?;
+            let nonnegative = cx.not(negative)?;
+            let normal = cx.and(valid, nonnegative)?;
+            es.push(cx.not(normal)?);
+            assert!(check(&cx, &es));
+            es.pop();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selector_partitions_cover_the_last_code_and_keep_independent_words() -> Result<(), Error> {
+        let mut cx = Context::new();
+        let f = FpFormat::F32;
+        let x = cx.symbol("x", f.width())?;
+        let i = cx.symbol("i", Width::new(3)?)?;
+        let j = cx.symbol("j", Width::new(3)?)?;
+        let seven = cx.constant_u64(Width::new(3)?, 7)?;
+        let last = cx.cmp(CmpOpExt::Eq, i, seven)?;
+        let other = cx.cmp(CmpOpExt::Ne, j, seven)?;
+        let zero = cx.constant(&f.zero(false))?;
+        let one = cx.constant(&BitVec::from_f32(1.0))?;
+        let two = cx.constant(&BitVec::from_f32(2.0))?;
+        let lo = cx.fp(FpOp::Le, f, &[zero, x])?;
+        let hi = cx.fp(FpOp::Le, f, &[x, one])?;
+        let square = cx.fp(FpOp::Mul(RoundingMode::Rne), f, &[x, x])?;
+        let safe = cx.select(last, x, square)?;
+        let bad = cx.select(last, two, square)?;
+        let different = cx.select(other, two, square)?;
+        let nested = cx.select(last, different, square)?;
+        for (term, expected) in [(safe, true), (bad, false), (nested, false)] {
+            let large = cx.fp(FpOp::Lt, f, &[one, term])?;
+            let roots = [lo, hi, large];
+            let mut cfg = prove::Config::default();
+            assert_eq!(super::conflict(&cx, &roots, &mut cfg, None), expected);
+            cfg.simplify_budget = crate::engine::Budget::default().with_pass_work(256);
+            assert!(!super::conflict(&cx, &roots, &mut cfg, None));
+        }
+        Ok(())
     }
 
     #[test]

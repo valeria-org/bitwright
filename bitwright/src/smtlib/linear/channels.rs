@@ -15,6 +15,13 @@ use crate::{
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+#[path = "allocation.rs"]
+mod allocation;
+#[path = "balance.rs"]
+mod balance;
+#[path = "flow.rs"]
+mod flow;
+
 struct Entry {
     root: u32,
     guard: Vec<(u32, bool)>,
@@ -119,6 +126,13 @@ fn affine(entries: &[Entry]) -> Option<(Number, Vec<(u32, Number)>)> {
         }
     }
     Some((base, coeffs))
+}
+
+/// A direct attempt can prove a necessary bound inconsistent or return
+/// a model for the caller to validate on the original assertions.
+pub(super) enum Direct {
+    Conflict,
+    Candidate(super::Model),
 }
 
 pub(super) struct Plan {
@@ -237,6 +251,60 @@ impl Plan {
             definitions,
             controls,
         }))
+    }
+
+    pub(super) fn direct(
+        &self,
+        cx: &Context,
+        cap: usize,
+        model: bool,
+        work: &mut Work<'_>,
+    ) -> Result<Option<Direct>, Unknown> {
+        if !(4..=8192).contains(&self.controls.len()) || self.roots.len() > 4096 || self.n > 16_384
+        {
+            return Ok(None);
+        }
+        let limit = (work.limit.saturating_sub(work.propagations) / 16).min(8_000_000);
+        if limit < self.atoms.len() as u64 {
+            return Ok(None);
+        }
+        let mut trial = Work::new(limit, work.deadline);
+        let checked = (|| {
+            let original = self.atoms.len() - 4 * self.controls.len();
+            trial.charge(original).ok()?;
+            let active: Vec<_> = self.atoms[..original]
+                .iter()
+                .map(|(a, e)| (a, *e))
+                .collect();
+            let rows = super::binary::conjunction(cx, &self.roots, &active, true, cap, &mut trial)
+                .ok()??;
+            let width = self.controls.len();
+            if allocation::refute(self.n - width, width, &rows, &mut trial)? {
+                return Some(Direct::Conflict);
+            }
+            if !model {
+                return None;
+            }
+            let n = self.n - width;
+            let mut values = flow::point(n, width, &rows, &mut trial)
+                .or_else(|| balance::point(n, width, &rows, &mut trial))?;
+            let assignment = self
+                .controls
+                .iter()
+                .zip(&values[n..])
+                .map(|(key, &v)| (key.clone(), crate::BitVec::from_bool(v == Number::ONE)))
+                .collect();
+            for f in self.definitions.values() {
+                trial.charge(f.row.len() + 1).ok()?;
+            }
+            self.restore(&mut values).ok()?;
+            Some(Direct::Candidate((values, assignment)))
+        })();
+        work.charge(trial.propagations as usize)?;
+        if work.expired() {
+            return Err(Unknown::Deadline);
+        }
+        Ok(checked)
     }
 
     pub(super) fn bind(

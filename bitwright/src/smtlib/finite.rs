@@ -23,13 +23,28 @@ impl Problem<'_> {
         l: Literal,
         work: &mut Work<'_>,
     ) -> Option<(usize, Vec<Number>)> {
+        self.domain_except(l, work, |_| false)
+    }
+
+    /// The caller must prove that every excluded disjunct is false.
+    pub(in super::super) fn domain_except(
+        &self,
+        l: Literal,
+        work: &mut Work<'_>,
+        excluded: impl Fn(Literal) -> bool,
+    ) -> Option<(usize, Vec<Number>)> {
         let mut stack = vec![l];
         let mut var = None;
         let mut values = Vec::new();
+        let mut skipped = 0;
         while let Some(node) = stack.pop() {
             work.step().ok()?;
-            if stack.len() + values.len() >= 256 {
+            if stack.len() + values.len() + skipped >= 256 {
                 return None;
+            }
+            if excluded(node) {
+                skipped += 1;
+                continue;
             }
             if let Some(pair) = self.split(node, false) {
                 stack.extend(pair);

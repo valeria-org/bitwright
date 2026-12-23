@@ -125,11 +125,34 @@ fn a_second_root_is_replayed_in_both_branch_orders() -> Result<(), Error> {
 }
 
 #[test]
+fn cubic_witnesses_survive_a_cancelling_factor() -> Result<(), Error> {
+    for extra in ["", "(assert (= (* (- (* x x) 2) y) 0))"] {
+        let out = run(
+            &format!(
+                "{ROOT} {extra}
+                (assert (= (* y y y) 3))
+                (check-sat)
+                (get-value ((= (* x x) 2) (= (* y y y) 3)
+                            (= (* (- (* x x) 2) y) 0) (> y 1) (< y 2)))"
+            ),
+            &Config::default(),
+        )?;
+        assert_eq!(
+            out,
+            "sat\n(((= (* x x) 2) true) ((= (* y y y) 3) true) \
+             ((= (* (- (* x x) 2) y) 0) true) ((> y 1) true) ((< y 2) true))\n"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn sampling_cancellation_and_arithmetic_overflow_are_not_proofs() -> Result<(), Error> {
-    // All of these have real solutions.
+    // All of these have real solutions. The seventh root is outside
+    // the supported cubic and quintic pairings with a square root.
     for body in [
-        "(assert (= (* y y y) 3))",
-        "(assert (= (* (- (* x x) 2) y) 0)) (assert (= (* y y y) 3))",
+        "(assert (= (* y y y y y y y) 3))",
+        "(assert (= (* (- (* x x) 2) y) 0)) (assert (= (* y y y y y y y) 3))",
         "(assert (= y 100000000000000000000)) (assert (> (* y y) 0))",
         "(assert (= (* y y) (+ (* y 100000000000000000000) 1)))",
         "(declare-const b1 Bool)(declare-const b2 Bool)
@@ -313,12 +336,21 @@ fn one_failed_evaluation_or_zero_coefficient_does_not_close_the_other_sign() -> 
             (check-sat-assuming ((= (* y y) 0)))
             (pop)
             (assert (= (* ({op} x 1) y) 0))
+            (check-sat-assuming ((= (* y y y y y y y) 3)))
             (check-sat-assuming ((= (* y y y) 3)))
+            (get-value ((= ({op} x 1) 0) (= (* z z) 2) (= (* y y y) 3)))
             (check-sat-assuming ((= (* y y) 2)))"
             ),
             &Config::default(),
         )?;
-        assert_eq!(out, "unknown\nsat\nunknown\nsat\n", "{op}");
+        assert_eq!(
+            out,
+            format!(
+                "unknown\nsat\nunknown\nsat\n\
+                 (((= ({op} x 1) 0) true) ((= (* z z) 2) true) ((= (* y y y) 3) true))\nsat\n"
+            ),
+            "{op}"
+        );
     }
     Ok(())
 }

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.55.0
+
+- Speed up difference constraints and job scheduling. Traverse chains in dependency order and update only the affected order after a proposed move. Check mandatory demand in a time interval against its capacity.
+- Detect shortages in allocation problems by summing bounds or finding a set of requests with too few available slots. Search for assignments to overlapping groups, balanced loads and network flows. Replay each proposed model on the original rows.
+- Prove inconsistent guarded shifts by checking the relative order of real variables. Guide the Boolean search using the choices that activate the shifts.
+- Check finite sets of powers and eliminate variables under certified sign conditions. Construct and query exact real models with a shared square root and an odd-degree algebraic number, including dependent coordinates.
+- Prove more floating-point comparisons by propagating numerical equalities, excluding gaps between adjacent values and recognizing exact arithmetic on bounded counters. Look for witnesses around a change of sign in a residual.
+
 ## 0.54.0
 
 - Solve [nested array queries](book/src/smtlib.md#solving) with Boolean or bit-vector outer indices. Compare rows extensionally and return models for later reads. Reuse repeated stores and conditional rows within the current scope.

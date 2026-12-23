@@ -10,6 +10,8 @@ use super::{
 
 #[path = "cube_search.rs"]
 mod cube_search;
+#[path = "mixed_search.rs"]
+mod mixed_search;
 #[path = "projection.rs"]
 mod projection;
 use projection::Link;
@@ -18,12 +20,12 @@ type Source = Sparse<32, 10>;
 
 // A univariate row after substituting all known coordinates. Before a
 // generator is chosen, every coordinate is rational.
-fn project(
+fn specialize(
     p: &Source,
     point: &[Option<Value>],
     field: Option<&Root>,
     room: &mut usize,
-) -> Option<(usize, Vec<Value>)> {
+) -> Option<(Option<usize>, Vec<Value>)> {
     let mut x = None;
     let mut q = Vec::new();
     for (m, &k) in &p.0 {
@@ -53,30 +55,54 @@ fn project(
     while q.last() == Some(&Value::ZERO) {
         q.pop();
     }
-    Some((x? as usize, q))
+    Some((x.map(usize::from), q))
+}
+
+fn project(
+    p: &Source,
+    point: &[Option<Value>],
+    field: Option<&Root>,
+    room: &mut usize,
+) -> Option<(usize, Vec<Value>)> {
+    let (x, q) = specialize(p, point, field, room)?;
+    Some((x?, q))
 }
 
 fn linear(
     rows: &[Source],
     point: &mut [Option<Value>],
     field: Option<&Root>,
-    room: &mut usize,
+    budget: &mut Trials,
     work: &Work<'_>,
 ) -> Option<()> {
+    let room = &mut budget.room;
     loop {
         let mut changed = false;
         for p in rows {
             if *room < 32 || work.expired() {
                 return None;
             }
-            let Some((x, q)) = project(p, point, field, room) else {
+            let Some((x, q)) = specialize(p, point, field, room) else {
+                continue;
+            };
+            // Every row here is a mandatory equation. A nonzero
+            // constant rules out just this proposed point. Avoid using
+            // a Boolean replay slot on an incompatible pair of roots.
+            let Some(x) = x else {
+                if !q.is_empty() {
+                    return None;
+                }
                 continue;
             };
             if let &[c, k] = &q[..] {
                 let v = c.negate().ok()?;
                 point[x] = Some(if let Some(f) = field {
                     *room = room.checked_sub(f.cost() * 10)?;
-                    f.divide(v, k).ok()?
+                    // A point may fail to fit while solving for a
+                    // dependent coordinate, before Boolean replay.
+                    f.divide(v, k)
+                        .inspect_err(|_| budget.incomplete_replay = true)
+                        .ok()?
                 } else {
                     Value::rational(v.as_rational()?.divide(k.as_rational()?).ok()?)
                 });
@@ -115,8 +141,8 @@ fn square(
             h.add_scaled(Number::MINUS_ONE, t).ok()?,
         ])
     };
-    if s == Value::ZERO {
-        return Some([h, h]);
+    if let Some(q) = s.as_rational().and_then(super::super::sqrt) {
+        return pair(Value::rational(q));
     }
     for (i, &x) in known.iter().enumerate() {
         if work.expired() {
@@ -132,6 +158,34 @@ fn square(
             }
         }
     }
+    // Keep previously discovered root orders. As a last attempt,
+    // a shifted or scaled companion can already lie in this field.
+    if let Some(t) = field.companion_root(s) {
+        *room = room.checked_sub(field.cost())?;
+        if field.times(t, t).ok() == Some(s) {
+            return pair(t);
+        }
+    }
+    // The remaining square can be a rational rescaling of a known
+    // coordinate squared. Check the scale and the reconstructed root.
+    if s.as_rational().is_none() {
+        for &x in known {
+            if x.as_rational().is_some() {
+                continue;
+            }
+            if work.expired() {
+                return None;
+            }
+            *room = room.checked_sub(2 * field.cost() + 16)?;
+            if let Ok(xx) = field.times(x, x)
+                && let Some(k) = s.rational_ratio(xx).and_then(super::super::sqrt)
+                && let Ok(t) = Value::ZERO.add_scaled(k, x)
+                && field.times(t, t).ok() == Some(s)
+            {
+                return pair(t);
+            }
+        }
+    }
     None
 }
 
@@ -139,6 +193,7 @@ struct Trials {
     room: usize,
     before: usize,
     remaining: usize,
+    incomplete_replay: bool,
 }
 
 impl Trials {
@@ -152,13 +207,19 @@ impl Trials {
     }
 }
 
-fn candidate(p: &Source, base: &[Option<Value>], room: &mut usize) -> Option<(usize, Vec<Number>)> {
+fn candidate(
+    mixed: &mut mixed_search::Proposals,
+    p: &Source,
+    base: &[Option<Value>],
+    room: &mut usize,
+) -> Option<(usize, Vec<Number>)> {
     let (x, q) = project(p, base, None, room)?;
     let coefficients: Vec<_> = q
         .into_iter()
         .skip_while(|v| *v == Value::ZERO)
         .map(|v| v.as_rational().expect("rational projection"))
         .collect();
+    mixed.record(x, &coefficients);
     (coefficients.len() >= 4).then_some((x, coefficients))
 }
 
@@ -206,7 +267,11 @@ impl Search<'_> {
             work,
         )? {
             Sat(m) => Ok(Sat(m)),
-            _ => Ok(Open),
+            Open => {
+                budget.incomplete_replay = true;
+                Ok(Open)
+            }
+            super::Refuted => Ok(Open),
         }
     }
 
@@ -237,7 +302,7 @@ impl Search<'_> {
                 return Ok(Open);
             }
         }
-        if linear(rows, &mut point, Some(f), &mut budget.room, work).is_none() {
+        if linear(rows, &mut point, Some(f), budget, work).is_none() {
             return Ok(Open);
         }
         let missing = self.axes.iter().filter(|&&i| point[i].is_none()).count();
@@ -261,7 +326,7 @@ impl Search<'_> {
                 for v in [a, b] {
                     let mut trial = point.clone();
                     trial[x] = Some(v);
-                    if linear(rows, &mut trial, Some(f), &mut budget.room, work).is_some()
+                    if linear(rows, &mut trial, Some(f), budget, work).is_some()
                         && let Sat(m) = self.point(f, &trial, budget, work)?
                     {
                         return Ok(Sat(m));
@@ -347,8 +412,9 @@ impl Search<'_> {
             room: cap,
             before: cap,
             remaining: remaining.min(32),
+            incomplete_replay: false,
         };
-        let optional = self.axes.len() <= 4 && self.atoms.len() <= 32;
+        let optional = self.axes.len() <= 4 && self.atoms.len() <= 48;
         if !optional && self.facts.equations.is_empty() {
             return Ok(Open);
         }
@@ -361,11 +427,12 @@ impl Search<'_> {
             .collect();
         let mut base = vec![None; n];
         if (!optional && !rows.iter().any(|r| r.0.keys().any(|k| k.len() >= 3)))
-            || linear(&rows, &mut base, None, &mut budget.room, work).is_none()
+            || linear(&rows, &mut base, None, &mut budget, work).is_none()
         {
             budget.charge(work)?;
             return Ok(Open);
         }
+        let mut mixed = mixed_search::Proposals::default();
         let mut deferred = Vec::new();
         for p in &rows {
             if work.expired() {
@@ -374,7 +441,7 @@ impl Search<'_> {
             if budget.remaining == 0 || budget.room < 256 {
                 break;
             }
-            let Some((x, q)) = candidate(p, &base, &mut budget.room) else {
+            let Some((x, q)) = candidate(&mut mixed, p, &base, &mut budget.room) else {
                 continue;
             };
             if let Some(model) = self.attempt((x, &q), &rows, &base, &mut budget, work)? {
@@ -395,7 +462,7 @@ impl Search<'_> {
                 if work.expired() {
                     return Err(Unknown::Deadline);
                 }
-                if attempted.len() == 8 || budget.remaining == 0 || budget.room < 4096 {
+                if budget.remaining == 0 || budget.room < 4096 {
                     break;
                 }
                 if self
@@ -412,10 +479,12 @@ impl Search<'_> {
                 let Some(p) = Source::affine(&a.row, offset, &columns, &mut budget.room) else {
                     continue;
                 };
-                let Some(proposal) = candidate(&p, &base, &mut budget.room) else {
+                let Some(proposal) = candidate(&mut mixed, &p, &base, &mut budget.room) else {
                     continue;
                 };
-                if attempted.contains(&proposal) {
+                // Keep recording the remaining boundary polynomials. A
+                // companion may occur after the last direct attempt.
+                if attempted.len() == 8 || attempted.contains(&proposal) {
                     continue;
                 }
                 if let Some(model) =
@@ -436,12 +505,19 @@ impl Search<'_> {
                 break;
             }
             for factor in Root::factors(&q, &mut budget.room) {
+                mixed.record(x, &factor);
                 if let Some(model) = self.attempt((x, &factor), &rows, &base, &mut budget, work)? {
                     return Ok(Sat(model));
                 }
             }
         }
         if let Sat(m) = self.cube_points(&rows, &base, &mut budget, work)? {
+            return Ok(Sat(m));
+        }
+        // This last search can pair eight sources with eight partners.
+        // Extend only its replay limit, retaining the shared work cap.
+        budget.remaining += remaining.min(64) - remaining.min(32);
+        if let Sat(m) = self.mixed_points(mixed, &rows, &base, &mut budget, work)? {
             return Ok(Sat(m));
         }
         budget.charge(work)?;

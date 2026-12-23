@@ -152,7 +152,7 @@ pub(super) fn attempt(
     };
     let answer = if cfg.simplify {
         let mut meter = crate::engine::budget::Meter::new(cfg.simplify_budget, deadline);
-        allocation::trial(&cnf.sat, &mut meter)
+        allocation::trial(&cnf.sat, &mut meter, cfg.limits())
     } else {
         None
     };
@@ -284,6 +284,65 @@ mod tests {
         let z = cx.symbol(0u64, Width::W1)?;
         es.push(cx.bin(BinOp::Or, both, z)?);
         assert!(Clauses::read(&cx, &es, 10000, None).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_allocations_are_local_to_one_check() -> Result<(), Error> {
+        let mut cx = Context::new();
+        let vars: Vec<_> = (0..24u64)
+            .map(|k| cx.symbol(k, Width::W1))
+            .collect::<Result<_, _>>()?;
+        let mut es = Vec::new();
+        for &[x, y] in vars.as_chunks::<2>().0 {
+            es.push(cx.bin(BinOp::Or, x, y)?);
+        }
+        // Two independent pairs of resource components exceed the direct
+        // clause threshold, with a choice of two assignments for each pair.
+        for start in [0, 12] {
+            for side in 0..2 {
+                for i in 0..3 {
+                    for j in 3..6 {
+                        let a = cx.un(UnOp::Not, vars[start + 2 * i + side])?;
+                        let b = cx.un(UnOp::Not, vars[start + 2 * j + side])?;
+                        es.push(cx.bin(BinOp::Or, a, b)?);
+                    }
+                }
+            }
+        }
+        let cfg = Config::default();
+        assert!(matches!(
+            attempt(&mut cx, &es, &cfg, None)?,
+            Some((IncrementalAnswer::Sat(_), Tier::Simplifier))
+        ));
+        assert!(attempt(&mut cx, &es, &cfg.with_certificate(true), None)?.is_none());
+        let tiny = cfg.with_simplify_budget(crate::engine::Budget::ZERO);
+        assert!(matches!(
+            attempt(&mut cx, &es, &tiny, None)?,
+            Some((IncrementalAnswer::Sat(_), Tier::Search))
+        ));
+        let mut solver = Solver::new(
+            super::super::Config::default()
+                .with_probes(0)
+                .with_slice(false),
+        );
+        for &e in &es {
+            solver.assert(&cx, e)?;
+        }
+        assert_eq!(solver.check(&mut cx)?, Status::Sat);
+        let x = vars[0];
+        let nx = cx.un(UnOp::Not, x)?;
+        let ny = cx.un(UnOp::Not, vars[1])?;
+        assert_eq!(solver.check_assuming(&mut cx, &[nx, ny])?, Status::Unsat);
+        for (lit, expected) in [(x, true), (nx, false)] {
+            assert_eq!(solver.check_assuming(&mut cx, &[lit])?, Status::Sat);
+            assert_eq!(solver.value(&mut cx, x)?, Some(BitVec::from_bool(expected)));
+        }
+        solver.push();
+        solver.assert(&cx, nx)?;
+        assert_eq!(solver.check_assuming(&mut cx, &[x])?, Status::Unsat);
+        solver.pop(1)?;
+        assert_eq!(solver.check_assuming(&mut cx, &[x])?, Status::Sat);
         Ok(())
     }
 }

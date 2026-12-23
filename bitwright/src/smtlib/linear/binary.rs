@@ -11,12 +11,16 @@ use crate::{
 };
 use sat::Lit;
 
+#[path = "window.rs"]
+mod window;
+
 /// Every extracted bound must be unconditional. A disjunction,
 /// unrecognized leaf or exceeded size limit discards the entire plan.
-fn conjunction(
+pub(super) fn conjunction(
     cx: &Context,
     roots: &[Expr],
     active: &[(&Atom, Expr)],
+    real: bool,
     cap: usize,
     work: &mut Work<'_>,
 ) -> Result<Option<Vec<Atom>>, Unknown> {
@@ -42,12 +46,12 @@ fn conjunction(
                 let Some(&a) = ids.get(&id) else {
                     return Ok(None);
                 };
-                if a.strict || a.bound.den != 1 {
+                if !real && (a.strict || a.bound.den != 1) {
                     return Ok(None);
                 }
                 if positive {
                     bounds.push(a.clone());
-                } else if let Ok(b) = a.opposite(false) {
+                } else if let Ok(b) = a.opposite(real) {
                     bounds.push(b);
                 } else {
                     return Ok(None);
@@ -230,6 +234,206 @@ impl Bounds {
     }
 }
 
+// Add mandatory rows in the same orientation. For example, summing
+// demands over one partition and capacities over another can eliminate
+// every column. Any uncancelled coefficient needs an explicit endpoint
+// in the maximizing direction, even for an integer variable.
+fn combined_conflict(
+    rows: &[Atom],
+    ranges: &[(Option<i128>, Option<i128>)],
+    work: &mut Work<'_>,
+) -> Result<bool, Unknown> {
+    let n = ranges.len();
+    if n > 8192 || rows.len() > 32768 {
+        return Ok(false);
+    }
+    let mut left = (work.limit.saturating_sub(work.propagations) / 16).min(262144);
+    let overhead = 2 * n + rows.len();
+    if left < overhead as u64 {
+        return Ok(false);
+    }
+    left -= overhead as u64;
+    work.charge(n + rows.len())?;
+    let mut sums = vec![0i128; n];
+    let mut target = 0i128;
+    for a in rows {
+        let k = a.row.len();
+        if k < 2 {
+            continue;
+        }
+        if k > 4096 || k as u64 > left || a.bound.den != 1 {
+            return Ok(false);
+        }
+        left -= k as u64;
+        work.charge(k)?;
+        let add = |value: i128, term| {
+            if a.lower {
+                value.checked_add(term)
+            } else {
+                value.checked_sub(term)
+            }
+        };
+        let Some(next) = add(target, a.bound.num) else {
+            return Ok(false);
+        };
+        target = next;
+        for &(v, c) in &*a.row {
+            let coefficient = &mut sums[v as usize];
+            let Some(sum) = add(*coefficient, c.num).filter(|_| c.den == 1) else {
+                return Ok(false);
+            };
+            *coefficient = sum;
+        }
+    }
+    work.charge(n)?;
+    let maximum = sums
+        .into_iter()
+        .zip(ranges)
+        .try_fold(0i128, |sum, (w, &(lo, hi))| {
+            if w == 0 {
+                return Some(sum);
+            }
+            let best = if w > 0 { hi? } else { lo? };
+            sum.checked_add(w.checked_mul(best)?)
+        });
+    if work.expired() {
+        return Err(Unknown::Deadline);
+    }
+    Ok(maximum.is_some_and(|x| x < target))
+}
+
+// An assignment instance has disjoint unit requests and disjoint
+// capacity rows. Each 0/1 column can serve exactly one request and
+// consumes one slot. A column with no resource has a private slot.
+// Failure to augment a partial assignment proves a Hall violation.
+fn assignment(
+    rows: &[Atom],
+    ranges: &[(Option<i128>, Option<i128>)],
+    work: &mut Work<'_>,
+) -> Result<Option<Outcome>, Unknown> {
+    let n = ranges.len();
+    if n > 4096 || rows.len() > 16384 {
+        return Ok(None);
+    }
+    let mut left = (work.limit.saturating_sub(work.propagations) / 16).min(262144);
+    let mut pay = |cost: usize| -> Result<bool, Unknown> {
+        if cost as u64 > left {
+            return Ok(false);
+        }
+        left -= cost as u64;
+        work.charge(cost)?;
+        Ok(true)
+    };
+    if !pay(6 * n + rows.len())? || ranges[1..].iter().any(|&r| r != (Some(0), Some(1))) {
+        return Ok(None);
+    }
+    let mut requests = Vec::new();
+    let mut required = vec![false; n];
+    let mut bins = vec![None; n];
+    let mut slots = 0;
+    for a in rows {
+        let k = a.row.len();
+        if k < 2 {
+            continue;
+        }
+        if k > n
+            || !pay(k)?
+            || a.strict
+            || a.bound.den != 1
+            || a.bound.num < 0
+            || a.lower && a.bound != Number::ONE
+        {
+            return Ok(None);
+        }
+        let end = slots + a.bound.num.min(k as i128) as usize;
+        for &(id, c) in &*a.row {
+            let v = id as usize;
+            if v == 0 || c != Number::ONE {
+                return Ok(None);
+            }
+            if a.lower {
+                if std::mem::replace(&mut required[v], true) {
+                    return Ok(None);
+                }
+            } else if bins[v].replace(slots..end).is_some() {
+                return Ok(None);
+            }
+        }
+        if a.lower {
+            requests.push(a);
+        } else {
+            slots = end;
+        }
+    }
+    for bin in bins.iter_mut().skip(1) {
+        if bin.is_none() {
+            *bin = Some(slots..slots + 1);
+            slots += 1;
+        }
+    }
+    let mut owner = vec![None::<(usize, usize)>; slots];
+    // For each request, store the search that reached it and the
+    // preceding edge. All indices are bounded by the column count.
+    let mut via = vec![(usize::MAX, 0, 0, 0); requests.len()];
+    let mut pending = Vec::new();
+    for root in 0..requests.len() {
+        pending.clear();
+        pending.push(root);
+        via[root].0 = root;
+        let (mut current, mut slot, mut col) = 'search: loop {
+            let Some(i) = pending.pop() else {
+                if work.expired() {
+                    return Err(Unknown::Deadline);
+                }
+                return Ok(Some(Outcome::Infeasible));
+            };
+            let terms = &requests[i].row;
+            if !pay(terms.len())? {
+                return Ok(None);
+            }
+            for &(id, _) in &**terms {
+                let v = id as usize;
+                let choices = bins[v].clone().unwrap();
+                if !pay(choices.len())? {
+                    return Ok(None);
+                }
+                for target in choices {
+                    let Some((next, _)) = owner[target] else {
+                        break 'search (i, target, v);
+                    };
+                    if via[next].0 != root {
+                        via[next] = (root, i, target, v);
+                        pending.push(next);
+                    }
+                }
+            }
+        };
+        loop {
+            if !pay(1)? {
+                return Ok(None);
+            }
+            owner[slot] = Some((current, col));
+            if current == root {
+                break;
+            }
+            (_, current, slot, col) = via[current];
+        }
+    }
+    let mut point = vec![Number::ZERO; n];
+    for (_, v) in owner.into_iter().flatten() {
+        point[v] = Number::ONE;
+    }
+    for a in rows {
+        if !pay(a.row.len() + 1)? || !a.holds(&point).unwrap_or(false) {
+            return Ok(None);
+        }
+    }
+    if work.expired() {
+        return Err(Unknown::Deadline);
+    }
+    Ok(Some(Outcome::Point(point)))
+}
+
 pub(super) fn attempt(
     cx: &Context,
     ps: &[Expr],
@@ -242,14 +446,22 @@ pub(super) fn attempt(
     if n < 3 || n > cap || active.len() < n || active.len() > cap || ps.len() > cap {
         return Ok(Outcome::Open);
     }
-    let Some(rows) = conjunction(cx, ps, active, cap, work)? else {
+    let Some(rows) = conjunction(cx, ps, active, false, cap, work)? else {
         return Ok(Outcome::Open);
     };
     // SMT integers are unbounded. A missing endpoint cannot be
     // replaced by a machine limit, even when the other bound is
     // within one unit of that limit.
     let mut ranges = vec![(None::<i128>, None::<i128>); n];
+    let mut weighted = 0usize;
+    let mut signs = [false; 2];
     for a in &rows {
+        if a.row.len() >= 2 {
+            signs[usize::from(a.lower)] = true;
+        }
+        if !a.lower && a.row.len() >= 4 {
+            weighted += 1;
+        }
         if let &[(v, Number::ONE)] = &*a.row {
             let (lo, hi) = &mut ranges[v as usize];
             if a.lower {
@@ -261,6 +473,26 @@ pub(super) fn attempt(
                 return Ok(Outcome::Infeasible);
             }
         }
+    }
+    if signs == [true, true] {
+        if combined_conflict(&rows, &ranges, work)? {
+            return Ok(Outcome::Infeasible);
+        }
+        if let Some(result) = assignment(&rows, &ranges, work)? {
+            return Ok(result);
+        }
+    }
+    // Every row is unconditional, so a short schedule or a capacity
+    // contradiction can finish the query before clause construction.
+    let mut candidate = None;
+    if weighted >= 4 && window::inspect(&rows, &ranges, work, &mut candidate)? {
+        return Ok(Outcome::Infeasible);
+    }
+    if max_conflicts.saturating_sub(work.conflicts) >= 64
+        && let Some(s) = &candidate
+        && let Some(point) = s.search(&rows, work, false)?
+    {
+        return Ok(Outcome::Point(point));
     }
     let mut base = vec![Number::ZERO; n];
     let mut bits = vec![None; n];
@@ -306,12 +538,31 @@ pub(super) fn attempt(
         propagations: work.limit.saturating_sub(work.propagations),
     };
     let mut previous = 0;
+    enum Stop {
+        Incomplete(Unknown),
+        Witness(Vec<Number>),
+    }
     let result = sat.solve_with_theory(budget, |trail, keep, c, p| {
         work.conflicts = start + c;
-        work.charge((p - previous) as usize)?;
+        work.charge((p - previous) as usize)
+            .map_err(Stop::Incomplete)?;
         previous = p;
-        pb.check(trail, keep, work)
-    })?;
+        // Only retry on difficult searches. The proposal ignores the
+        // current branch and is checked against the entire conjunction.
+        if c >= 2048
+            && budget.conflicts > 2048
+            && let Some(s) = candidate.take()
+            && let Some(point) = s.search(&rows, work, true).map_err(Stop::Incomplete)?
+        {
+            return Err(Stop::Witness(point));
+        }
+        pb.check(trail, keep, work).map_err(Stop::Incomplete)
+    });
+    let result = match result {
+        Ok(answer) => answer,
+        Err(Stop::Incomplete(reason)) => return Err(reason),
+        Err(Stop::Witness(point)) => return Ok(Outcome::Point(point)),
+    };
     work.conflicts = start + sat.conflicts;
     work.charge((sat.propagations - previous) as usize)?;
     match result {
@@ -325,5 +576,80 @@ pub(super) fn attempt(
         }
         sat::Answer::Unsat => Ok(Outcome::Infeasible),
         sat::Answer::Unknown => Err(work.budget()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn row(lower: bool, bound: i128, terms: &[(u32, i128)]) -> Atom {
+        Atom {
+            row: terms
+                .iter()
+                .map(|&(i, c)| (i, Number::integer(c)))
+                .collect(),
+            strict: false,
+            lower,
+            bound: Number::integer(bound),
+        }
+    }
+
+    #[test]
+    fn mandatory_rows_can_cancel_across_partitions() {
+        let mut rows = vec![
+            row(true, 2, &[(1, 1), (2, 1)]),
+            row(true, 2, &[(3, 1), (4, 1)]),
+            row(false, 2, &[(1, 1), (3, 1)]),
+            row(false, 1, &[(2, 1), (4, 1)]),
+        ];
+        let mut bounds = vec![(None, None); 5];
+        let conflict = |rows: &[Atom], bounds: &[(Option<i128>, Option<i128>)], limit| {
+            combined_conflict(rows, bounds, &mut Work::new(limit, None)).unwrap()
+        };
+        assert!(conflict(&rows, &bounds, 10_000));
+        assert!(!conflict(&rows, &bounds, 1));
+        rows[3] = row(false, 2, &[(2, 1), (4, 1)]);
+        assert!(!conflict(&rows, &bounds, 10_000));
+        rows[3] = row(false, 1, &[(2, 2), (4, 1)]);
+        // The remaining coefficient is -1. A finite upper bound alone
+        // does not prevent column 2 from taking a negative value.
+        bounds[2].1 = Some(1);
+        assert!(!conflict(&rows, &bounds, 10_000));
+        bounds[2].0 = Some(0);
+        assert!(conflict(&rows, &bounds, 10_000));
+        rows[0].bound = Number::integer(i128::MAX);
+        assert!(!conflict(&rows, &bounds, 10_000));
+    }
+    #[test]
+    fn local_shortage_with_spare_capacity_elsewhere() {
+        let bounds = vec![(Some(0), Some(1)); 10];
+        let mut rows = vec![
+            row(true, 1, &[(1, 1), (2, 1)]),
+            row(true, 1, &[(3, 1), (4, 1)]),
+            row(true, 1, &[(5, 1), (6, 1)]),
+            row(true, 1, &[(7, 1), (8, 1), (9, 1)]),
+            row(false, 1, &[(1, 1), (3, 1), (5, 1)]),
+            row(false, 1, &[(2, 1), (4, 1), (6, 1), (9, 1)]),
+            row(false, 2, &[(7, 1), (8, 1)]),
+        ];
+        let check = |rows: &[Atom], budget| {
+            assignment(rows, &bounds, &mut Work::new(budget, None)).unwrap()
+        };
+        // The global totals agree, yet the first three requests can
+        // only occupy the first two slots.
+        assert!(!combined_conflict(&rows, &bounds, &mut Work::new(10000, None)).unwrap());
+        assert!(matches!(check(&rows, 10000), Some(Outcome::Infeasible)));
+        assert!(check(&rows, 1).is_none());
+        // Move one choice into the other resource. Its two positions
+        // can now serve two different requests.
+        rows[4] = row(false, 1, &[(1, 1), (3, 1)]);
+        rows[6] = row(false, 2, &[(5, 1), (7, 1), (8, 1)]);
+        let Some(Outcome::Point(point)) = check(&rows, 10000) else {
+            panic!("expected a checked assignment")
+        };
+        assert!(rows.iter().all(|r| r.holds(&point).unwrap()));
+        // A shared variable may satisfy both requests with one bit.
+        rows.push(row(true, 1, &[(1, 1), (3, 1)]));
+        assert!(check(&rows, 10000).is_none());
     }
 }

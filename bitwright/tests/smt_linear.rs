@@ -9,6 +9,63 @@ fn run(s: &str) -> Result<String, Error> {
 }
 
 #[test]
+fn mirrored_extrema_respect_guard_offsets_and_scopes() -> Result<(), Error> {
+    let out = run("(set-logic QF_LRA)
+        (declare-const x Real)
+        (declare-const y Real)
+        (declare-const lo Real)
+        (declare-const hi Real)
+        (declare-const near Real)
+        (assert (= lo (ite (<= x y) x y)))
+        (assert (= hi (ite (not (<= x y)) x y)))
+        (assert (= near (ite (<= (+ x 2) y) x y)))
+        (push 1)
+        (assert (= x 1))
+        (assert (= y 2))
+        (check-sat)
+        (get-value (lo hi near))
+        (check-sat-assuming ((distinct lo (ite (< y x) y x))))
+        (pop 1)
+        (push 1)
+        (assert (= x 3))
+        (assert (= y (- 2)))
+        (check-sat)
+        (get-value (lo hi near))
+        (check-sat-assuming ((distinct hi (ite (< x y) y x))))
+        (pop 1)
+        (check-sat-assuming ((= x y) (distinct lo hi)))
+        (reset-assertions)
+        (assert (= x 5))
+        (assert (= y 3))
+        (assert (= lo (ite (< y x) y x)))
+        (assert (= hi (ite (>= y x) y x)))
+        (check-sat)
+        (get-value (lo hi))
+        (push 1)
+        (assert (distinct
+            (ite (<= (+ x 1) (- y 2)) (+ x 1) (- y 2))
+            (ite (< (- (* 2 y) 4) (+ (* 2 x) 2)) (- y 2) (+ x 1))))
+        (check-sat)
+        (pop 1)
+        (check-sat)")?;
+    assert_eq!(
+        out,
+        "sat\n\
+        ((lo 1.0) (hi 2.0) (near 2.0))\n\
+        unsat\n\
+        sat\n\
+        ((lo (- 2.0)) (hi 3.0) (near (- 2.0)))\n\
+        unsat\n\
+        unsat\n\
+        sat\n\
+        ((lo 3.0) (hi 5.0))\n\
+        unsat\n\
+        sat\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn integer_splits_exclude_fractional_feasibility_and_are_scoped() -> Result<(), Error> {
     let out = run("(set-logic QF_LIA)
         (declare-const x Int) (declare-const y Int)
@@ -359,5 +416,56 @@ fn guarded_bounds_apply_to_an_entire_linear_form() -> Result<(), Error> {
             (check-sat-assuming ((> x32 96)))";
         assert_eq!(run(&s)?, "sat\nunsat\nsat\nunsat\n");
     }
+    Ok(())
+}
+
+#[test]
+fn shared_activation_limits_follow_scopes_and_assumptions() -> Result<(), Error> {
+    let out = run("(set-logic QF_LRA)
+         (declare-const a Bool)
+         (declare-const b Bool)
+         (declare-const c Bool)
+         (declare-const d Bool)
+         (declare-const x Real)
+         (declare-const y Real)
+         (declare-const z Real)
+         (declare-const t Real)
+         (declare-const k Real)
+         (assert (=> a (= x 1)))
+         (assert (=> (not a) (= x 0)))
+         (assert (=> b (= y 1)))
+         (assert (=> (not b) (= y 0)))
+         (assert (=> c (= z 1)))
+         (assert (=> (not c) (= z 0)))
+         (assert (=> d (= t 1)))
+         (assert (=> (not d) (= t 0)))
+         (assert (<= (+ x z) 1))
+         (assert (<= (+ y t) 1))
+         (assert (>= (+ x y) k))
+         (assert (>= (+ z (* 2 t)) k))
+         (push 1)
+         (assert (! (>= k 2) :named quota))
+         (check-sat)
+         (get-unsat-core)
+         (pop 1)
+         (assert (= k 1))
+         (check-sat)
+         (get-value ((>= (+ x y) k) (>= (+ z (* 2 t)) k) (= a (= x 1)) (= d (= t 1))))
+         (push 1)
+         (assert (> (+ x y) k))
+         (check-sat)
+         (pop 1)
+         (check-sat-assuming (a d))
+         (check-sat-assuming (a c))
+         (check-sat)")?;
+    assert_eq!(
+        out,
+        concat!(
+            "unsat\n(quota)\nsat\n",
+            "(((>= (+ x y) k) true) ((>= (+ z (* 2 t)) k) true) ",
+            "((= a (= x 1)) true) ((= d (= t 1)) true))\n",
+            "unsat\nsat\nunsat\nsat\n",
+        )
+    );
     Ok(())
 }

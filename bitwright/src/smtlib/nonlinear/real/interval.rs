@@ -77,7 +77,7 @@ fn enclose(a: Range, b: Range) -> Option<[Number; 2]> {
 
 // If either interval is unbounded, known signs can still supply one
 // endpoint. The closest points to zero minimize the absolute product.
-fn product(x: Range, y: Range) -> Range {
+pub(super) fn product(x: Range, y: Range) -> Range {
     if let Some([l, h]) = enclose(x, y) {
         return Range {
             lo: Some(l),

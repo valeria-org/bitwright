@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 mod lifted;
 #[path = "residual.rs"]
 mod residual;
+#[path = "signed.rs"]
+mod signed;
 
 type Polynomial = Sparse<32, 12>;
 const NEG: u8 = 1;
@@ -545,7 +547,7 @@ fn prove(
     products: &[(usize, &Factors)],
     room: &mut usize,
     expired: &impl Fn() -> bool,
-    finish: impl Fn(Vec<Row>, usize, &mut usize) -> Option<bool>,
+    finish: impl Fn(Vec<Row>, usize, &mut usize, &[Option<Polynomial>]) -> Option<bool>,
 ) -> Option<bool> {
     // Give each input its own key. Products are evaluated in creation
     // order, so a failed expansion leaves an absent column, never an
@@ -651,7 +653,7 @@ fn prove(
             )?;
             branches.push((vec![b], choices.clone(), rows.clone(), guards.clone()));
             branches.push((vec![a], choices, rows, guards));
-        } else if !finish(rows, axes as usize, room)? {
+        } else if !finish(rows, axes as usize, room, &columns)? {
             return Some(false);
         }
     }
@@ -688,7 +690,7 @@ pub(super) fn refutes(
         products,
         &mut room,
         &timer,
-        |r, n, room| impossible(r, n, room, &timer),
+        |r, n, room, _| impossible(r, n, room, &timer),
     );
     work.charge(cap - room)?;
     if work.expired() {
@@ -721,14 +723,36 @@ pub(super) fn lifted_refutation(
         return Ok(false);
     }
     let mut room = cap;
+    let expired = || work.expired();
     let result = prove(
         problem,
         roots,
         n,
         products,
         &mut room,
-        &|| work.expired(),
-        |r, n, room| lifted::refute(&r, n, room, work.deadline),
+        &expired,
+        |r, n, room, columns| {
+            let cap = (*room / 4).min(300_000);
+            if cap >= 8192 && n <= 12 && r.len() <= 32 {
+                let mut left = cap;
+                if let Some(projected) =
+                    signed::project(&r, n, columns, products, &mut left, &expired)
+                {
+                    let budget = (left / 4).min(48_000);
+                    let mut fast = budget;
+                    let done = impossible(projected.clone(), n, &mut fast, &expired);
+                    left -= budget - fast;
+                    if done == Some(true)
+                        || lifted::refute(&projected, n, &mut left, work.deadline) == Some(true)
+                    {
+                        *room -= cap - left;
+                        return Some(true);
+                    }
+                }
+                *room -= cap - left;
+            }
+            lifted::refute(&r, n, room, work.deadline)
+        },
     );
     work.charge(cap - room)?;
     if work.expired() {

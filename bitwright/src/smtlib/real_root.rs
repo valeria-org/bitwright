@@ -1,11 +1,15 @@
-//! Checked arithmetic at one isolated irrational real root. All coordinates
-//! use the same monic irreducible polynomial and the same isolating interval.
+//! Checked arithmetic at an isolated real root and an optional independent
+//! square root. All coordinates in a model share one certified field.
 //! Failure to certify a polynomial or to fit an operation leaves the search
 //! open. This module never uses a floating-point root as a value.
 
 use super::{Error, Number, gcd, large};
 #[path = "cubic.rs"]
 mod cubic;
+#[path = "mixed_radical.rs"]
+mod mixed_radical;
+#[path = "quadratic_extension.rs"]
+mod quadratic_extension;
 #[path = "root_order.rs"]
 mod root_order;
 use core::cmp::Ordering;
@@ -26,6 +30,14 @@ impl Element {
 
     pub(super) fn as_rational(self) -> Option<Number> {
         self.0[1..].iter().all(|x| x.num == 0).then_some(self.0[0])
+    }
+
+    // A nonzero coefficient fixes the only possible rational scale.
+    // Always check the full vector, including the zero coefficients.
+    pub(super) fn rational_ratio(self, other: Self) -> Option<Number> {
+        let i = other.0.iter().position(|k| k.num != 0)?;
+        let k = self.0[i].divide(other.0[i]).ok()?;
+        (Self::ZERO.add_scaled(k, other).ok()? == self).then_some(k)
     }
 
     pub(super) fn from_coordinates(xs: [Number; N]) -> Self {
@@ -72,6 +84,7 @@ impl Element {
 pub(super) struct Root {
     polynomial: [Number; N + 1],
     degree: usize,
+    extension: Option<super::Field>,
     left: Number,
     right: Number,
 }
@@ -247,7 +260,7 @@ impl Root {
     /// square-free quotient. Also remove a few simple rational roots.
     pub(super) fn factors(p: &[Number], room: &mut usize) -> Vec<Poly> {
         let n = p.len();
-        if !(5..=N + 1).contains(&n) {
+        if !(4..=N + 1).contains(&n) {
             return Vec::new();
         }
         let Some(left) = room.checked_sub(2 * n * n * n + 64 * n * n) else {
@@ -260,11 +273,11 @@ impl Root {
             && g.len() > 1
         {
             if let Some(q) = quotient(p.to_vec(), &g)
-                && q.len() >= 4
+                && q.len() >= 3
             {
                 out.push(q);
             }
-            if g.len() >= 4 && !out.contains(&g) {
+            if g.len() >= 3 && !out.contains(&g) {
                 out.push(g);
             }
         }
@@ -278,7 +291,7 @@ impl Root {
         ] {
             let Ok(s) = r.negate() else { continue };
             for a in [r, s] {
-                while q.len() > 4 && evaluate(&q, a).is_ok_and(|v| v.num == 0) {
+                while q.len() > 3 && evaluate(&q, a).is_ok_and(|v| v.num == 0) {
                     let Ok(k) = a.negate() else { break };
                     let Some(rest) = quotient(q.clone(), &[k, Number::ONE]) else {
                         break;
@@ -294,7 +307,7 @@ impl Root {
     }
 
     pub(super) fn cost(&self) -> usize {
-        self.degree * self.degree
+        self.degree * self.degree * if self.extension.is_some() { 4 } else { 1 }
     }
     /// Each returned open interval contains exactly one real root. No
     /// claim about completeness is made if a bound or check fails.
@@ -342,6 +355,7 @@ impl Root {
                 1 => out.push(Self {
                     polynomial,
                     degree,
+                    extension: None,
                     left: l,
                     right: r,
                 }),
@@ -373,6 +387,9 @@ impl Root {
     }
 
     pub(super) fn times(&self, x: Element, y: Element) -> Result<Element, Error> {
+        if let Some(square) = self.extension {
+            return self.radical_times(square, x, y);
+        }
         let mut t = Element::ZERO;
         for &k in y.0[..self.degree].iter().rev() {
             t = self.shift(t)?.add_scaled(k, x)?;
@@ -389,6 +406,9 @@ impl Root {
                 *p = a.divide(k)?;
             }
             return Ok(z);
+        }
+        if let Some(square) = self.extension {
+            return self.radical_divide(square, x, y);
         }
         let mut a = [[Number::ZERO; N + 1]; N];
         let mut t = y;
@@ -530,6 +550,9 @@ impl Root {
         }
         if x.0[1..] == y.0[1..] {
             return Ok(x.0[0].cmp(&y.0[0]));
+        }
+        if let Some(square) = self.extension {
+            return self.radical_compare(square, x, y, &stopped);
         }
         let p = &self.polynomial[..=self.degree];
         let q = x.add_scaled(Number::MINUS_ONE, y);

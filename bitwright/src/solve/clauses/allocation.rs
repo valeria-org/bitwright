@@ -6,13 +6,17 @@
 //! variables outside all rows, which can be set false. If the remaining
 //! conflict graph is a disjoint union of cliques, each clique is one
 //! resource, and a solution exists exactly when a matching covers the rows.
+//! For overlapping exclusions we can still try to construct a checked
+//! witness. Failure there has no bearing on satisfiability.
+
+mod packing;
 
 use crate::engine::budget::{Counter, Meter};
-use crate::prove::sat::{Answer, Solver};
+use crate::prove::sat::{Answer, Limits, Solver};
 
 const NONE: usize = usize::MAX;
 
-pub(super) fn trial(sat: &Solver, meter: &mut Meter<'_>) -> Option<Answer> {
+pub(super) fn trial(sat: &Solver, meter: &mut Meter<'_>, limits: Limits) -> Option<Answer> {
     let n = sat.num_vars() as usize;
     if !(4..=1 << 17).contains(&n) {
         return None;
@@ -84,7 +88,8 @@ pub(super) fn trial(sat: &Solver, meter: &mut Meter<'_>) -> Option<Answer> {
         // Connectivity does not imply mutual exclusion. Even one missing
         // edge invalidates this reduction, regardless of repeated clauses.
         if degree != size - 1 {
-            return None;
+            return packing::witness(sat, &row, &rows, &graph, start, limits, meter)
+                .map(Answer::Sat);
         }
         count += 1;
     }
@@ -202,7 +207,7 @@ mod tests {
                 valid(&v)
             });
             let mut meter = Meter::new(Budget::UNLIMITED, None);
-            match trial(&s, &mut meter).unwrap() {
+            match trial(&s, &mut meter, Limits::conflicts(1000)).unwrap() {
                 Answer::Sat(m) => {
                     assert!(possible && valid(&m));
                     decisions[1] += 1;
@@ -220,8 +225,21 @@ mod tests {
     #[test]
     fn do_not_confuse_connected_components_with_cliques_or_drop_units() {
         let mut s = instance();
-        let try_it = |s: &Solver| trial(s, &mut Meter::new(Budget::UNLIMITED, None));
-        assert!(trial(&s, &mut Meter::new(Budget::ZERO, None)).is_none());
+        let try_it = |s: &Solver| {
+            trial(
+                s,
+                &mut Meter::new(Budget::UNLIMITED, None),
+                Limits::conflicts(1000),
+            )
+        };
+        assert!(
+            trial(
+                &s,
+                &mut Meter::new(Budget::ZERO, None),
+                Limits::conflicts(1000)
+            )
+            .is_none()
+        );
         for v in [2, 4, 2, 4] {
             s.add_clause(&[Lit::neg(0), Lit::neg(v)]);
         }
@@ -236,5 +254,103 @@ mod tests {
         let mut s = instance();
         s.add_clause(&[Lit::pos(0), Lit::neg(3)]);
         assert!(try_it(&s).is_none());
+    }
+
+    fn joint_resources() -> Solver {
+        // Each row chooses a side. On each side, every choice in the first
+        // half excludes every choice in the second half.
+        let mut sat = Solver::new();
+        for _ in 0..12 {
+            sat.new_var();
+        }
+        for r in 0..6 {
+            sat.add_clause(&[Lit::pos(2 * r), Lit::pos(2 * r + 1)]);
+        }
+        for side in 0..2 {
+            for i in 0..3 {
+                for j in 3..6 {
+                    let edge = [Lit::neg(2 * i + side), Lit::neg(2 * j + side)];
+                    sat.add_clause(&edge);
+                    sat.add_clause(&edge);
+                }
+            }
+        }
+        sat
+    }
+
+    #[test]
+    fn compatible_resource_choices_are_witnesses_only() {
+        let mut sat = joint_resources();
+        let try_it = |s: &Solver| {
+            trial(
+                s,
+                &mut Meter::new(Budget::default(), None),
+                Limits::conflicts(1000),
+            )
+        };
+        let Some(Answer::Sat(values)) = try_it(&sat) else {
+            panic!()
+        };
+        assert!(
+            sat.unassigned_clauses()
+                .unwrap()
+                .all(|c| { c.iter().any(|l| values[l.var() as usize] != l.is_neg()) })
+        );
+        // Neither the tentative cover nor a failed cover fixes a value.
+        let v = values.iter().position(|&b| b).unwrap() as u32;
+        let mut forced = sat.clone();
+        forced.add_clause(&[Lit::neg(v)]);
+        assert!(try_it(&forced).is_none());
+        assert!(matches!(forced.solve(100), Answer::Sat(_)));
+        sat.add_clause(&[Lit::neg(0), Lit::neg(2)]);
+        sat.add_clause(&[Lit::neg(1), Lit::neg(3)]);
+        assert!(try_it(&sat).is_none());
+        assert_eq!(sat.solve(100), Answer::Unsat);
+    }
+
+    #[test]
+    fn partial_covers_must_fall_through_on_limits_and_deadlines() {
+        use crate::engine::{Clock, Deadline};
+        use core::cell::Cell;
+
+        struct Ticks(Cell<u64>);
+        impl Clock for Ticks {
+            fn now_ticks(&self) -> u64 {
+                self.0.set(self.0.get() + 1);
+                self.0.get()
+            }
+        }
+        let sat = joint_resources();
+        let limits = Limits::conflicts(1000);
+        let mut full = Meter::new(Budget::UNLIMITED, None);
+        assert!(matches!(
+            trial(&sat, &mut full, limits),
+            Some(Answer::Sat(_))
+        ));
+        let cap = full.spent.pass_work;
+        let mut low = Meter::new(Budget::UNLIMITED.with_pass_work(cap - 1), None);
+        assert!(trial(&sat, &mut low, limits).is_none());
+        assert!(low.spent.pass_work < cap);
+        for small in [
+            Limits::conflicts(1),
+            Limits {
+                conflicts: u64::MAX,
+                propagations: 1,
+            },
+        ] {
+            assert!(trial(&sat, &mut Meter::new(Budget::UNLIMITED, None), small).is_none());
+        }
+        let ticks = Ticks(Cell::new(0));
+        let run = |at| {
+            ticks.0.set(0);
+            let d = Deadline::new(&ticks, at).with_check_every(1);
+            let mut meter = Meter::new(Budget::UNLIMITED, Some(d));
+            (trial(&sat, &mut meter, limits), meter.deadline_passed())
+        };
+        assert!(matches!(run(u64::MAX), (Some(Answer::Sat(_)), false)));
+        let last = ticks.0.get();
+        for at in [1, last / 2, last] {
+            assert_eq!(run(at), (None, true));
+        }
     }
 }

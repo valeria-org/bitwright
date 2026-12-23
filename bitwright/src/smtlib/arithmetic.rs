@@ -261,6 +261,57 @@ pub(crate) struct Mark {
     arrays: arrays::Mark,
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum Choice {
+    Guard(Expr),
+    Minimum,
+    Maximum,
+}
+
+impl Theory {
+    /// Compare the guard with the actual difference of the arms. A
+    /// common nonzero scale and a strict tie break leave the extremum
+    /// unchanged. Both arms have the same value at the tie.
+    fn extremum(
+        &self,
+        cx: &Context,
+        condition: Expr,
+        left: &Form,
+        right: &Form,
+    ) -> Option<(Choice, bool)> {
+        use crate::expr::OpCode;
+        if !self.real
+            || !self.linear
+            || self.mixed.is_some()
+            || self.products.is_some()
+            || self.functions.is_some()
+            || left.row.len() + right.row.len() > 8
+        {
+            return None;
+        }
+        let node = cx.node(condition.index());
+        let neg = node.op == OpCode::Not;
+        let node = if neg { cx.node(node.a) } else { node };
+        if node.op != OpCode::Sym {
+            return None;
+        }
+        let atom = &self.atoms[*self.by_symbol.get(&SymbolId(node.a))?].0;
+        let difference = Form::sum(&[left.clone(), right.clone()], true).ok()?;
+        let cmp = difference.atom(false, true).ok()?;
+        if cmp.bound != atom.bound || cmp.row != atom.row {
+            return None;
+        }
+        let kind = if (atom.lower ^ neg) == cmp.lower {
+            Choice::Minimum
+        } else {
+            Choice::Maximum
+        };
+        // Reversing the arms negates the leading coefficient. Use its
+        // sign to put either ordering of the same pair in a common key.
+        Some((kind, cmp.lower))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Theory {
     variables: Vec<Option<String>>,
@@ -276,7 +327,7 @@ pub(crate) struct Theory {
     quotients: HashMap<(Form, i128), u32>,
     // Repeated macro expansions often contain the same arithmetic
     // conditional. One definition suffices. The sort is part of the key.
-    choices: HashMap<(Expr, Form, Form, bool), u32>,
+    choices: HashMap<(Choice, Form, Form, bool), u32>,
     /// Real normalization keeps strict bounds symbolic. In a mixed
     /// session only the designated variables require integral values.
     real: bool,
@@ -609,14 +660,20 @@ impl<'s> State<'_, 's> {
         let (Val::Arithmetic(left), Val::Arithmetic(right)) = (t, f) else {
             unreachable!()
         };
-        let key = (
-            c,
+        let mut key = (
+            Choice::Guard(c),
             theory.terms[left as usize].clone(),
             theory.terms[right as usize].clone(),
             real,
         );
         if key.1 == key.2 {
             return Ok(t);
+        }
+        if let Some((kind, swap)) = theory.extremum(self.cx, c, &key.1, &key.2) {
+            key.0 = kind;
+            if swap {
+                std::mem::swap(&mut key.1, &mut key.2);
+            }
         }
         if let Some(&v) = theory.choices.get(&key) {
             return Ok(Val::Arithmetic(v));
