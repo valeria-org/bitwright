@@ -16,7 +16,7 @@ use std::collections::BinaryHeap;
 #[path = "domains.rs"]
 mod domains;
 #[path = "incremental.rs"]
-mod incremental;
+pub(super) mod incremental;
 #[path = "profile.rs"]
 mod profile;
 #[path = "resources.rs"]

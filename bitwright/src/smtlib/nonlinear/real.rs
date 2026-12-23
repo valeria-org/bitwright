@@ -30,6 +30,8 @@ mod interval;
 mod magnitude;
 #[path = "real/quadratic.rs"]
 mod quadratic;
+#[path = "real/signed_square.rs"]
+mod signed_square;
 #[path = "real/sparse.rs"]
 mod sparse;
 #[path = "real/substitution.rs"]
@@ -136,7 +138,46 @@ impl Range {
         let mut waiting = IdMap::<u64, Vec<Literal>>::default();
         let key = |Literal(id, positive)| u64::from(id) * 2 + u64::from(positive);
         let mut todo: Vec<_> = roots.iter().map(|e| Literal(e.index(), true)).collect();
-        while let Some(l) = todo.pop() {
+        let mut scanned = false;
+        loop {
+            let Some(l) = todo.pop() else {
+                // A tighter mandatory bound may already decide a guard
+                // without the exact comparison occurring as a unit.
+                // Inspect pending triggers once, then resume propagation.
+                if scanned
+                    || waiting.is_empty()
+                    || waiting.len() > 128
+                    || waiting.capacity() > 256
+                    || work.limit.saturating_sub(work.propagations) < 4096
+                {
+                    break;
+                }
+                // Keep the witness search eligible even if this scan
+                // resolves every remaining conditional comparison.
+                facts.initial_bounds = Some(facts.bounds.len());
+                scanned = true;
+                work.charge(waiting.capacity())?;
+                for &trigger in waiting.keys() {
+                    let unit = Literal((trigger >> 1) as u32, trigger & 1 != 0);
+                    let Some(a) = problem.bound(unit) else {
+                        continue;
+                    };
+                    if a.row.len() > 8 {
+                        continue;
+                    }
+                    work.charge(2 * a.row.len())?;
+                    let form = Form {
+                        row: a.row.clone(),
+                        offset: Number::ZERO,
+                    };
+                    let r = Self::affine(&form, &ranges);
+                    let edge = if a.lower { r.lo } else { r.hi };
+                    if edge.is_some_and(|v| a.accepts(v.cmp(&a.bound))) {
+                        todo.push(unit);
+                    }
+                }
+                continue;
+            };
             work.step()?;
             let l = problem.signed(l);
             let unit = key(l);
@@ -147,6 +188,19 @@ impl Range {
                 work.charge(implied.len())?;
                 todo.extend(implied);
             }
+            let mut clause = |a, b| {
+                // Both the disjunction and the negation of the other
+                // disjunct must be entailed by the current roots. Keep
+                // pending implications for either traversal order.
+                for (other, implied) in [(a, b), (b, a)] {
+                    let trigger = key(problem.signed(other)) ^ 1;
+                    if seen.contains(&trigger) {
+                        todo.push(implied);
+                    } else {
+                        waiting.entry(trigger).or_default().push(implied);
+                    }
+                }
+            };
             if let Some(pair) = problem.split(l, true) {
                 if let Some(eq) = problem.equation(l) {
                     if let [(i, Number::ONE), (j, c)] = *eq.row
@@ -166,17 +220,14 @@ impl Range {
                 }
                 todo.extend(pair);
             } else if let Some([a, b]) = problem.split(l, false) {
-                // Both the disjunction and the negation of the other
-                // disjunct must be entailed by the current roots. Keep
-                // pending implications for either traversal order.
                 work.charge(2)?;
-                for (other, implied) in [(a, b), (b, a)] {
-                    let trigger = key(problem.signed(other)) ^ 1;
-                    if seen.contains(&trigger) {
-                        todo.push(implied);
-                    } else {
-                        waiting.entry(trigger).or_default().push(implied);
-                    }
+                clause(a, b);
+                // Only a mandatory disequality permits dropping a factor.
+                if n <= 128
+                    && facts.exclusions.len() < 8
+                    && let Some(eq) = problem.equation(Literal(l.0, !l.1))
+                {
+                    facts.exclusions.push(eq);
                 }
                 if let Some((v, choices)) = problem.domain(l, work) {
                     // A finite disjunction also supplies endpoints for
@@ -193,6 +244,18 @@ impl Range {
                 } else if guarded.is_some() && n <= 256 && pending.len() < 8 {
                     pending.push(l);
                 }
+            } else if let Some([a, b]) = problem.equivalence(l) {
+                // a iff b supplies both implications. Do not select either
+                // operand unless the other is already forced by the roots.
+                work.charge(4)?;
+                clause(a, Literal(b.0, !b.1));
+                clause(Literal(a.0, !a.1), b);
+            } else if let Some([test, yes, no]) = problem.conditional(l) {
+                // For a negated ITE the polarity of both branches flips.
+                // Neither outcome is mandatory until its guard is fixed.
+                work.charge(4)?;
+                clause(Literal(test.0, !test.1), yes);
+                clause(test, no);
             } else if let Some(a) = problem.bound(l) {
                 // Interval proofs consume these bounds. Keep only facts
                 // entailed unconditionally by the current assertions.
@@ -707,9 +770,11 @@ pub(in super::super) fn attempt(
     if interval::refutes(&facts.bounds, &bounds, &rows, &mut r, work, cap)? {
         return Ok(None);
     }
-    if univariate::refutes(&facts.bounds, &bounds, &rows, work)? {
+    let mut derived = Vec::new();
+    if univariate::refutes(&facts, &bounds, &rows, &mut derived, work)? {
         return Ok(None);
     }
+    r.signed_squares(&rows, &bounds, &derived, work, cap)?;
     if quadratic::refutes(&facts.bounds, &bounds, products, work)? {
         return Ok(None);
     }
@@ -812,6 +877,9 @@ pub(in super::super) fn attempt(
             return Ok(Some(point));
         }
         if pass == 0 {
+            if r.root_bounds(&facts, &bounds, &question.rows, work, cap)? {
+                return Ok(None);
+            }
             r.quadratics(products, &aliases, &bounds, active.len(), work, cap)?;
         }
         let mut changed = false;

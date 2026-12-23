@@ -457,6 +457,17 @@ pub(super) fn attempt(
     if !cfg.simplify || cfg.certificate || cfg.max_conflicts == 0 || cfg.max_propagations == 0 {
         return Ok(None);
     }
+    if !arrays
+        && let [e] = es
+        && prove::miter::ranked::candidate(cx, *e, cfg)
+    {
+        let mut meter = Meter::new(cfg.simplify_budget, deadline);
+        let result = prove::miter::ranked::refute(cx, *e, cfg, &mut meter);
+        cfg.simplify_budget = cfg.simplify_budget.saturating_sub(&meter.spent);
+        if result == Some(true) {
+            return Ok(Some((prove::IncrementalAnswer::Unsat(vec![0]), None)));
+        }
+    }
     // A single word identity or a small chain of assignments belongs to
     // the existing simplifier. Avoid a second DAG walk on that common path.
     if !arrays

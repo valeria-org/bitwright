@@ -138,3 +138,40 @@ fn overflow_in_an_alternative_abandons_the_search() {
     clauses[1][1][0] = test(&[(1, i128::MAX), (5, 1)], 0, '=');
     assert!(run(clauses, 13, 10000, 10000, &mut Work::new(u64::MAX, None)).is_none());
 }
+
+#[test]
+fn aggregate_uses_unconditional_equalities_and_exact_endpoint_bounds() {
+    // Summing these equations gives total cost + z = 9. The
+    // intermediate states cancel even when the second bound is
+    // expressed in the opposite direction.
+    let mut rows = vec![
+        test(&[(1, 1), (2, 1), (3, 1), (4, 1)], 3, '<').atom,
+        test(&[(5, -1), (6, -1), (7, -1), (8, -1)], -4, '>').atom,
+    ];
+    let mut groups = vec![
+        vec![
+            vec![vec![test(&[(1, 1), (2, 1), (9, 1)], 4, '=')]],
+            vec![vec![test(&[(5, 1), (6, 1), (9, -1), (11, 1)], 0, '=')]],
+            vec![vec![test(&[(11, -1)], -1, '>')]],
+        ],
+        vec![
+            vec![vec![test(&[(3, 1), (4, 1), (10, 1)], 5, '=')]],
+            vec![vec![test(&[(7, 1), (8, 1), (10, -1)], 0, '=')]],
+        ],
+    ];
+    let check = |rows: &[Atom], groups: &[Vec<Clause>], budget| {
+        aggregate::infeasible(rows, groups, 12, &mut Work::new(budget, None))
+    };
+    assert_eq!(check(&rows, &groups, 0), None);
+    assert_eq!(check(&rows, &groups, u64::MAX), Some(true));
+    rows[0].bound = Number::integer(4);
+    assert_eq!(check(&rows, &groups, u64::MAX), Some(false));
+    rows[0].bound = Number::integer(3);
+    groups[0][2].push(vec![test(&[(11, 1)], 2, '=')]);
+    assert_eq!(check(&rows, &groups, u64::MAX), Some(false));
+    groups[0][2].pop();
+    groups[1][0].push(vec![test(&[(3, 1), (4, 1), (10, 1)], 4, '=')]);
+    assert_eq!(check(&rows, &groups, u64::MAX), Some(false));
+    rows[1].bound = Number::integer(i128::MIN);
+    assert_eq!(check(&rows, &groups, u64::MAX), None);
+}

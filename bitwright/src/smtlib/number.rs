@@ -179,28 +179,50 @@ impl Number {
         })
     }
 
-    /// Compute self + a*b with a single reduction for small entries.
-    /// Two products of three magnitudes below 2^20 fit in signed 64 bits.
-    #[inline]
+    /// Compute self + a*b with one reduction when all intermediate
+    /// products fit. Two products of three magnitudes below 2^20 fit
+    /// in i64. The same calculation fits in i128 below 2^42.
     pub(super) fn add_product(self, a: Self, b: Self) -> Result<Self, Error> {
+        self.accumulate(a, b)
+    }
+
+    /// Keep the common case inside the tableau's inner elimination
+    /// loop. Other callers share the out-of-line entry above.
+    #[inline(always)]
+    pub(super) fn accumulate(self, a: Self, b: Self) -> Result<Self, Error> {
         if self.den == 1 && a.den == 1 && b.den == 1 {
             return match a.num.checked_mul(b.num) {
                 Some(x) => Ok(Self::integer(x.checked_add(self.num).ok_or_else(large)?)),
                 None => self.wide_sum(a, b),
             };
         }
-        if (self.num.unsigned_abs()
+        let size = self.num.unsigned_abs()
             | self.den as u128
             | a.num.unsigned_abs()
             | a.den as u128
             | b.num.unsigned_abs()
-            | b.den as u128)
-            < (1 << 20)
-        {
+            | b.den as u128;
+        if size < (1 << 20) {
             let d = a.den as i64 * b.den as i64;
             return Ok(Self::reduce_small(
                 self.num as i64 * d + a.num as i64 * b.num as i64 * self.den as i64,
                 self.den as i64 * d,
+            ));
+        }
+        // Coefficients from the same tableau row often share a
+        // denominator. Then each product needs only two factors and
+        // two 63-bit products still fit when added.
+        if size <= i64::MAX as u128 && self.den == a.den {
+            return Ok(Self::new(
+                self.num * b.den + a.num * b.num,
+                self.den * b.den,
+            ));
+        }
+        if size < (1 << 42) {
+            let d = a.den * b.den;
+            return Ok(Self::new(
+                self.num * d + a.num * b.num * self.den,
+                self.den * d,
             ));
         }
         match a.times(b) {
@@ -417,15 +439,39 @@ mod tests {
     }
 
     #[test]
+    fn multiply_add_at_the_limits_of_the_single_reduction() {
+        for bits in [20, 42, 63] {
+            let m = (1i128 << bits) - 1;
+            for sign in [-1, 1] {
+                let x = Number::new(sign * m, m - 1);
+                let a = Number::new(m - 2, m - 1);
+                let b = Number::new(sign * m, m - 2);
+                // a*b = x. The numerator and denominator reach the
+                // shared-denominator cutoff in the 63-bit case.
+                assert_eq!(x.add_product(a, b).unwrap(), x.plus(x).unwrap());
+                assert_eq!(x.add_product(a, b.negate().unwrap()).unwrap(), Number::ZERO);
+                if bits <= 42 {
+                    let y = Number::new(sign * m, m - 2);
+                    let z = Number::new(sign * m, m - 3);
+                    assert_eq!(
+                        x.add_product(y, z).unwrap(),
+                        x.plus(y.times(z).unwrap()).unwrap()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn short_rational_arithmetic_agrees_with_full_width_products() {
         let mut r = Rng(591849);
-        for bits in [4, 16, 30, 31, 32, 55, 61] {
+        for bits in [4, 16, 30, 31, 32, 41, 42, 55, 61] {
             let n = 1u64 << bits;
             for _ in 0..2000 {
                 let mut value =
                     || Number::new(r.below(2 * n) as i128 - n as i128, r.below(n) as i128 + 1);
                 let (x, y) = (value(), value());
-                if bits <= 32 {
+                if bits <= 42 {
                     let z = value();
                     assert_eq!(
                         z.add_product(x, y).unwrap(),

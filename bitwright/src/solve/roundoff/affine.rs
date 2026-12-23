@@ -40,15 +40,12 @@ impl BoxRows {
         &mut self,
         proof: &Proof<'_, '_, '_>,
         a: &Bound,
-        t: &Test,
+        (negative, limit): (bool, Mag),
         reverse: bool,
     ) -> Option<()> {
         // For P(x) + e <= k, k - P(x) + |e| must be nonnegative.
         // Reversing the comparison negates only k - P(x).
-        let mut terms = vec![
-            (0, t.negative ^ t.flip ^ reverse, t.limit),
-            (0, false, a.error),
-        ];
+        let mut terms = vec![(0, negative ^ reverse, limit), (0, false, a.error)];
         for term in &a.terms {
             let mut variable = None;
             let mut scalar = None;
@@ -129,8 +126,12 @@ impl BoxRows {
     }
 }
 
-pub(super) fn attempt(proof: &mut Proof<'_, '_, '_>, tests: &[Test]) -> Option<Trial> {
-    if tests.len() < 3 || tests.len() > 128 {
+pub(super) fn attempt(
+    proof: &mut Proof<'_, '_, '_>,
+    tests: &[Test],
+    pairs: &[(Key, Key)],
+) -> Option<Trial> {
+    if tests.len() + pairs.len() < 3 || tests.len() > 128 {
         return None;
     }
     let mut system = BoxRows::default();
@@ -142,13 +143,39 @@ pub(super) fn attempt(proof: &mut Proof<'_, '_, '_>, tests: &[Test]) -> Option<T
             .meter
             .charge(Counter::PassWork, 1 + a.terms.len() as u64)
             .ok()?;
+        let k = (t.negative ^ t.flip, t.limit);
         if t.op == FpOp::Eq {
             if t.asserted {
-                system.push(proof, &a, t, false);
-                system.push(proof, &a, t, true);
+                system.push(proof, &a, k, false);
+                system.push(proof, &a, k, true);
             }
         } else {
-            system.push(proof, &a, t, t.flip == t.asserted);
+            system.push(proof, &a, k, t.flip == t.asserted);
+        }
+    }
+    for &(lhs, rhs) in pairs {
+        // Both bounds certify finiteness. Compare their real values
+        // directly, without introducing a rounded floating subtraction.
+        // Negating the polynomial preserves its absolute error. Summing
+        // the two expressions adds both errors even after cancellation.
+        let Some(a) = proof.value(lhs, 0) else {
+            continue;
+        };
+        let Some(mut b) = proof.value(rhs, 0) else {
+            continue;
+        };
+        proof
+            .meter
+            .charge(
+                Counter::PassWork,
+                (1 + a.terms.len() + b.terms.len() + a.terms.len() * b.terms.len()) as u64,
+            )
+            .ok()?;
+        for term in &mut b.terms {
+            term.neg = !term.neg;
+        }
+        if let Some(delta) = a.sum(b) {
+            system.push(proof, &delta, (false, Mag::ZERO), false);
         }
     }
     let n = system.columns.len() + 1;
@@ -179,6 +206,71 @@ pub(super) fn attempt(proof: &mut Proof<'_, '_, '_>, tests: &[Test]) -> Option<T
     .ok()??
     {
         Guess::Point(point) => system.point(proof, &point),
-        Guess::Weights(weights) => system.refutes(&weights).then_some(Trial::Conflict),
+        Guess::Weights(weights) => {
+            proof.meter.deadline_now().ok()?;
+            system.refutes(&weights).then_some(Trial::Conflict)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Context, Error, prove};
+
+    #[test]
+    fn comparing_two_terms_needs_finite_inputs_and_both_rounding_errors() -> Result<(), Error> {
+        let f = FpFormat::F32;
+        let mut cx = Context::new();
+        let x = cx.symbol("x", f.width())?;
+        let y = cx.symbol("y", f.width())?;
+        let d = cx.symbol("d", f.width())?;
+        let mut bounds = Vec::new();
+        for (u, k) in [(x, 16.0), (y, 16.0), (d, 4.0)] {
+            let lo = cx.constant(&BitVec::from_f32(-k))?;
+            let hi = cx.constant(&BitVec::from_f32(k))?;
+            bounds.push(cx.fp(FpOp::Le, f, &[lo, u])?);
+            bounds.push(cx.fp(FpOp::Le, f, &[u, hi])?);
+        }
+        let lo = cx.constant(&BitVec::from_f32(-17.0))?;
+        let hi = cx.constant(&BitVec::from_f32(17.0))?;
+        let at = cx.constant(&BitVec::from_f32(16.0))?;
+        for mode in RoundingMode::ALL {
+            let diff = cx.fp_sub(f, mode, x, y)?;
+            let sum = cx.fp(FpOp::Add(mode), f, &[y, d])?;
+            let le = cx.fp(FpOp::Le, f, &[diff, d])?;
+            let ge = cx.fp(FpOp::Le, f, &[d, diff])?;
+            let eq = cx.fp(FpOp::Eq, f, &[diff, d])?;
+            let lt = cx.fp(FpOp::Lt, f, &[diff, d])?;
+            let gt = cx.fp(FpOp::Lt, f, &[d, diff])?;
+            let not_lt = cx.not(lt)?;
+            let not_gt = cx.not(gt)?;
+            let low = cx.fp(FpOp::Lt, f, &[sum, lo])?;
+            let high = cx.fp(FpOp::Lt, f, &[hi, sum])?;
+            let boundary = cx.fp(FpOp::Le, f, &[at, sum])?;
+            let check = |start, pair, goal| {
+                let mut roots = bounds[start..].to_vec();
+                roots.extend([pair, goal]);
+                super::super::conflict(&cx, &roots, &mut prove::Config::default(), None)
+            };
+            for (p, g) in [
+                (le, low),
+                (not_gt, low),
+                (ge, high),
+                (not_lt, high),
+                (eq, low),
+                (eq, high),
+            ] {
+                assert!(check(0, p, g));
+            }
+            // Either infinity or a NaN may now satisfy a negated predicate.
+            assert!(!check(2, not_lt, high));
+            assert!(!check(2, not_gt, low));
+            // x = y = 16 and d = 0 reaches the endpoint exactly.
+            assert!(!check(0, eq, boundary));
+            assert!(!check(0, ge, low));
+            assert!(!check(0, le, high));
+        }
+        Ok(())
     }
 }

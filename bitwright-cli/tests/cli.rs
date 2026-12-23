@@ -321,10 +321,27 @@ fn simplify_a_file_line_by_line() {
     assert_eq!(run(&["simplify", "x", "--file", &f]).0, 2);
 }
 
-/// 0, by a product's factor shifted either way: the simplifier keeps it, and synthesis proves 0
-/// with SAT work.
-const SHIFTED_PRODUCTS: &str = "((x << z) * y) ^ ((x * y) << z)";
-const SHIFTED_PRODUCTS_KEPT: &str = "(x << z) * y ^ x * y << z";
+#[test]
+fn shift_product_proof_fits_a_small_search_budget() {
+    let (code, out, err) = run(&[
+        "simplify",
+        "--width",
+        "8",
+        "--synth",
+        "--synth-conflicts",
+        "1",
+        "--synth-propagations",
+        "100",
+        "--",
+        "((x << z) * y) ^ ((x * y) << z)",
+    ]);
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "0:8\n", ""));
+}
+
+// For z < 8 the second count equals z. Otherwise both shifts
+// yield zero. Proving this stronger identity requires SAT work.
+const SHIFTED_PRODUCTS: &str = "((x << z) * y) ^ ((x * y) << (z | (z >>u 3)))";
+const SHIFTED_PRODUCTS_KEPT: &str = "(x << z) * y ^ x * y << (z >>u 3 | z)";
 const BUDGET_NOTE: &str = "note: synthesis left `0:8` unproved: its proof ran out of the budget";
 
 #[test]
@@ -368,7 +385,8 @@ fn lift_synth_says_which_proof_ran_out_of_its_budget() {
     let f = file(
         "synth.ll",
         "define i8 @f(i8 %x, i8 %y, i8 %z) {\n  %a = shl i8 %x, %z\n  %b = mul i8 %a, %y\n  \
-         %c = mul i8 %x, %y\n  %d = shl i8 %c, %z\n  %r = xor i8 %b, %d\n  ret i8 %r\n}\n",
+         %c = mul i8 %x, %y\n  %count = lshr i8 %z, 3\n  %more = or i8 %z, %count\n  \
+         %d = shl i8 %c, %more\n  %r = xor i8 %b, %d\n  ret i8 %r\n}\n",
     );
     let (code, out, err) = run(&["lift", &f, "--synth"]);
     assert_eq!((code, out.as_str(), err.as_str()), (0, "ret = 0:8\n", ""));
@@ -827,4 +845,42 @@ fn scoped_zero_tests_replay_with_one_gate() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(String::from_utf8(out.stdout).unwrap(), expected);
+}
+
+#[test]
+fn solve_continues_after_an_error_and_reports_failure_at_the_end() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let script = "(get-info :error-behavior)\n(assert missing)\n(reset)\n(check-sat)\n(exit)\n";
+    let (code, transcript, diagnostics) = run(&["solve", &file("continued.smt2", script)]);
+    assert_eq!(code, 1);
+    assert!(diagnostics.is_empty());
+    assert!(transcript.starts_with("(:error-behavior continued-execution)\n(error "));
+    assert!(transcript.ends_with("\nsat\n"));
+
+    let mut child = bin()
+        .args(["solve", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    // File spans are relative to the file, streaming spans to the command.
+    let streamed = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        streamed.starts_with("(:error-behavior continued-execution)\n(error \"undeclared symbol")
+    );
+    assert!(streamed.ends_with("\nsat\n"));
+
+    // Printed text is not an error and commands after exit are ignored.
+    let harmless = "(echo \"(error fake)\") (check-sat) (exit) (assert missing)";
+    assert_eq!(run(&["solve", &file("echo-error.smt2", harmless)]).0, 0);
 }

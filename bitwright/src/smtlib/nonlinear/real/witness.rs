@@ -15,7 +15,9 @@ use super::{Assignment, Atom, Check, Form, Number, Range, Unknown, Work, product
 #[derive(Default)]
 pub(super) struct Facts {
     pub(super) equations: Vec<Atom>,
+    pub(super) exclusions: Vec<Atom>,
     pub(super) bounds: Vec<Atom>,
+    pub(super) initial_bounds: Option<usize>,
 }
 
 /// A constant or a polynomial in exactly one as yet unknown coordinate.
@@ -405,7 +407,7 @@ impl Facts {
         let found = if grid {
             (search.axes.len() <= 4 && search.grid(work)?) || search.crossings(bounds, work)?
         } else {
-            search.visit(work)?
+            search.visit(work)? || search.retry(work)?
         };
         if !found && !grid && search.axes.len() >= 4 {
             let inputs: Vec<_> = search.axes.iter().map(|a| a.id).collect();
@@ -430,6 +432,51 @@ struct Search<'a, 'b> {
 }
 
 impl Search<'_, '_> {
+    // Give higher-degree equations a second chance after ordinary
+    // propagation and sampling. Keep every suggested boundary local
+    // to this replay, including those from inactive disjunctions.
+    fn retry(&mut self, work: &mut Work<'_>) -> Result<bool, Unknown> {
+        let remaining = (self.remaining + 2 * self.repairs).min(32);
+        if self.axes.len() > 4
+            || self.values.len() > 128
+            || self.question.rows.len() < 2
+            || remaining <= self.axes.len()
+            || work.limit.saturating_sub(work.propagations) < 131_072
+        {
+            return Ok(false);
+        }
+        let Some((i, roots)) =
+            super::univariate::proposals(self.facts, self.values.len(), &self.question.rows, work)?
+        else {
+            return Ok(false);
+        };
+        let Some(axis) = self.axes.iter_mut().find(|a| a.id == i) else {
+            return Ok(false);
+        };
+        axis.seeds = roots;
+        work.charge(4 * self.cost)?;
+        for axis in &mut self.axes {
+            if axis.id == i {
+                continue;
+            }
+            for v in self
+                .question
+                .atoms
+                .iter()
+                .filter_map(|(a, _)| {
+                    (a.row.as_ref() == [(axis.id as u32, Number::ONE)]).then_some(a.bound)
+                })
+                .take(4)
+            {
+                if !axis.seeds.contains(&v) {
+                    axis.seeds.insert(0, v);
+                }
+            }
+        }
+        self.remaining = remaining;
+        self.visit(work)
+    }
+
     fn products(&mut self) -> bool {
         for &(i, pair) in &self.question.rows {
             let Ok(v) = product(pair, &self.values) else {

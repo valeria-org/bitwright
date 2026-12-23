@@ -540,6 +540,23 @@ fn forced(
     None
 }
 
+// A known literal and a Boolean equality on the same branch can
+// force an arithmetic premise in either polarity.
+fn implied(problem: &Problem<'_>, l: Literal, Literal(known, value): Literal) -> Option<Literal> {
+    let [a, b] = problem.equivalence(l)?;
+    for (input, other) in [(a, b), (b, a)] {
+        let Literal(i, sign) = problem.signed(input);
+        if i == known {
+            return Some(if sign == value {
+                other
+            } else {
+                Literal(other.0, !other.1)
+            });
+        }
+    }
+    None
+}
+
 fn prove(
     problem: Problem<'_>,
     roots: &[Expr],
@@ -622,12 +639,24 @@ fn prove(
             } else if guards.len() < 16 {
                 // Even an opaque Boolean condition cannot be both true
                 // and false on a single branch. Keep sibling guards separate.
-                let Literal(id, positive) = problem.signed(l);
-                *room = room.checked_sub(guards.len() + 1)?;
-                if guards.iter().any(|&Literal(x, p)| x == id && p != positive) {
-                    continue 'branches;
+                let current @ Literal(id, positive) = problem.signed(l);
+                *room = room.checked_sub(3 * guards.len() + 1)?;
+                if let Some(other) = guards.iter().find(|g| g.0 == id) {
+                    if other.1 != positive {
+                        continue 'branches;
+                    }
+                    // A chain of Boolean aliases can be cyclic.
+                    continue;
                 }
-                guards.push(Literal(id, positive));
+                for &guard in &guards {
+                    if let Some(next) = implied(&problem, current, guard) {
+                        todo.push(next);
+                    }
+                    if let Some(next) = implied(&problem, guard, current) {
+                        todo.push(next);
+                    }
+                }
+                guards.push(current);
             }
         }
         if let Some([a, b]) = choices.pop() {

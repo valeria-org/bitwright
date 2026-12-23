@@ -181,6 +181,13 @@ variable bound outside the annotation.
   the original default rows is immaterial. The session reuses repeated
   stores and conditional rows until their scope ends. Nested array
   declarations require a solver session.
+- **Bit-vector proofs.** When several words must be pairwise disjoint,
+  the solver can count the bit positions they need. Three disjoint masks
+  cannot each have a set bit among the same two positions. It can also
+  check a proposed high half of a product by expanding its smaller
+  products and carries. For some conditionals the solver first checks
+  whether the guards allow a mismatch. For others it groups corresponding
+  bits of the inputs in a decision diagram. These attempts are bounded.
 - **Floating-point arithmetic.** Comparisons can bound the set of possible
   values of each operand. On short intervals the solver tries endpoints
   and interior values as witnesses, then checks the original constraints.
@@ -188,6 +195,11 @@ variable bound outside the annotation.
   through an integer when the entire interval satisfies the conversion's
   range check. NaNs and out-of-range inputs can leave the integer result
   unspecified. The solver preserves those choices across model queries.
+  Some calculations on positive normal inputs repeat when the exponent
+  increases by a fixed amount. The solver can reuse a bound across these
+  intervals when it proves how each intermediate result scales and checks
+  that rounding commutes with the change of scale. Near underflow and
+  overflow it can check intervals separately.
 - **Optimization objectives**: `(minimize <term>)` and `(maximize <term>)` register unsigned
   bit-vector objectives solved by `Solver::minimize` / `Solver::maximize` on `check-sat`, with
   optimal values reported by `(get-objectives)` (and pushed/popped with the assertion stack).
@@ -243,7 +255,51 @@ read of a compared array) is tied to the others before it is answered.
   an unbounded variable of sort `Int` and division by a symbolic integer are unsupported.
 
 A command outside the supported language produces an `(error "…")` response.
-The session continues with the next command.
+The session continues with the next command. Use `get-info :error-behavior`
+to check this behavior. The `solve` command prints the whole transcript and
+exits with status 1 if any command failed. A check that returns `unknown`
+counts as a successful command.
+
+### Real values in floating-point scripts
+
+Real literals and constant arithmetic can supply an exact argument to
+`to_fp`. The conversion rounds once in the requested mode. For example,
+the following number is exactly halfway between two binary16 values.
+
+```smt2
+(set-logic QF_BVFPLRA)
+(define-fun midpoint () Real (/ 2049.0 2048.0))
+(declare-const x Float16)
+(assert (= x ((_ to_fp 5 11) RNE midpoint)))
+(assert (< (fp.to_real x) midpoint))
+(check-sat)
+(get-value ((fp.to_real x)))
+(push 1)
+(assert (= x ((_ to_fp 5 11) RTP midpoint)))
+(check-sat)
+(pop 1)
+```
+
+Nearest-even chooses 1, so the first check returns `sat` and the query
+reads `1.0`. Rounding toward positive infinity chooses the next number,
+so the second check returns `unsat`.
+
+Finite inputs to `fp.to_real` give their exact real value. Both zeros
+give 0. For a NaN and each signed infinity the conversion is unspecified.
+The solver makes a consistent choice for each of these three inputs in
+each format. You can compare the results, select them with `ite` and
+read them in a model. An alias introduced by `:named` still denotes its
+original expression when the next check changes the assignment.
+
+The exact constant evaluator supports decimals, fractions, addition,
+subtraction, multiplication and division by a nonzero constant. The
+numerator and denominator of each intermediate result must fit the
+1,280-bit arithmetic used here. Symbolic comparisons accept formats with
+2 to 11 exponent bits and 2 to 53 significand bits. Comparison constants
+can be fractions with up to 90 bits on each side after reduction, or
+values exactly representable in binary64. These scripts support real
+projections and ground terms. Use an arithmetic logic to declare free
+real variables. Arithmetic on symbolic projections is unsupported.
 
 ### String sessions
 
@@ -706,6 +762,11 @@ where several shipments can share an activation cost. It accepts a
 candidate only after exact checks on the original rows. Failed searches
 leave the regular linear solver available.
 
+For dense integer systems the solver can use floating-point arithmetic to
+look for a point near the bounding planes. It checks every constraint on
+the proposed integer point exactly. Failing to find a point this way gives
+no evidence of infeasibility.
+
 #### Integer products and symbolic divisors
 
 Use `QF_NIA` for products of integer expressions. For example, find the
@@ -855,6 +916,19 @@ rational interval identify the root. Bitwright checks the polynomial
 and isolates the chosen root before using it. It can also represent
 up to two independent real cube roots of small rationals and express
 related roots, such as `∛6 = ∛2 · ∛3`, using the same two generators.
+
+Some comparisons can be settled before constructing a model. If the
+square of a real variable is known, the solver can compare both possible
+signs. If an equation reduces to a polynomial in one variable, a Sturm
+sequence can count its distinct real roots. A count of zero rules out the
+equation. An explicit disequality can also rule out a root when the
+polynomial vanishes at the excluded value. The solver counts that root
+once even if it is repeated or excluded more than once. When there is
+only one possible root left, the solver can use a rational value in the
+other constraints after checking it against the original polynomial.
+If counting overflows, the solver can first divide out a factor for an
+explicitly forbidden root. It requires a zero remainder at each division
+and retries the count only when the polynomial degree decreased.
 
 Some systems involve both an odd-degree root and a square root.
 Two coordinates can use the same square root at different scales and

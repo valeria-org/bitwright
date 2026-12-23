@@ -29,6 +29,8 @@
 //! # Ok::<(), bitwright::WidthError>(())
 //! ```
 
+#[cfg(feature = "smtlib")]
+pub(crate) mod exact;
 #[cfg(test)]
 mod expr_tests;
 mod frame;

@@ -11,7 +11,8 @@ impl Search<'_, '_> {
     ) -> Result<bool, Unknown> {
         let n = self.axes.len();
         if !(2..=5).contains(&n)
-            || self.question.atoms.len() <= self.facts.bounds.len()
+            || self.question.atoms.len()
+                <= self.facts.initial_bounds.unwrap_or(self.facts.bounds.len())
             || !self.question.quotients.is_empty()
         {
             return Ok(false);

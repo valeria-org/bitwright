@@ -185,6 +185,15 @@ pub(super) fn solve(
         {
             return Ok(None);
         }
+        if plan.is_none()
+            && names.is_some()
+            && matches!(domain, Domain::Real)
+            && !limits.retried
+            && let Some(point) =
+                super::idl::offsets::attempt(&encoding, active, n, work, cap, max_conflicts)?
+        {
+            return Ok(Some(point));
+        }
         if let Some(names) = names
             && matches!(domain, Domain::Integer)
             && !symmetry::reduce(cx, ps, active, names, &mut encoding, cap, work)?

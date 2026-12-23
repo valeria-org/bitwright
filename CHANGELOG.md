@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.56.0
+
+- **CLI behavior change.** `bitwright solve` now exits with status 1 if the session rejected any command. The transcript still contains the error and the results of later commands. An `unknown` answer alone leaves the status at 0.
+- Round real constants to floating point and compare real projections of floating-point terms with exact rational bounds. Preserve the choices for NaN and infinity across model queries.
+- Check arithmetic on packed floating-point fields. Reuse an interval proof across exponent ranges when the scaling and rounding conditions hold.
+- Check high product halves, shifts, guarded word identities and disjoint masks before general Boolean search. Use a bit order chosen from the operations in long conditional expressions. Improve the proof of mixed-width synthesis candidates.
+- Search for integer witnesses near the planes of dense systems and try shared offsets in guarded schedules. Check every proposed witness on the original constraints. Reduce the cost of rational operations during elimination.
+- Use signs, exact polynomial root counts and square identities to rule out inconsistent real constraints. Search more rational values inside narrow intervals and check the resulting models.
+
 ## 0.55.0
 
 - Speed up difference constraints and job scheduling. Traverse chains in dependency order and update only the affected order after a proposed move. Check mandatory demand in a time interval against its capacity.

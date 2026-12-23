@@ -27,6 +27,30 @@ impl Problem<'_> {
             .then_some([Literal(n.a, s), Literal(n.b, s)])
     }
 
+    // If l holds, the returned literals have equal truth values.
+    // A wide comparison also has a one-bit result, so check both inputs.
+    pub(super) fn equivalence(&self, l: Literal) -> Option<[Literal; 2]> {
+        let Literal(id, positive) = self.signed(l);
+        let n = self.cx.node(id);
+        let same = match n.op {
+            OpCode::Eq => positive,
+            OpCode::Ne | OpCode::Xor => !positive,
+            _ => return None,
+        };
+        (self.cx.node(n.a).width == 1 && self.cx.node(n.b).width == 1)
+            .then_some([Literal(n.a, true), Literal(n.b, same)])
+    }
+
+    pub(super) fn conditional(&self, l: Literal) -> Option<[Literal; 3]> {
+        let Literal(id, positive) = self.signed(l);
+        let n = self.cx.node(id);
+        (n.op == OpCode::Select && n.width == 1 && self.cx.node(n.a).width == 1).then_some([
+            Literal(n.a, true),
+            Literal(n.b, positive),
+            Literal(n.c, positive),
+        ])
+    }
+
     pub(super) fn bound(&self, l: Literal) -> Option<Atom> {
         let Literal(id, s) = self.signed(l);
         let n = self.cx.node(id);

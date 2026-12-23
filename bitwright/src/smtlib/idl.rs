@@ -7,6 +7,8 @@ use super::{
 mod choices;
 #[path = "idl/graph.rs"]
 mod graph;
+#[path = "idl/offsets.rs"]
+pub(super) mod offsets;
 #[path = "idl/rational.rs"]
 mod rational;
 use rational::Bound;

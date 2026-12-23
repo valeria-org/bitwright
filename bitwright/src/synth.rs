@@ -1613,11 +1613,31 @@ mod tests {
     }
 
     #[test]
-    fn a_proof_past_the_budget_leaves_its_candidate_unproved() {
-        // 0, by a product's factor shifted either way: the proof takes SAT work.
+    fn shifted_products_are_proved_with_a_small_search_budget() {
         let mut cx = Context::new();
         let o = ParseOptions::width(Width::W8);
         let e = cx.parse("((x << z) * y) ^ ((x * y) << z)", &o).unwrap();
+        let zero = cx.zero(Width::W8).unwrap();
+        for mixed in [false, true] {
+            let config = Config::default()
+                .with_mixed_widths(mixed)
+                .with_conflicts(1)
+                .with_propagations(100);
+            let r = synthesize_report(&mut cx, e, &config).unwrap();
+            assert_eq!(r.found, Some(zero));
+            assert!(r.unproved.is_none());
+        }
+    }
+
+    #[test]
+    fn a_proof_past_the_budget_leaves_its_candidate_unproved() {
+        // The right count differs only when both shifts already give zero.
+        // Proving this extra condition still takes SAT work.
+        let mut cx = Context::new();
+        let o = ParseOptions::width(Width::W8);
+        let e = cx
+            .parse("((x << z) * y) ^ ((x * y) << (z | (z >>u 3)))", &o)
+            .unwrap();
         let zero = cx.zero(Width::W8).unwrap();
         let r = synthesize_report(&mut cx, e, &Config::default()).unwrap();
         assert_eq!(r.found, Some(zero));

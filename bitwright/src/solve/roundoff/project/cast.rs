@@ -8,7 +8,7 @@ use crate::fp::FpCmpOp;
 
 impl Links {
     // Follow exact typed definitions and branches with a proven selector.
-    fn resolve(&self, cx: &Context, mut id: u32, f: FpFormat) -> Option<u32> {
+    pub(super) fn resolve(&self, cx: &Context, mut id: u32, f: FpFormat) -> Option<u32> {
         for _ in 0..16 {
             let key = self.root((id, f));
             if let Some(&rhs) = self.rhs.get(&key) {
@@ -19,7 +19,12 @@ impl Links {
             if n.op != OpCode::Select {
                 return Some(*self.fixed.get(&key.0).unwrap_or(&key.0));
             }
-            id = if self.truth(cx, n.a)? { n.b } else { n.c };
+            // An unproved selector is still a value we can bound as
+            // a whole. It does not justify choosing either branch.
+            let Some(yes) = self.truth(cx, n.a) else {
+                return Some(key.0);
+            };
+            id = if yes { n.b } else { n.c };
         }
         None
     }
@@ -198,4 +203,35 @@ pub(super) fn conflict(
         }
     }
     false
+}
+
+// A finite nonnegative interval with an integral upper endpoint is
+// closed under every round-to-integral mode. This lets a caller reuse
+// the same guard checker for both the source and its rounded image.
+pub(super) fn interval_gate(cx: &Context, id: u32, key: Key, hi: i64) -> Option<bool> {
+    let mut stack = vec![id];
+    let mut rounded = key.0;
+    for _ in 0..32 {
+        let Some(i) = stack.pop() else {
+            break;
+        };
+        let n = cx.node(i);
+        if n.op == OpCode::FRound && n.a == key.0 && cx.fp_desc(i)?.format == key.1 {
+            rounded = i;
+            break;
+        }
+        if matches!(
+            n.op,
+            OpCode::And | OpCode::Or | OpCode::Not | OpCode::FLe | OpCode::FLt
+        ) {
+            stack.extend(n.children());
+        }
+    }
+    let input = Input {
+        key,
+        rounded,
+        domain: [0, hi],
+        integral: [0, hi],
+    };
+    input.gate(cx, id, &mut 32)
 }

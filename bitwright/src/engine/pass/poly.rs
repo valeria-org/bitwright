@@ -39,6 +39,10 @@ type Poly = Vec<(Mono, BitVec)>;
 enum LeafKey {
     /// An unexpanded node (mod `2^mod_w`).
     Node(u32),
+    /// The word `1 << count`, not the value of `count` itself. Two
+    /// shifts with the same count have the same multiplier, even if the
+    /// count depends on either operand or is at least the word width.
+    ShiftFactor(u32),
     /// Contiguous bit slice `extract<lo, len>(src)` (`len > 0`), zero-extended to `mod_w`.
     Slice { src: u32, lo: u16, len: u16 },
     /// `base & mask` (mod `2^mod_w`) for multi-run masks, with `0 < mask < 2^mod_w - 1`.
@@ -52,9 +56,21 @@ enum LeafKey {
 #[derive(Default)]
 struct LeafTables {
     by_width: Vec<(u16, Vec<LeafKey>)>,
+    /// Read `x << n` with a variable count as `x · 2^n`. Otherwise it is one
+    /// leaf, which keeps `x` from filling the table shared by both sides.
+    expand_shifts: bool,
+    /// A variable shift was read as one leaf. Expanding it may prove more.
+    kept_shift: bool,
 }
 
 impl LeafTables {
+    fn new(expand_shifts: bool) -> Self {
+        Self {
+            expand_shifts,
+            ..Self::default()
+        }
+    }
+
     fn intern(&mut self, mod_w: u16, key: LeafKey) -> Option<usize> {
         let table = match self.by_width.iter_mut().find(|(w, _)| *w == mod_w) {
             Some((_, t)) => t,
@@ -93,6 +109,7 @@ fn leaf_poly(tables: &mut LeafTables, mod_w: Width, key: LeafKey) -> Option<Poly
 fn leaf_tz(cx: &Context, mod_w: Width, key: &LeafKey) -> u32 {
     let bits = u32::from(mod_w.bits());
     match key {
+        LeafKey::ShiftFactor(_) => 0,
         LeafKey::Masked(_, mask) => {
             if mask.is_zero() {
                 bits
@@ -492,10 +509,27 @@ pub(super) fn fold_vanishing(
     let Ok(mod_w) = Width::new(bits) else {
         return Ok(None);
     };
-    let mut tables = LeafTables::default();
+    let mut tables = LeafTables::new(false);
+    if let Some(e) = fold_with(r, cx, x, mod_w, &mut tables)? {
+        return Ok(Some(e));
+    }
+    if !tables.kept_shift {
+        return Ok(None);
+    }
+    fold_with(r, cx, x, mod_w, &mut LeafTables::new(true))
+}
+
+fn fold_with(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    x: u32,
+    mod_w: Width,
+    tables: &mut LeafTables,
+) -> Result<Option<u32>, Stop> {
+    let bits = mod_w.bits();
     let mut memo = IdMap::default();
     let mut steps = 0u32;
-    let p_opt = poly_of(cx, x, mod_w, &mut tables, &mut memo, &mut steps);
+    let p_opt = poly_of(cx, x, mod_w, tables, &mut memo, &mut steps);
     r.meter.charge(Counter::PassWork, u64::from(steps))?;
     let Some(p) = p_opt else {
         return Ok(None);
@@ -509,8 +543,8 @@ pub(super) fn fold_vanishing(
         let kv = resize_bv(&p[0].1, out_w);
         return r.build(cx, |cx| cx.mk_const(&kv)).map(Some);
     }
-    if bits == w_full
-        && let Some(leaf_id) = single_node_leaf(cx, &tables, bits, &p)
+    if bits == cx.wid(x)
+        && let Some(leaf_id) = single_node_leaf(cx, tables, bits, &p)
         && leaf_id != x
     {
         return Ok(Some(leaf_id));
@@ -936,6 +970,18 @@ fn word_poly(
                 let k = crate::facts::known::bv_shl(&BitVec::one(mod_w), sv as u32);
                 mul(&a, &vec![([0u8; MAX_LEAVES], k)])?
             }
+            OpCode::Shl if node.width >= bits && !tables.expand_shifts => {
+                tables.kept_shift = true;
+                leaf_poly(tables, mod_w, LeafKey::Node(x))?
+            }
+            OpCode::Shl if node.width >= bits => {
+                // Project the product onto the low bits after shifting.
+                // Keep the entire count as the leaf identity. Truncating
+                // the count first would turn some overshifts into zero shifts.
+                let a = poly_of(cx, node.a, mod_w, tables, memo, steps)?;
+                let k = leaf_poly(tables, mod_w, LeafKey::ShiftFactor(node.b))?;
+                mul(&a, &k)?
+            }
             OpCode::Extract if node.b == 0 && node.width >= bits => {
                 poly_of(cx, node.a, mod_w, tables, memo, steps)?
             }
@@ -1105,7 +1151,7 @@ fn refine_equal(
         match *k {
             LeafKey::Slice { src, .. } | LeafKey::Masked(src, _) => Some(src),
             LeafKey::Node(id) => Some(id),
-            LeafKey::LowPoly(..) => None,
+            LeafKey::LowPoly(..) | LeafKey::ShiftFactor(_) => None,
         }
     };
     let mut shared_srcs: Vec<u32> = Vec::new();
@@ -1515,11 +1561,27 @@ fn compare_mod(
     let Ok(w) = Width::new(bits) else {
         return Ok(None);
     };
-    let mut tables = LeafTables::default();
+    let mut tables = LeafTables::new(false);
+    let answer = compare_with(r, cx, a, b, w, check_residue, &mut tables)?;
+    if answer.is_some() || !tables.kept_shift {
+        return Ok(answer);
+    }
+    compare_with(r, cx, a, b, w, check_residue, &mut LeafTables::new(true))
+}
+
+fn compare_with(
+    r: &mut Runner<'_, '_>,
+    cx: &Context,
+    a: u32,
+    b: u32,
+    w: Width,
+    check_residue: bool,
+    tables: &mut LeafTables,
+) -> Result<Option<bool>, Stop> {
     let mut memo = IdMap::default();
     let mut steps = 0u32;
-    let pa = poly_of(cx, a, w, &mut tables, &mut memo, &mut steps);
-    let pb = poly_of(cx, b, w, &mut tables, &mut memo, &mut steps);
+    let pa = poly_of(cx, a, w, tables, &mut memo, &mut steps);
+    let pb = poly_of(cx, b, w, tables, &mut memo, &mut steps);
     r.meter.charge(Counter::PassWork, u64::from(steps))?;
     let (Some(pa), Some(pb)) = (pa, pb) else {
         return Ok(None);
@@ -1540,13 +1602,13 @@ fn compare_mod(
             return Ok(Some(false));
         }
     }
-    if let Some(eq) = refine_equal(cx, w, &tables, &pa, &pb) {
+    if let Some(eq) = refine_equal(cx, w, tables, &pa, &pb) {
         r.meter.charge(Counter::PassWork, 16)?;
         if eq {
             return Ok(Some(true));
         }
     }
-    Ok(bitwise_products(r, cx, w, &tables, &pa, &pb)?.then_some(true))
+    Ok(bitwise_products(r, cx, w, tables, &pa, &pb)?.then_some(true))
 }
 
 /// Whether `a` and `b` expand to the same polynomial (and at least one has a product, which is
@@ -1583,12 +1645,29 @@ pub(super) fn canonicalize_dag(
     if !(4..=2048).contains(&order.len()) {
         return Ok(None);
     }
+    let mut tables = LeafTables::new(false);
+    if let Some(e) = canonicalize_with(r, cx, root, order, &mut tables)? {
+        return Ok(Some(e));
+    }
+    if !tables.kept_shift {
+        return Ok(None);
+    }
+    canonicalize_with(r, cx, root, order, &mut LeafTables::new(true))
+}
+
+#[cfg(feature = "mba")]
+fn canonicalize_with(
+    r: &mut Runner<'_, '_>,
+    cx: &mut Context,
+    root: u32,
+    order: &[u32],
+    tables: &mut LeafTables,
+) -> Result<Option<u32>, Stop> {
     let budget = r.meter.left_in(|b| b.pass_work) / 8;
     if budget < (order.len() as u64) * 8 {
         return Ok(None);
     }
     r.meter.charge(Counter::PassWork, order.len() as u64)?;
-    let mut tables = LeafTables::default();
     let mut memo: IdMap<(u32, u16), Poly> = IdMap::default();
     let mut buckets: IdMap<u64, Vec<(u16, Poly, u32)>> = IdMap::default();
     let mut to: IdMap<u32, u32> = IdMap::default();
@@ -1664,7 +1743,7 @@ pub(super) fn canonicalize_dag(
             && let Ok(wt) = Width::new(w)
         {
             let mut steps = 0u32;
-            let p_opt = poly_of(cx, cur, wt, &mut tables, &mut memo, &mut steps);
+            let p_opt = poly_of(cx, cur, wt, tables, &mut memo, &mut steps);
             total_steps += u64::from(steps);
             if total_steps > budget {
                 break;
@@ -1679,7 +1758,7 @@ pub(super) fn canonicalize_dag(
                     cur = r.build(cx, |cx| cx.mk_const(&kv))?;
                     merged_any = true;
                 } else if poly_cone
-                    && let Some(leaf_id) = single_node_leaf(cx, &tables, w, &p)
+                    && let Some(leaf_id) = single_node_leaf(cx, tables, w, &p)
                     && leaf_id != cur
                     && live_nodes.contains_key(&leaf_id)
                 {
@@ -1709,7 +1788,7 @@ pub(super) fn canonicalize_dag(
                             let neg_p = add(&Vec::new(), &p, true);
                             let minus_one = vec![([0u8; MAX_LEAVES], BitVec::ones(wt))];
                             let mut cp = add(&neg_p, &minus_one, false);
-                            reduce_2adic(cx, &tables, wt, &mut cp);
+                            reduce_2adic(cx, tables, wt, &mut cp);
                             let ch = poly_hash(w, &cp);
                             buckets
                                 .get(&ch)
@@ -1805,6 +1884,24 @@ mod tests {
                 assert!(!simplifies_at_width(expr, width), "{bits} bits: {expr}");
             }
         }
+    }
+
+    #[test]
+    fn a_variable_shift_expands_only_when_one_leaf_is_not_enough() {
+        // Expanding the shift takes more leaves than a table holds.
+        let sum = (0..super::MAX_LEAVES)
+            .map(|i| format!("a{i}"))
+            .collect::<Vec<_>>()
+            .join("+");
+        assert!(simplifies_to_true(&format!(
+            "let t = ({sum}) << s; t*(y + z)*(y - z) == t*y*y - t*z*z"
+        )));
+        // These hold only when the shift is a product.
+        assert!(simplifies_to_true("(a << s)*b == (a*b) << s"));
+        assert!(simplifies_to_true(
+            "a*(b << s) + a*(c << s) == a*(b + c) << s"
+        ));
+        assert!(!simplifies_to_true("(a << s)*b == (a*b) << t"));
     }
 
     #[test]

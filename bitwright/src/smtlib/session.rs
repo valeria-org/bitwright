@@ -87,7 +87,7 @@ pub struct Summary {
 /// `pop`, `minimize`, `maximize`, `get-objectives`, `check-sat`, `check-sat-assuming`,
 /// `get-model`, `get-value`, `get-unsat-core`
 /// (the `:named` assertions of a core), `get-unsat-assumptions`, `get-info` (`:name`,
-/// `:version`, `:reason-unknown`), `set-option` (`:print-success`; any other is accepted and
+/// `:version`, `:error-behavior`, `:reason-unknown`), `set-option` (`:print-success`; any other is accepted and
 /// has no effect: models and cores are always available), `echo`, `reset`,
 /// `reset-assertions`, `get-assertions`, `get-option`, `get-proof` (after `unsat`: the core as
 /// a Lean 4 theorem for `lean` to prove again, in a string) and `exit`.
@@ -755,6 +755,7 @@ impl<'a> Session<'a> {
                             | Val::ArrNode(..)
                             | Val::Rows(..)
                             | Val::WideArray(..)
+                            | Val::Real(_)
                             | Val::Arithmetic(_)
                             | Val::Abstract(..)
                             | Val::IntArray(_)
@@ -810,6 +811,11 @@ impl<'a> Session<'a> {
                 let mut values = answers.as_slice();
                 let mut parts = Vec::with_capacity(terms.len());
                 for (t, val, _) in vals {
+                    if let Val::Real(i) = val {
+                        let value = self.env.reals[i as usize];
+                        parts.push(format!("({} {value})", sx.text(t)));
+                        continue;
+                    }
                     if let Val::IntArray(i) = val {
                         let value = self
                             .env
@@ -964,6 +970,7 @@ impl<'a> Session<'a> {
                 arity(args.len() == 1)?;
                 Ok(Some(match sx.sym(args[0]) {
                     Some(":name") => "(:name \"bitwright\")".to_string(),
+                    Some(":error-behavior") => "(:error-behavior continued-execution)".to_string(),
                     Some(":version") => {
                         format!("(:version \"{}\")", env!("CARGO_PKG_VERSION"))
                     }

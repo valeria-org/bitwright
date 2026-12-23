@@ -293,3 +293,40 @@ fn scaled_square_and_nonproportional_perturbation() -> Result<(), Error> {
     }
     Ok(())
 }
+
+#[test]
+fn shared_radicals_also_work_in_a_product_basis() -> Result<(), Error> {
+    for (d, e) in [("2", "18"), ("(/ 1 1049088)", "(/ 9 1049088)")] {
+        let out = run(&format!(
+            "(set-logic QF_NRA)
+            (declare-const x Real)(declare-const a Real)(declare-const b Real)
+            (assert (= (* x x x x x) 2))
+            (assert (= (* a a) {d}))(assert (= (* b b) {e}))
+            (assert (< a 0))(assert (> b 0))
+            (check-sat)(get-value (x a b))
+            (get-value ((= (/ (* x b) (* x a)) (- 3))
+                (= (* (- 3) @bw_real_1_1) @bw_real_1_2)
+                (= (/ @bw_real_1_2 @bw_real_1_1) (- 3))))"
+        ))?;
+        assert!(out.starts_with("sat\n"), "{out}");
+        assert_eq!(out.matches(" true)").count(), 3, "{out}");
+    }
+    Ok(())
+}
+
+#[test]
+fn product_basis_proposes_centered_coordinates_and_checks_the_sign() -> Result<(), Error> {
+    let out = run("(set-logic QF_NRA)
+        (declare-const x Real)(declare-const y Real)(declare-const z Real)
+        (define-fun a () Real (- y (/ 1 3)))
+        (define-fun b () Real (+ z (/ 1 3)))
+        (assert (= (* x x x) 2))
+        (assert (= (* a a) 2))(assert (= (* b b) (/ 49 8)))
+        (assert (> a 0))(assert (< b 0))
+        (check-sat)(get-value (x y z a b))
+        (get-value ((= (/ @bw_real_1_4 @bw_real_1_3) (- (/ 7 4)))
+            (= (/ (* x b) (* x a)) (- (/ 7 4)))))")?;
+    assert!(out.starts_with("sat\n"), "{out}");
+    assert_eq!(out.matches(" true)").count(), 2, "{out}");
+    Ok(())
+}

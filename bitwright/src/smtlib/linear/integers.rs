@@ -3,6 +3,8 @@ use super::{Atom, Expr, Number, Work, sat};
 
 #[path = "equations.rs"]
 mod equations;
+#[path = "fit.rs"]
+mod fit;
 #[path = "interior.rs"]
 mod interior;
 #[path = "residual.rs"]
@@ -96,7 +98,10 @@ pub(super) fn attempt(
     if let Some(point) = interior::attempt(&planes, n, work)? {
         return Ok(Outcome::Point(point));
     }
-    if residual::refutes(&planes, n, work)? {
+    if let Some(point) = fit::attempt(&planes, n, work)? {
+        return Ok(Outcome::Point(point));
+    }
+    if residual::refutes(planes, n, work)? {
         return Ok(Outcome::Infeasible);
     }
     Ok(Outcome::Open)

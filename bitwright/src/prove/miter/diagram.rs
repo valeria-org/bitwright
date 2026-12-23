@@ -252,6 +252,27 @@ pub(super) fn refute(
     steps: u64,
     meter: &mut Meter<'_>,
 ) -> Option<bool> {
+    reduce(g, roots, cap, steps, meter, false)
+}
+
+pub(super) fn ordered(
+    g: &Aig,
+    roots: &[L],
+    cap: usize,
+    steps: u64,
+    meter: &mut Meter<'_>,
+) -> Option<bool> {
+    reduce(g, roots, cap, steps, meter, true)
+}
+
+fn reduce(
+    g: &Aig,
+    roots: &[L],
+    cap: usize,
+    steps: u64,
+    meter: &mut Meter<'_>,
+    wide: bool,
+) -> Option<bool> {
     let mut work = Allowance {
         meter,
         left: steps.min(MAX_STEPS),
@@ -294,10 +315,30 @@ pub(super) fn refute(
     }
     // The AIG's topological numbering fixes variable order, including
     // abstracted reads. Omit unused lanes and unreachable arithmetic.
-    let mut d = Diagram::new(
-        cap.min(MAX_NODES),
-        g.len().next_power_of_two().clamp(4096, 1 << 18),
+    let limit = cap.min(MAX_NODES);
+    let mut slots = g.len().next_power_of_two().clamp(4096, 1 << 18);
+    // Word comparisons reuse many more cofactors than the circuit has
+    // gates. Size the initial tables against both that circuit and the
+    // remaining node and work limits. No proof relies on a cache hit.
+    let available = limit.min(
+        usize::try_from(
+            work.meter
+                .left_in(|b| b.pass_work)
+                .min(work.left.saturating_add(work.block)),
+        )
+        .unwrap_or(usize::MAX),
     );
+    let reserve = if wide {
+        let scale = available.max(1).next_power_of_two();
+        slots = (slots * 8).min(scale).clamp(4096, 1 << 21);
+        (slots * 8).min(2 * scale).clamp(4096, 1 << 23)
+    } else {
+        4096
+    };
+    let mut d = Diagram::new(limit, slots);
+    if reserve > 4096 {
+        d.table = vec![0; reserve];
+    }
     let mut edges = vec![FALSE; g.len()];
     for (i, used) in live.into_iter().enumerate().skip(1) {
         work.step()?;

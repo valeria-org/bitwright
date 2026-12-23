@@ -501,6 +501,50 @@ impl Search<'_> {
         Ok(Refuted)
     }
 
+    // An expanded polynomial with a mandatory nonzero factor can
+    // leave a quadratic even when the ordinary projection exceeds
+    // degree two. Recover the hints here only for one unresolved axis,
+    // keeping them local to this check and out of the refutation path.
+    fn residual(&mut self, ranges: &[Range], work: &mut Work<'_>) -> Result<Outcome, Unknown> {
+        let &[axis] = &self.axes[..] else {
+            return Ok(Open);
+        };
+        if self.facts.exclusions.is_empty()
+            || work.limit.saturating_sub(work.propagations) < 131_072
+        {
+            return Ok(Open);
+        }
+        let mut hints = Vec::new();
+        if super::univariate::refutes(&self.facts, ranges, &self.rows, &mut hints, work)? {
+            return Ok(Open);
+        }
+        let Some((_, center, d)) = hints.into_iter().find(|&(i, _, _)| i as usize == axis) else {
+            return Ok(Open);
+        };
+        work.charge(ranges.len() + 64)?;
+        let basis = Field::new(d);
+        let Some(u) = active(basis).root(d) else {
+            return Ok(Open);
+        };
+        let mut point = vec![None; ranges.len()];
+        for k in [Number::ONE, Number::MINUS_ONE] {
+            work.charge(self.cost)?;
+            let Ok(x) = Scalar::rational(center).add_scaled(k, u) else {
+                continue;
+            };
+            point[axis] = Some(x);
+            // Replay every comparison and the whole Boolean formula.
+            // Neither rejecting a sign nor exhausting them proves UNSAT.
+            if let Sat(m) = self.validate(&point, basis, work)? {
+                return Ok(Sat(m));
+            }
+            if u == Scalar::ZERO {
+                break;
+            }
+        }
+        Ok(Open)
+    }
+
     fn sample(
         &self,
         next: usize,
@@ -818,6 +862,9 @@ pub(in super::super::super) fn solve<const DIRECT: bool>(
             }
             search.remaining = remaining / 4;
             if let Sat(m) = search.sections(n, work)? {
+                return Ok(Sat(m));
+            }
+            if let Sat(m) = search.residual(&ranges, work)? {
                 return Ok(Sat(m));
             }
             search.extensions(n, remaining, work)

@@ -99,6 +99,19 @@ impl Trial {
                     &vec![([0; MAX_LEAVES], bv_shl(&BitVec::one(w), shift as u32))],
                 )?
             }
+            OpCode::Shl if depth > 0 => {
+                let x = self.read(cx, n.a, depth - 1)?;
+                self.charge(x.len() + 1)?;
+                let k = leaf_poly(&mut self.leaves, w, LeafKey::ShiftFactor(n.b))?;
+                mul(&x, &k)?
+            }
+            // Keep unrelated signed leaves opaque to preserve the
+            // existing work bound for elimination over signed factors.
+            OpCode::Neg if depth > 0 && cx.node(n.a).op == OpCode::Shl => {
+                let x = self.read(cx, n.a, depth - 1)?;
+                self.charge(x.len())?;
+                add(&Vec::new(), &x, true)
+            }
             _ => leaf_poly(&mut self.leaves, w, LeafKey::Node(id))?,
         };
         (out.len() <= TERMS).then_some(out)
@@ -522,7 +535,7 @@ pub(crate) fn identical(cx: &Context, cmp: u32, allowance: &mut Allowance) -> bo
     let arithmetic = |x| {
         matches!(
             cx.node(x).op,
-            OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Shl
+            OpCode::Add | OpCode::Sub | OpCode::Mul | OpCode::Shl | OpCode::Neg
         )
     };
     if !matches!(
@@ -635,6 +648,50 @@ mod tests {
             ] {
                 check(bits, g, h, t)?;
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shift_factors_are_shared_by_count_and_distinct_from_the_count() -> Result<(), Error> {
+        for bits in [3, 8, 31, 64, 127, 512] {
+            let mut cx = Context::new();
+            let opts = ParseOptions::width(Width::new(bits)?);
+            for (text, expected) in [
+                ("a*(b<<s)==b*(a<<s)", true),
+                ("a*(b<<(a*b))==b*(a<<(a*b))", true),
+                ("((a<<s)*(b<<t))==((a*b<<t)<<s)", true),
+                ("a*(b<<s)+a*(c<<s)==(a*(b+c)<<s)", true),
+                ("(a<<s)*b==((a*b)<<s)", true),
+                ("a*(b<<s)==b*(a<<t)", false),
+                ("a*(b<<s)==(a*b)*s", false),
+                ("a*(b>>u s)==b*(a>>u s)", false),
+                ("a*(b>>s s)==b*(a>>s s)", false),
+                ("((a<<s)*(b<<t))==((a*b)<<(s+t))", false),
+            ] {
+                let id = cx.parse(text, &opts)?.index();
+                let mut room = Allowance::new(Budget::UNLIMITED);
+                assert_eq!(identical(&cx, id, &mut room), expected, "W{bits} {text}");
+                assert!(room.spent().pass_work <= MAX_WORK);
+                let mut empty = Allowance::new(Budget::ZERO);
+                assert!(!identical(&cx, id, &mut empty));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn equal_shift_factors_support_exact_row_elimination() -> Result<(), Error> {
+        for w in [8, 31, 128, 512] {
+            check(w, "(a<<s)==x", "(b<<s)==y", "a*y==b*x")?;
+            // At count w the two left sides are zero for any a and b.
+            let mut cx = Context::new();
+            let opts = ParseOptions::width(Width::new(w)?);
+            let mut ids = Vec::new();
+            for text in ["(a<<s)==x", "(b<<s)==x", "a!=b"] {
+                ids.push(cx.parse(text, &opts)?.index());
+            }
+            assert!(conflict(&cx, &ids, &[], &mut Allowance::new(Budget::UNLIMITED)).is_none());
         }
         Ok(())
     }

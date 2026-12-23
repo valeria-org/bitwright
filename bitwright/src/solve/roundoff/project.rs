@@ -15,6 +15,9 @@ mod congruence;
 mod counters;
 mod differences;
 mod midpoint;
+mod packed;
+mod reduction;
+mod slice;
 
 #[derive(Default)]
 struct Links {
@@ -384,11 +387,17 @@ fn project(cx: &Context, es: &[Expr], meter: &mut Meter<'_>) -> Option<bool> {
     if counters::conflict(cx, &atoms, meter) == Some(true) {
         return Some(true);
     }
+    if reduction::conflict(cx, &atoms, meter) == Some(true) {
+        return Some(true);
+    }
     if differences::conflict(cx, &atoms, meter)? {
         return Some(true);
     }
     links.collect(cx, &atoms);
     if congruence::conflict(cx, &atoms, &links, meter) == Some(true) {
+        return Some(true);
+    }
+    if super::interval::scale::conflict(cx, &atoms, meter) == Some(true) {
         return Some(true);
     }
     if midpoint::conflict(cx, &atoms, &links, meter) == Some(true) {
@@ -422,6 +431,12 @@ fn project(cx: &Context, es: &[Expr], meter: &mut Meter<'_>) -> Option<bool> {
             }
         }
     }
+    if reduction::through_links(cx, &atoms, &links, meter) == Some(true) {
+        return Some(true);
+    }
+    if packed::conflict(cx, &atoms, &links, meter) == Some(true) {
+        return Some(true);
+    }
     if cast::conflict(cx, &links, &atoms, meter) {
         return Some(true);
     }
@@ -447,7 +462,7 @@ pub(super) fn conflict(
         || cfg.certificate
         || cfg.strict
         || cfg.proved_words
-        || !(1..=64).contains(&es.len())
+        || !(1..=4096).contains(&es.len())
     {
         return false;
     }
@@ -455,14 +470,18 @@ pub(super) fn conflict(
         | (1 << OpCode::FAdd as u8)
         | (1 << OpCode::FMul as u8)
         | (1 << OpCode::FRound as u8);
-    if !es
-        .iter()
-        .any(|e| cx.meta[e.index() as usize].ops & FLOAT != 0)
-    {
-        return false;
-    }
     let mut meter = Meter::new(cfg.simplify_budget, deadline);
-    let r = project(cx, es, &mut meter);
+    let mut r = None;
+    if es.len() <= 64
+        && es
+            .iter()
+            .any(|e| cx.meta[e.index() as usize].ops & FLOAT != 0)
+    {
+        r = project(cx, es, &mut meter);
+    }
+    if r != Some(true) && es.len() > 28 {
+        r = slice::related(cx, es, &mut meter).and_then(|part| project(cx, &part, &mut meter));
+    }
     cfg.simplify_budget = cfg.simplify_budget.saturating_sub(&meter.spent);
     r == Some(true)
 }
@@ -679,6 +698,159 @@ mod tests {
             assert!(!check(&[lower, closed, named, bad]));
             assert!(!check(&[upper, named, bad]));
             assert!(!check(&[lower, upper, named, equal]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn negative_residual_requires_fixed_branches_and_a_nonwrapping_signed_index()
+    -> Result<(), Error> {
+        use CmpOpExt::{Eq, Sle, Slt};
+        use RoundingMode::{Rtn, Rtz};
+        let mut cx = Context::new();
+        let f = FpFormat::F32;
+        let y = cx.symbol("y", f.width())?;
+        let r = cx.symbol("r", f.width())?;
+        let i = cx.symbol("index", Width::W8)?;
+        let key = cx.symbol("mode", Width::new(3)?)?;
+        let k = cx.constant_u64(Width::new(3)?, 2)?;
+        let fixed = cx.cmp(Eq, k, key)?;
+        let zero = cx.constant(&f.zero(true))?;
+        let cap = cx.constant(&BitVec::from_f32(8.0))?;
+        let b = cx.constant(&BitVec::from_f32(1.5))?;
+        let c = cx.constant(&BitVec::from_f32(3.0))?;
+        let lo = cx.fp(FpOp::Le, f, &[zero, y])?;
+        let hi = cx.fp(FpOp::Le, f, &[y, cap])?;
+        let sign = cx.fp(FpOp::Le, f, &[r, zero])?;
+        let neg = cx.fp_neg(f, r)?;
+        let scale = cx.fp(FpOp::Add(Rtn), f, &[neg, neg])?;
+        let n = cx.fp(FpOp::ToSInt(Rtz, Width::W8), f, &[scale])?;
+        let value = cx.cmp(Eq, i, n)?;
+        let z = cx.constant_u64(Width::W8, 0)?;
+        let one = cx.constant_u64(Width::W8, 1)?;
+        let five = cx.constant_u64(Width::W8, 5)?;
+        let eleven = cx.constant_u64(Width::W8, 11)?;
+        let max = cx.constant_u64(Width::W8, 127)?;
+        let next = cx.add(i, one)?;
+        let wrap = cx.add(i, max)?;
+        let lower = cx.cmp(Sle, z, i)?;
+        let upper = cx.cmp(Slt, next, eleven)?;
+        let safe = cx.and(lower, upper)?;
+        let bad = cx.not(safe)?;
+        let tight = cx.cmp(Sle, five, next)?;
+        let signed = cx.cmp(Slt, wrap, z)?;
+        let alt = cx.fp_neg(f, cap)?;
+        for mode in RoundingMode::ALL {
+            let sum = cx.fp(FpOp::Add(mode), f, &[y, b])?;
+            let u = cx.fp(FpOp::Div(mode), f, &[sum, c])?;
+            let q = cx.fp(FpOp::ToSInt(mode, Width::W8), f, &[u])?;
+            let back = cx.fp(FpOp::FromSInt(mode), f, &[q])?;
+            let p = cx.fp(FpOp::Mul(mode), f, &[back, c])?;
+            let residual = cx.fp_sub(f, mode, y, p)?;
+            let chosen = cx.select(fixed, residual, alt)?;
+            let bind = link(&mut cx, f, r, chosen, chosen)?;
+            let check = |xs: &[Expr]| super::conflict(&cx, xs, &mut prove::Config::default(), None);
+            let roots = [lo, hi, sign, bind, value, fixed, bad];
+            assert!(check(&roots));
+            assert_eq!(
+                check(&[lo, hi, sign, bind, value, fixed, tight]),
+                matches!(mode, Rtz | Rtn)
+            );
+            assert!(!check(&[lo, hi, sign, bind, value, fixed, signed]));
+            assert!(!check(&[lo, hi, bind, value, fixed, bad]));
+            assert!(!check(&[lo, hi, sign, bind, value, bad]));
+
+            let mut large = vec![fixed; 128];
+            large.extend(roots);
+            let mut cfg = prove::Config::default();
+            let start = cfg.simplify_budget;
+            assert!(super::conflict(&cx, &large, &mut cfg, None));
+            let work = start.pass_work - cfg.simplify_budget.pass_work;
+            cfg.simplify_budget = start.with_pass_work(work - 1);
+            assert!(!super::conflict(&cx, &large, &mut cfg, None));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn word_fields_require_finite_nonzero_values_and_matching_formats() -> Result<(), Error> {
+        use CmpOpExt::{Sle, Ule};
+        let mut cx = Context::new();
+        let f = FpFormat::F32;
+        let x = cx.symbol("x", f.width())?;
+        let bits = cx.symbol("bits", f.width())?;
+        let result = cx.symbol("result", f.width())?;
+        let one = cx.constant(&BitVec::from_f32(1.0))?;
+        let two = cx.constant(&BitVec::from_f32(2.0))?;
+        let cap = cx.constant(&BitVec::from_f32(1.5))?;
+        let zero = cx.constant(&f.zero(false))?;
+        let lo = cx.fp(FpOp::Le, f, &[one, x])?;
+        let hi = cx.fp(FpOp::Le, f, &[x, cap])?;
+        let zlo = cx.fp(FpOp::Le, f, &[zero, x])?;
+        let zhi = cx.fp(FpOp::Le, f, &[x, zero])?;
+        let word = Width::new(9)?;
+        let head = cx.extract(bits, 23, word)?;
+        let fraction = cx.extract(bits, 0, Width::new(23)?)?;
+        let minus_one = cx.constant_u64(word, 511)?;
+        let lowered = cx.add(head, minus_one)?;
+        let scaled = cx.concat(lowered, fraction)?;
+        let high = cx.extract(result, 23, word)?;
+        let limit = cx.constant_u64(word, 129)?;
+        let at = cx.constant_u64(word, 128)?;
+        let bad = cx.cmp(Sle, limit, high)?;
+        let reaches = cx.cmp(Sle, at, high)?;
+        let alternative = cx.cmp(Ule, limit, high)?;
+        for rm in RoundingMode::ALL {
+            let product = cx.fp(FpOp::Mul(rm), f, &[x, two])?;
+            let saved = link(&mut cx, f, bits, product, product)?;
+            let other = link(&mut cx, FpFormat::new(9, 23)?, bits, product, product)?;
+            let sum = cx.fp(FpOp::Add(rm), f, &[one, scaled])?;
+            let output = link(&mut cx, f, result, sum, sum)?;
+            let direct = link(&mut cx, f, result, product, product)?;
+            let check = |xs: &[Expr]| super::conflict(&cx, xs, &mut prove::Config::default(), None);
+            assert!(check(&[lo, hi, saved, output, bad]));
+            assert!(check(&[hi, bad, output, saved, lo]));
+            assert!(!check(&[lo, hi, saved, output, reaches]));
+            assert!(!check(&[lo, hi, other, output, bad]));
+            assert!(!check(&[lo, output, saved, bad]));
+            assert!(!check(&[hi, output, saved, bad]));
+            // -0 satisfies these numeric bounds, and its raw sign bit is set.
+            assert!(!check(&[zlo, zhi, direct, alternative]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn field_projection_stops_on_deep_or_cyclic_assignments() -> Result<(), Error> {
+        let mut cx = Context::new();
+        let f = FpFormat::F32;
+        let x = cx.symbol("x", f.width())?;
+        let y = cx.symbol("y", f.width())?;
+        let z = cx.constant(&f.zero(false))?;
+        let one = cx.constant(&BitVec::from_f32(1.0))?;
+        let lo = cx.fp(FpOp::Le, f, &[z, x])?;
+        let hi = cx.fp(FpOp::Le, f, &[x, one])?;
+        let mut last = x;
+        for _ in 0..256 {
+            last = cx.fp(FpOp::Add(RoundingMode::Rne), f, &[last, one])?;
+        }
+        let deep = link(&mut cx, f, y, last, last)?;
+        let self_copy = cx.fp(FpOp::Add(RoundingMode::Rne), f, &[y, z])?;
+        let cycle = link(&mut cx, f, y, self_copy, self_copy)?;
+        let w = Width::new(9)?;
+        let head = cx.extract(y, 23, w)?;
+        let limit = cx.constant_u64(w, 190)?;
+        let goal = cx.cmp(CmpOpExt::Ule, limit, head)?;
+        for binding in [cycle, deep] {
+            let mut cfg = prove::Config::default();
+            let start = cfg.simplify_budget;
+            assert!(!super::conflict(
+                &cx,
+                &[lo, hi, binding, goal],
+                &mut cfg,
+                None
+            ));
+            assert!(start.pass_work - cfg.simplify_budget.pass_work < 20000);
         }
         Ok(())
     }

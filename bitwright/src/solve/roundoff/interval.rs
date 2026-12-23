@@ -10,6 +10,7 @@
 use super::{Context, Counter, FpFormat, FpOp, IdMap, Key, Meter, OpCode, Proof, Test};
 use crate::BitVec;
 
+pub(super) mod scale;
 mod side;
 
 /// Consecutive finite numerical values have consecutive ranks in this
@@ -204,6 +205,17 @@ impl Step {
             _ => None,
         }
     }
+}
+
+/// Enclose a binary arithmetic operation on two numerical intervals.
+/// Endpoints are finite ranks in the same format as the operation.
+pub(super) fn pair(f: FpFormat, op: FpOp, x: [i64; 2], y: [i64; 2]) -> Option<[i64; 2]> {
+    if !matches!(op, FpOp::Add(_) | FpOp::Mul(_) | FpOp::Div(_)) {
+        return None;
+    }
+    let ranges = [x, y].map(|[lo, hi]| Range { lo, hi });
+    let r = Step::Apply(f, op, 0, 1, 0).enclose(ranges[0], &ranges)?;
+    Some([r.lo, r.hi])
 }
 
 #[derive(Default)]

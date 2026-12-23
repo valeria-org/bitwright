@@ -186,7 +186,15 @@ fn limits_and_unknown_never_authorize_an_answer() -> Result<(), Error> {
     ] {
         assert_eq!(synthesize(&mut cx, e, &cfg)?, None);
     }
-    let report = synthesize_report(&mut cx, e, &typed().with_conflicts(1))?;
+    let tight = typed().with_conflicts(1);
+    let zero = cx.zero(Width::W8)?;
+    assert_eq!(synthesize(&mut cx, e, &tight)?, Some(zero));
+    // Changing only out-of-range counts preserves the identity but requires search.
+    let e = cx.parse(
+        "((x << z) * y) ^ ((x * y) << (z | (z >>u 3)))",
+        &ParseOptions::width(Width::W8),
+    )?;
+    let report = synthesize_report(&mut cx, e, &tight)?;
     assert!(report.found.is_none());
     let (cand, reason) = report.unproved.expect("left for a larger proof budget");
     assert_eq!(cand, cx.zero(Width::W8)?);

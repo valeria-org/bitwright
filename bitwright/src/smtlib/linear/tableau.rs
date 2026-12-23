@@ -305,6 +305,9 @@ impl Tableau {
     /// Substitute the entering variable's new row everywhere it occurs.
     /// Both argument rows are sorted. Maintain column membership at the
     /// same time as merging, touching no unrelated rows.
+    /// Keep this loop separate from pivot bookkeeping so the scalar
+    /// multiply-add can be inlined at each common column.
+    #[inline(never)]
     fn substitute(
         &mut self,
         r: usize,
@@ -331,7 +334,7 @@ impl Tableau {
             }
             let k;
             if i < row.len() && row[i].0 == v {
-                k = row[i].1.add_product(factor, c)?;
+                k = row[i].1.accumulate(factor, c)?;
                 i += 1;
                 if k == Number::ZERO {
                     self.columns[v].remove(r);

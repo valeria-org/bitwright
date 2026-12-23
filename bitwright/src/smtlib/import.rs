@@ -17,6 +17,10 @@ pub(super) mod arithmetic;
 mod fp_relations;
 #[path = "int.rs"]
 mod int;
+#[path = "real_constants.rs"]
+mod real_constants;
+#[path = "real_order.rs"]
+mod real_order;
 #[cfg(feature = "prove")]
 pub(super) use int::decimal;
 #[cfg(feature = "prove")]
@@ -642,6 +646,12 @@ pub(super) enum Val {
     Wide(u32),
     /// An integer with a range: a signed bit-vector wide enough for it (see `int`).
     Int(Expr),
+    /// A concrete rational in a floating-point term.
+    Real(u32),
+    /// A finite order key for comparisons of symbolic projections to Real.
+    RealKey(Expr),
+    /// A symbolic conversion, kept at source precision until its use.
+    Projection(Expr, FpFormat),
     /// A symbolic arithmetic term in a numeric session.
     #[cfg(feature = "prove")]
     Arithmetic(u32),
@@ -686,6 +696,9 @@ impl Val {
             | Val::ArrNode(..)
             | Val::Rows(..)
             | Val::WideArray(..)
+            | Val::Real(_)
+            | Val::RealKey(_)
+            | Val::Projection(..)
             | Val::Wide(_) => None,
             #[cfg(feature = "prove")]
             Val::Arithmetic(_) | Val::Abstract(..) | Val::IntArray(_) => None,
@@ -861,6 +874,7 @@ pub(super) struct Env {
     pub(super) wide_arrays: wide_arrays::Arrays,
     /// The bit-vectors above 512 bits made so far, and the declared ones by name.
     pub(super) wides: Vec<Wide>,
+    pub(super) reals: Vec<crate::fp::exact::Rational>,
     pub(super) wide_symbols: Vec<(String, u32)>,
     array_eqs: Vec<(Expr, Val, Val)>,
     /// One semantic disequality witness per unordered pair of floating
@@ -929,6 +943,7 @@ impl Env {
             rows: rows::Arrays::default(),
             wide_arrays: wide_arrays::Arrays::default(),
             wides: Vec::new(),
+            reals: Vec::new(),
             wide_symbols: Vec::new(),
             array_eqs: Vec::new(),
             fp_pairs: HashSet::new(),
@@ -976,6 +991,7 @@ impl Env {
             rows: self.rows.mark(),
             wide_arrays: self.wide_arrays.mark(),
             wides: self.wides.len(),
+            reals: self.reals.len(),
             wide_symbols: self.wide_symbols.len(),
             array_eqs: self.array_eqs.len(),
             fp_pairs: self.fp_pair_journal.len(),
@@ -1030,6 +1046,7 @@ impl Env {
         self.rows.forget(&at.rows);
         self.wide_arrays.forget(at.wide_arrays);
         self.wides.truncate(at.wides);
+        self.reals.truncate(at.reals);
         self.wide_symbols.truncate(at.wide_symbols);
         // So does an equality of arrays, and an index: what they said of each other was
         // asserted in the scope.
@@ -1066,6 +1083,7 @@ pub(super) struct EnvMark {
     rows: rows::Mark,
     wide_arrays: (usize, usize, usize),
     wides: usize,
+    reals: usize,
     wide_symbols: usize,
     array_eqs: usize,
     fp_pairs: usize,
@@ -1100,6 +1118,8 @@ fn table_sort(params: &[Sort], result: Sort) -> Option<(Width, Width)> {
 enum FpChoice {
     MixedZero { min: bool, negative_first: bool },
     NanBits,
+    RealNan,
+    RealInf { negative: bool },
 }
 
 /// Identity used for congruence, including SMT-LIB's unspecified conversions.
@@ -2218,7 +2238,8 @@ impl<'a, 's> State<'a, 's> {
             (Val::Fp(_, f), Sort::Fp(g)) => f == g,
             (Val::Wide(_), Sort::Wide(n)) => self.wide_bits(v) == n,
             (Val::WideArray(_, actual), Sort::WideArray(expected)) => actual == expected,
-            (Val::Int(_), Sort::Int) => true,
+            (Val::Int(_), Sort::Int)
+            | (Val::Real(_) | Val::RealKey(_) | Val::Projection(..), Sort::Real) => true,
             #[cfg(feature = "prove")]
             (Val::Abstract(_, a), Sort::Free(b)) => a == b,
             #[cfg(feature = "prove")]
@@ -2676,7 +2697,11 @@ impl<'a, 's> State<'a, 's> {
                         return Err(sx.err(id, "a named term must be closed"));
                     }
                     if let Some(v) = self.lookup(s) {
-                        return Ok(v);
+                        return match v {
+                            Val::RealKey(key) => self.read_projection(sx, id, key),
+                            Val::Projection(e, f) => self.project_real(sx, id, e, f),
+                            _ => Ok(v),
+                        };
                     }
                     #[cfg(feature = "prove")]
                     if let Some(body) = self.env.labels.bodies.get(s).cloned() {
@@ -2708,6 +2733,21 @@ impl<'a, 's> State<'a, 's> {
                     && let Some(v) = self.abstract_real(name)
                 {
                     return v;
+                }
+                // A rational literal can have a denominator much wider
+                // than a word. Read it before lowering its children as
+                // signed integers. Arithmetic sessions own their literals.
+                if sx.sym(head) == Some("/")
+                    && !self.env.funs.contains_key("/")
+                    && !self.env.ufs.contains_key("/")
+                {
+                    #[cfg(feature = "prove")]
+                    let word_session = self.env.arithmetic.is_none();
+                    #[cfg(not(feature = "prove"))]
+                    let word_session = true;
+                    if word_session && let Some(r) = real_constants::constant(sx, id) {
+                        return self.save_real(r);
+                    }
                 }
                 if matches!(sx.sym(head), Some("store" | "ite"))
                     && args.iter().any(|&a| {
@@ -2929,6 +2969,11 @@ impl<'a, 's> State<'a, 's> {
             if let Some(theory) = &mut self.env.arithmetic {
                 return theory.literal(s);
             }
+            if s.contains('.')
+                && let Some(r) = crate::fp::exact::Rational::decimal(s)
+            {
+                return self.save_real(r);
+            }
             if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
                 return self.int_literal(sx, id, s);
             }
@@ -3138,6 +3183,9 @@ impl<'a, 's> State<'a, 's> {
             return self.apply_wide_array(sx, id, op, args);
         }
         if op.starts_with("fp") && (op == "fp" || op.starts_with("fp.")) {
+            if op == "fp.to_real" {
+                return self.fp_real(sx, id, args);
+            }
             return self.apply_float(sx, id, op, args);
         }
         #[cfg(feature = "prove")]
@@ -3158,6 +3206,13 @@ impl<'a, 's> State<'a, 's> {
                 return self.abstract_operator(sx, id, op, args, sort);
             }
             return self.apply_arithmetic(sx, id, op, args);
+        }
+        if args
+            .iter()
+            .any(|&(_, v)| matches!(v, Val::Real(_) | Val::RealKey(_) | Val::Projection(..)))
+            || op == "/"
+        {
+            return self.real_operator(sx, id, op, args);
         }
         if self.int_case(op, args) {
             return self.apply_int(sx, id, op, args);
@@ -3344,6 +3399,9 @@ impl<'a, 's> State<'a, 's> {
                     Val::WideArray(..) => unreachable!("handled with wide arrays"),
                     Val::Wide(_) => 5,
                     Val::Int(_) => 6,
+                    Val::Real(_) | Val::RealKey(_) | Val::Projection(..) => {
+                        unreachable!("handled with the real constants")
+                    }
                     Val::Free(..) => 7,
                     Val::Rows(..) => 8,
                     #[cfg(feature = "prove")]
@@ -3587,64 +3645,6 @@ fn same(sx: &Sx<'_>, a: u32, b: u32) -> bool {
     true
 }
 
-/// Little-endian limbs of a decimal digit string (at most 1,280 bits).
-fn decimal_limbs(digits: &str) -> Option<Vec<u64>> {
-    let mut limbs = vec![0u64; 21];
-    for d in digits.bytes() {
-        if !d.is_ascii_digit() {
-            return None;
-        }
-        let mut carry = u128::from(d - b'0');
-        for l in &mut limbs {
-            let x = u128::from(*l) * 10 + carry;
-            *l = x as u64;
-            carry = x >> 64;
-        }
-        if carry != 0 || limbs[20] != 0 {
-            return None;
-        }
-    }
-    limbs.truncate(20);
-    Some(limbs)
-}
-
-/// A real constant as `(negative, numerator, denominator)`: a numeral, a decimal, `(- r)`, or
-/// `(/ n m)` of numerals.
-fn real_value(sx: &Sx<'_>, id: u32) -> Option<(bool, Vec<u64>, Vec<u64>)> {
-    match sx.tok(id) {
-        Tok::Lit(s) => {
-            let (int, frac) = s.split_once('.').unwrap_or((s, ""));
-            if int.is_empty() || !int.bytes().all(|c| c.is_ascii_digit()) {
-                return None;
-            }
-            let num = decimal_limbs(&format!("{int}{frac}"))?;
-            let den = decimal_limbs(&format!("1{}", "0".repeat(frac.len())))?;
-            Some((false, num, den))
-        }
-        Tok::List(..) => {
-            let k = sx.list(id)?;
-            match (sx.sym(*k.first()?), k.len()) {
-                (Some("-"), 2) => {
-                    let (neg, n, d) = real_value(sx, k[1])?;
-                    Some((!neg, n, d))
-                }
-                (Some("/"), 3) => {
-                    let (na, a, one_a) = real_value(sx, k[1])?;
-                    let (nb, b, one_b) = real_value(sx, k[2])?;
-                    // Numerals only (a denominator of 1).
-                    let is_one = |v: &[u64]| v[0] == 1 && v[1..].iter().all(|&l| l == 0);
-                    if !is_one(&one_a) || !is_one(&one_b) {
-                        return None;
-                    }
-                    Some((na != nb, a, b))
-                }
-                _ => None,
-            }
-        }
-        Tok::Sym(_) => None,
-    }
-}
-
 impl<'s> State<'_, 's> {
     fn format(&self, sx: &Sx<'s>, id: u32, eb: u32, sb: u32) -> Result<FpFormat, Error> {
         let (eb, sb) = (sx.numeral(eb)?, sx.numeral(sb)?);
@@ -3699,17 +3699,16 @@ impl<'s> State<'_, 's> {
                 let f = fmt(eb, sb)?;
                 let mode = self.term(sx, m)?;
                 if op == "to_fp"
-                    && let Some((negative, num, den)) = real_value(sx, x)
+                    && let Some(r) = real_constants::constant(sx, x)
                 {
-                    let e = self.rounded(sx, m, mode, |state, rm| {
-                        let v = f.round_rational(rm, negative, &num, &den).ok_or_else(|| {
-                            Error::Unsupported("a real constant too large to round exactly".into())
-                        })?;
-                        state.cx.constant(&v)
-                    })?;
-                    return Ok(Val::Fp(e, f));
+                    return self.round_real(sx, m, mode, f, r);
                 }
                 let v = self.term(sx, x)?;
+                if op == "to_fp"
+                    && let Some(r) = self.as_real(v)?
+                {
+                    return self.round_real(sx, m, mode, f, r);
+                }
                 let e = self.rounded(sx, m, mode, |state, rm| match (op, v) {
                     ("to_fp", Val::Fp(e, from)) => {
                         state.cx.fp(FpOp::Convert { to: f, rm }, from, &[e])

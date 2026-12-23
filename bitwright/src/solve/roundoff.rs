@@ -348,6 +348,7 @@ fn check(
     let mut seen = IdSet::default();
     let mut limits = Bounds::default();
     let mut tests = Vec::new();
+    let mut pairs = Vec::new();
     while let Some((id, positive)) = stack.pop() {
         meter.visit().ok()?;
         if !seen.insert((id, positive)) {
@@ -367,6 +368,20 @@ fn check(
         }
         let Some(d) = cx.fp_desc(id) else { continue };
         if !small(d.format) || !matches!(d.op, FpOp::Le | FpOp::Lt | FpOp::Eq) {
+            continue;
+        }
+        // A comparison with two variable operands can constrain an
+        // affine system too. Save the necessary weak order. A reversed
+        // order for a negated comparison is conditional on both operands
+        // being finite, as checked by the affine pass.
+        if pairs.len() < 32 && !cx.is_const(n.a) && !cx.is_const(n.b) {
+            let a = (n.a, d.format);
+            let b = (n.b, d.format);
+            if d.op != FpOp::Eq {
+                pairs.push(if positive { (a, b) } else { (b, a) });
+            } else if positive && pairs.len() < 31 {
+                pairs.extend([(a, b), (b, a)]);
+            }
             continue;
         }
         for (x, k, flip) in [(n.a, n.b, false), (n.b, n.a, true)] {
@@ -419,7 +434,7 @@ fn check(
     }
     // A solution of just the affine rows is only a candidate. In
     // particular, it can omit a nonlinear constraint on a single input.
-    let proposal = affine::attempt(&mut proof, &tests);
+    let proposal = affine::attempt(&mut proof, &tests, &pairs);
     if matches!(proposal, Some(Trial::Conflict)) || interval::conflict(&mut proof, &tests) {
         Some(Trial::Conflict)
     } else if let Some(deferred) = deferred {

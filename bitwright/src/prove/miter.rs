@@ -5,6 +5,8 @@
 //! shared circuit supports SAT checks by output, or a decision diagram for
 //! large families of comparisons controlled by a few inputs.
 mod diagram;
+pub(crate) mod guards;
+pub(crate) mod ranked;
 
 use super::{
     Blaster, Config,

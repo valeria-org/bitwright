@@ -255,6 +255,267 @@ fn quotient(mut p: Poly, q: &[Number]) -> Option<Poly> {
 }
 
 impl Root {
+    /// Write ±p as the quadratic form on (1,x,...,x^d) with diagonal
+    /// a[2i] and adjacent entries a[2i+1]/2. Positive elimination pivots
+    /// certify a strict sign everywhere because the vector starts at 1.
+    /// The update c-b²/t increases with t>0. Replacing a positive pivot
+    /// by a smaller positive integer keeps a lower bound and avoids
+    /// growing denominators. A failed bound has no logical consequence.
+    fn strict_sign(p: &[Number]) -> Option<()> {
+        if p.len().is_multiple_of(2) || p.first()?.num == 0 {
+            return None;
+        }
+        let sign = Number::integer(p[0].num.signum());
+        let mut pivot = p[0].times(sign).ok()?;
+        for pair in p[1..].as_chunks::<2>().0 {
+            let b = pair[0].times(Number::new(1, 2)).ok()?;
+            let c = pair[1].times(sign).ok()?;
+            if c.num <= 0 {
+                return None;
+            }
+            if pivot.num > pivot.den {
+                pivot = Number::integer(pivot.floor());
+            }
+            pivot = c
+                .add_product(b.negate().ok()?, b.divide(pivot).ok()?)
+                .ok()?;
+            if pivot.num <= 0 {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    /// Count distinct real roots without an isolation radius. Remove
+    /// repeated factors by exact division by gcd(p,p'), then use a
+    /// Sturm chain whose final entry must be a nonzero constant.
+    pub(super) fn real_count(p: &[Number], room: &mut usize) -> Option<usize> {
+        let n = p.len();
+        if !(2..=N + 1).contains(&n) || p.last()?.num == 0 {
+            return None;
+        }
+        if n % 2 == 1
+            && p.iter()
+                .step_by(2)
+                .all(|x| x.num.signum() == p[n - 1].num.signum())
+        {
+            *room = room.checked_sub(12 * n)?;
+            // A positive rescaling preserves all real roots. Clearing
+            // denominators can make the elimination pivots integral.
+            let certified = Self::strict_sign(p).or_else(|| {
+                let v: Vec<_> = primitive(p)?.into_iter().map(Number::integer).collect();
+                Self::strict_sign(&v)
+            });
+            if certified.is_some() {
+                return Some(0);
+            }
+        }
+        *room = room.checked_sub(4 * n * n * n + 64 * n * n)?;
+        let mut seq = remainders(p, derivative(p).ok()?).ok()?;
+        let g = seq.last()?;
+        if g.len() != 1 {
+            let square_free = quotient(p.to_vec(), g)?;
+            seq = chain(&square_free, derivative(&square_free).ok()?).ok()?;
+        }
+        let changes = |negative: bool| {
+            let mut last = None;
+            let mut count = 0usize;
+            for row in &seq {
+                // At minus infinity, reverse the leading sign for
+                // odd degree. At plus infinity, use it unchanged.
+                let leading = row.last()?.num;
+                if leading == 0 {
+                    return None;
+                }
+                let sign = (leading < 0) ^ (negative && row.len().is_multiple_of(2));
+                count += usize::from(last.is_some_and(|s| s != sign));
+                last = Some(sign);
+            }
+            Some(count)
+        };
+        changes(true)?.checked_sub(changes(false)?)
+    }
+
+    /// Divide out x−v only for forbidden values v. Each successful
+    /// division has zero remainder and loses no admissible zero.
+    fn remove_excluded(p: &[Number], skip: &[Number], room: &mut usize) -> Option<Poly> {
+        let mut q = p.to_vec();
+        for &v in skip {
+            let Ok(c) = v.negate() else {
+                continue;
+            };
+            let factor = [c, Number::ONE];
+            while q.len() > 1 {
+                *room = room.checked_sub(4 * q.len())?;
+                let Some(rest) = quotient(q.clone(), &factor) else {
+                    break;
+                };
+                q = rest;
+            }
+        }
+        Some(q)
+    }
+
+    /// Upper bound after mandatory disequalities. Subtract a value
+    /// only once, and only if exact evaluation proves it is a root.
+    /// Arithmetic failure may leave too many candidates, never too few.
+    pub(super) fn remaining_roots(
+        p: &[Number],
+        excluded: &[Number],
+        room: &mut usize,
+    ) -> Option<usize> {
+        let Some(mut count) = Self::real_count(p, room) else {
+            // The original Sturm chain can overflow before a much
+            // smaller residual is reached. The residual may still
+            // contain forbidden zeros, so this is only an upper bound.
+            if excluded.is_empty() || !(2..=N + 1).contains(&p.len()) || p.last()?.num == 0 {
+                return None;
+            }
+            let q = Self::remove_excluded(p, excluded, room)?;
+            if q.len() == p.len() {
+                return None;
+            }
+            return if q.len() == 1 {
+                Some(0)
+            } else {
+                Self::real_count(&q, room)
+            };
+        };
+        for (i, &v) in excluded.iter().enumerate() {
+            *room = room.checked_sub(i + p.len())?;
+            if !excluded[..i].contains(&v) && evaluate(p, v).is_ok_and(|t| t.num == 0) {
+                count = count.checked_sub(1)?;
+            }
+        }
+        Some(count)
+    }
+
+    /// Locate a rational crossing outside the small sample grid.
+    /// Skipping a known root or removing repeated factors only affects
+    /// the proposal. Accept a value solely by evaluating the original
+    /// polynomial exactly. In particular a failed search says nothing.
+    pub(super) fn crossing(
+        p: &[Number],
+        skip: &[Number],
+        room: &mut usize,
+        stopped: impl Fn() -> bool,
+    ) -> Option<Number> {
+        if !(2..=N + 1).contains(&p.len()) || p.last()?.num == 0 || stopped() {
+            return None;
+        }
+        *room = room.checked_sub(p.len() + skip.len() + 8)?;
+        let mut q = Self::remove_excluded(p, skip, room)?;
+        let n = q.len();
+        if n <= 1 {
+            return None;
+        }
+        if n % 2 == 1 {
+            // An even multiplicity need not change sign. Search the
+            // square-free quotient before abandoning a repeated root.
+            *room = room.checked_sub(2 * n * n * n + 16 * n * n)?;
+            let seq = remainders(&q, derivative(&q).ok()?).ok()?;
+            q = quotient(q, seq.last()?)?;
+        }
+        let check = |x| (evaluate(p, x).ok()?.num == 0 && !skip.contains(&x)).then_some(x);
+        if q.len() == 2 {
+            return check(q[0].negate().ok()?.divide(q[1]).ok()?);
+        }
+        let start = q[0].num.signum();
+        if start == 0 {
+            return check(Number::ZERO);
+        }
+        if q.len() % 2 == 1 {
+            return None;
+        }
+        // On one half-axis the sign at infinity differs from q(0).
+        // Keep opposite signs bracketing the crossing, starting with
+        // magnitudes 0/1 and 1/0. Mediant steps use small denominators.
+        let sign = if q.last()?.num.signum() == start {
+            -1
+        } else {
+            1
+        };
+        let mut lo = (0i128, 1i128);
+        let mut hi = (1i128, 0i128);
+        let mut stride = 1i128;
+        let mut lower = true;
+        for step in 0..192 {
+            if step % 16 == 0 && stopped() {
+                return None;
+            }
+            *room = room.checked_sub(1 + q.len())?;
+            // If one endpoint keeps moving, try several mediants toward
+            // the stationary side. Move only the predicted endpoint, so
+            // the two numerator/denominator pairs remain adjacent. Retry
+            // with a shorter step on an overshoot or arithmetic failure.
+            let (a, b) = if lower { (lo, hi) } else { (hi, lo) };
+            let trial = || {
+                let mid = (
+                    a.0.checked_add(stride.checked_mul(b.0)?)?,
+                    a.1.checked_add(stride.checked_mul(b.1)?)?,
+                );
+                let x = Number::new(sign * mid.0, mid.1);
+                Some((mid, x, evaluate(&q, x).ok()?.num.signum()))
+            };
+            let candidate = trial();
+            if stride > 1 && candidate.is_none_or(|(_, _, s)| s != 0 && (s == start) != lower) {
+                stride /= 2;
+                continue;
+            }
+            let (mid, x, s) = candidate?;
+            if s == 0 {
+                return check(x);
+            }
+            let left = s == start;
+            if left {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+            stride = if lower == left {
+                (stride * 2).min(1 << 32)
+            } else {
+                1
+            };
+            lower = left;
+        }
+        None
+    }
+
+    /// Optional samples only. In lowest terms a rational zero has
+    /// numerator dividing the constant and denominator dividing the
+    /// leading coefficient of a primitive integer polynomial. Test a
+    /// bounded subset, retaining only exact zeros of the original row.
+    pub(super) fn small_rationals(p: &[Number], room: &mut usize) -> Option<Vec<Number>> {
+        *room = room.checked_sub(160 + 3 * p.len())?;
+        let mut out = Vec::new();
+        let start = p.iter().position(|v| v.num != 0)?;
+        if start != 0 {
+            out.push(Number::ZERO);
+        }
+        let coeff = primitive(&p[start..])?;
+        let num: Vec<_> = (1..=128).filter(|i| coeff[0] % i == 0).collect();
+        let lead = *coeff.last()?;
+        for den in (1..=32).filter(|i| lead % i == 0) {
+            for &n in &num {
+                let Some(left) = room.checked_sub(1 + 2 * p.len()) else {
+                    return Some(out);
+                };
+                *room = left;
+                if gcd(n, den) != 1 {
+                    continue;
+                }
+                for v in [n, -n] {
+                    let x = Number::new(v, den);
+                    if evaluate(p, x).is_ok_and(|t| t.num == 0) {
+                        out.push(x);
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
     /// Optional lower-degree proposals only. The last nonzero
     /// Euclidean remainder separates repeated factors from the
     /// square-free quotient. Also remove a few simple rational roots.
@@ -576,5 +837,107 @@ impl Root {
             }
         };
         small().or_else(|_| root_order::compare(self, x, y, &stopped))
+    }
+}
+
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+
+    #[test]
+    fn a_zero_elimination_pivot_cannot_certify_a_strict_sign() {
+        // (1-x)²(1+x²) ± εx⁴. The zero and negative perturbations
+        // have a real zero. The positive perturbation has none.
+        let mut p = [1, -2, 2, -2, 1].map(Number::integer);
+        assert!(Root::strict_sign(&p).is_none());
+        let d = 10i128.pow(27);
+        p[4] = Number::new(d - 1, d);
+        assert!(Root::strict_sign(&p).is_none());
+        p[4] = Number::new(d + 1, d);
+        assert!(Root::strict_sign(&p).is_some());
+        assert_eq!(Root::real_count(&p, &mut 24_576), Some(0));
+        assert_eq!(Root::real_count(&p, &mut 0), None);
+        let q = p.map(|a| a.negate().unwrap());
+        assert!(Root::strict_sign(&q).is_some());
+    }
+
+    #[test]
+    fn fast_crossing_keeps_the_neighbouring_fraction() {
+        // (dx−n)(1+x²). These coordinates have a long run of mediants
+        // close to an integer, in both directions and on either sign.
+        for (n, d) in [
+            (1_000_002, 1_000_003),
+            (-1, 200_003),
+            (510_007, 1),
+            (-495, 247),
+        ] {
+            let p = [-n, d, -n, d].map(Number::integer);
+            let r = Number::new(n, d);
+            assert_eq!(Root::crossing(&p, &[], &mut 8192, || false), Some(r));
+        }
+    }
+
+    #[test]
+    fn exact_deflation_must_retain_every_allowed_zero() {
+        // x (4099x+1)² (12x²−12x+23). The quadratic is positive.
+        let p = [0, 23, 188542, 386343059, -201523236, 201621612].map(|n| Number::new(n, 23));
+        let x = Number::new(-1, 4099);
+        let y = Number::new(-1, 4098);
+        let remove = |cuts: &[Number]| Root::remaining_roots(&p, cuts, &mut 24_576);
+        assert_eq!(remove(&[Number::ZERO, x]), Some(0));
+        assert_eq!(remove(&[x, x, y]), Some(1));
+        assert_eq!(remove(&[Number::ZERO, y]), Some(1));
+        assert_eq!(Root::remaining_roots(&p, &[Number::ZERO, x], &mut 0), None);
+    }
+
+    #[test]
+    fn only_distinct_excluded_zeros_count() {
+        let p = [0, 0, 2, -3, 1].map(Number::integer); // x²(x−1)(x−2)
+        for (excluded, expected) in [(&[0, 0, -1, 3][..], 2), (&[1, 2, 1, 2], 1), (&[2, 0, 1], 0)] {
+            let cuts: Vec<_> = excluded.iter().copied().map(Number::integer).collect();
+            assert_eq!(
+                Root::remaining_roots(&p, &cuts, &mut 24_576),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn a_rational_crossing_must_satisfy_the_original_equation() {
+        // (37x−13)²(x²+1), expanded so the root is not explicit.
+        let p = [169, -962, 1538, -962, 1369].map(Number::integer);
+        let x = Number::new(13, 37);
+        assert_eq!(Root::crossing(&p, &[], &mut 8192, || false), Some(x));
+        assert_eq!(Root::crossing(&p, &[x], &mut 8192, || false), None);
+        assert_eq!(Root::crossing(&p, &[], &mut 0, || false), None);
+        assert_eq!(Root::crossing(&p, &[], &mut 8192, || true), None);
+        let p = [-2, 0, 0, 1].map(Number::integer);
+        assert_eq!(Root::crossing(&p, &[], &mut 8192, || false), None);
+    }
+
+    #[test]
+    fn counts_distinct_real_roots_and_ignores_multiplicity() {
+        let cases: &[(&[i128], usize)] = &[
+            (&[1, 0, 3, 0, 3, 0, 1], 0),       // (x²+1)³
+            (&[16, 32, 40, 40, 25, 8, 1], 1),  // (x+2)⁴(x²+1)
+            (&[4, 0, 0, 0, -3, 0, 1], 2),      // (x²−2)²(x²+1)
+            (&[0, -8, 0, 12, 0, -6, 0, 1], 3), // x(x²−2)³
+            (&[0, 0, 0, 0, 0, 1], 1),          // x⁵
+        ];
+        for &(terms, expected) in cases {
+            for sign in [-1, 1] {
+                let p: Vec<_> = terms.iter().map(|&v| Number::new(sign * v, 3)).collect();
+                assert_eq!(Root::real_count(&p, &mut 24_576), Some(expected));
+                assert_eq!(Root::real_count(&p, &mut 0), None);
+            }
+        }
+        // A positive diagonal proves that the first polynomial has
+        // no zero. The opposite constant forces a derivative whose
+        // leading coefficient exceeds the checked arithmetic limit.
+        let p = [Number::ONE, Number::ZERO, Number::integer(i128::MAX)];
+        assert_eq!(Root::real_count(&p, &mut 24_576), Some(0));
+        let p = [Number::MINUS_ONE, Number::ZERO, Number::integer(i128::MAX)];
+        assert_eq!(Root::real_count(&p, &mut 24_576), None);
+        assert_eq!(Root::real_count(&[Number::ZERO], &mut 24_576), None);
     }
 }

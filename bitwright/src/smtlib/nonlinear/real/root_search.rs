@@ -158,32 +158,38 @@ fn square(
             }
         }
     }
-    // Keep previously discovered root orders. As a last attempt,
-    // a shifted or scaled companion can already lie in this field.
+    // A shifted or scaled companion can already lie in this field.
     if let Some(t) = field.companion_root(s) {
         *room = room.checked_sub(field.cost())?;
         if field.times(t, t).ok() == Some(s) {
             return pair(t);
         }
     }
-    // The remaining square can be a rational rescaling of a known
-    // coordinate squared. Check the scale and the reconstructed root.
-    if s.as_rational().is_none() {
-        for &x in known {
-            if x.as_rational().is_some() {
-                continue;
-            }
-            if work.expired() {
-                return None;
-            }
-            *room = room.checked_sub(2 * field.cost() + 16)?;
-            if let Ok(xx) = field.times(x, x)
-                && let Some(k) = s.rational_ratio(xx).and_then(super::super::sqrt)
-                && let Ok(t) = Value::ZERO.add_scaled(k, x)
-                && field.times(t, t).ok() == Some(s)
-            {
-                return pair(t);
-            }
+    // For rational targets try removing the constant part of a
+    // known coordinate. In the product basis a shifted radical has
+    // this form. Check both the scale and the reconstructed root.
+    let centered = s.as_rational().is_some();
+    for &x in known {
+        if x.as_rational().is_some() {
+            continue;
+        }
+        if work.expired() {
+            return None;
+        }
+        *room = room.checked_sub(2 * field.cost() + 16)?;
+        let x = if centered {
+            let mut c = x.coefficients();
+            c[0] = Number::ZERO;
+            Value::from_coordinates(c)
+        } else {
+            x
+        };
+        if let Ok(xx) = field.times(x, x)
+            && let Some(k) = s.rational_ratio(xx).and_then(super::super::sqrt)
+            && let Ok(t) = Value::ZERO.add_scaled(k, x)
+            && field.times(t, t).ok() == Some(s)
+        {
+            return pair(t);
         }
     }
     None

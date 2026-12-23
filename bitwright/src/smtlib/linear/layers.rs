@@ -10,6 +10,8 @@
 use super::{Atom, Context, Expr, HashMap, Number, Unknown, Work, integers::Outcome};
 use crate::hash::IdMap;
 
+#[path = "aggregate.rs"]
+mod aggregate;
 #[path = "layout.rs"]
 mod layout;
 #[path = "paths.rs"]
@@ -176,6 +178,9 @@ fn run(
     work: &mut Work<'_>,
 ) -> Option<Outcome> {
     let Problem { rows, groups } = partition(clauses, n, work)?;
+    if aggregate::infeasible(&rows, &groups, n, work) == Some(true) {
+        return Some(Outcome::Infeasible);
+    }
     let mut used = vec![false; n];
     let mut plans = Vec::new();
     for group in groups {

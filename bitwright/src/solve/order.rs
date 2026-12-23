@@ -12,6 +12,7 @@
 //! greedy choices for disequalities, must satisfy the *original* assertions.
 
 mod finite;
+mod masks;
 mod offsets;
 
 use super::{BinOp, BitVec, CmpOp, Context, Deadline, Error, Expr, Model, complete, holds, prove};
@@ -527,7 +528,22 @@ pub(super) fn trial(
     }
     let mut meter = Meter::new(cfg.simplify_budget, deadline);
     let mut answer = None;
-    if let Some(orders) = Orders::read(cx, es, &mut meter) {
+    if let Some(trial) = masks::trial(cx, es, &mut meter) {
+        match trial {
+            Trial::Conflict => {
+                answer = Some(prove::IncrementalAnswer::Unsat((0..es.len()).collect()))
+            }
+            Trial::Candidate(candidate) => {
+                let model = complete(cx, es, &candidate)?;
+                if super::holds_with_arrays_until(cx, es, &model, &[], deadline)? == Some(true) {
+                    answer = Some(prove::IncrementalAnswer::Sat(model));
+                }
+            }
+        }
+    }
+    if answer.is_none()
+        && let Some(orders) = Orders::read(cx, es, &mut meter)
+    {
         for signed in [false, true] {
             if signed && !orders.signed || !signed && orders.signed && !orders.unsigned {
                 continue;

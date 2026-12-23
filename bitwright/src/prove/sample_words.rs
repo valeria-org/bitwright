@@ -962,6 +962,46 @@ impl Program {
         }
     }
 
+    // Wide random counts usually shift the operand away. For a count
+    // computed by another shift, probe a small count paired with a bit
+    // just below the cutoff, and with a high bit lost by the inner
+    // shift. Only free input wires change. A candidate still has to
+    // pass all assumptions and the ordinary model replay.
+    fn nested_shift_boundaries(&self, inputs: &mut [u64]) {
+        let [a, b] = self.symbols.as_slice() else {
+            return;
+        };
+        if a.width != b.width
+            || a.width.bits() < 4
+            || self.ops.len() > 32
+            || !self.ops.iter().any(|i| {
+                matches!(i.op,Op::Binary(BinOp::LShr|BinOp::AShr,_,n)
+                if matches!(self.ops[n].op,Op::Binary(BinOp::Shl,..)))
+            })
+        {
+            return;
+        }
+        let width = a.width.bits();
+        let top = 1u64 << (width - 1);
+        for k in 1u16..=4 {
+            let count = k << k;
+            let near = 1u64 << (count.min(width) - 1);
+            let u = u64::from(k);
+            for (j, pair) in [[u, near], [near, u], [u, top | 1], [top | 1, u]]
+                .into_iter()
+                .enumerate()
+            {
+                let lane = 1u64 << (48 + usize::from(k - 1) * 4 + j);
+                for (symbol, v) in [a, b].into_iter().zip(pair) {
+                    for &(bit, wire) in &symbol.unknown {
+                        let word = &mut inputs[wire as usize];
+                        *word = (*word & !lane) | if v & (1 << bit) != 0 { lane } else { 0 };
+                    }
+                }
+            }
+        }
+    }
+
     // Reorder sampling coordinates, never symbols or expression values. A wire identifies
     // one original unknown bit. Repeated/overlapping words share that same coordinate.
     fn prioritize_words(&mut self) {
@@ -1766,6 +1806,7 @@ fn sample_compiled(
                 }
             } else {
                 program.square_boundaries(&mut inputs);
+                program.nested_shift_boundaries(&mut inputs);
             }
             // A selector can take its fallback when *all* words are at their signed
             // extrema. Try the selected payload at an endpoint with independent

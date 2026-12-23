@@ -9,6 +9,7 @@ use super::{
 use crate::BitVec;
 
 pub(super) mod residual;
+mod words;
 
 const LIMIT: usize = 512;
 const SAMPLES: usize = 32;
@@ -193,10 +194,10 @@ impl Chain {
                 // With no comparison hints try the smallest positive
                 // subnormal in every format (raw bit-pattern one).
                 1 if self.seeds.is_empty() => Seed::Nonzero,
-                _ => {
-                    let (i, value) = *self.seeds.get(index - 1)?;
-                    Seed::Near(i, value)
-                }
+                _ => match self.seeds.get(index - 1) {
+                    Some(&(i, value)) => Seed::Near(i, value),
+                    None => return self.bounded_words(cx, es, meter),
+                },
             };
             self.value.clear();
             let mut ok = true;

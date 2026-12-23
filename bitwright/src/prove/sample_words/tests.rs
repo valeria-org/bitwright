@@ -1084,3 +1084,28 @@ fn scoped_seed_bits_shrink_both_the_enumeration_and_its_certificate() {
     };
     assert_eq!(model[0].1.to_u64(), Some(0x1200));
 }
+
+#[test]
+fn nested_shift_counts_and_lost_product_bits_are_replayed() {
+    for w in [16, 32, 64] {
+        let opts = crate::ParseOptions::width(Width::new(w).unwrap());
+        for form in [
+            "x * (y >>u (x << x)) == ((x*y) >>u (x << x))",
+            "x * (y >>u (x << y)) == ((x*y) >>u (x << y))",
+            "y * (x >>u (x << y)) == x * (y >>u (x << y))",
+        ] {
+            let mut cx = Context::new();
+            let goal = cx.parse(form, &opts).unwrap();
+            let trial = try_sample_post_simplify(
+                &mut cx,
+                goal.index(),
+                &[],
+                None,
+                &Config::default().with_samples(64),
+            )
+            .unwrap();
+            let model = trial.model.expect("a right shift lost a product bit");
+            assert!(cx.eval(&[goal], &model[..]).unwrap()[0].is_zero());
+        }
+    }
+}

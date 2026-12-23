@@ -3,7 +3,8 @@
 //! Keep only coefficients over the rationals. A surviving univariate
 //! comparison can have a fixed sign or be a scaled perfect square.
 
-use super::{Atom, Factors, Number, Range, Unknown, Work};
+use super::super::super::super::Root;
+use super::{Atom, Factors, Form, Number, Range, Relaxation, Unknown, Work, column};
 
 const DEGREE: usize = 16;
 type Relation = (Number, Number);
@@ -159,6 +160,59 @@ impl Polynomial {
         Some(a.strict)
     }
 
+    // If f=0 and g!=0 on the current check, an exact identity
+    // f = a*g*(x²+b*x+c)^m with a!=0 and m in {1,2} forces that
+    // quadratic to vanish. Never discard an unverified remainder.
+    fn forced_square(&self, g: &Self, room: &mut usize) -> Option<(u32, Number, Number)> {
+        if self.variable == 0 || self.variable != g.variable {
+            return None;
+        }
+        let degree = self.terms.len().checked_sub(g.terms.len())?;
+        if !matches!(degree, 2 | 4) {
+            return None;
+        }
+        *room = room.checked_sub(24 + self.terms.len() + 2 * (degree + 1) * g.terms.len())?;
+        let mut r = self.terms.clone();
+        let mut q = [Number::ZERO; 5];
+        let last = g.terms.len() - 1;
+        for i in (0..=degree).rev() {
+            q[i] = r[i + last].divide(g.terms[last]).ok()?;
+            let k = q[i].negate().ok()?;
+            for (j, &v) in g.terms.iter().enumerate() {
+                r[i + j] = r[i + j].add_product(k, v).ok()?;
+            }
+        }
+        if r.iter().any(|v| v.num != 0) {
+            return None;
+        }
+        let monic = |i: usize| q[i].divide(q[degree]).ok();
+        let half = Number::new(1, 2);
+        let mut b = monic(degree - 1)?;
+        let mut c = monic(degree - 2)?;
+        if degree == 4 {
+            // Recover b and c from x³ and x². Check the two remaining
+            // coefficients before treating a quartic as a repeated square.
+            b = b.times(half).ok()?;
+            c = c.add_product(b.negate().ok()?, b).ok()?.times(half).ok()?;
+            if b.plus(b).ok()?.times(c).ok()? != monic(1)? || c.times(c).ok()? != monic(0)? {
+                return None;
+            }
+        }
+        let center = b.negate().ok()?.times(half).ok()?;
+        let d = c.negate().ok()?.add_product(center, center).ok()?;
+        Some((self.variable as u32, center, d))
+    }
+
+    fn forbidden(&self, facts: &super::witness::Facts) -> Vec<Number> {
+        facts
+            .exclusions
+            .iter()
+            .filter_map(|a| {
+                (a.row.as_ref() == [(self.variable as u32, Number::ONE)]).then_some(a.bound)
+            })
+            .collect()
+    }
+
     fn excludes(&self, a: &Atom, bounds: &[Range], nonzero: &[bool], room: &mut usize) -> bool {
         let r = bounds[self.variable];
         let positive = r.lo.is_some_and(|x| x.num >= 0);
@@ -181,13 +235,182 @@ impl Polynomial {
     }
 }
 
+fn columns(
+    n: usize,
+    fixed: impl Fn(usize) -> Option<Number>,
+    rows: &[(usize, &Factors)],
+    equations: &[Option<Relation>],
+    room: &mut usize,
+    work: &mut Work<'_>,
+) -> Result<Vec<Option<Polynomial>>, Unknown> {
+    let mut columns = Vec::with_capacity(n);
+    let mut products = rows.iter().copied().peekable();
+    for i in 0..n {
+        let before = *room;
+        let product = products.next_if(|&(v, _)| v == i);
+        let p = if let Some(value) = fixed(i) {
+            Some(Polynomial::constant(value))
+        } else if let Some((_, pair)) = product {
+            Polynomial::multiply(pair, &columns, equations, room)
+        } else {
+            Some(Polynomial {
+                variable: i,
+                terms: vec![Number::ZERO, Number::ONE],
+            })
+        };
+        columns.push(p);
+        work.charge(before - *room)?;
+    }
+    Ok(columns)
+}
+
+pub(super) fn proposals(
+    facts: &super::witness::Facts,
+    n: usize,
+    rows: &[(usize, &Factors)],
+    work: &mut Work<'_>,
+) -> Result<Option<(usize, Vec<Number>)>, Unknown> {
+    let mut room = 4096;
+    let mut extra = 8192;
+    work.charge(n + rows.len())?;
+    let columns = columns(n, |_| None, rows, &vec![None; n], &mut room, work)?;
+    for a in facts.equations.iter().take(8) {
+        if work.expired() {
+            return Err(Unknown::Deadline);
+        }
+        let Ok(offset) = a.bound.negate() else {
+            continue;
+        };
+        let before = room + extra;
+        let found = Polynomial::affine(&a.row, offset, &columns, &mut room)
+            .filter(|p| p.terms.len() > 3)
+            .and_then(|p| {
+                let excluded = p.forbidden(facts);
+                let mut roots = Root::small_rationals(&p.terms, &mut room).unwrap_or_default();
+                if !excluded.is_empty() {
+                    roots.retain(|v| !excluded.contains(v));
+                    if roots.is_empty() {
+                        roots.push(Root::crossing(&p.terms, &excluded, &mut extra, || {
+                            work.expired()
+                        })?);
+                    }
+                }
+                (!roots.is_empty()).then_some((p.variable, roots))
+            });
+        work.charge(before - (room + extra) + facts.exclusions.len() * (DEGREE + 1))?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+impl Relaxation<true> {
+    // At most one extra pass, only after the first real point failed.
+    // The polynomial is an expanded mandatory equation, without fixing
+    // products to their relaxed values or assuming nonzero denominators.
+    pub(super) fn root_bounds(
+        &mut self,
+        facts: &super::witness::Facts,
+        bounds: &[Range],
+        rows: &[(usize, &Factors)],
+        work: &mut Work<'_>,
+        cap: usize,
+    ) -> Result<bool, Unknown> {
+        let n = bounds.len();
+        if n > 128
+            || facts.equations.is_empty()
+            || !(2..=64).contains(&rows.len())
+            || work.limit.saturating_sub(work.propagations) < 131_072
+        {
+            return Ok(false);
+        }
+        let mut room = 24_576;
+        work.charge(n + rows.len())?;
+        let columns = columns(n, |_| None, rows, &vec![None; n], &mut room, work)?;
+        let mut fixed = Vec::new();
+        for a in facts.equations.iter().take(8) {
+            if work.expired() {
+                return Err(Unknown::Deadline);
+            }
+            let Ok(offset) = a.bound.negate() else {
+                continue;
+            };
+            let before = room;
+            let p = Polynomial::affine(&a.row, offset, &columns, &mut room);
+            if let Some(p) = p.filter(|p| p.terms.len() > 3) {
+                let excluded = p.forbidden(facts);
+                work.charge(facts.exclusions.len() * (DEGREE + 1))?;
+                match Root::remaining_roots(&p.terms, &excluded, &mut room) {
+                    Some(0) => {
+                        work.charge(before - room)?;
+                        return Ok(true);
+                    }
+                    Some(1) => {
+                        // An exact zero outside the excluded set is
+                        // the only remaining possibility. Missing one
+                        // never proves that the equation is infeasible.
+                        let sample = Root::small_rationals(&p.terms, &mut room)
+                            .and_then(|v| v.into_iter().find(|x| !excluded.contains(x)))
+                            .or_else(|| {
+                                Root::crossing(&p.terms, &excluded, &mut room, || work.expired())
+                            });
+                        if let Some(v) = sample {
+                            fixed.push((p.variable, v));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            work.charge(before - room)?;
+        }
+        if fixed.is_empty() {
+            return Ok(false);
+        }
+
+        // Add equalities to the private relaxation, retaining all original
+        // terms. A singleton may also fix a whole chain of products.
+        work.charge(n + fixed.len() * 4)?;
+        let mut known = bounds.to_vec();
+        let mut add = |i, v| {
+            if self.cx.len().saturating_add(5) <= cap
+                && let Ok(eq) = self.equal(&column(i), &Form::constant(v))
+            {
+                self.roots.push(eq);
+            }
+            Range {
+                lo: Some(v),
+                hi: Some(v),
+            }
+        };
+        for (i, v) in fixed {
+            known[i] = add(i, v);
+        }
+        for &(i, (x, y)) in rows {
+            work.charge(6 + 2 * (x.row.len() + y.row.len()))?;
+            let value = |a| {
+                let r = Range::affine(a, &known);
+                r.lo.filter(|&v| r.hi == Some(v))
+            };
+            if let (Some(a), Some(b)) = (value(x), value(y))
+                && let Ok(v) = a.times(b)
+            {
+                known[i] = add(i, v);
+            }
+        }
+        Ok(false)
+    }
+}
+
 pub(super) fn refutes(
-    facts: &[Atom],
+    known: &super::witness::Facts,
     bounds: &[Range],
     rows: &[(usize, &Factors)],
+    derived: &mut Vec<(u32, Number, Number)>,
     work: &mut Work<'_>,
 ) -> Result<bool, Unknown> {
     const CAP: usize = 8192;
+    let facts = &known.bounds;
     if bounds.len() > 128
         || facts.len() > 64
         || facts.is_empty()
@@ -219,24 +442,7 @@ pub(super) fn refutes(
         }
     }
     let mut room = CAP;
-    let mut columns = Vec::with_capacity(bounds.len());
-    let mut products = rows.iter().copied().peekable();
-    for i in 0..bounds.len() {
-        let before = room;
-        let product = products.next_if(|&(v, _)| v == i);
-        let p = if let Some(value) = fixed(i) {
-            Some(Polynomial::constant(value))
-        } else if let Some((_, pair)) = product {
-            Polynomial::multiply(pair, &columns, &equations, &mut room)
-        } else {
-            Some(Polynomial {
-                variable: i,
-                terms: vec![Number::ZERO, Number::ONE],
-            })
-        };
-        columns.push(p);
-        work.charge(before - room)?;
-    }
+    let columns = columns(bounds.len(), fixed, rows, &equations, &mut room, work)?;
     for a in facts {
         let Ok(offset) = a.bound.negate() else {
             continue;
@@ -247,6 +453,37 @@ pub(super) fn refutes(
         work.charge(before - room)?;
         if impossible {
             return Ok(true);
+        }
+    }
+    if !known.exclusions.is_empty() && !known.equations.is_empty() {
+        let expand = |a: &Atom, room: &mut usize| {
+            Polynomial::affine(&a.row, a.bound.negate().ok()?, &columns, room)
+        };
+        let before = room;
+        let nonzero: Vec<_> = known
+            .exclusions
+            .iter()
+            .filter_map(|a| expand(a, &mut room))
+            .collect();
+        work.charge(before - room)?;
+        for a in known.equations.iter().take(8) {
+            let before = room;
+            if let Some(p) = expand(a, &mut room)
+                && let Some(s) = nonzero.iter().find_map(|g| p.forced_square(g, &mut room))
+            {
+                derived.push(s);
+            }
+            work.charge(before - room)?;
+        }
+        // Check the endpoints only after discovering all the forced
+        // squares, preserving the original budget for those derivations.
+        for &s in derived.iter() {
+            let before = room;
+            let excluded = super::signed_square::no_root(s, facts, &mut room);
+            work.charge(before - room)?;
+            if excluded == Some(true) {
+                return Ok(true);
+            }
         }
     }
     Ok(false)

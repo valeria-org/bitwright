@@ -4,7 +4,9 @@ use super::{Config, Context, Error, Expr, OpCode, split};
 
 mod arithmetic;
 mod counts;
+mod division;
 mod identity;
+mod product;
 
 fn bit(op: OpCode) -> u128 {
     1u128 << op as u8
@@ -77,9 +79,15 @@ pub(crate) fn constant(
     let n = cx.node(id);
     let p = if n.op == Not { n.a } else { id };
     let n = cx.node(p);
+    if input.ops & (bit(UDiv) | bit(URem)) != 0
+        && let Some(answer) = division::constant(cx, p, allowance)
+    {
+        return Ok(Some(answer ^ (p != id)));
+    }
     if input.tree <= MAX_TREE
         && input.ops & bit(Mul) != 0
         && (arithmetic::reconstructed(cx, p, allowance)
+            || product::same(cx, p, allowance)
             || crate::engine::pass::polynomial_identity(cx, p, allowance))
     {
         return Ok(Some(matches!(n.op, Eq | Ule | Sle) ^ (p != id)));

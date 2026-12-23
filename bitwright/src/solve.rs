@@ -48,6 +48,7 @@
 mod clauses;
 pub(crate) mod domains;
 mod equality;
+mod guards;
 mod lookups;
 #[cfg(feature = "smtlib")]
 pub(crate) use equality::array_partition;
@@ -131,6 +132,8 @@ pub struct Config {
     /// denied) is solved for `x` and substituted into the others before the prover is asked
     /// (the cheaper stages before it see the assertions as given). A model then has `x` at
     /// the value of `t`.
+    /// A conditional defining the same symbol on both paths becomes an equation with a
+    /// conditional right-hand side. Any other path constraints stay guarded.
     pub solve_equations: bool,
     /// Whether causal 2-adic T-function equations are solved by Hensel root-lifting before
     /// bit-blasting.
@@ -1328,9 +1331,42 @@ impl Solver {
                 );
             }
         }
-        // The quick attempt on the kept circuit stands in for the one on a new circuit.
-        // Decide and return BEFORE doing prover-only preprocessing (equations, unconstrained,
-        // Hensel, host simplifier, conjunction), so incremental hits pay none of that cost.
+        // A network of guarded definitions may compare the outputs of
+        // two large but identical datapaths. Eliminate those definitions
+        // before paying to build both circuits. A failed trial preserves
+        // the original quick attempt and reuses the work below.
+        let mut prepared = None;
+        if !has_arrays
+            && self.cfg.solve_equations
+            && self.cfg.backend.is_none()
+            && self.cfg.simplifier.is_none()
+            && !self.cfg.quick.is_some_and(|q| q.certificate)
+            && own.simplify
+            && !own.certificate
+            && can_search(&own)
+            && guards::network(cx, es)
+        {
+            if passed(deadline) {
+                return Ok((Err(Unknown::Deadline), None, DecidedBy::Prover, None, None));
+            }
+            let (left, trail) = solve_equations(cx, es)?;
+            if prove::miter::guards::refute(cx, &left, &mut own, deadline) {
+                return self.finish_slice(
+                    cx,
+                    es,
+                    caching,
+                    key,
+                    named,
+                    prove::IncrementalAnswer::Unsat((0..es.len()).collect()),
+                    None,
+                    DecidedBy::Prover,
+                    Tier::Simplifier,
+                );
+            }
+            prepared = Some((left, trail));
+        }
+        // Except for guarded networks, a hit in the kept circuit avoids
+        // solving equations and building new terms for every assertion.
         if let Some(quick) = self.cfg.quick
             && self.cfg.incremental
             && !skip_kept
@@ -1457,15 +1493,17 @@ impl Solver {
                 _ => {}
             }
         }
-        // On the way to the prover (not before: rewriting an assertion each time a new
-        // definition arrives would cost the kept circuit what it kept), the definitions are
-        // solved and what is left is asked.
+        // On the way to the prover solve any remaining definitions.
+        // Reconstruct a model in the opposite order.
         let mut rewrote = false;
         let has_conjuncts = es.len() > 1
             || (es.len() == 1 && matches!(cx.view(es[0])?, crate::View::Bin(BinOp::And, ..)));
         let (mut left, mut trail) = if !has_arrays && self.cfg.solve_equations && has_conjuncts {
-            let (l, t) = solve_equations(cx, es)?;
-            rewrote |= !t.is_empty();
+            let (l, t) = match prepared {
+                Some(pair) => pair,
+                None => solve_equations(cx, es)?,
+            };
+            rewrote |= !t.is_empty() || l != es;
             (l, t)
         } else {
             (es.to_vec(), Vec::new())
@@ -4107,21 +4145,13 @@ fn solve_equations(cx: &mut Context, es: &[Expr]) -> Result<Solved, Error> {
         key: crate::SymbolKey,
         equals: Expr,
     }
-    let mut flat: Vec<Expr> = Vec::with_capacity(es.len());
-    let mut stack: Vec<Expr> = es.iter().rev().copied().collect();
-    while let Some(e) = stack.pop() {
-        match cx.view(e)? {
-            crate::View::Bin(BinOp::And, a, b) => stack.extend([b, a]),
-            _ => flat.push(e),
-        }
-    }
-
     let mut solutions: Vec<Solution> = Vec::new();
     let mut map: Vec<(Expr, Expr)> = Vec::new();
     let mut solved_ids: HashSet<SymbolId> = HashSet::new();
     // Inverted index: each symbol id to the earlier solutions that currently read it.
     let mut readers: HashMap<SymbolId, Vec<usize>> = HashMap::new();
-    let mut current = flat;
+    let mut current = guards::flatten(cx, es)?;
+    let mut remaining = guards::SLICE_WORK;
 
     for _round in 0..4 {
         if solutions.len() >= SOLVED_SYMBOLS || current.is_empty() {
@@ -4147,6 +4177,12 @@ fn solve_equations(cx: &mut Context, es: &[Expr]) -> Result<Solved, Error> {
             }
             if solutions.len() >= SOLVED_SYMBOLS {
                 kept.push(now);
+                continue;
+            }
+            if let Some(parts) = guards::extract(cx, now, &mut remaining)? {
+                for part in parts.into_iter().rev() {
+                    queue.push_front(part);
+                }
                 continue;
             }
             // Split `concat(hi, lo) == rhs` into two slice equations so split-register pairs
@@ -4657,6 +4693,14 @@ fn split_concat_eq(cx: &mut Context, p: Expr) -> Result<Option<(Expr, Expr)>, Er
     };
     for (lhs, rhs) in [(a, b), (b, a)] {
         if let View::Concat { hi, lo } = cx.view(lhs)? {
+            // Keep a free whole-word definition. Splitting it here would
+            // turn an input alias into two independent slice constraints.
+            if let View::Sym(id) = cx.view(rhs)?
+                && cx.declared_known(rhs)?.is_none()
+                && !cx.symbols_in(&[lhs])?.contains(&id)
+            {
+                return Ok(None);
+            }
             let (whi, wlo) = (cx.width(hi)?, cx.width(lo)?);
             let rhs_lo = cx.extract(rhs, 0, wlo)?;
             let rhs_hi = cx.extract(rhs, wlo.bits(), whi)?;

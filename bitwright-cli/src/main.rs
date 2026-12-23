@@ -36,8 +36,10 @@ commands:
         run an SMT-LIB 2 script as a solver (`-`: from standard input, each command answered
         as it arrives, so a program may drive it through a pipe): `sat`,
         `unsat` or `unknown` for each check-sat, models, values and unsatisfiable cores as
-        the script asks, `(error ...)` for a command that fails. --conflicts sets the main
-        search budget (default 1,000,000) and --gates limits its circuit (default 4,000,000).
+        the script asks, `(error ...)` for a command that fails.
+        Keep processing commands and exit 1 if any failed. An unknown answer is valid.
+        --conflicts sets the search budget (default 1,000,000). --gates limits its circuit
+        (default 4,000,000).
         --no-simplify disables the prover's simplifier. Model probes can still answer.
         --no-quick disables the preliminary search. --quick-conflicts sets that search's
         budget (default 1,000). --timeout answers `unknown` for a check
@@ -648,13 +650,22 @@ fn solve(rest: &[String]) -> Result<String, Fail> {
         }
         Ok(())
     };
+    // SMT-LIB continues after an individual command error. Preserve the
+    // transcript and let batch callers detect any rejected command.
+    let finish = |out, errors| {
+        if errors == 0 {
+            Ok(out)
+        } else {
+            Err(Fail::Report(out))
+        }
+    };
     if path != "-" {
         // A file: checked whole before any command runs.
         let src = read(path)?;
         let mut out = String::new();
         session.script(&src, &mut out).map_err(fail)?;
         save(&session)?;
-        return Ok(out);
+        return finish(out, session.summary().errors);
     }
     // Standard input: each command answered as it arrives, for a program on the other end
     // of a pipe that reads an answer before it writes the next command.
@@ -683,7 +694,7 @@ fn solve(rest: &[String]) -> Result<String, Fail> {
     if session.pending() {
         return Err(Fail::Err(2, "-: the input ends inside a command".into()));
     }
-    Ok(String::new())
+    finish(String::new(), session.summary().errors)
 }
 
 fn lean_rules(rest: &[String]) -> Result<String, Fail> {

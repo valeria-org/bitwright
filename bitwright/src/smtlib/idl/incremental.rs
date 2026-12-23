@@ -169,6 +169,33 @@ impl Graph {
     }
 }
 
+/// Reuse the difference search for a private, already encoded candidate.
+/// Only affirmative answers transfer back to the caller, which checks
+/// all original rows against the resulting point.
+pub(in super::super) fn candidate(
+    sat: &mut sat::Solver,
+    edges: &[Option<Edge>],
+    n: usize,
+    work: &mut Work<'_>,
+    max_conflicts: u64,
+) -> Option<(Vec<i128>, Vec<bool>)> {
+    let mut graph = Graph::new(vec![0; n], &[]);
+    let bits = match run(&mut graph, sat, edges, work, max_conflicts) {
+        Ok(answer) => answer?,
+        Err(Unknown::Budget { .. }) => {
+            // A final batch might exceed the local propagation budget.
+            work.propagations = work.limit;
+            return None;
+        }
+        Err(_) => return None,
+    };
+    let origin = graph.values[0];
+    for x in &mut graph.values {
+        *x -= origin;
+    }
+    Some((graph.values, bits))
+}
+
 pub(super) fn solve(
     p: &Problem,
     first: Vec<i128>,

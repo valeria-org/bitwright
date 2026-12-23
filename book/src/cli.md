@@ -6,6 +6,12 @@ and the other commands for rule authors. Reports go to standard output
 error. A command exits with 0 on success, 1 when a check fails (or `lint` finds errors), and 2
 on bad usage or unreadable input. `--` ends the options, for an expression starting with `-`.
 
+`bitwright solve` continues after a rejected SMT-LIB command and prints its
+`(error …)` response in order. A later `sat` answer applies only to the
+accepted assertions. The process exits with status 1 if any command failed,
+including in a session read from standard input. A valid `unknown` answer
+alone leaves the status at 0.
+
 | Command | What it does |
 |-|-|
 | `bitwright check rules.bwr` | Checks every rule's soundness and examples; exits 1 unless every rule is sound and every example holds. `--thorough` checks more widths and bits exhaustively; `--prove` also proves each rule with the native prover at widths too wide to enumerate (8, 32 and 64; binary16, 32 and 64); `--ledger out.proof` writes the proof ledger; `--against rules.bwr.proof` compares with an existing ledger. |
@@ -108,12 +114,17 @@ assumptions, `simplify` lists all of them as possible dependencies. If the proof
 undecided, standard error names the candidate and the command keeps the simplifier's result
 and exit code.
 
+For example, shifting one factor before multiplication gives the same low byte as
+shifting the product. The solver can prove this directly. In the example below, the
+second shift count changes only when both results are zero. Checking this extra
+condition requires search.
+
 ```text
-$ bitwright simplify --width 8 --synth -- '((x << z) * y) ^ ((x * y) << z)'
+$ bitwright simplify --width 8 --synth -- '((x << z) * y) ^ ((x * y) << (z | (z >>u 3)))'
 0:8
-$ bitwright simplify --width 8 --synth --synth-conflicts 1 -- '((x << z) * y) ^ ((x * y) << z)'
-note: synthesis left `0:8` unproved: its proof ran out of the budget (conflicts: 1, propagations: 107); a larger --synth-conflicts or --synth-propagations may prove it
-(x << z) * y ^ x * y << z
+$ bitwright simplify --width 8 --synth --synth-conflicts 1 -- '((x << z) * y) ^ ((x * y) << (z | (z >>u 3)))'
+note: synthesis left `0:8` unproved: its proof ran out of the budget (conflicts: 1, propagations: 151); a larger --synth-conflicts or --synth-propagations may prove it
+(x << z) * y ^ x * y << (z >>u 3 | z)
 ```
 
 On a large input, where each proof is a large circuit, `--synth-propagations` (in the tens of
