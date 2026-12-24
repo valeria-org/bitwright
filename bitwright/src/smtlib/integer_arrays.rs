@@ -152,12 +152,101 @@ impl Theory {
     pub(in crate::smtlib) fn has_arrays(&self) -> bool {
         self.arrays.is_some()
     }
+    /// Whether a model of the numbers alone says too little. A read is a fresh number until it
+    /// is compared with its array, also where that is made of constants and stores only.
     pub(in crate::smtlib) fn needs_interpretation(&self) -> bool {
         self.applications() != 0
-            || self
-                .arrays
-                .as_ref()
-                .is_some_and(|a| !a.bases.is_empty() || !a.equations.is_empty())
+            || self.arrays.as_ref().is_some_and(|a| {
+                !a.bases.is_empty() || !a.cells.is_empty() || !a.equations.is_empty()
+            })
+    }
+
+    /// The element of an array in the model, read off its definition. This shares nothing with
+    /// the construction of the model.
+    fn element(
+        &self,
+        cx: &mut Context,
+        solver: &Solver,
+        mut id: u32,
+        at: Number,
+        work: &mut Work<'_>,
+    ) -> Result<Option<Number>, Unknown> {
+        let a = self.arrays();
+        loop {
+            work.step()?;
+            let term = &a.terms[id as usize];
+            id = match &term.op {
+                Op::Base(b) => return Ok(a.model.get(*b).map(|m| m.get(at))),
+                Op::Constant => return self.integer(term.default).map(Some).map_err(unsupported),
+                Op::Literal(m) => return Ok(Some(m.get(at))),
+                Op::Store(_, i, v) if self.integer(*i).map_err(unsupported)? == at => {
+                    return self.integer(*v).map(Some).map_err(unsupported);
+                }
+                Op::Store(base, ..) => *base,
+                Op::Choice(c, t, f) => {
+                    if self.boolean(cx, solver, *c).map_err(unsupported)? {
+                        *t
+                    } else {
+                        *f
+                    }
+                }
+            };
+        }
+    }
+
+    /// The last test of a satisfying answer with arrays, whichever way it was found: in the model
+    /// every comparison has the truth value the assertions were evaluated with, every read
+    /// gives the element of its array, and every equation of arrays holds or fails as it says.
+    pub(in crate::smtlib) fn arrays_hold(
+        &self,
+        cx: &mut Context,
+        solver: &Solver,
+        assumptions: &[Expr],
+        work: &mut Work<'_>,
+    ) -> Result<bool, Unknown> {
+        let Some(a) = &self.arrays else {
+            return Ok(true);
+        };
+        if a.cells.is_empty() && a.equations.is_empty() {
+            return Ok(true);
+        }
+        let mut ps = solver.assertions().to_vec();
+        ps.extend_from_slice(assumptions);
+        let mut atoms = Vec::new();
+        let mut expected = Vec::new();
+        for id in cx.symbols_in(&ps).map_err(unsupported)? {
+            work.step()?;
+            if let Some(&i) = self.by_symbol.get(&id) {
+                let (atom, symbol, _) = &self.atoms[i];
+                atoms.push(*symbol);
+                expected.push(self.model_atom(atom).map_err(unsupported)?);
+            }
+        }
+        if !atoms.is_empty() {
+            let Some(values) = solver.values(cx, &atoms).map_err(unsupported)? else {
+                return Ok(false);
+            };
+            if values.iter().zip(expected).any(|(v, b)| v.is_zero() == b) {
+                return Ok(false);
+            }
+        }
+        for c in &a.cells {
+            let at = self.integer(c.index).map_err(unsupported)?;
+            let value = self.integer(c.value).map_err(unsupported)?;
+            if self.element(cx, solver, c.array, at, work)? != Some(value) {
+                return Ok(false);
+            }
+        }
+        for &(x, y, eq) in &a.equations {
+            work.step()?;
+            let left = self.array_value(cx, solver, x).map_err(unsupported)?;
+            let right = self.array_value(cx, solver, y).map_err(unsupported)?;
+            work.charge(left.cells.len() + right.cells.len())?;
+            if (left == right) != self.boolean(cx, solver, eq).map_err(unsupported)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
     fn arrays(&self) -> &Arrays {
         self.arrays.as_deref().expect("integer arrays")

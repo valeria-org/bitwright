@@ -309,4 +309,31 @@ mod sessions {
         assert_eq!(out, "sat\nunsat\nsat\nunsat\nsat\nsat\n");
         Ok(())
     }
+
+    /// With no array variable and no equation left there is still a read to interpret.
+    #[test]
+    fn reads_of_constant_and_stored_arrays_are_interpreted() -> Result<(), Error> {
+        let out = run("(set-logic QF_ALIA)
+            (declare-const z Int) (declare-const a Int) (declare-const p Bool)
+            (define-fun f ((y Int)) (Array Int Int) (store ((as const (Array Int Int)) 0) y 2))
+            (push 1) (assert (= a z))
+            (assert (distinct (select (store ((as const (Array Int Int)) 0) z 2) a) 2))
+            (check-sat) (pop 1)
+            (push 1) (assert (= (f z) (f z))) (assert (= a z))
+            (assert (distinct (select (f z) a) 2)) (check-sat) (pop 1)
+            (push 1) (assert (= (select (f z) a) 1)) (check-sat) (pop 1)
+            (push 1) (assert (distinct (select (f z) a) 0)) (assert (< a z)) (check-sat) (pop 1)
+            (push 1)
+            (assert (= (select (ite p (f z) (f (+ z 1))) a) 2)) (assert (not p)) (assert (= z 4))
+            (check-sat) (get-value (a (select (f z) a) (f 5))) (pop 1)
+            (check-sat-assuming ((= (select (f z) a) 2))) (get-value ((- a z)))
+            (check-sat-assuming ((= (select (f z) a) 2) (distinct a z)))")?;
+        assert_eq!(
+            out,
+            "unsat\nunsat\nunsat\nunsat\nsat\n\
+             ((a 5) ((select (f z) a) 0) ((f 5) (store ((as const (Array Int Int)) 0) 5 2)))\n\
+             sat\n(((- a z) 0))\nunsat\n"
+        );
+        Ok(())
+    }
 }

@@ -1228,11 +1228,24 @@ impl<'a> Session<'a> {
         if self.objectives.is_empty() {
             let status = if let Some(theory) = &mut self.env.arithmetic {
                 let mut work = Work::new(self.solver.config().prove.max_propagations, deadline);
-                if !theory.needs_interpretation() {
+                let status = if !theory.needs_interpretation() {
                     theory.check(self.cx, &mut self.solver, assumptions, &mut work)?
                 } else {
                     work.refine(theory);
                     self.check_functions(assumptions, &mut work)
+                };
+                let theory = self.env.arithmetic.as_ref().expect("arithmetic");
+                if status == Status::Sat {
+                    use crate::prove::Unknown;
+                    match theory.arrays_hold(self.cx, &self.solver, assumptions, &mut work) {
+                        Ok(true) => status,
+                        Ok(false) => self.solver.arithmetic_unknown(Unknown::Unsupported(
+                            "an array model that does not replay".into(),
+                        )),
+                        Err(why) => self.solver.arithmetic_unknown(why),
+                    }
+                } else {
+                    status
                 }
             } else {
                 self.solver.check_within(self.cx, assumptions, deadline)?

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.56.1
+
+- Fix false `Proved` answers and wrong constants under assumptions ([#64](https://github.com/valeria-org/bitwright/issues/64)). When the assumptions reduced a difference to a single symbol of more than 16 bits, the MBA constant sweep took the symbol for a constant. This affected `prove::valid_under` and `Engine::run` with assumptions while the sweep was on, as it is by default. Rerun affected proofs.
+- Fix wrong `sat` answers in `QF_ALIA` and `QF_AUFLIA` when every array was built from constants and stores. Reads of such arrays were never compared with their contents. Sessions now check every array read and equation in a model before they answer `sat`.
+
 ## 0.56.0
 
 - **CLI behavior change.** `bitwright solve` now exits with status 1 if the session rejected any command. The transcript still contains the error and the results of later commands. An `unknown` answer alone leaves the status at 0.

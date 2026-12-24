@@ -3094,7 +3094,8 @@ const FRONTIER_STEPS: usize = 256;
 /// place whose operands add the fewest bits first), while that adds no bits or leaves the
 /// cut within the limit: the values the root takes over a cut nearer the symbols are among
 /// those it takes over one above it, so the deepest cut that can be enumerated decides the
-/// most. `mark` is scratch.
+/// most. `None` for a root with no operands: nothing below it could stand for its values.
+/// `mark` is scratch.
 fn frontier(below: &[Placed], demand: &[u64], mark: &mut Vec<u32>) -> Option<Vec<(u32, u64)>> {
     let n = below.len();
     let root = n.checked_sub(1)?;
@@ -3102,7 +3103,10 @@ fn frontier(below: &[Placed], demand: &[u64], mark: &mut Vec<u32>) -> Option<Vec
     mark.clear();
     mark.resize(n, 0);
     let bits = |p: usize| demand[p].count_ones() as i64;
-    let leaf = |p: usize| matches!(below[p].0.op, OpCode::Sym | OpCode::Const);
+    let leaf = |p: usize| below[p].0.op.arity() == 0;
+    if leaf(root) {
+        return None;
+    }
     let mut front: Vec<usize> = Vec::new();
     let mut total = 0i64;
     // Moves the cut below `p`: the bits that adds.
