@@ -27,7 +27,7 @@
 use crate::engine::Deadline;
 use crate::error::Error;
 use crate::expr::{Context, Expr, OpCode};
-use crate::hash::IdMap;
+use crate::hash::{IdMap, IdSet};
 use crate::ops::{BinOp, CmpOp, UnOp};
 use crate::{BitVec, SymbolKey, Width};
 
@@ -1627,6 +1627,29 @@ fn decided(
     None
 }
 
+/// The fewest constant-arm `Select` nodes of a bit-table hash guard.
+const MIN_TABLES: usize = 4;
+
+/// Whether the nodes below `roots` include [`MIN_TABLES`] constant-arm `Select` nodes.
+fn reads_tables(cx: &Context, roots: &[u32]) -> bool {
+    let select = |id: &u32| cx.meta[*id as usize].ops & (1 << OpCode::Select as u32) != 0;
+    let mut seen: IdSet<u32> = IdSet::default();
+    let mut stack: Vec<u32> = roots.iter().copied().filter(select).collect();
+    let mut tables = 0;
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let n = cx.node(id);
+        tables += usize::from(n.op == OpCode::Select && cx.is_const(n.b) && cx.is_const(n.c));
+        if tables >= MIN_TABLES {
+            return true;
+        }
+        stack.extend(n.children().filter(select));
+    }
+    false
+}
+
 /// Cheap structural pre-screen: returns `true` only if `root` contains at least 4 constant-arm
 /// `Select` nodes and at least one `Eq`/`Ne` comparison (the universal signature of bit-table
 /// hash guards). Avoids touching ordinary DAGs without bit tables.
@@ -1652,7 +1675,7 @@ pub(crate) fn reads_guard_shape(cx: &Context, root: u32) -> bool {
             }
             _ => {}
         }
-        if has_eq && tables >= 4 {
+        if has_eq && tables >= MIN_TABLES {
             return true;
         }
         for c in n.children() {
@@ -1661,7 +1684,7 @@ pub(crate) fn reads_guard_shape(cx: &Context, root: u32) -> bool {
             }
         }
     }
-    has_eq && tables >= 4
+    has_eq && tables >= MIN_TABLES
 }
 
 /// Decides a single 1-bit bit-table hash guard `guard`, returning its exact preimage set over
@@ -1865,6 +1888,12 @@ pub(crate) fn solve_assertions(
     deadline: Option<Deadline<'_>>,
 ) -> Result<SolveOutcome, Error> {
     if max_bits == 0 || preds.is_empty() {
+        return Ok(SolveOutcome::Unknown);
+    }
+    // No assertion has the shape unless all of them together have its tables: one walk of what
+    // they share, where asking each alone walks it for every one.
+    let ids = cx.ids(preds)?;
+    if !reads_tables(cx, &ids) {
         return Ok(SolveOutcome::Unknown);
     }
     let mut a = Analysis::default();

@@ -5,7 +5,7 @@ use super::{BitVec, FpFormat, Frame, RoundingMode, Wide, frame::Big, soft};
 use std::cmp::Ordering;
 use std::fmt;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct Rational {
     negative: bool,
     num: Wide,

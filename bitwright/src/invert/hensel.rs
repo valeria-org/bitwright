@@ -16,7 +16,7 @@ use super::mul_inverse;
 use crate::error::Error;
 use crate::expr::{Context, Expr, OpCode};
 use crate::facts::KnownBits;
-use crate::hash::IdMap;
+use crate::hash::{IdMap, IdSet};
 use crate::ops::{BinOp, UnOp};
 use crate::value::wide::{self, Limbs, MAX_LIMBS};
 use crate::{BitVec, SymbolKey, Width};
@@ -448,10 +448,18 @@ type ConeAnalysis = (IdMap<u32, NodeCausal>, IdMap<u32, BitVec>);
 
 /// Computes `NodeCausal` and constant values for symbol-free subexpressions over `cone`.
 fn analyze_cone(cx: &Context, cone: &[u32]) -> Result<ConeAnalysis, Error> {
-    let mut info: IdMap<u32, NodeCausal> = IdMap::default();
-    let mut consts: IdMap<u32, BitVec> = IdMap::default();
-    info.reserve(cone.len());
+    let mut analysis = ConeAnalysis::default();
+    analysis.0.reserve(cone.len());
+    extend_analysis(cx, cone, &mut analysis)?;
+    Ok(analysis)
+}
 
+/// Adds the nodes of `cone` to `analysis`, which holds every operand of theirs outside it.
+fn extend_analysis(
+    cx: &Context,
+    cone: &[u32],
+    (info, consts): &mut ConeAnalysis,
+) -> Result<(), Error> {
     for &id in cone {
         let n = cx.node(id);
         let w = n.width;
@@ -567,8 +575,8 @@ fn analyze_cone(cx: &Context, cone: &[u32]) -> Result<ConeAnalysis, Error> {
             OpCode::Eq | OpCode::Ne => {
                 let wu = cx.wid(n.a);
                 if (wu == 1 && ca() == 1 && cb() == 1)
-                    || bit0_pinned_vs_const(cx, n.a, n.b, &info, &consts)
-                    || bit0_pinned_vs_const(cx, n.b, n.a, &info, &consts)
+                    || bit0_pinned_vs_const(cx, n.a, n.b, info, consts)
+                    || bit0_pinned_vs_const(cx, n.b, n.a, info, consts)
                 {
                     1
                 } else {
@@ -587,7 +595,7 @@ fn analyze_cone(cx: &Context, cone: &[u32]) -> Result<ConeAnalysis, Error> {
         );
     }
 
-    Ok((info, consts))
+    Ok(())
 }
 
 /// Whether `u` depends at most on symbol bit 0 (via `& 1` or `| ~1`) and `v` is symbol-free.
@@ -644,14 +652,33 @@ fn classify_system(
 ) -> Result<ClassifyResult, Error> {
     let mut causal_eqs = Vec::new();
     let mut side_filters = Vec::new();
+    // What a node is does not depend on the literal it is read for: each is analyzed once.
+    let mut analysis = ConeAnalysis::default();
+    let mut fresh = Vec::new();
+    let mut met: IdSet<u32> = IdSet::default();
+    let mut stack = Vec::new();
 
     for &(lit_id, want) in flat {
-        let Some(cone) = collect_cone_bounded(cx, &[lit_id], scan_cap) else {
+        // (A tree within the cap is a DAG within it.)
+        if cx.meta[lit_id as usize].tree as usize > scan_cap
+            && collect_cone_bounded(cx, &[lit_id], scan_cap).is_none()
+        {
             side_filters.push((lit_id, want));
             continue;
-        };
-        let (info, consts) = analyze_cone(cx, &cone)?;
-        match classify_one_literal(cx, lit_id, want, &info, &consts, &mut causal_eqs) {
+        }
+        fresh.clear();
+        met.clear();
+        stack.push(lit_id);
+        while let Some(id) = stack.pop() {
+            if !analysis.0.contains_key(&id) && met.insert(id) {
+                fresh.push(id);
+                stack.extend(cx.node(id).children());
+            }
+        }
+        fresh.sort_unstable();
+        extend_analysis(cx, &fresh, &mut analysis)?;
+        let (info, consts) = &analysis;
+        match classify_one_literal(cx, lit_id, want, info, consts, &mut causal_eqs) {
             LitStatus::Unsat => return Ok(ClassifyResult::Unsat),
             LitStatus::Causal => {}
             LitStatus::NeedsSideFilter => side_filters.push((lit_id, want)),

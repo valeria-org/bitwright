@@ -1,7 +1,7 @@
 //! Quantifier-free monomorphic free datatypes. Sorts, terms and models
 //! live only in a session that explicitly selected QF_DT or QF_UFDT.
 
-use super::{Context, Deadline, Error, Session, Solver, Status, Sx, Symbol};
+use super::{Context, Deadline, Error, Scope, Session, Solver, Status, Sx, Symbol};
 use crate::prove::Unknown;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;

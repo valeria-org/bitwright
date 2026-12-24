@@ -562,10 +562,12 @@ fn conjuncts(cx: &Context, n: u32) -> Option<Vec<u32>> {
         if node.op == OpCode::And {
             stack.push(node.b);
             stack.push(node.a);
-        } else {
-            if out.len() == MAX_TESTS {
+            // Each waiting node holds a conjunct. Counting them ends the walk down a long
+            // chain here, not at its first leaf: the chain is asked about at every link.
+            if out.len() + stack.len() > MAX_TESTS {
                 return None;
             }
+        } else {
             out.push(t);
         }
     }

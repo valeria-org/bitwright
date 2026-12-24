@@ -5,7 +5,8 @@
 use bitwright::engine::{Engine, Run, Strategy};
 use bitwright::prove::{Config, Outcome, valid_under};
 use bitwright::{
-    Assumptions, BinOp, BitVec, CmpOp, Context, Error, Expr, FnEnv, SymbolKey, UnOp, Width,
+    Assumptions, BinOp, BitVec, CmpOp, Context, Error, Expr, FnEnv, KnownBits, SymbolKey, UnOp,
+    Width,
 };
 
 struct Rng(u64);
@@ -58,6 +59,57 @@ fn a_symbol_left_by_the_assumptions_is_no_constant() -> Result<(), Error> {
         let never = cx.ne(sum, k)?;
         let out = valid_under(&mut cx, never, Some(&given), &Config::default())?;
         assert!(matches!(out, Outcome::Refuted(_)), "{bits}: {out:?}");
+    }
+    Ok(())
+}
+
+/// A symbol declared after the assumptions were made has them propagated again, with other
+/// work than before.
+#[test]
+fn a_late_declaration_only_adds_to_the_assumptions() -> Result<(), Error> {
+    let w = Width::W8;
+    let mut cx = Context::new();
+    let mut e = cx.symbol("q", w)?;
+    let (q, d) = (e, cx.symbol("d", w)?);
+    for i in 0..18 {
+        let k = cx.constant_u64(w, 2 * i + 65)?;
+        e = cx.mul(e, k)?;
+        e = cx.add(e, d)?;
+        e = cx.xor(e, q)?;
+    }
+    let [x, y, z] = ["x", "y", "z"].map(|n| cx.symbol(n, w).unwrap());
+    let [three, five, nine] = [3, 5, 9].map(|v| cx.constant_u64(w, v).unwrap());
+    let mut given = Assumptions::new();
+    for c in [cx.ne(e, nine)?, cx.eq(x, three)?] {
+        given.assume_true(&mut cx, c)?;
+    }
+    let high = BitVec::wrapping_from_u64(w, 0x80);
+    cx.declare_known(d, KnownBits::new(high, BitVec::zero(w)).unwrap())?;
+    // `v` with `o` added and taken away again.
+    let hidden = |cx: &mut Context, v: Expr, o: Expr| -> Result<Expr, Error> {
+        let mut e = v;
+        for _ in 0..3 {
+            let (both, either) = (cx.and(e, o)?, cx.or(e, o)?);
+            let sum = cx.add(both, either)?;
+            e = cx.sub(sum, o)?;
+        }
+        Ok(e)
+    };
+    let (hy, hz) = (hidden(&mut cx, y, z)?, hidden(&mut cx, z, y)?);
+    let (u1, u2, u3) = (cx.ult(x, five)?, cx.eq(hy, three)?, cx.eq(hz, five)?);
+    let two = cx.and(u1, u2)?;
+    let all = cx.and(two, u3)?;
+    let claim = cx.not(all)?;
+    for early in [true, false] {
+        let mut cfg = Config::default();
+        if !early {
+            cfg = cfg
+                .with_early_enumeration_bits(0)
+                .with_enumeration_work(0)
+                .with_samples(0);
+        }
+        let out = valid_under(&mut cx, claim, Some(&given), &cfg)?;
+        assert!(matches!(out, Outcome::Refuted(_)), "{out:?}");
     }
     Ok(())
 }

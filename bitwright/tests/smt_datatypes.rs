@@ -961,3 +961,40 @@ fn constructor_injectivity_and_boolean_results_survive_alias_reuse() -> Result<(
     );
     Ok(())
 }
+
+/// Terms nest on the heap: a thread with little stack reads and answers every way of nesting.
+#[test]
+fn deep_terms_need_no_stack() {
+    let n = 1_000;
+    let cases = [
+        ("(cons true ", ")", "sat"),
+        ("(tl (cons p ", "))", "sat"),
+        ("(ite p x (cons false ", "))", "sat"),
+        ("(let ((x (cons p x))) ", ")", "unsat"),
+        ("(cons p (let ((x ", ")) x))", "unsat"),
+        ("(match x ((nil nil) ((cons h x) ", ")))", "sat"),
+        (
+            "(cons p (match ",
+            " ((nil nil) ((cons h t) (cons h t)))))",
+            "unsat",
+        ),
+        ("(cons p (! ", " :weight 1))", "unsat"),
+    ];
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(move || {
+            for (open, close, want) in cases {
+                // In the second question the term is one `cons` or more above `x` itself.
+                let script = format!(
+                    "{LIST}(declare-const p Bool)(assert (= {} {}x{}))(check-sat)",
+                    if want == "sat" { "y" } else { "x" },
+                    open.repeat(n),
+                    close.repeat(n)
+                );
+                assert_eq!(run(&script).unwrap().trim(), want, "{open}");
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

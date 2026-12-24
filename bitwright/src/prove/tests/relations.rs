@@ -206,8 +206,12 @@ fn large_signed_equality_components_retain_checked_models_and_proof_prefixes() {
     assert!(question.stats().learned > 0);
     let search = question.search.as_ref().unwrap();
     // Every lemma preprocessing offered was confirmed by propagation.
-    assert_eq!(search.solver.rejected_lemmas, 0);
-    drup::check_prefix(&search.cnf.clauses, search.solver.proof_steps().unwrap()).unwrap();
+    assert_eq!(search.solver.own.rejected_lemmas, 0);
+    drup::check_prefix(
+        &search.cnf.clauses,
+        search.solver.own.proof_steps().unwrap(),
+    )
+    .unwrap();
     let Outcome::Refuted(model) = question.solve(&mut cx, Limits::conflicts(100)).unwrap() else {
         panic!("a long acyclic signed equality chain is satisfiable");
     };
@@ -236,9 +240,9 @@ fn root_conditioned_aliases_have_checked_proof_prefixes_without_extra_premises()
         let mut question = Question::valid(&mut cx, claim, &raw()).unwrap();
         let search = question.search.as_ref().unwrap();
         // Every lemma preprocessing offered was confirmed by propagation.
-        assert_eq!(search.solver.rejected_lemmas, 0);
-        assert!(search.solver.num_learnts() > 0);
-        let proof = search.solver.proof_steps().unwrap();
+        assert_eq!(search.solver.own.rejected_lemmas, 0);
+        assert!(search.solver.own.num_learnts() > 0);
+        let proof = search.solver.own.proof_steps().unwrap();
         assert!(!proof.is_empty());
         drup::check_prefix(&search.cnf.clauses, proof).unwrap();
         // Strengthening is logged as derivation, not included in the question's premises.
@@ -273,8 +277,12 @@ fn contradictory_masked_parity_cycles_prove_without_sat_conflicts() {
             let mut question = Question::valid(&mut cx, claim, &cfg).unwrap();
             let search = question.search.as_ref().unwrap();
             // Every lemma preprocessing offered was confirmed by propagation.
-            assert_eq!(search.solver.rejected_lemmas, 0);
-            drup::check_prefix(&search.cnf.clauses, search.solver.proof_steps().unwrap()).unwrap();
+            assert_eq!(search.solver.own.rejected_lemmas, 0);
+            drup::check_prefix(
+                &search.cnf.clauses,
+                search.solver.own.proof_steps().unwrap(),
+            )
+            .unwrap();
             let Outcome::Proved(Some(cert)) =
                 question.solve(&mut cx, Limits::conflicts(0)).unwrap()
             else {
@@ -301,8 +309,12 @@ fn one_bits_of_or_targets_require_coverage_instead_of_forcing_each_term() {
     assert_eq!(question.stats().learned, 0);
     let search = question.search.as_ref().unwrap();
     // Every lemma preprocessing offered was confirmed by propagation.
-    assert_eq!(search.solver.rejected_lemmas, 0);
-    drup::check_prefix(&search.cnf.clauses, search.solver.proof_steps().unwrap()).unwrap();
+    assert_eq!(search.solver.own.rejected_lemmas, 0);
+    drup::check_prefix(
+        &search.cnf.clauses,
+        search.solver.own.proof_steps().unwrap(),
+    )
+    .unwrap();
     let Outcome::Refuted(model) = question.solve(&mut cx, Limits::conflicts(100)).unwrap() else {
         panic!("coverage can be satisfied")
     };
@@ -407,8 +419,12 @@ fn signed_relations_agree_with_brute_force_and_all_derivations_check() {
                 Question::valid(&mut cx, claim, &raw().with_relational_lemmas(lemmas)).unwrap();
             let search = question.search.as_ref().unwrap();
             // Every lemma preprocessing offered was confirmed by propagation.
-            assert_eq!(search.solver.rejected_lemmas, 0);
-            drup::check_prefix(&search.cnf.clauses, search.solver.proof_steps().unwrap()).unwrap();
+            assert_eq!(search.solver.own.rejected_lemmas, 0);
+            drup::check_prefix(
+                &search.cnf.clauses,
+                search.solver.own.proof_steps().unwrap(),
+            )
+            .unwrap();
             match question.solve(&mut cx, Limits::conflicts(100)).unwrap() {
                 Outcome::Refuted(model) => {
                     assert!(expected_sat);

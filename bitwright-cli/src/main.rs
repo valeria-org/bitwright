@@ -39,7 +39,7 @@ commands:
         the script asks, `(error ...)` for a command that fails.
         Keep processing commands and exit 1 if any failed. An unknown answer is valid.
         --conflicts sets the search budget (default 1,000,000). --gates limits its circuit
-        (default 4,000,000).
+        (default 16,000,000).
         --no-simplify disables the prover's simplifier. Model probes can still answer.
         --no-quick disables the preliminary search. --quick-conflicts sets that search's
         budget (default 1,000). --timeout answers `unknown` for a check
@@ -533,7 +533,10 @@ fn solve(rest: &[String]) -> Result<String, Fail> {
         ],
     )?;
     let path = a.one("script")?;
+    // A script is all this process runs, so its circuits may take the memory (about 150 bytes a
+    // gate) that a library leaves to its host.
     let mut prover = bitwright::prove::Config::default()
+        .with_max_nodes(16_000_000)
         .with_simplify(!a.flag("no-simplify"))
         .with_strict(a.flag("strict"))
         .with_proved_words(a.flag("proved-words"))

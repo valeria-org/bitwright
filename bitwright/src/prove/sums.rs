@@ -418,13 +418,23 @@ impl Norm<'_> {
         if let Some(&h) = self.heights.get(&x) {
             return h;
         }
-        let n = self.cx.node(x);
-        let mut h = 0;
-        for c in n.children() {
-            h = h.max(self.height(c) + 1);
+        // Operands first, on a list of its own: a term nests deeper than a thread's stack.
+        let mut todo = vec![x];
+        while let Some(&y) = todo.last() {
+            let below = todo.len();
+            let mut h = 0;
+            for c in self.cx.node(y).children() {
+                match self.heights.get(&c) {
+                    Some(&hc) => h = h.max(hc + 1),
+                    None => todo.push(c),
+                }
+            }
+            if todo.len() == below {
+                self.heights.insert(y, h);
+                todo.pop();
+            }
         }
-        self.heights.insert(x, h);
-        h
+        self.heights[&x]
     }
 
     /// Whether `x` is a sum a form flattens.

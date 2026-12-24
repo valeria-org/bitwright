@@ -280,13 +280,357 @@ fn long_let_chains_import() {
             cx.eval(&[want], &env).unwrap()
         );
     }
-    // Nesting in a binding still counts.
-    let deep = format!(
-        "(declare-const x (_ BitVec 8)) (define-fun a () (_ BitVec 8) {}x{})",
-        "(let ((t ".repeat(1000),
-        ")) t)".repeat(1000)
+}
+
+/// Runs `f` with less stack than a thread gets by default.
+fn on_a_small_stack(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Every way of nesting reads on the heap, whatever the operators in between.
+#[test]
+fn nesting_is_limited_by_memory_not_by_the_stack() {
+    const N: usize = 100_000;
+    // The value of `n` levels at `x = 5`, `y = 9` and `p` true.
+    type Expected = fn(u64) -> u64;
+    let cases: [(&str, &str, Expected); 12] = [
+        ("(bvadd #x01 ", ")", |n| (5 + n) & 255),
+        ("(bvsub y (bvnot ", "))", |n| (5 + 10 * n) & 255),
+        ("(ite p ", " y)", |_| 5),
+        ("(ite (= x ", ") y x)", |n| if n % 2 == 1 { 9 } else { 5 }),
+        ("(let ((x (bvadd x y))) ", ")", |n| (5 + 9 * n) & 255),
+        ("(let ((t ", ")) (bvadd t y))", |n| (5 + 9 * n) & 255),
+        ("(up ", ")", |n| (5 + n) & 255),
+        ("(! ", " :weight 1)", |_| 5),
+        ("(! (bvadd ", " #x01) :note (a b) :other)", |n| {
+            (5 + n) & 255
+        }),
+        ("((_ rotate_left 1) ", ")", |n| {
+            u64::from(5u8.rotate_left((n % 8) as u32))
+        }),
+        ("(ite (and p (or false (= x ", "))) y x)", |n| {
+            if n % 2 == 1 { 9 } else { 5 }
+        }),
+        ("(ite (exists ((b Bool)) (and b (= x ", "))) y x)", |n| {
+            if n % 2 == 1 { 9 } else { 5 }
+        }),
+    ];
+    on_a_small_stack(move || {
+        for (open, close, want) in cases {
+            // Expanding a quantifier in a quantifier has a limit of its own.
+            let quantified = open.contains("exists");
+            for n in [1, 2, 3, if quantified { 8 } else { N }] {
+                let src = format!(
+                    "(declare-const x (_ BitVec 8)) (declare-const y (_ BitVec 8))
+                     (declare-const p Bool)
+                     (define-fun up ((x (_ BitVec 8))) (_ BitVec 8) (bvadd x #x01))
+                     (define-fun got () (_ BitVec 8) {}x{})",
+                    open.repeat(n),
+                    close.repeat(n)
+                );
+                let mut cx = Context::new();
+                let got = import(&mut cx, &src).unwrap().definition("got").unwrap();
+                let env: BTreeMap<SymbolKey, BitVec> = [("x", 8, 5), ("y", 8, 9), ("p", 1, 1)]
+                    .map(|(name, w, v)| {
+                        let w = Width::new(w).unwrap();
+                        (SymbolKey::from(name), BitVec::from_u64(w, v).unwrap())
+                    })
+                    .into();
+                let value = cx.eval(&[got], &env).unwrap()[0].to_u64();
+                assert_eq!(value, Some(want(n as u64)), "{n} of {open}");
+            }
+        }
+    });
+}
+
+/// Deep terms are also solved, printed and evaluated in a model.
+#[cfg(feature = "prove")]
+#[test]
+fn deep_queries_are_answered_on_a_small_stack() {
+    on_a_small_stack(|| {
+        for (open, close) in [
+            ("(bvadd #x01 ", ")"),
+            ("(bvxor y (bvadd x (bvnot ", ")))"),
+            ("(ite p (bvsub y ", ") #x07)"),
+            ("((_ rotate_left 1) (bvadd y ", "))"),
+        ] {
+            let n = 50_000;
+            let term = format!("{}x{}", open.repeat(n), close.repeat(n));
+            let script = format!(
+                "(declare-const x (_ BitVec 8)) (declare-const y (_ BitVec 8))
+                 (declare-const p Bool) (assert (! (= {term} #x07) :named deep))
+                 (check-sat) (get-value (deep (= {term} #x07)))"
+            );
+            let mut out = String::new();
+            run(
+                &mut Context::new(),
+                &script,
+                &crate::solve::Config::default(),
+                &mut out,
+            )
+            .unwrap();
+            assert!(out.starts_with("sat\n((deep true)"), "{out:.80}");
+            assert!(out.trim_end().ends_with("#x07) true))"), "{open}");
+        }
+    });
+}
+
+/// A body is read once for each tuple of argument values, in its own scope: a chain of
+/// definitions that each use the last twice costs its graph, not its tree.
+#[test]
+fn definitions_share_their_applications() {
+    let n = 300usize;
+    // `x` is the parameter, a local of the body, a global and a local of the caller.
+    let mut src = String::from(
+        "(declare-const x (_ BitVec 32)) (declare-const y (_ BitVec 32))
+         (define-fun f0 ((x (_ BitVec 32)) (z (_ BitVec 32))) (_ BitVec 32) (bvadd x (bvmul z y)))\n",
     );
-    assert!(import(&mut Context::new(), &deep).is_err());
+    for k in 1..=n {
+        src += &format!(
+            "(define-fun f{k} ((x (_ BitVec 32)) (z (_ BitVec 32))) (_ BitVec 32)
+               (let ((x (f{0} x z)) (y x))
+                 (bvadd (bvxor (f{0} y z) x) (let ((x (bvadd y #x00000001))) (f{0} x z)))))\n",
+            k - 1
+        );
+    }
+    src += &format!(
+        "(define-fun got () (_ BitVec 32) (let ((y (bvnot x)) (x y)) (f{n} x y)))
+         (define-fun same () (_ BitVec 32) (f{n} y (bvnot x)))"
+    );
+    let mut cx = Context::new();
+    let imp = import(&mut cx, &src).unwrap();
+    let got = imp.definition("got").unwrap();
+    assert_eq!(Some(got), imp.definition("same"));
+    // Each function is its predecessor one further on: `f0(x + n, z)`.
+    let want = cx
+        .parse(
+            &format!("y + {n} + ~x * y"),
+            &ParseOptions::width(Width::W32),
+        )
+        .unwrap();
+    let mut rng = Rng(7);
+    for _ in 0..20 {
+        let env = point(&mut cx, &[got, want], &mut rng);
+        let values = cx.eval(&[got, want], &env).unwrap();
+        assert_eq!(values[0], values[1]);
+    }
+}
+
+/// What a body asserts by being read belongs to the scope it was read in, and a name can be
+/// defined again once its scope has closed.
+#[cfg(feature = "prove")]
+#[test]
+fn shared_applications_follow_the_scopes() {
+    let answers = |script: &str| {
+        let mut out = String::new();
+        run(
+            &mut Context::new(),
+            script,
+            &crate::solve::Config::default(),
+            &mut out,
+        )
+        .unwrap();
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    // The function's result on wide vectors is a symbol, tied to the others by assertions
+    // made with it.
+    let decls = "(set-logic ALL) (declare-const a (_ BitVec 600)) (declare-const b (_ BitVec 600))
+         (declare-fun u ((_ BitVec 600)) (_ BitVec 8))
+         (define-fun f ((v (_ BitVec 600))) (_ BitVec 8) (u v))
+         (assert (= a b))";
+    assert_eq!(
+        answers(&format!(
+            "{decls} (push) (assert (= (f a) #x01)) (assert (= (f b) #x02)) (check-sat) (pop)
+             (assert (= (f a) #x03)) (check-sat)
+             (push) (assert (distinct (f b) (f a))) (check-sat) (pop)
+             (check-sat) (get-value ((f b)))"
+        )),
+        "unsat sat unsat sat (((f b) #x03))"
+    );
+    assert_eq!(
+        answers(
+            "(declare-const x (_ BitVec 8))
+             (push) (define-fun g ((x (_ BitVec 8))) (_ BitVec 8) (bvadd x #x01))
+             (assert (= (g x) #x05)) (check-sat) (get-value (x)) (pop)
+             (define-fun g ((x (_ BitVec 8))) (_ BitVec 8) (bvadd x #x02))
+             (assert (= (g x) #x05)) (check-sat) (get-value (x (g x) (! (g (g x)) :named l)))
+             (define-fun g ((x (_ BitVec 8))) (_ BitVec 8) x)
+             (get-value (l))"
+        ),
+        "sat ((x #x04)) sat ((x #x03) ((g x) #x05) ((! (g (g x)) :named l) #x07)) \
+         (error \"already declared (at bytes 378..379)\") ((l #x07))"
+    );
+}
+
+/// A command that fails while a function's body is read leaves the function usable.
+#[cfg(feature = "prove")]
+#[test]
+fn a_failed_application_can_be_read_again() {
+    let script = "(define-fun f ((a (_ BitVec 8))) (_ BitVec 8) y)
+        (define-fun g ((a (_ BitVec 8))) (_ BitVec 8) (f a))
+        (push 1) (declare-const y Bool)
+        (assert (= (f #x01) #x02)) (assert (= (g #x01) #x02)) (assert (= (g #x01) #x02)) (pop 1)
+        (assert (= (g #x01) #x02))
+        (declare-const y (_ BitVec 8)) (assert (= y #x01)) (check-sat)
+        (assert (= (g #x01) #x02)) (check-sat)";
+    let mut out = String::new();
+    run(
+        &mut Context::new(),
+        script,
+        &crate::solve::Config::default(),
+        &mut out,
+    )
+    .unwrap();
+    let ill_sorted = "(error \"the term does not have the declared sort (at bytes 0..1)\")\n";
+    assert_eq!(
+        out,
+        format!(
+            "{}(error \"undeclared symbol (at bytes 0..1)\")\nsat\nunsat\n",
+            ill_sorted.repeat(3)
+        )
+    );
+}
+
+/// Sorts nest like terms do, though only two levels of arrays mean anything here.
+#[test]
+fn deep_sorts_are_refused_without_a_stack() {
+    on_a_small_stack(|| {
+        let n = 200_000;
+        for (open, close) in [
+            ("(Array (_ BitVec 8) ", ")"),
+            ("(Array ", " (_ BitVec 8))"),
+            ("(Array Int ", ")"),
+            ("(Foo ", ")"),
+        ] {
+            let sort = format!("{}(_ BitVec 8){}", open.repeat(n), close.repeat(n));
+            for script in [
+                format!("(declare-const a {sort})"),
+                format!("(define-sort S () {sort})"),
+                format!("(declare-fun f ({sort}) Bool)"),
+                format!("(define-fun f ((x {sort})) Bool true)"),
+                format!("(assert (forall ((x {sort})) true))"),
+                format!("(assert (= ((as const {sort}) #x00) ((as const {sort}) #x00)))"),
+            ] {
+                assert!(import(&mut Context::new(), &script).is_err(), "{open}");
+            }
+        }
+    });
+}
+
+/// Constant arrays with one element and different index sorts are different arrays.
+/// Where a term failed to be a real constant says nothing about the next command, whose forms
+/// have the same numbers.
+#[test]
+fn real_constants_are_read_afresh_in_each_command() {
+    let sort = "(_ FloatingPoint 5 11)";
+    // As long as the terms before a constant are, one of its parts has the failed number.
+    for padding in 0..24 {
+        let sum = "(fp.add RNE ".repeat(padding) + "x" + &" x)".repeat(padding);
+        let script = format!(
+            "(declare-const x {sort}) (assert (fp.leq {sum} ((_ to_fp 5 11) RNE x)))
+             (assert (= x x)) (assert (fp.eq x ((_ to_fp 5 11) RNE (- (/ 1.0 2.0)))))
+             (assert (fp.eq (fp.neg x) ((_ to_fp 5 11) RNE (/ (+ 1.0 1.0) (* 2.0 2.0)))))"
+        );
+        let mut cx = Context::new();
+        let out = import(&mut cx, &script).unwrap();
+        assert_eq!(out.assertions.len(), 4, "{padding}");
+    }
+}
+
+#[test]
+fn constant_arrays_keep_their_index_sort() {
+    let script = "(declare-const i (_ BitVec 2)) (declare-const j (_ BitVec 3))
+        (assert (= (select ((as const (Array (_ BitVec 2) (_ BitVec 8))) #x00) i) #x00))
+        (assert (= (select ((as const (Array (_ BitVec 3) (_ BitVec 8))) #x00) j) #x00))
+        (assert (= (select (store ((as const (Array (_ BitVec 3) (_ BitVec 8))) #x00) j #x01) j)
+                   #x01))";
+    let mut cx = Context::new();
+    let out = import(&mut cx, script).unwrap();
+    assert_eq!(out.assertions.len(), 3);
+    assert!(out.assertions.iter().all(|&e| {
+        let v = cx.as_const(e).unwrap();
+        v.is_some_and(|v| !v.is_zero())
+    }));
+}
+
+/// Errors point where they always did, deep inside a script too.
+#[test]
+fn malformed_terms_are_reported_where_they_are() {
+    let refused = |src: &str| match import(&mut Context::new(), src) {
+        Err(crate::Error::Syntax(e)) => e.to_string(),
+        r => panic!("{r:?}"),
+    };
+    // `[…]` marks what the error is about.
+    let cases = [
+        ("[()]", "empty term"),
+        ("[zz]", "undeclared symbol"),
+        ("[(let ((a x)))]", "let takes bindings and a body"),
+        ("(let [y] x)", "expected let bindings"),
+        ("(let ((a x) [(b)]) x)", "expected (name term)"),
+        ("(let ((a x) (b [a])) x)", "undeclared symbol"),
+        ("(let (([#x00] x)) x)", "expected a symbol"),
+        ("[(ite (= x y) x)]", "wrong number of operands"),
+        ("[(ite (= x y) (ite zz) x x)]", "wrong number of operands"),
+        ("(ite [zz] x)", "undeclared symbol"),
+        ("(ite (= x y) [(ite zz x)] x)", "wrong number of operands"),
+        ("(bvadd x [(= x y)])", "expected a bit-vector"),
+        ("(bvadd x [(let ((x (= x y))) x)])", "expected a bit-vector"),
+        ("(bvadd x [(! (= x y) :named a)])", "expected a bit-vector"),
+        ("[(! x :named)]", ":named needs a name"),
+        ("(! x :named [y])", "already declared"),
+        (
+            "(let ((a x)) (! (bvnot [a]) :named b))",
+            "a named term must be closed",
+        ),
+        ("[((_ extract 8 0) x)]", "extract out of range"),
+        (
+            "[((_ extract 1 0) x y)]",
+            "an indexed operator takes one operand",
+        ),
+        (
+            "(ite (forall ((b Bool)) [x]) x x)",
+            "a quantified term must be Boolean",
+        ),
+        ("(f [(= x y)])", "the term does not have the declared sort"),
+        ("[(f x x)]", "wrong number of operands"),
+    ];
+    for depth in [0, 5_000] {
+        for (term, message) in cases {
+            let marked = format!(
+                "(declare-const x (_ BitVec 8)) (declare-const y (_ BitVec 8))
+                 (define-fun f ((x (_ BitVec 8))) (_ BitVec 8) x)
+                 (define-fun got () (_ BitVec 8) {}{term}{})",
+                "(let ((t #x00)) (bvnot ".repeat(depth),
+                "))".repeat(depth)
+            );
+            let (start, end) = (marked.find('[').unwrap(), marked.find(']').unwrap() - 1);
+            assert_eq!(
+                refused(&marked.replace(['[', ']'], "")),
+                format!("{message} (at bytes {start}..{end})"),
+                "{term} at depth {depth}"
+            );
+        }
+        let (open, close) = ("(not ".repeat(depth), ")".repeat(depth));
+        let src = format!("(assert {open}true{close}");
+        assert_eq!(
+            refused(&src),
+            format!("unbalanced '(' (at bytes 0..{})", src.len())
+        );
+        let src = format!("(assert {open}true{close}))");
+        assert_eq!(
+            refused(&src),
+            format!("unbalanced ')' (at bytes {}..{})", src.len() - 1, src.len())
+        );
+    }
+    // A body that would never end.
+    let endless = "(define-fun f ((x Bool)) Bool (not (f (not x)))) (assert (f true))";
+    let e = import(&mut Context::new(), endless).unwrap_err();
+    assert!(e.to_string().contains("defined by itself"), "{e}");
 }
 
 /// z3's rotations by a term, `ext_rotate_left` and `ext_rotate_right`, rotate by the count
@@ -368,13 +712,6 @@ fn import_rejects_what_it_does_not_model_without_panicking() {
         let mut cx = Context::new();
         assert!(import(&mut cx, src).is_err(), "{src}");
     }
-    // Nesting beyond the cap is refused, not a stack overflow.
-    let deep = format!(
-        "(declare-const x (_ BitVec 8)) (define-fun a () (_ BitVec 8) {}x{})",
-        "(bvnot ".repeat(100_000),
-        ")".repeat(100_000)
-    );
-    assert!(import(&mut Context::new(), &deep).is_err());
     // Mutations of a valid script: any result, never a panic.
     let mut cx = Context::new();
     let e = cx.parse(
@@ -2963,5 +3300,8 @@ fn boolean_spines_and_asserted_let_chains_import_iteratively() {
         "(and true (or false ".repeat(n),
         "))".repeat(n)
     );
-    assert!(import(&mut Context::new(), &deep).is_err());
+    assert_eq!(
+        import(&mut Context::new(), &deep).unwrap().assertions.len(),
+        1
+    );
 }

@@ -55,6 +55,7 @@ mod products;
 pub(crate) mod prop;
 pub(crate) mod read_eq;
 mod relations;
+pub(crate) mod relay;
 mod respelled;
 mod rule;
 pub(crate) mod sample_words;
@@ -152,6 +153,11 @@ pub struct Config {
     /// by one number. A simplification its budget stops keeps the rewrites it made, and the
     /// rest of the question is blasted as it stands; [`Stats::simplification`] says what was
     /// spent and which cap stopped it.
+    ///
+    /// A question of more than 1,024 nodes is given at most a quarter of the default at first,
+    /// and fewer node visits in proportion to its size: most of a large question is left as it
+    /// is by every pass, and the search is where it is decided. [`escalation`](Self::escalation)
+    /// has the rest.
     pub simplify_budget: crate::engine::Budget,
     /// Assignments of the symbols to evaluate before the search, 64 at a time
     /// (in batches of 64, selected by [`sample_mode`](Self::sample_mode)): a refutation that a fraction of
@@ -656,6 +662,8 @@ pub(crate) struct Env<'a> {
     pub(crate) opaque: u8,
     /// Guard preventing recursive SIMD lane-decomposition attempts.
     pub(crate) in_lane_proof: bool,
+    /// The solver that takes over a long search, if any.
+    pub(crate) handover: Option<&'a relay::Handover>,
 }
 
 impl Env<'static> {
@@ -667,9 +675,18 @@ impl Env<'static> {
             after: None,
             opaque: OPAQUE_DEPTH,
             in_lane_proof: false,
+            handover: None,
         }
     }
 }
+
+/// The units of a counterexample split further into conjuncts, and compared with each other for
+/// complements only a pair of them shows.
+const MAX_UNITS: usize = 192;
+
+/// The propagation work the units left by simplification may spend on the scope they are
+/// sampled under. Any prefix of them is a sound scope, and each stays a clause of the search.
+const MAX_UNIT_WORK: u64 = 1 << 17;
 
 /// Keep a single-bit read at the root of its simplification: a leading `Not` changes
 /// which word rewrites run before fuel runs out, but it need not be simplified itself.
@@ -1963,7 +1980,7 @@ impl<'c> Blaster<'c> {
 
 /// Where a SAT-solved question stands.
 struct Search {
-    solver: Solver,
+    solver: relay::Relay,
     cnf: Cnf,
     /// What the sweep cost ([`Config::sweeping`]), counted in the totals.
     swept: sweep::Work,
@@ -2027,6 +2044,8 @@ pub struct Question {
     sides: Option<Box<Sides>>,
     /// Concrete array model reconstructed alongside a refutation of an array formula.
     array_model: Option<crate::ArrayModel>,
+    /// Whether another solver took over the search.
+    handed_over: bool,
 }
 
 /// A question asked by the two sides of a check no search here decides
@@ -2059,6 +2078,36 @@ struct Escalation {
     selected_form: Option<(u32, u32)>,
     /// Cumulative counts, including preparation, at which the primary search can escalate.
     threshold: Limits,
+}
+
+/// The most nodes of a question that is simplified within the whole of its configured budget.
+const WHOLE_BUDGET_NODES: u32 = 1 << 10;
+
+/// `cfg` with a simplification budget in proportion to the size of `goal`.
+///
+/// A question of a few hundred nodes is hard for its arithmetic, which is what the simplifier
+/// is for, and the search of its circuit rarely is what takes the time. In a large one most
+/// nodes are left as they are by every phase, and the whole budget is spent on looking at them
+/// before the search has seen the question at all. So a large question has about one visit of
+/// each phase for each node, over a base that lets a question of a few thousand nodes converge,
+/// and never more than a quarter of the default budget. The work inside the passes is bounded
+/// by that quarter alone: a few nodes can need most of it (a feedback register written out,
+/// 5,400 nodes, folds in 10 million units at 70,000 visits).
+fn sized_config(cx: &mut Context, goal: u32, cfg: &Config) -> Result<Config, Error> {
+    // (A tree of so few nodes is not counted, which would leave its size for the simplifier to
+    // find for nothing: a question and its negation are to spend the same.)
+    if !cfg.simplify || cfg.certificate || cx.meta[goal as usize].tree <= WHOLE_BUDGET_NODES {
+        return Ok(*cfg);
+    }
+    let goal = cx.handle(goal);
+    let nodes = match cx.dag_size(&[goal], 1 << 16)? {
+        crate::Bounded::Exact(n) if n <= WHOLE_BUDGET_NODES => return Ok(*cfg),
+        crate::Bounded::Exact(n) | crate::Bounded::AtLeast(n) => u64::from(n),
+    };
+    let most = crate::engine::Budget::fuel(1 << 20);
+    let visits = ((1 << 18) + 16 * nodes).min(most.node_visits);
+    let budget = crate::engine::Budget::fuel(visits).with_pass_work(most.pass_work);
+    Ok(cfg.with_simplify_budget(cfg.simplify_budget.min(&budget)))
 }
 
 /// Limits for recovery, not another copy of every budget for each stage.
@@ -2169,6 +2218,7 @@ impl Question {
             after: None,
             opaque: OPAQUE_DEPTH,
             in_lane_proof: false,
+            handover: None,
         };
         Self::build(cx, p, assumptions, &[], cfg, env)
     }
@@ -2190,6 +2240,8 @@ impl Question {
             }
             .into());
         }
+        let (given, sized) = (cfg, sized_config(cx, pi, cfg)?);
+        let cfg = &sized;
         let mut q = Question {
             root: p,
             symbols: Vec::new(),
@@ -2201,6 +2253,7 @@ impl Question {
             guard: None,
             sides: None,
             array_model: None,
+            handed_over: false,
         };
         let decided = |mut q: Question, o: Outcome| {
             // A stopped walk can already have folded the last node. Check
@@ -3095,11 +3148,16 @@ impl Question {
                     // Re-extract any conjuncts from `r_goal_opt` to expose unit constraints and
                     // check pairwise complements with `f_units`.
                     let mut all_units = f_units;
+                    let mut held: IdSet<u32> = all_units.iter().copied().collect();
+                    // Before the first unit, which would otherwise count the work anew if a
+                    // symbol was declared since the assumptions were made.
+                    eff.refresh(cx)?;
+                    let lifted = eff.propagation_work();
                     if let Some(s) = r_goal_opt {
                         let mut flat_stack = extract_counterexample_conjuncts(cx, s, 128)?;
                         flat_stack.reverse();
                         while let Some(cur) = flat_stack.pop() {
-                            if cx.node(cur).op == OpCode::And && all_units.len() < 192 {
+                            if cx.node(cur).op == OpCode::And && all_units.len() < MAX_UNITS {
                                 let cn = cx.node(cur);
                                 flat_stack.push(cn.b);
                                 flat_stack.push(cn.a);
@@ -3117,9 +3175,16 @@ impl Question {
                                 }
                                 continue;
                             }
-                            if all_units
-                                .iter()
-                                .any(|&prev| cx.are_bitwise_complements(prev, cur))
+                            if held.contains(&cur) {
+                                continue;
+                            }
+                            // A long conjunction has a unit for every assertion: its
+                            // negation is looked up, and the spellings only a comparison of
+                            // two units sees are looked for among the first.
+                            let negated = cx.c_un(crate::UnOp::Not, cur)?;
+                            if held.contains(&negated)
+                                || (all_units.iter().take(MAX_UNITS))
+                                    .any(|&prev| cx.are_bitwise_complements(prev, cur))
                             {
                                 q.stats.simplification = Simplification {
                                     ran: true,
@@ -3129,21 +3194,22 @@ impl Question {
                                 };
                                 return decided(q, Outcome::Proved(None));
                             }
-                            if !all_units.contains(&cur) {
-                                if is_liftable_guard(cx, cur) {
-                                    eff.assume_true(cx, cx.handle(cur))?;
-                                    if eff.is_infeasible() {
-                                        q.stats.simplification = Simplification {
-                                            ran: true,
-                                            spent: allowance.spent(),
-                                            stopped: None,
-                                            decided: true,
-                                        };
-                                        return decided(q, Outcome::Proved(None));
-                                    }
+                            if eff.propagation_work() - lifted < MAX_UNIT_WORK
+                                && is_liftable_guard(cx, cur)
+                            {
+                                eff.assume_true(cx, cx.handle(cur))?;
+                                if eff.is_infeasible() {
+                                    q.stats.simplification = Simplification {
+                                        ran: true,
+                                        spent: allowance.spent(),
+                                        stopped: None,
+                                        decided: true,
+                                    };
+                                    return decided(q, Outcome::Proved(None));
                                 }
-                                all_units.push(cur);
                             }
+                            held.insert(cur);
+                            all_units.push(cur);
                         }
                     }
 
@@ -3157,11 +3223,8 @@ impl Question {
                         decided: false,
                     };
                     if let Some(last_u) = all_units.pop() {
-                        for u in all_units {
-                            if !cons.contains(&u) {
-                                cons.push(u);
-                            }
-                        }
+                        let given: IdSet<u32> = cons.iter().copied().collect();
+                        cons.extend(all_units.into_iter().filter(|u| !given.contains(u)));
                         goal_node = cx.c_un(crate::UnOp::Not, last_u)?;
                     } else {
                         // Every conjunct simplified to `true`, so `!goal` reduces to `cons`.
@@ -3845,7 +3908,8 @@ impl Question {
                 Box::new(Escalation {
                     p,
                     assumptions: assumptions.cloned(),
-                    cfg: *cfg,
+                    // What the question's size kept from its first attempt is left to this one.
+                    cfg: *given,
                     engine: env
                         .simplifiers
                         .engine_of(cfg.strict, cfg.proved_words, true)
@@ -4464,6 +4528,8 @@ impl Question {
                 None => q.stats.algebra.decided = false,
             }
         }
+        // A certificate needs the proof only bitwright's own search logs.
+        let handover = env.handover.filter(|_| !cfg.certificate).cloned();
         let mut solver = Solver::new();
         if cfg.certificate {
             solver.log_proof();
@@ -4532,9 +4598,11 @@ impl Question {
                 xor3: cfg.xor3_encoding,
                 certificate: cfg.certificate,
             };
+            // With another solver to follow, the sweep stays as short as the search here.
+            let most = handover.as_ref().map_or(cfg.limits(), |h| h.share());
             let share = Limits {
-                conflicts: cfg.max_conflicts / 2,
-                propagations: cfg.max_propagations / 2,
+                conflicts: cfg.max_conflicts.min(most.conflicts) / 2,
+                propagations: cfg.max_propagations.min(most.propagations) / 2,
             };
             swept = sweep::sweep(&pending, &cnf, &mut solver, share, env.deadline);
             q.stats.sweeping = Sweeping {
@@ -4565,7 +4633,7 @@ impl Question {
             cfg.limits(),
         );
         q.search = Some(Box::new(Search {
-            solver,
+            solver: relay::Relay::new(solver, handover),
             cnf,
             swept,
             ext_calls: b.ext_calls,
@@ -4623,10 +4691,10 @@ impl Question {
         // The question's totals: its solver's and its sweep's.
         let totals = |s: &Search| {
             (
-                s.solver.conflicts + s.swept.conflicts,
-                s.solver.decisions + s.swept.decisions,
-                s.solver.propagations + s.swept.propagations,
-                s.solver.lemmas + s.swept.lemmas,
+                s.solver.conflicts() + s.swept.conflicts,
+                s.solver.own.decisions + s.swept.decisions,
+                s.solver.propagations() + s.swept.propagations,
+                s.solver.own.lemmas + s.swept.lemmas,
             )
         };
         let before = totals(self.search.as_ref().expect("checked"));
@@ -4636,10 +4704,10 @@ impl Question {
         let o = loop {
             let answer = {
                 let s = self.search.as_mut().expect("checked");
-                let step_before = (s.solver.conflicts, s.solver.propagations);
+                let step_before = (s.solver.conflicts(), s.solver.propagations());
                 let ans = s.solver.solve_within(rem_limits);
-                let dc = s.solver.conflicts - step_before.0;
-                let dp = s.solver.propagations - step_before.1;
+                let dc = s.solver.conflicts() - step_before.0;
+                let dp = s.solver.propagations() - step_before.1;
                 rem_limits.conflicts = rem_limits.conflicts.saturating_sub(dc);
                 rem_limits.propagations = rem_limits.propagations.saturating_sub(dp);
                 ans
@@ -4647,9 +4715,10 @@ impl Question {
             let after = totals(self.search.as_ref().expect("checked"));
             {
                 let s = self.search.as_ref().expect("checked");
-                self.stats.learned = s.solver.num_learnts();
+                self.stats.learned = s.solver.own.num_learnts();
                 self.stats.lemmas = after.3;
-                self.stats.fixed = s.solver.num_fixed();
+                self.stats.fixed = s.solver.own.num_fixed();
+                self.handed_over = s.solver.handed_over();
             }
             self.stats.conflicts = after.0;
             self.stats.decisions = after.1;
@@ -4682,8 +4751,8 @@ impl Question {
                 }
                 Answer::Unsat => {
                     let s = self.search.as_mut().expect("checked");
-                    let cert = s.solver.take_proof().map(|proof| Certificate {
-                        vars: s.solver.num_vars(),
+                    let cert = s.solver.own.take_proof().map(|proof| Certificate {
+                        vars: s.solver.own.num_vars(),
                         clauses: core::mem::take(&mut s.cnf.clauses),
                         proof,
                         exhaustion: None,
@@ -4929,6 +4998,11 @@ impl Question {
         self.array_model.as_ref()
     }
 
+    /// Whether another solver did part of the search ([`Env::handover`]).
+    pub(crate) fn handed_over(&self) -> bool {
+        self.handed_over
+    }
+
     pub(crate) fn take_array_model(&mut self) -> Option<crate::ArrayModel> {
         self.array_model.take()
     }
@@ -5122,6 +5196,8 @@ impl Question {
             // than encoding it if normalization did not remove it.
             opaque: u8::from(too_large.is_none()),
             in_lane_proof: false,
+            // The other solver already searched the circuit this question comes from.
+            handover: None,
         };
         let mut again = Question::build(cx, e.p, e.assumptions.as_ref(), &[], &cfg, env)?;
         let out = again.solve_until(cx, cfg.limits(), deadline)?;

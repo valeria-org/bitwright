@@ -113,3 +113,22 @@ fn function_array_equality_needs_no_injective_inputs() -> Result<(), Error> {
     }
     Ok(())
 }
+
+/// The bindings of a `let` are parallel: a parameter is still visible beside a binding that
+/// shadows it. Read one after the other, these have no model.
+#[test]
+fn a_shadowed_parameter_selects_a_wide_application() -> Result<(), Error> {
+    let out = run("(set-logic ALL)
+        (declare-const b Bool)
+        (declare-fun g ((_ BitVec 520)) (_ BitVec 520))
+        (define-fun f ((c Bool)) (_ BitVec 520)
+            (let ((c false) (x (ite c (_ bv3 520) (g (_ bv3 520))))) x))
+        (assert (= (f false) (bvxor (_ bv3 520) (f b))))
+        (check-sat) (get-value (b (= (g (_ bv3 520)) (_ bv0 520))))
+        (assert (not b)) (check-sat)")?;
+    assert_eq!(
+        out,
+        "sat\n((b true) ((= (g (_ bv3 520)) (_ bv0 520)) true))\nunsat\n"
+    );
+    Ok(())
+}

@@ -104,11 +104,18 @@ fn nested_operators_still_check_arity_and_sorts() {
 }
 
 #[test]
-fn recursive_selects_still_count_towards_the_depth_limit() {
-    let term = format!(
-        "{}a{}",
-        "(store a #b00 (select (ite p ".repeat(1024),
-        " a) #b00))".repeat(1024)
+fn selects_between_writes_and_choices_can_be_deep() -> Result<(), Error> {
+    let n = 20_000;
+    let script = format!(
+        "{PREFIX}(define-fun got () (_ BitVec 4) (select {}a{} #b00))",
+        "(store a #b00 (select (ite p ".repeat(n),
+        " a) #b00))".repeat(n)
     );
-    assert!(reject(&term).to_string().contains("nested too deeply"));
+    let mut cx = Context::new();
+    let input = smtlib::import(&mut cx, &script)?;
+    let got = input.definition("got").unwrap();
+    // Every write puts back the value the cell had.
+    let env = FnEnv(|_: &SymbolKey, w: Width| Some(BitVec::wrapping_from_u64(w, 11)));
+    assert_eq!(cx.eval(&[got], &env)?[0].limbs()[0], 11);
+    Ok(())
 }

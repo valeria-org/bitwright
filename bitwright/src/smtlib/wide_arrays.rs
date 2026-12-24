@@ -21,7 +21,7 @@ use crate::{ArrayExpr, BinOp, BitVec, Context, Error, Expr, View, Width, memory:
 use crate::{engine::Deadline, solve::Solver};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::smtlib) enum Part {
     Native(CellSort),
     Wide(u32),
@@ -59,7 +59,7 @@ impl Part {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::smtlib) struct Shape {
     pub(in crate::smtlib) index: Part,
     pub(in crate::smtlib) element: Part,
@@ -654,7 +654,6 @@ impl super::Env {
             || self.arithmetic.is_some()
             || cx.any_declared()
             || !cfg.congruence
-            || cfg.backend.is_some()
             || cfg.simplifier.is_some()
             || !cfg.prove.simplify
             || cfg.prove.certificate

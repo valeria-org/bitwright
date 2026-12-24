@@ -205,6 +205,22 @@ impl Form {
     }
 }
 
+/// The first term of a theory with each form, and whether it is a real.
+#[derive(Default)]
+pub(super) struct Forms(HashMap<(Form, bool), u32>);
+
+impl Forms {
+    pub(super) fn first(&mut self, theory: &Theory, id: u32) -> u32 {
+        let real = theory.real_term(id);
+        let form = theory.terms[id as usize].clone();
+        *self.0.entry((form, real)).or_insert(id)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Atom {
     row: Row,
@@ -421,16 +437,18 @@ impl Theory {
 
     /// Only the final comparison rows survive a plain assertion.
     /// Keep terms that may have escaped into a quotient, a floor,
-    /// a ground function application or an array.
-    pub(super) fn finish_assertion(&mut self, mark: Mark) {
-        if self.functions.is_none()
+    /// a ground function application or an array. Returns whether any were dropped.
+    pub(super) fn finish_assertion(&mut self, mark: Mark) -> bool {
+        let done = self.functions.is_none()
             && self.arrays.is_none()
             && self.mixed.is_none()
             && self.choices.len() == mark.choices
             && self.quotients.len() == mark.quotients
-        {
+            && self.terms.len() > mark.terms;
+        if done {
             self.terms.truncate(mark.terms);
         }
+        done
     }
 
     fn save(&mut self, f: Form, real: bool) -> Result<Val, Error> {

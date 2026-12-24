@@ -373,7 +373,8 @@ pub(super) fn prune_congruent(
     units: &mut Vec<u32>,
     allowance: &mut crate::engine::Allowance,
 ) -> bool {
-    if scope.store.classes.is_empty() || scope.store.declaration_revision != cx.declaration_revision
+    if scope.store.env.root.is_empty()
+        || scope.store.declaration_revision != cx.declaration_revision
     {
         return true;
     }

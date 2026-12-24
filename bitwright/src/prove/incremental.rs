@@ -566,11 +566,6 @@ impl<B: Backend> Incremental<B> {
         self.last_array_model.as_ref()
     }
 
-    /// Does this backend report exact conflict counts (see [`Backend::exact_conflicts`])?
-    pub(crate) fn exact_conflicts(&self) -> bool {
-        self.solver.exact_conflicts()
-    }
-
     /// Makes it safe across a [`Context::rollback`] to `at`, to be called before it: forgets
     /// which gates stand for the expressions created since the checkpoint. Their clauses stay
     /// in the backend. If a surviving expression depends on a discarded extension expansion,

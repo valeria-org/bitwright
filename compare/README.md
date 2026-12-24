@@ -237,6 +237,24 @@ instead of `Engine::standard()`.
 prove (`unsat`). The obligation reads the input from the original text, so it checks the whole
 path from the text to the answer, bitwright's reading of the text included.
 
+## A random sample of SMT-LIB
+
+`smt_lib_sample.py` compares `bitwright solve` with Bitwuzla on files drawn at random from the
+[SMT-LIB release](https://zenodo.org/records/16740866), the same number from every family. The
+other suites here measure families the solver was improved on; this one says how it does on
+the rest. Download the `QF_*.tar.zst` archives of the bit-vector, array and floating-point
+logics, then, from the repository root:
+
+```bash
+python3 compare/smt_lib_sample.py draw archives sample --seed 1
+python3 compare/smt_lib_sample.py run sample --bitwright target/release/bitwright \
+  --jobs 4 --out sample.jsonl
+```
+
+Each solver gets 10 s of CPU time and 6 GiB per file. The status is 1 if two answers
+contradict each other. Draw one sample to work on and another, with a different seed, to
+report: a sample that was looked at while changing the solver no longer measures it.
+
 ## SMT-LIB session comparison
 
 `smt_sessions.py` generates 16 workloads with known answers by default. They cover

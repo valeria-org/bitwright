@@ -32,8 +32,9 @@ hold.
 `smtlib::import` reads a QF_BV subset: declarations and definitions without parameters,
 assertions, `let`, `ite`, `=`, `distinct`, the Boolean operators, every QF_BV operator, and
 z3's rotations by a term (`ext_rotate_left`, `ext_rotate_right`). Booleans become 1-bit
-expressions. A chain of `let`s, each in the body of the one before (z3 prints large terms so),
-may be as long as the script: only other nesting is bounded. Arrays from bit-vectors to bit-vectors (QF_ABV) become
+expressions. Terms, `let`s and calls of defined functions may nest as deeply as the script is
+long, and a definition is expanded once for each tuple of arguments it is applied to. Arrays
+from bit-vectors to bit-vectors (QF_ABV) become
 [memories](memory.md): `select` a load, `store` a store, resolved as the memory chapter
 describes; arrays that are compared, chosen by `ite` or constant are read element by element
 (see the session below). When an equality involves a constant array,

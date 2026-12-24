@@ -124,3 +124,39 @@ fn payload_sort_is_checked_even_at_equal_bit_widths() {
         assert!(smtlib::import(&mut Context::new(), &s).is_err());
     }
 }
+
+/// Three questions another solver gets wrong. A NaN is one value as an argument too, `fp.min`
+/// gives its other operand for a NaN, and stores cannot make two arrays with different
+/// defaults equal when a fourth index is left.
+#[test]
+fn defaults_and_nan_arguments_decide() -> Result<(), Error> {
+    const DECLS: &str = "
+        (define-sort F () (_ FloatingPoint 3 3)) (define-sort A () (Array (_ BitVec 2) F))
+        (declare-const x F) (declare-const y F)
+        (declare-const b (_ BitVec 2)) (declare-const c (_ BitVec 2))";
+    both(
+        &format!(
+            "{DECLS} (assert (= (store (store ((as const A) (_ +oo 3 3)) (bvshl b b) x) b y)
+                (store ((as const A) ((_ to_fp 3 3) RNE 7)) b x)))"
+        ),
+        Status::Unsat,
+    )?;
+    both(
+        &format!(
+            "{DECLS} (assert (= (store (store ((as const A) (_ NaN 3 3)) b x) c x)
+                (store (store ((as const A) ((_ to_fp 3 3) RNE 5)) c (_ +oo 3 3)) (bvnot c) x)))"
+        ),
+        Status::Unsat,
+    )?;
+    let g = "(declare-fun g (F) (_ BitVec 2))";
+    // Only a NaN tells y from min(y, +oo), and then y / y is the same NaN.
+    let moved = "(assert (distinct (g y) (g (fp.min y (_ +oo 3 3)))))";
+    assert_eq!(
+        run(&format!(
+            "{DECLS} {g} {moved} (check-sat) (get-value ((fp.isNaN y)))
+             (assert (bvslt (g y) (g (fp.div RTZ y y)))) (check-sat)"
+        ))?,
+        "sat\n(((fp.isNaN y) true))\nunsat\n"
+    );
+    Ok(())
+}

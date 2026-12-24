@@ -23,6 +23,47 @@ mod sums;
 mod sweeping;
 
 #[test]
+fn a_gate_is_built_once_however_many_share_an_operand() {
+    let mut g = Aig::new();
+    let xs: Vec<_> = (0..5_000).map(|_| g.input()).collect();
+    let hub = g.input();
+    // Enough gates for the table to be moved several times, all but a few of them away from
+    // the slots their common operand selects.
+    let gates: Vec<_> = xs.iter().map(|&x| g.and(hub, x)).collect();
+    let len = g.len();
+    for (&x, &gate) in xs.iter().zip(&gates) {
+        assert_eq!(g.and(x, hub), gate);
+    }
+    assert_eq!(g.len(), len);
+    let distinct: IdSet<u32> = gates.iter().copied().collect();
+    assert_eq!(distinct.len(), xs.len());
+}
+
+#[test]
+fn only_a_large_question_is_simplified_within_less_than_its_budget() {
+    let mut cx = Context::new();
+    let mut sum = cx.symbol("x0", Width::W32).unwrap();
+    let mut goals = Vec::new();
+    for i in 1..=2_000 {
+        let x = cx.symbol(format!("x{i}"), Width::W32).unwrap();
+        sum = cx.add(sum, x).unwrap();
+        if [100, 2_000].contains(&i) {
+            goals.push(cx.ne(sum, x).unwrap().index());
+        }
+    }
+    let whole = Config::default();
+    let budget =
+        |cx: &mut Context, goal, cfg: &Config| sized_config(cx, goal, cfg).unwrap().simplify_budget;
+    assert_eq!(budget(&mut cx, goals[0], &whole), whole.simplify_budget);
+    let large = budget(&mut cx, goals[1], &whole);
+    assert!(large.node_visits < whole.simplify_budget.node_visits);
+    assert!(large.node_visits > 16 * 4_000);
+    // A caller's smaller budget stays the limit.
+    let small = Config::default().with_simplify_fuel(1_000);
+    assert_eq!(budget(&mut cx, goals[1], &small), small.simplify_budget);
+}
+
+#[test]
 fn self_division_reuses_one_zero_test() {
     for width in [1, 3, 8, 32, 65, 128] {
         let mut g = Aig::new();
@@ -1193,8 +1234,8 @@ fn encoded_circuits_agree_with_evaluation() {
 fn questions_resume_and_say_why_they_are_undecided() {
     let o = ParseOptions::width(Width::W32);
     let cfg = Config::default().with_samples(0).with_simplify(false);
-    // x * y is never this odd constant: false, and the search needs a while to invert it.
-    let claim = "x * (y | 1) != 0x9e3779b1";
+    // 1009 * 1013 is not a prime: false, and the search needs a while to factor it.
+    let claim = "(x * y != 1022117) | (x <u 2) | (y <u 2) | (x >u 1023) | (y >u 1023)";
     let mut cx = Context::new();
     let p = cx.parse(claim, &o).unwrap();
     let mut q = Question::valid(&mut cx, p, &cfg).unwrap();

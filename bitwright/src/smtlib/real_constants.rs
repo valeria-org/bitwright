@@ -15,45 +15,63 @@ fn combine(x: Rational, op: &str, y: Rational) -> Option<Rational> {
 /// Read a pure numeral expression before the bit-vector integer reader.
 /// This preserves support for decimal numerators wider than 512 bits.
 /// An annotation or name goes through normal term evaluation, in scope.
-pub(super) fn constant(sx: &Sx<'_>, id: u32) -> Option<Rational> {
+/// The error is the form that is no such expression.
+fn constant(sx: &Sx<'_>, id: u32) -> Result<Rational, u32> {
     enum Step<'a> {
         Read(u32),
         Neg,
-        Binary(&'a str),
+        Binary(u32, &'a str),
     }
     let mut tasks = vec![Step::Read(id)];
     let mut values: Vec<Rational> = Vec::new();
     while let Some(step) = tasks.pop() {
         match step {
             Step::Read(id) => match sx.tok(id) {
-                Tok::Lit(s) => values.push(Rational::decimal(s)?),
-                Tok::Sym(_) => return None,
+                Tok::Lit(s) => values.push(Rational::decimal(s).ok_or(id)?),
+                Tok::Sym(_) => return Err(id),
                 Tok::List(..) => {
-                    let (&head, args) = sx.list(id)?.split_first()?;
-                    match (sx.sym(head)?, args) {
-                        ("-", &[x]) => tasks.extend([Step::Neg, Step::Read(x)]),
-                        (op @ ("+" | "-" | "*" | "/"), &[x, y]) => {
-                            tasks.extend([Step::Binary(op), Step::Read(y), Step::Read(x)]);
+                    let Some((&head, args)) = sx.list(id).and_then(|k| k.split_first()) else {
+                        return Err(id);
+                    };
+                    match (sx.sym(head), args) {
+                        (Some("-"), &[x]) => tasks.extend([Step::Neg, Step::Read(x)]),
+                        (Some(op @ ("+" | "-" | "*" | "/")), &[x, y]) => {
+                            tasks.extend([Step::Binary(id, op), Step::Read(y), Step::Read(x)]);
                         }
-                        _ => return None,
+                        _ => return Err(id),
                     }
                 }
             },
             Step::Neg => {
-                let x = values.pop()?;
+                let x = values.pop().ok_or(id)?;
                 values.push(x.negated());
             }
-            Step::Binary(op) => {
-                let b = values.pop()?;
-                let a = values.pop()?;
-                values.push(combine(a, op, b)?);
+            Step::Binary(at, op) => {
+                let b = values.pop().ok_or(at)?;
+                let a = values.pop().ok_or(at)?;
+                values.push(combine(a, op, b).ok_or(at)?);
             }
         }
     }
-    values.pop()
+    values.pop().ok_or(id)
 }
 
 impl<'s> State<'_, 's> {
+    /// The value of a pure numeral expression. The terms along a nested one are tried from the
+    /// outside in, so remember what failed: a form around it needs no other look.
+    pub(super) fn real_constant(&mut self, sx: &Sx<'s>, id: u32) -> Option<Rational> {
+        if self.not_real.is_some_and(|at| sx.contains(id, at)) {
+            return None;
+        }
+        match constant(sx, id) {
+            Ok(r) => Some(r),
+            Err(at) => {
+                self.not_real = Some(at);
+                None
+            }
+        }
+    }
+
     pub(super) fn save_real(&mut self, r: Rational) -> Result<Val, Error> {
         let i = u32::try_from(self.env.reals.len())
             .map_err(|_| Error::Unsupported("too many real constants".into()))?;

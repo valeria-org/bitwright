@@ -156,16 +156,16 @@ pub struct Config {
     /// a fact fires where an earlier conjunct states the fact), which leaves the
     /// conjunction what it was: answers and models are of the assertions as given.
     pub simplifier: Option<crate::engine::Engine>,
-    /// Another SAT search than bitwright's own, if any ([`Backend`]): it searches the kept
-    /// circuit, and after the prover it searches what the prover's simplifier left of a
-    /// slice, with the rest of the prover's budget. With one, the prover's own search stops
-    /// at [`backend_after`](Self::backend_after) conflicts: the simplifier and the cheap
-    /// refutations run as ever, and the long searches go to the other solver. A slice the
-    /// prover left open because it turns on a check no search decides
-    /// ([`Unknown::Opaque`], [`prove::Config::opaque_checks`]) is not searched again.
+    /// Another SAT search than bitwright's own, if any ([`Backend`]): it takes over the
+    /// prover's search after [`backend_after`](Self::backend_after) conflicts, on the
+    /// clauses already built and with the rest of the prover's budget. Everything else is as
+    /// without one: the simplifier, the special procedures and the short searches of the
+    /// kept circuit ([`quick`](Self::quick)), which end before another solver has warmed up,
+    /// come first. A slice left open because it turns on a check no search decides
+    /// ([`Unknown::Opaque`], [`prove::Config::opaque_checks`]) is given to neither search.
     pub backend: Option<Backend>,
     /// The conflicts the prover's own search gets before [`backend`](Self::backend) takes
-    /// over.
+    /// over (and a thousand propagations for each, on circuits where those take longer).
     pub backend_after: u64,
 }
 
@@ -375,7 +375,7 @@ pub enum DecidedBy {
     Quick,
     /// [`Config::prove`].
     Prover,
-    /// [`Config::backend`], on what the prover's simplifier left.
+    /// [`Config::backend`], after it took over the prover's search.
     Backend,
     /// [`Config::affine_bits`]: exact bit-affine sum preimage inversion on bit-table hash guards.
     AffineBits,
@@ -500,8 +500,8 @@ pub struct Solver {
     /// Answers from elsewhere and for elsewhere, when the solver was given any.
     answers: Option<Answers>,
     /// The circuit and search of the quick attempts, once one was made.
-    circuit: Option<prove::Incremental<Box<dyn prove::Backend>>>,
-    /// The conflicts of the last quick attempt on it, when the backend counts them.
+    circuit: Option<prove::Incremental>,
+    /// The conflicts of the last quick attempt on it.
     kept_conflicts: Option<u64>,
     /// The context's `declaration_revision` when `model` and `cache` were recorded.
     declaration_revision: u64,
@@ -1120,8 +1120,7 @@ impl Solver {
             return Ok((Err(Unknown::Deadline), None, DecidedBy::Cache, None, None));
         }
         let mut own = self.cfg.prove;
-        if self.cfg.backend.is_none()
-            && self.cfg.simplifier.is_none()
+        if self.cfg.simplifier.is_none()
             && !self.cfg.quick.is_some_and(|q| q.certificate)
             && let Some((answer, arrays)) =
                 roundoff::attempt(cx, es, &mut own, deadline, has_arrays)?
@@ -1169,7 +1168,6 @@ impl Solver {
             );
         }
         if self.cfg.congruence
-            && self.cfg.backend.is_none()
             && self.cfg.simplifier.is_none()
             && !self.cfg.quick.is_some_and(|q| q.certificate)
             && let Some((decided, arrays)) =
@@ -1196,14 +1194,15 @@ impl Solver {
                 Tier::Simplifier,
             );
         }
-        if self.cfg.backend.is_none()
-            && self.cfg.simplifier.is_none()
+        let handover = self.handover();
+        if self.cfg.simplifier.is_none()
             && !self.cfg.quick.is_some_and(|q| {
                 q.certificate
                     || q.max_conflicts > own.max_conflicts
                     || q.max_propagations > own.max_propagations
             })
-            && let Some((decided, tier)) = clauses::attempt(cx, es, &own, deadline)?
+            && let Some((decided, tier)) =
+                clauses::attempt(cx, es, &own, handover.clone(), deadline)?
         {
             if passed(deadline) {
                 return Ok((Err(Unknown::Deadline), None, DecidedBy::Clauses, None, None));
@@ -1308,7 +1307,6 @@ impl Solver {
             && !has_arrays
             && !quick.certificate
             && self.cfg.simplifier.is_none()
-            && self.cfg.backend.is_none()
             && can_search(&quick)
         {
             let mut allowance = crate::engine::Allowance::new(own.simplify_budget);
@@ -1338,7 +1336,6 @@ impl Solver {
         let mut prepared = None;
         if !has_arrays
             && self.cfg.solve_equations
-            && self.cfg.backend.is_none()
             && self.cfg.simplifier.is_none()
             && !self.cfg.quick.is_some_and(|q| q.certificate)
             && own.simplify
@@ -1522,14 +1519,7 @@ impl Solver {
             use crate::invert::hensel::{HenselLimits, HenselOutcome, solve as hensel_solve};
             match hensel_solve(cx, &left, &HenselLimits::default())? {
                 HenselOutcome::Sat(mut found) => {
-                    if !trail.is_empty() {
-                        let ts: Vec<Expr> = trail.iter().map(|&(_, t)| t).collect();
-                        let values = eval_in(cx, &ts, &found)?;
-                        for ((k_sym, _), v) in trail.iter().zip(values) {
-                            found.retain(|(k, _)| k != k_sym);
-                            found.push((k_sym.clone(), v));
-                        }
-                    }
+                    give_solved(cx, &trail, &mut found)?;
                     let m = complete(cx, es, &found)?;
                     if holds(cx, es, &m)? {
                         if caching {
@@ -1590,14 +1580,7 @@ impl Solver {
                 deadline,
             )? {
                 SolveOutcome::Candidate(mut found) => {
-                    if !trail.is_empty() {
-                        let ts: Vec<Expr> = trail.iter().map(|&(_, t)| t).collect();
-                        let values = eval_in(cx, &ts, &found)?;
-                        for ((k_sym, _), v) in trail.iter().zip(values) {
-                            found.retain(|(k, _)| k != k_sym);
-                            found.push((k_sym.clone(), v));
-                        }
-                    }
+                    give_solved(cx, &trail, &mut found)?;
                     let m = complete(cx, es, &found)?;
                     if holds(cx, es, &m)? {
                         if caching {
@@ -1677,48 +1660,24 @@ impl Solver {
             None => left,
         };
         let all = conjunction(cx, &left)?;
-        // With another search to follow, the prover's own stops early.
-        if self.cfg.backend.is_some() {
-            own.max_conflicts = own.max_conflicts.min(self.cfg.backend_after);
-        }
         let attempts = [
             (
                 self.cfg.quick.filter(|_| !self.cfg.incremental),
                 DecidedBy::Quick,
+                None,
             ),
-            (Some(own), DecidedBy::Prover),
-            (
-                self.cfg.backend.as_ref().map(|_| self.cfg.prove),
-                DecidedBy::Backend,
-            ),
+            (Some(own), DecidedBy::Prover, handover.as_ref()),
         ];
         let mut unknown = None;
-        for (cfg, by) in attempts {
+        for (cfg, mut by, handover) in attempts {
             let Some(cfg) = cfg else { continue };
-            // A check no search decides is one under any budget and any search.
-            if by == DecidedBy::Backend
-                && unknown
-                    .as_ref()
-                    .is_some_and(|u: &Unknown| matches!(u.reason(), Unknown::Opaque))
-            {
-                continue;
+            let (outcome, handed_over) = satisfy_within(cx, all, &cfg, handover, deadline)?;
+            if handed_over {
+                by = DecidedBy::Backend;
             }
-            let outcome = if by == DecidedBy::Backend {
-                self.backend_attempt(cx, all, &cfg, deadline)?
-            } else {
-                satisfy_within(cx, all, &cfg, deadline)?
-            };
             let (answer, arr_ans) = match outcome {
                 Ok(Some((mut found, arr_m))) => {
-                    // The symbols solved for, at the values of what they equal.
-                    if !trail.is_empty() {
-                        let ts: Vec<Expr> = trail.iter().map(|&(_, t)| t).collect();
-                        let values = eval_in(cx, &ts, &found)?;
-                        for ((key, _), v) in trail.iter().zip(values) {
-                            found.retain(|(k, _)| k != key);
-                            found.push((key.clone(), v));
-                        }
-                    }
+                    give_solved(cx, &trail, &mut found)?;
                     // Complete over the slice's symbols: one the prover left open takes its
                     // declared known-one bits (zero when unconstrained).
                     let m = complete(cx, es, &found)?;
@@ -1864,54 +1823,12 @@ impl Solver {
         Ok(None)
     }
 
-    /// [`Config::backend`] on what the prover's simplifier left of `all`, within the
-    /// prover's budget. (Its search is not interrupted: a deadline is read before it.)
-    #[allow(clippy::type_complexity)]
-    fn backend_attempt(
-        &mut self,
-        cx: &mut Context,
-        all: Expr,
-        cfg: &prove::Config,
-        deadline: Option<Deadline<'_>>,
-    ) -> Result<Result<Option<(Model, Option<crate::ArrayModel>)>, Unknown>, Error> {
-        let Some(make) = &self.cfg.backend else {
-            return Ok(Err(Unknown::Unsupported("no backend".into())));
-        };
-        if deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
-            return Ok(Err(Unknown::Deadline));
-        }
-        // The goal the prover posed (and simplified): the negation.
-        let goal = cx.un(UnOp::Not, all)?;
-        let left = if cfg.simplify {
-            prove::simplified(cx, goal, cfg)?
-        } else {
-            goal
-        };
-        let predicate = cx.un(UnOp::Not, left)?;
-        let mut circuit = prove::Incremental::on((make.0)(), cfg.max_nodes);
-        Ok(
-            match circuit.solve_until(cx, &[predicate], cfg.limits(), deadline)? {
-                // Equal to `all` everywhere: a model of one is a model of the other.
-                prove::IncrementalAnswer::Sat(m) => {
-                    let arr_m = circuit.array_model().cloned();
-                    match holds_with_arrays_until(
-                        cx,
-                        &[all],
-                        &m,
-                        arr_m.as_deref().unwrap_or(&[]),
-                        deadline,
-                    )? {
-                        Some(true) => Ok(Some((m, arr_m))),
-                        Some(false) => Err(Unknown::Unsupported(
-                            "the backend's model does not hold".into(),
-                        )),
-                        None => Err(Unknown::Deadline),
-                    }
-                }
-                prove::IncrementalAnswer::Unsat(_) => Ok(None),
-                prove::IncrementalAnswer::Unknown(why) => Err(why),
-            },
-        )
+    /// How a long search moves to [`Config::backend`].
+    fn handover(&self) -> Option<prove::relay::Handover> {
+        self.cfg.backend.as_ref().map(|to| prove::relay::Handover {
+            to: to.clone(),
+            after: self.cfg.backend_after,
+        })
     }
 
     /// The quick attempt on the kept circuit: its answer when it has one worth having (a
@@ -1928,19 +1845,13 @@ impl Solver {
             self.circuit = None;
         }
         let circuit = (self.circuit).get_or_insert_with(|| {
-            let search: Box<dyn prove::Backend> = match &self.cfg.backend {
-                Some(make) => (make.0)(),
-                None => Box::new(prove::sat::Solver::new()),
-            };
-            prove::Incremental::on(search, self.cfg.incremental_nodes.max(1) * 2)
+            prove::Incremental::new(self.cfg.incremental_nodes.max(1) * 2)
                 .with_question_nodes(quick.max_nodes)
         });
         let before = circuit.conflicts();
         let answer = circuit.solve_until(cx, es, quick.limits(), deadline)?;
         let arr_m = circuit.array_model().cloned();
-        self.kept_conflicts = circuit
-            .exact_conflicts()
-            .then(|| circuit.conflicts().saturating_sub(before));
+        self.kept_conflicts = Some(circuit.conflicts() - before);
         Ok(match answer {
             prove::IncrementalAnswer::Sat(ref m) => {
                 match holds_with_arrays_until(cx, es, m, arr_m.as_deref().unwrap_or(&[]), deadline)?
@@ -3571,15 +3482,9 @@ impl Solver {
             && core.len() <= self.cfg.minimize_cores_up_to
             && core.len() > 1
         {
-            let search: Box<dyn prove::Backend> = match &self.cfg.backend {
-                Some(make) => (make.0)(),
-                None => Box::new(prove::sat::Solver::new()),
-            };
-            let mut inc = prove::Incremental::on(
-                search,
-                quick.max_nodes.saturating_mul(core.len().max(1)).max(1),
-            )
-            .with_question_nodes(quick.max_nodes);
+            let mut inc =
+                prove::Incremental::new(quick.max_nodes.saturating_mul(core.len().max(1)).max(1))
+                    .with_question_nodes(quick.max_nodes);
             let mut i = 0;
             while i < core.len() && core.len() > 1 {
                 let rest_items: Vec<(CoreItem, Expr)> = (core.iter().enumerate())
@@ -3593,7 +3498,6 @@ impl Solver {
                 // Only a proof on this exact subset permits a deletion.
                 let mut probe = quick;
                 let native = self.cfg.congruence
-                    && self.cfg.backend.is_none()
                     && self.cfg.simplifier.is_none()
                     && self.cfg.prove.simplify
                     && !self.cfg.prove.certificate
@@ -5013,23 +4917,49 @@ fn satisfy_within(
     cx: &mut Context,
     p: Expr,
     cfg: &prove::Config,
+    handover: Option<&prove::relay::Handover>,
     deadline: Option<Deadline<'_>>,
-) -> Result<Result<Option<(Model, Option<crate::ArrayModel>)>, Unknown>, Error> {
-    let has_arrays = cx.has_arrays(cx.id(p)?);
-    if deadline.is_none() && !has_arrays {
-        return Ok(prove::satisfy(cx, p, cfg)?.map(|opt| opt.map(|m| (m, None))));
-    }
-    let passed = || deadline.is_some_and(|d| d.clock.now_ticks() >= d.at);
-    if passed() {
-        return Ok(Err(Unknown::Deadline));
+) -> Result<(Satisfied, bool), Error> {
+    if deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
+        return Ok((Err(Unknown::Deadline), false));
     }
     let np = cx.un(UnOp::Not, p)?;
     let env = prove::Env {
         deadline,
+        handover,
         ..prove::Env::process()
     };
     let mut q = Question::build(cx, np, None, &[], cfg, env)?;
-    let total = cfg.limits();
+    let answer = satisfy_question(cx, &mut q, cfg.limits(), deadline)?;
+    Ok((answer, q.handed_over()))
+}
+
+/// Gives each symbol solved for the value `found` makes of the term it equals.
+fn give_solved(
+    cx: &mut Context,
+    solved: &[(crate::SymbolKey, Expr)],
+    found: &mut Model,
+) -> Result<(), Error> {
+    if solved.is_empty() {
+        return Ok(());
+    }
+    let terms: Vec<Expr> = solved.iter().map(|&(_, t)| t).collect();
+    let values = eval_in(cx, &terms, found)?;
+    let keys: std::collections::HashSet<_> = solved.iter().map(|(k, _)| k).collect();
+    found.retain(|(k, _)| !keys.contains(k));
+    found.extend(solved.iter().map(|(k, _)| k.clone()).zip(values));
+    Ok(())
+}
+/// A model of what the question denies, or that there is none.
+type Satisfied = Result<Option<(Model, Option<crate::ArrayModel>)>, Unknown>;
+
+fn satisfy_question(
+    cx: &mut Context,
+    q: &mut Question,
+    total: Limits,
+    deadline: Option<Deadline<'_>>,
+) -> Result<Satisfied, Error> {
+    let passed = || deadline.is_some_and(|d| d.clock.now_ticks() >= d.at);
     if deadline.is_none() {
         let done = q.stats();
         let rem = Limits {
@@ -7768,7 +7698,12 @@ mod tests {
                 .with_samples(0),
         );
         let mut s = Solver::new(none);
-        let hard = cx.parse("(x * y == 0x123456789abcdef1) & (x >u 1) & (y >u 1)", &o);
+        // (Factors below 2^32: with any others one inversion finds them.)
+        let hard = cx.parse(
+            "(x * y == 0x123456789abcdef1) & (x >u 1) & (y >u 1) \
+             & (x <u 0x100000000) & (y <u 0x100000000)",
+            &o,
+        );
         s.assert(&cx, hard.unwrap()).unwrap();
         assert!(matches!(s.check(&mut cx).unwrap(), Status::Unknown(_)));
         assert!(s.model().is_none() && s.decided_by().is_none());

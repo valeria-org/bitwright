@@ -470,7 +470,8 @@ mod tests {
     fn storing_a_cached_read_requires_the_same_table_and_address() -> Result<(), Error> {
         let mut cx = Context::new();
         let mut env = super::super::Env::new(true);
-        let mut state = State::new(&mut cx, &mut env);
+        let bodies = super::super::Bodies::default();
+        let mut state = State::new(&mut cx, &mut env, &bodies);
         let sx = Sx::default();
         let bit = CellSort::Bool;
         let shape = Shape {

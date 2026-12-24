@@ -174,7 +174,11 @@ fn native_factoring_keeps_zero_target_aliases_and_replays_mixed_target_models() 
                 assert_eq!(question.stats(), baseline.stats());
             }
             let search = question.search.as_ref().unwrap();
-            drup::check_prefix(&search.cnf.clauses, search.solver.proof_steps().unwrap()).unwrap();
+            drup::check_prefix(
+                &search.cnf.clauses,
+                search.solver.own.proof_steps().unwrap(),
+            )
+            .unwrap();
             let Outcome::Refuted(model) =
                 question.solve(&mut cx, Limits::conflicts(1_000)).unwrap()
             else {

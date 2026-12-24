@@ -110,8 +110,7 @@ impl Theory {
     ) -> Result<Status, Error> {
         let cfg = solver.config().prove;
         let deadline = work.deadline;
-        if solver.config().backend.is_none()
-            && !cfg.certificate
+        if !cfg.certificate
             && let Some(result) = choices::trial(
                 cx,
                 ps,

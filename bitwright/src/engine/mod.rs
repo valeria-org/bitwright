@@ -1530,6 +1530,7 @@ impl Scratch {
             self.demanded.lens_work = 0;
             self.demanded.classes_work = 0;
         }
+        self.demanded.varies.clear();
         self.demanded.memo.clear();
         self.demanded.same.clear();
         #[cfg(feature = "mba")]

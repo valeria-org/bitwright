@@ -231,7 +231,7 @@ impl Theory {
             ("define-fun", [f, params, ty, body]) => {
                 let ty = self.sort(sx, *ty)?;
                 let first = self.nodes.len();
-                let mut locals = vec![];
+                let mut locals = Scope::default();
                 let mut names = HashSet::new();
                 for &j in list(sx, *params)? {
                     let &[key, sort] = list(sx, j)? else {
@@ -243,19 +243,13 @@ impl Theory {
                     }
                     let sort = self.sort(sx, sort)?;
                     let v = self.node(sort, Op::Parameter(self.nodes.len()), vec![])?;
-                    locals.push((key, v));
+                    locals.push(key, Some(v));
                 }
                 let arity = locals.len();
-                let v = Reader {
-                    t: self,
-                    sx,
-                    timer: &Timer::default(),
-                    calls: HashMap::new(),
-                    model_values: false,
-                    closed: 0,
-                    locals,
-                }
-                .term(*body, 0)?;
+                let timer = Timer::default();
+                let mut reader = Reader::new(self, sx, &timer);
+                reader.locals = locals;
+                let v = reader.term(*body)?;
                 if self.nodes[v].sort != ty {
                     return Err(sx.err(*body, "definition sort mismatch"));
                 }
@@ -277,7 +271,7 @@ impl Theory {
     }
 
     pub(super) fn read(&mut self, sx: &Sx<'_>, id: u32) -> Result<Id, Error> {
-        Reader::new(self, sx, &Timer::default()).term(id, 0)
+        Reader::new(self, sx, &Timer::default()).term(id)
     }
 
     pub(super) fn read_terms(
@@ -291,7 +285,7 @@ impl Theory {
         let mut reader = Reader::new(self, sx, timer);
         reader.model_values = !assumptions;
         for &arg in terms {
-            let at = reader.term(arg, 0)?;
+            let at = reader.term(arg)?;
             if assumptions && reader.t.nodes[at].sort != BOOL {
                 return Err(sx.err(arg, "an assumption must be Boolean"));
             }
@@ -299,6 +293,40 @@ impl Theory {
         }
         Ok(())
     }
+}
+
+/// A step still to do in reading a term.
+enum Task<'s> {
+    Read(u32),
+    /// Names an annotated term, and what holds outside it: where a closed term begins, and
+    /// whether values of the model can be written.
+    Annotated(u32, Option<usize>, bool),
+    Typed(u32, Sort),
+    Let(Box<Group<'s>>),
+    /// Drops the bindings after the first so many.
+    Leave(usize),
+    /// The alternatives of a `match` whose scrutinee is read.
+    Match(u32),
+    Cases(Box<Cases>),
+    Apply(u32, u32, usize),
+}
+
+/// A `let` whose bindings are being read, each in the outer scope.
+struct Group<'s> {
+    bindings: u32,
+    body: u32,
+    names: Vec<&'s str>,
+    seen: HashSet<&'s str>,
+}
+
+/// A `match` whose alternatives are being read: the test of each so far.
+struct Cases {
+    at: u32,
+    scrutinee: Id,
+    outer: usize,
+    covered: HashSet<usize>,
+    default: bool,
+    tests: Vec<Id>,
 }
 
 struct Reader<'a, 's> {
@@ -309,9 +337,7 @@ struct Reader<'a, 's> {
     // A reader is local to one command, so no entry can survive scope rollback.
     calls: HashMap<(Id, Vec<Id>), Id>,
     model_values: bool,
-    /// Locals before this position belong to an enclosing term.
-    closed: usize,
-    locals: Vec<(&'s str, Id)>,
+    locals: Scope<'s, Id>,
 }
 
 impl<'a, 's> Reader<'a, 's> {
@@ -322,70 +348,124 @@ impl<'a, 's> Reader<'a, 's> {
             timer,
             calls: HashMap::new(),
             model_values: false,
-            closed: 0,
-            locals: Vec::new(),
+            locals: Scope::default(),
         }
     }
 
-    fn term(&mut self, i: u32, depth: usize) -> Result<Id, Error> {
-        self.timer.tick()?;
+    /// Reads a term on a list of tasks and one of values, so it can nest as deeply as the limit
+    /// on nodes allows.
+    fn term(&mut self, i: u32) -> Result<Id, Error> {
         let sx = self.sx;
-        if depth >= 128 {
-            return Err(sx.err(i, "datatype term nested too deeply"));
+        let mut todo = vec![Task::Read(i)];
+        let mut vals: Vec<Id> = vec![];
+        while let Some(task) = todo.pop() {
+            match task {
+                Task::Read(i) => {
+                    self.timer.tick()?;
+                    if let Some(v) = self.start(i, &mut todo)? {
+                        vals.push(v);
+                    }
+                }
+                Task::Annotated(i, closed, model_values) => {
+                    (self.locals.closed, self.model_values) = (closed, model_values);
+                    self.annotated(i, *vals.last().expect("annotated term"))?;
+                }
+                Task::Typed(i, sort) => {
+                    self.typed(i, *vals.last().expect("ascribed term"), sort)?;
+                }
+                Task::Let(mut group) => {
+                    let bindings = list(sx, group.bindings)?;
+                    if let Some(&j) = bindings.get(group.names.len()) {
+                        let &[n, v] = list(sx, j)? else {
+                            return Err(sx.err(j, "expected let binding"));
+                        };
+                        let key = binding_name(sx, n)?;
+                        if !group.seen.insert(key) {
+                            return Err(sx.err(j, "duplicate binding"));
+                        }
+                        group.names.push(key);
+                        todo.extend([Task::Let(group), Task::Read(v)]);
+                        continue;
+                    }
+                    if bindings.is_empty() {
+                        return Err(sx.err(group.bindings, "empty let"));
+                    }
+                    // The last body of a chain leaves all its scopes at once.
+                    if !matches!(todo.last(), Some(Task::Leave(_))) {
+                        todo.push(Task::Leave(self.locals.len()));
+                    }
+                    let first = vals.len() - group.names.len();
+                    for (key, v) in group.names.into_iter().zip(vals.drain(first..)) {
+                        self.locals.push(key, Some(v));
+                    }
+                    todo.push(Task::Read(group.body));
+                }
+                Task::Leave(n) => self.locals.truncate(n),
+                Task::Match(i) => {
+                    let v = vals.pop().expect("scrutinee");
+                    let ty = self.t.nodes[v].sort;
+                    if ty == BOOL || self.t.sorts[ty].uninterpreted() {
+                        return Err(sx.err(i, "expected datatype scrutinee"));
+                    }
+                    todo.push(Task::Cases(Box::new(Cases {
+                        at: i,
+                        scrutinee: v,
+                        outer: self.locals.len(),
+                        covered: HashSet::new(),
+                        default: false,
+                        tests: vec![],
+                    })));
+                }
+                Task::Cases(mut cases) => {
+                    self.locals.truncate(cases.outer);
+                    if let Some(&case) = list(sx, cases.at)?.get(cases.tests.len()) {
+                        let body = self.case(&mut cases, case)?;
+                        todo.extend([Task::Cases(cases), Task::Read(body)]);
+                    } else {
+                        let first = vals.len() - cases.tests.len();
+                        let v = self.choose(&cases, &vals[first..])?;
+                        vals.truncate(first);
+                        vals.push(v);
+                    }
+                }
+                Task::Apply(i, head, n) => {
+                    let args = vals.split_off(vals.len() - n);
+                    vals.push(self.apply(i, head, args)?);
+                }
+            }
         }
+        Ok(vals[0])
+    }
+
+    /// Starts reading a term: its value if that needs no other term, or the tasks that give it.
+    fn start(&mut self, i: u32, todo: &mut Vec<Task<'s>>) -> Result<Option<Id>, Error> {
+        let sx = self.sx;
         let Some(form) = sx.list(i) else {
             let n = sx.name(i)?;
-            if let Some(pos) = self.locals.iter().rposition(|&(k, _)| k == n) {
-                if pos < self.closed {
-                    return Err(sx.err(i, "a named term must be closed"));
-                }
-                return Ok(self.locals[pos].1);
+            if self.locals.hides(n) {
+                return Err(sx.err(i, "a named term must be closed"));
+            }
+            if let Some(v) = self.locals.get(n) {
+                return Ok(Some(v));
             }
             if n == "true" || n == "false" {
-                return self.t.node(BOOL, Op::Constant(n == "true"), vec![]);
+                let v = self.t.node(BOOL, Op::Constant(n == "true"), vec![])?;
+                return Ok(Some(v));
             }
-            return self.apply(i, i, vec![]);
+            return self.apply(i, i, vec![]).map(Some);
         };
         let Some((&head, args)) = form.split_first() else {
             return Err(sx.err(i, "empty datatype term"));
         };
-        let depth = depth + 1;
         match (sx.sym(head), args) {
             (Some("!"), [body, attrs @ ..]) if !attrs.is_empty() => {
-                let outer = (self.closed, self.model_values);
+                todo.push(Task::Annotated(i, self.locals.closed, self.model_values));
+                todo.push(Task::Read(*body));
                 if attrs.iter().any(|&a| sx.sym(a) == Some(":named")) {
-                    self.closed = self.locals.len();
+                    self.locals.closed = Some(self.locals.len());
                     // An abstract value belongs only to the current model.
                     self.model_values = false;
                 }
-                let v = self.term(*body, depth)?;
-                (self.closed, self.model_values) = outer;
-                let mut next = 0;
-                let mut named = false;
-                while next < attrs.len() {
-                    let key = attrs[next];
-                    if !sx.name(key)?.starts_with(':') {
-                        return Err(sx.err(key, "expected annotation keyword"));
-                    }
-                    next += 1;
-                    if sx.sym(key) == Some(":named") {
-                        if named {
-                            return Err(sx.err(key, "expected one name for a closed term"));
-                        }
-                        let n = *attrs
-                            .get(next)
-                            .ok_or_else(|| sx.err(key, "expected a name"))?;
-                        self.t.bind(sx, n, Binding::Value(v))?;
-                        named = true;
-                        next += 1;
-                    } else if attrs
-                        .get(next)
-                        .is_some_and(|&n| !sx.sym(n).is_some_and(|k| k.starts_with(':')))
-                    {
-                        next += 1;
-                    }
-                }
-                Ok(v)
             }
             (Some("as"), [f, ty]) if sx.sym(*f).is_some() => {
                 let sort = self.t.sort(sx, *ty)?;
@@ -394,46 +474,58 @@ impl<'a, 's> Reader<'a, 's> {
                     && let Some(Last::Sat(m)) = &self.t.last
                     && let Some(v) = m.named_atom(sort, sx.name(*f)?)
                 {
-                    return self.t.node(sort, Op::ModelValue(v), vec![]);
+                    return self.t.node(sort, Op::ModelValue(v), vec![]).map(Some);
                 }
-                let v = self.term(*f, depth)?;
-                self.typed(i, v, sort)
+                todo.extend([Task::Typed(i, sort), Task::Read(*f)]);
             }
-            (Some("let"), [bindings, body]) => {
-                let at = self.locals.len();
-                let mut names = HashSet::new();
-                let mut vals = vec![];
-                for &j in list(sx, *bindings)? {
-                    let &[n, v] = list(sx, j)? else {
-                        return Err(sx.err(j, "expected let binding"));
-                    };
-                    let key = binding_name(sx, n)?;
-                    if !names.insert(key) {
-                        return Err(sx.err(j, "duplicate binding"));
-                    }
-                    vals.push((key, self.term(v, depth)?));
-                }
-                if vals.is_empty() {
-                    return Err(sx.err(*bindings, "empty let"));
-                }
-                self.locals.extend(vals);
-                let body = self.term(*body, depth)?;
-                self.locals.truncate(at);
-                Ok(body)
+            (Some("let"), &[bindings, body]) => todo.push(Task::Let(Box::new(Group {
+                bindings,
+                body,
+                names: vec![],
+                seen: HashSet::new(),
+            }))),
+            (Some("match"), &[scrutinee, cases]) => {
+                todo.extend([Task::Match(cases), Task::Read(scrutinee)]);
             }
-            (Some("match"), [scrutinee, cases]) => {
-                let v = self.term(*scrutinee, depth)?;
-                self.cases(v, *cases, depth)
-            }
-            (_, []) => Err(sx.err(i, "expected function arguments")),
+            (_, []) => return Err(sx.err(i, "expected function arguments")),
             _ => {
-                let args = args
-                    .iter()
-                    .map(|&j| self.term(j, depth))
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.apply(i, head, args)
+                todo.push(Task::Apply(i, head, args.len()));
+                todo.extend(args.iter().rev().map(|&j| Task::Read(j)));
             }
         }
+        Ok(None)
+    }
+
+    /// Names the value of the term annotated at `i`.
+    fn annotated(&mut self, i: u32, v: Id) -> Result<(), Error> {
+        let sx = self.sx;
+        let attrs = sx.list(i).and_then(|k| k.get(2..)).unwrap_or_default();
+        let mut next = 0;
+        let mut named = false;
+        while next < attrs.len() {
+            let key = attrs[next];
+            if !sx.name(key)?.starts_with(':') {
+                return Err(sx.err(key, "expected annotation keyword"));
+            }
+            next += 1;
+            if sx.sym(key) == Some(":named") {
+                if named {
+                    return Err(sx.err(key, "expected one name for a closed term"));
+                }
+                let n = *attrs
+                    .get(next)
+                    .ok_or_else(|| sx.err(key, "expected a name"))?;
+                self.t.bind(sx, n, Binding::Value(v))?;
+                named = true;
+                next += 1;
+            } else if attrs
+                .get(next)
+                .is_some_and(|&n| !sx.sym(n).is_some_and(|k| k.starts_with(':')))
+            {
+                next += 1;
+            }
+        }
+        Ok(())
     }
 
     fn typed(&self, i: u32, v: Id, ty: Sort) -> Result<Id, Error> {
@@ -472,7 +564,7 @@ impl<'a, 's> Reader<'a, 's> {
             };
         }
         let name = sx.name(head)?;
-        if self.locals.iter().any(|&(n, _)| n == name) {
+        if self.locals.get(name).is_some() {
             return Err(sx.err(head, "a bound variable cannot be applied"));
         }
         let (sort, op) = match self.t.symbols.get(name).copied() {
@@ -576,74 +668,74 @@ impl<'a, 's> Reader<'a, 's> {
         self.t.node(sort, op, args)
     }
 
-    // The first matching alternative wins. Validate even unreachable cases
-    // and only use the final body as a default after checking coverage.
-    fn cases(&mut self, v: Id, i: u32, depth: usize) -> Result<Id, Error> {
+    /// Binds the pattern of one alternative and gives its body. Even an unreachable one is
+    /// validated.
+    fn case(&mut self, cases: &mut Cases, case: u32) -> Result<u32, Error> {
         let sx = self.sx;
-        let ty = self.t.nodes[v].sort;
-        if ty == BOOL || self.t.sorts[ty].uninterpreted() {
-            return Err(sx.err(i, "expected datatype scrutinee"));
-        }
-        let mut covered = HashSet::new();
-        let mut default = false;
-        let mut arms = Vec::new();
-        for &case in list(sx, i)? {
-            let &[pat, body] = list(sx, case)? else {
-                return Err(sx.err(case, "expected match pattern and body"));
+        let v = cases.scrutinee;
+        let &[pat, body] = list(sx, case)? else {
+            return Err(sx.err(case, "expected match pattern and body"));
+        };
+        let cid = if let Some(form) = sx.list(pat) {
+            let Some((&tag, fields)) = form.split_first() else {
+                return Err(sx.err(pat, "empty pattern"));
             };
-            let at = self.locals.len();
-            let cid = if let Some(form) = sx.list(pat) {
-                let Some((&tag, fields)) = form.split_first() else {
-                    return Err(sx.err(pat, "empty pattern"));
-                };
-                let c = self.construct(tag)?;
-                if fields.is_empty() || self.t.constructors[c].fields.len() != fields.len() {
-                    return Err(sx.err(pat, "wrong pattern arity"));
+            let c = self.construct(tag)?;
+            if fields.is_empty() || self.t.constructors[c].fields.len() != fields.len() {
+                return Err(sx.err(pat, "wrong pattern arity"));
+            }
+            let mut names = HashSet::new();
+            for (k, &p) in fields.iter().enumerate() {
+                if sx.sym(p) == Some("_") {
+                    continue;
                 }
-                let mut names = HashSet::new();
-                for (k, &p) in fields.iter().enumerate() {
-                    if sx.sym(p) == Some("_") {
-                        continue;
-                    }
-                    let n = binding_name(sx, p)?;
-                    if !names.insert(n) {
-                        return Err(sx.err(p, "duplicate pattern variable"));
-                    }
-                    let field = self.t.constructors[c].fields[k];
-                    let sel = self.t.node(field, Op::Select(c, k), vec![v])?;
-                    self.locals.push((n, sel));
+                let n = binding_name(sx, p)?;
+                if !names.insert(n) {
+                    return Err(sx.err(p, "duplicate pattern variable"));
                 }
-                Some(c)
-            } else if let Some(Binding::Constructor(c)) = self.t.symbols.get(sx.name(pat)?) {
-                if !self.t.constructors[*c].fields.is_empty() {
-                    return Err(sx.err(pat, "expected constructor fields"));
-                }
-                Some(*c)
-            } else {
-                if sx.sym(pat) != Some("_") {
-                    self.locals.push((binding_name(sx, pat)?, v));
-                }
-                default = true;
-                None
-            };
-            let test = if let Some(c) = cid {
-                if self.t.constructors[c].sort != ty {
-                    return Err(sx.err(pat, "wrong pattern sort"));
-                }
-                covered.insert(c);
-                self.t.node(BOOL, Op::Test(c), vec![v])?
-            } else {
-                self.t.node(BOOL, Op::Constant(true), vec![])?
-            };
-            arms.push((test, self.term(body, depth)?));
-            self.locals.truncate(at);
-        }
-        if !default && covered.len() != self.t.sorts[ty].constructors.len() {
+                let field = self.t.constructors[c].fields[k];
+                let sel = self.t.node(field, Op::Select(c, k), vec![v])?;
+                self.locals.push(n, Some(sel));
+            }
+            Some(c)
+        } else if let Some(Binding::Constructor(c)) = self.t.symbols.get(sx.name(pat)?) {
+            if !self.t.constructors[*c].fields.is_empty() {
+                return Err(sx.err(pat, "expected constructor fields"));
+            }
+            Some(*c)
+        } else {
+            if sx.sym(pat) != Some("_") {
+                self.locals.push(binding_name(sx, pat)?, Some(v));
+            }
+            cases.default = true;
+            None
+        };
+        cases.tests.push(if let Some(c) = cid {
+            if self.t.constructors[c].sort != self.t.nodes[v].sort {
+                return Err(sx.err(pat, "wrong pattern sort"));
+            }
+            cases.covered.insert(c);
+            self.t.node(BOOL, Op::Test(c), vec![v])?
+        } else {
+            self.t.node(BOOL, Op::Constant(true), vec![])?
+        });
+        Ok(body)
+    }
+
+    /// The value of a `match` from those of its bodies: the first matching alternative wins, and
+    /// the last body is the default once the cases are known to be exhaustive.
+    fn choose(&mut self, cases: &Cases, bodies: &[Id]) -> Result<Id, Error> {
+        let (sx, i) = (self.sx, cases.at);
+        let ty = self.t.nodes[cases.scrutinee].sort;
+        if !cases.default && cases.covered.len() != self.t.sorts[ty].constructors.len() {
             return Err(sx.err(i, "non-exhaustive match"));
         }
-        let (_, mut result) = arms.pop().ok_or_else(|| sx.err(i, "empty match"))?;
+        let (&last, bodies) = bodies
+            .split_last()
+            .ok_or_else(|| sx.err(i, "empty match"))?;
+        let mut result = last;
         let sort = self.t.nodes[result].sort;
-        for (test, body) in arms.into_iter().rev() {
+        for (&test, &body) in cases.tests.iter().zip(bodies).rev() {
             self.typed(i, body, sort)?;
             result = self.t.node(sort, Op::Ite, vec![test, body, result])?;
         }

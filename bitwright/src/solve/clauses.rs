@@ -11,7 +11,8 @@ use super::{
 };
 use crate::expr::OpCode;
 use crate::hash::{IdMap, IdSet};
-use crate::prove::{Config, IncrementalAnswer, Limits, sat};
+use crate::prove::relay::{Handover, Relay};
+use crate::prove::{Backend, Config, IncrementalAnswer, Limits, sat};
 use crate::{BitVec, SymbolId};
 
 struct Clauses {
@@ -108,24 +109,24 @@ impl Clauses {
 }
 
 pub(crate) fn search(
-    sat: &mut sat::Solver,
+    sat: &mut Relay,
     total: Limits,
     deadline: Option<Deadline<'_>>,
 ) -> sat::Answer {
     let Some(d) = deadline else {
         return sat.solve_within(total);
     };
-    let start = sat.propagations;
-    let initial_conflicts = sat.conflicts;
+    let start = sat.propagations();
+    let initial_conflicts = sat.conflicts();
     loop {
         let limits = Limits {
             conflicts: total
                 .conflicts
-                .saturating_sub(sat.conflicts - initial_conflicts)
+                .saturating_sub(sat.conflicts() - initial_conflicts)
                 .min(SLICE_CONFLICTS),
             propagations: total
                 .propagations
-                .saturating_sub(sat.propagations - start)
+                .saturating_sub(sat.propagations() - start)
                 .min(SLICE_PROPAGATIONS),
         };
         if limits.conflicts == 0 || limits.propagations == 0 || d.clock.now_ticks() >= d.at {
@@ -142,12 +143,13 @@ pub(super) fn attempt(
     cx: &mut Context,
     es: &[Expr],
     cfg: &Config,
+    handover: Option<Handover>,
     deadline: Option<Deadline<'_>>,
 ) -> Result<Option<(IncrementalAnswer, Tier)>, Error> {
     if cfg.certificate || cfg.max_conflicts == 0 || cfg.max_propagations == 0 {
         return Ok(None);
     }
-    let Some(mut cnf) = Clauses::read(cx, es, cfg.max_nodes, deadline) else {
+    let Some(cnf) = Clauses::read(cx, es, cfg.max_nodes, deadline) else {
         return Ok(None);
     };
     let answer = if cfg.simplify {
@@ -161,8 +163,9 @@ pub(super) fn attempt(
     } else {
         Tier::Search
     };
+    let mut sat = Relay::new(cnf.sat, handover);
     Ok(Some((
-        match answer.unwrap_or_else(|| search(&mut cnf.sat, cfg.limits(), deadline)) {
+        match answer.unwrap_or_else(|| search(&mut sat, cfg.limits(), deadline)) {
             sat::Answer::Sat(values) => {
                 let model: Model = cnf
                     .symbols
@@ -186,8 +189,8 @@ pub(super) fn attempt(
                     Unknown::Deadline
                 } else {
                     Unknown::Budget {
-                        conflicts: cnf.sat.conflicts,
-                        propagations: cnf.sat.propagations,
+                        conflicts: sat.conflicts(),
+                        propagations: sat.propagations(),
                     }
                 };
                 IncrementalAnswer::Unknown(why)
@@ -242,7 +245,7 @@ mod tests {
             if case % 2 == 0 {
                 es = vec![super::super::conjunction(&mut cx, &es)?];
             }
-            match attempt(&mut cx, &es, &Config::default(), None)? {
+            match attempt(&mut cx, &es, &Config::default(), None, None)? {
                 Some((IncrementalAnswer::Sat(m), _)) => {
                     assert!(sat, "case {case}");
                     assert!(cx.eval(&es, &m[..])?.iter().all(|v| !v.is_zero()));
@@ -312,13 +315,13 @@ mod tests {
         }
         let cfg = Config::default();
         assert!(matches!(
-            attempt(&mut cx, &es, &cfg, None)?,
+            attempt(&mut cx, &es, &cfg, None, None)?,
             Some((IncrementalAnswer::Sat(_), Tier::Simplifier))
         ));
-        assert!(attempt(&mut cx, &es, &cfg.with_certificate(true), None)?.is_none());
+        assert!(attempt(&mut cx, &es, &cfg.with_certificate(true), None, None)?.is_none());
         let tiny = cfg.with_simplify_budget(crate::engine::Budget::ZERO);
         assert!(matches!(
-            attempt(&mut cx, &es, &tiny, None)?,
+            attempt(&mut cx, &es, &tiny, None, None)?,
             Some((IncrementalAnswer::Sat(_), Tier::Search))
         ));
         let mut solver = Solver::new(

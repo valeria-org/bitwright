@@ -31,7 +31,7 @@ pub(super) fn trial(sat: &Solver, meter: &mut Meter<'_>, limits: Limits) -> Opti
             continue;
         }
         let mut choices = Vec::with_capacity(clause.len());
-        for l in clause {
+        for l in clause.iter() {
             let v = l.var() as usize;
             if l.is_neg() || row[v] != NONE {
                 return None;
@@ -47,7 +47,7 @@ pub(super) fn trial(sat: &Solver, meter: &mut Meter<'_>, limits: Limits) -> Opti
     let mut graph = vec![Vec::new(); n];
     for clause in clauses {
         meter.charge(Counter::PassWork, 1).ok()?;
-        if let [a, b] = clause
+        if let [a, b] = &*clause
             && a.is_neg()
         {
             let (a, b) = (a.var() as usize, b.var() as usize);

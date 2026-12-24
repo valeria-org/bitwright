@@ -18,9 +18,10 @@
 //! # Ok::<(), bitwright::Error>(())
 //! ```
 //!
-//! With it, [`Solver`](bitwright::solve::Solver) searches its kept circuit with CaDiCaL, and
-//! hands CaDiCaL what the prover's simplifier left of a question that the prover's own short
-//! search did not decide.
+//! With it, [`Solver`](bitwright::solve::Solver) works as ever until the prover's own search
+//! has spent its first conflicts
+//! ([`backend_after`](bitwright::solve::Config::backend_after)). CaDiCaL then gets the
+//! clauses already built and goes on from there.
 
 use bitwright::prove::sat::{Answer, Lit, Var};
 use bitwright::prove::{Backend, Limits};

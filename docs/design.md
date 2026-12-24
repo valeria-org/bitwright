@@ -455,8 +455,9 @@ key has exactly one width per context; asking for another width is `Error::Symbo
   QF_BV operator and its extensions (`bvsmod` expanded); Booleans become 1-bit expressions. It
   checks the whole script's syntax first (a syntax error leaves the context untouched), then reads
   one top-level command at a time, its tokens borrowed from the script, and evaluates it before
-  reading the next, so memory follows the largest command, not the script. It reads with an
-  explicit stack and evaluates terms recursively within the same 512-level nesting cap, refuses
+  reading the next, so memory follows the largest command, not the script. It reads and evaluates
+  terms with explicit stacks, so nesting is bounded by memory and the context's node limit, and
+  expands a function's body once for each tuple of argument values. It refuses
   widths outside 1..=512, and returns an error, never a panic, for
   anything else. Symbols named after SMT-LIB's reserved words and theory symbols (`and`, `true`,
   `_`, `bvadd`, …) are exported as `sym!id`, never as `|name|`, which would redefine them. An exported script imports back to the
@@ -1440,8 +1441,8 @@ Before incremental search, `solve::Solver` can reject one unconditionally
 false assertion or find a conflict in a slice of 3–16 assertions, including
 check-time assumptions. This requires simplification in the deciding prover,
 no certificate in either configuration, and a configured quick attempt with
-positive node, conflict and propagation limits. Arrays, a host simplifier or
-an external backend bypass this early check. Disabling quick or incremental
+positive node, conflict and propagation limits. Arrays or a host simplifier
+bypass this early check. Disabling quick or incremental
 search leaves the later prover's own settings intact. Misses debit the
 simplification allowance. The deadline is checked before accepting either
 shortcut. A skipped search supplies no training evidence. See the [benchmark

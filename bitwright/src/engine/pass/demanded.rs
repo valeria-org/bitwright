@@ -18,7 +18,7 @@
 //! where the carry in its sum is read as the high digits it completes (see `borrows`).
 
 use crate::engine::budget::Counter;
-use crate::hash::IdMap;
+use crate::hash::{IdMap, IdSet};
 
 use super::{Fin, PassKind, Runner, Step, Stop, finish, known, known_words};
 use crate::expr::{Context, OpCode};
@@ -721,13 +721,15 @@ fn by_residues(
             }
         }
     }
-    if !allowed || m.is_ones() {
+    if !allowed || m.is_ones() || !matches!(op, OpCode::Mul | OpCode::Add | OpCode::Sub) {
+        return Ok(None);
+    }
+    // Every reader of a sum asks these of it again, and each compiles the arithmetic below.
+    if r.demanded.varies.contains(&Key(x, *m)) {
         return Ok(None);
     }
     // Value-level 2^k-adic Hensel invariant check up to 128 low bits (strict sub-width masks).
-    if let Some(mv128) = m.to_u128().filter(|&v| v != 0)
-        && matches!(op, OpCode::Mul | OpCode::Add | OpCode::Sub)
-    {
+    if let Some(mv128) = m.to_u128().filter(|&v| v != 0) {
         let (c_opt, work) = super::predicate::constant_masked(cx, x, mv128);
         if work > 0 {
             r.meter.charge(Counter::PassWork, work / 64 + 1)?;
@@ -738,7 +740,7 @@ fn by_residues(
         }
     }
     // Multi-leaf falling-factorial polynomial vanishing on contiguous strict low prefixes (`1..512` bits).
-    if matches!(op, OpCode::Add | OpCode::Sub | OpCode::Mul) && low_prefix(m) == *m {
+    if low_prefix(m) == *m {
         let b = crate::facts::known::count_ones(m) as u16;
         if b > 0
             && b < m.width().bits()
@@ -749,6 +751,7 @@ fn by_residues(
             return Ok(Some(c_id));
         }
     }
+    r.demanded.varies.insert(Key(x, *m));
     Ok(None)
 }
 
@@ -4516,6 +4519,8 @@ pub(crate) struct State {
     /// Pass work spent by the semantic classes phase in this call (see `classes::merge`).
     #[cfg(feature = "prove")]
     pub(crate) classes_work: u64,
+    /// The sums and products found not constant under a mask, for the call (see `by_residues`).
+    pub(crate) varies: IdSet<Key>,
     /// The demanded-bits pass's memo, empty between calls.
     pub(crate) memo: Memo,
     /// The operands the demanded-bits pass found nothing to simplify under a mask, for the

@@ -19,7 +19,7 @@ use super::backward::{backward, holding};
 use super::{FactMap, Facts};
 use crate::error::Error;
 use crate::expr::{Context, Expr};
-use crate::hash::IdMap;
+use crate::hash::{IdMap, IdSet};
 use crate::ops::CmpOp;
 use crate::{BitVec, Width};
 
@@ -274,16 +274,6 @@ pub(crate) mod fp_worlds {
     }
 }
 
-/// An assumed ordering of two expressions (`a` has the lower index): the worlds left, and the
-/// constraints that removed the others.
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub(crate) struct Relation {
-    pub(crate) a: Expr,
-    pub(crate) b: Expr,
-    pub(crate) worlds: u8,
-    pub(crate) rel: Reliance,
-}
-
 /// The contents of an [`Assumptions`] set.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Store {
@@ -293,54 +283,21 @@ pub(crate) struct Store {
     pub(crate) seeds: Vec<(Expr, Facts)>,
     /// Facts known per expression (the seeds and what propagation derived from them).
     pub(crate) entries: Vec<(Expr, Facts, Reliance)>,
-    /// Assumed orderings between two classes of equal expressions (by their representatives),
-    /// sorted.
-    pub(crate) relations: Vec<Relation>,
-    /// Expressions assumed equal to another: each member with its class representative (the
-    /// member of lowest index) and the constraints the equality rests on, sorted.
-    pub(crate) classes: Vec<(Expr, Expr, Reliance)>,
     /// Set when the constraints contradict each other, with the ones that do.
     pub(crate) infeasible: Option<Reliance>,
     /// Set when propagation stopped at its step bound (some consequences are not derived).
     pub(crate) truncated: bool,
-    /// The same, by node index (derived from the fields above).
+    /// The facts by node index, with the orderings and equality classes propagation found.
     pub(crate) env: Env,
-}
-
-impl Store {
-    /// Rewrites the sorted lists of orderings and classes from the index.
-    fn publish(&mut self, cx: &Context) {
-        let mut relations: Vec<Relation> = self
-            .env
-            .relations
-            .iter()
-            .map(|(&(a, b), &(worlds, rel))| Relation {
-                a: cx.handle(a),
-                b: cx.handle(b),
-                worlds,
-                rel,
-            })
-            .collect();
-        relations.sort_unstable_by_key(|r| (r.a.index(), r.b.index()));
-        self.relations = relations;
-        let mut classes: Vec<(Expr, Expr, Reliance)> = self
-            .env
-            .root
-            .iter()
-            .map(|(&m, &(r, rel))| (cx.handle(m), cx.handle(r), rel))
-            .collect();
-        classes.sort_unstable_by_key(|c| c.0.index());
-        self.classes = classes;
-    }
 }
 
 impl PartialEq for Store {
     fn eq(&self, o: &Store) -> bool {
-        // `env` is derived from the rest.
+        // The rest of `env` is derived from these.
         self.seeds == o.seeds
             && self.entries == o.entries
-            && self.relations == o.relations
-            && self.classes == o.classes
+            && self.env.relations == o.env.relations
+            && self.env.root == o.env.root
             && self.infeasible == o.infeasible
             && self.truncated == o.truncated
             && self.declaration_revision == o.declaration_revision
@@ -441,6 +398,7 @@ impl Assumptions {
         store.declaration_revision = cx.declaration_revision;
         store.seeds.push((e, facts));
         if store.infeasible.is_none() {
+            let facts_before = cx.facts.work;
             let mut p = Propagation {
                 overlay: FactMap::default(),
                 changed: Vec::new(),
@@ -460,7 +418,8 @@ impl Assumptions {
                     }
                 }
             }
-            store.publish(cx);
+            let steps = u64::from(STEPS - p.steps);
+            store.env.work += steps + (cx.facts.work - facts_before);
         }
         Ok(id)
     }
@@ -565,6 +524,12 @@ impl Assumptions {
             .collect()
     }
 
+    /// The work spent propagating the constraints, for a caller that adds many to stop at.
+    #[cfg(feature = "prove")]
+    pub(crate) fn propagation_work(&self) -> u64 {
+        self.store.env.work
+    }
+
     /// Whether propagation stopped at its bound for some constraint, so some consequences were
     /// not derived (results stay sound, just less precise).
     pub fn is_truncated(&self) -> bool {
@@ -666,6 +631,68 @@ pub(crate) struct Env {
     pub(crate) fp_relations: IdMap<(u32, u32, crate::fp::FpFormat), (u8, Reliance)>,
     /// Bounded difference-bound / zone tables (`U(x) - U(y) <= c` and `S(x) - S(y) <= c`).
     pub(crate) zones: super::zone::ZoneTable,
+    /// The users, below the entries, of the nodes they are made of.
+    cone: Cone,
+    /// The work of propagating the constraints so far: entries revisited, users followed and
+    /// facts derived.
+    work: u64,
+}
+
+/// The nodes at and below the entries of a set, each with its users among them. A node is
+/// expanded once for the life of the set, and only when a change at or below it has to be
+/// followed up to the entries, so adding a constraint does not walk again what the earlier
+/// ones are made of.
+#[derive(Clone, Debug, Default)]
+struct Cone {
+    /// Per node met, its last use in `uses` (`NO_USE` for none).
+    last: IdMap<u32, u32>,
+    /// Each use: the user, and the previous use of the same node.
+    uses: Vec<(u32, u32)>,
+    /// The nodes met whose operands are not read yet.
+    unread: std::collections::BinaryHeap<u32>,
+}
+
+/// The end of a list of uses in a [`Cone`].
+const NO_USE: u32 = u32::MAX;
+
+impl Cone {
+    /// Adds an entry.
+    fn insert(&mut self, n: u32) {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.last.entry(n) {
+            slot.insert(NO_USE);
+            self.unread.push(n);
+        }
+    }
+
+    /// The nodes with one of `changed` strictly below them. Every changed node
+    /// is `lo` or above: operands precede their users, so nothing below `lo` has to be read.
+    fn above(&mut self, cx: &Context, lo: u32, changed: &[u32]) -> IdSet<u32> {
+        while let Some(&n) = self.unread.peek()
+            && n >= lo
+        {
+            self.unread.pop();
+            for c in cx.node(n).children() {
+                self.insert(c);
+                if let Some(last) = self.last.get_mut(&c) {
+                    self.uses.push((n, *last));
+                    *last = self.uses.len() as u32 - 1;
+                }
+            }
+        }
+        let mut above: IdSet<u32> = IdSet::default();
+        let mut stack = changed.to_vec();
+        while let Some(n) = stack.pop() {
+            let mut at = self.last.get(&n).copied().unwrap_or(NO_USE);
+            while at != NO_USE {
+                let (user, next) = self.uses[at as usize];
+                if above.insert(user) {
+                    stack.push(user);
+                }
+                at = next;
+            }
+        }
+        above
+    }
 }
 
 impl Default for Env {
@@ -683,6 +710,8 @@ impl Default for Env {
             fp_assumed: IdMap::default(),
             fp_relations: IdMap::default(),
             zones: super::zone::ZoneTable::default(),
+            cone: Cone::default(),
+            work: 0,
             min: u32::MAX,
             infeasible: None,
         }
@@ -731,6 +760,19 @@ impl Env {
 
     pub(super) fn has_equal_members(&self, representative: u32) -> bool {
         self.members.contains_key(&representative)
+    }
+
+    /// The assumed orderings `(a, b, worlds, reliance)` between two classes of equal expressions
+    /// (by their representatives, `a` the lower), sorted.
+    #[cfg(feature = "prove")]
+    pub(crate) fn sorted_relations(&self) -> Vec<(u32, u32, u8, Reliance)> {
+        let mut out: Vec<_> = self
+            .relations
+            .iter()
+            .map(|(&(a, b), &(worlds, rel))| (a, b, worlds, rel))
+            .collect();
+        out.sort_unstable_by_key(|&(a, b, ..)| (a, b));
+        out
     }
 
     /// Canonical `(base, offset, rel)` with `a == base + offset (mod 2^W)`, resolving both
@@ -1035,6 +1077,7 @@ impl Propagation<'_> {
                     .entry_slot
                     .insert(n, self.store.entries.len());
                 self.store.entries.push((e, f, rel));
+                self.store.env.cone.insert(n);
             }
         }
         self.store.env.assumed.insert(n, (f, rel));
@@ -1887,63 +1930,34 @@ impl Propagation<'_> {
         let Some(&lo) = changed.iter().min() else {
             return Ok(false);
         };
-        // The overlay also reads facts from the representative of an equality class.
-        // Representatives have the lowest node id in their class, so the lower bound
-        // used by the forward walk remains valid.
-        let check_classes = !self.store.env.root.is_empty()
-            && changed.iter().any(|&i| {
-                self.store.env.has_equal_members(i) && self.store.env.assumed.contains_key(&i)
-            });
-        let hit: IdMap<u32, ()> = changed.iter().map(|&c| (c, ())).collect();
-        // Whether a node has a changed node at or below it (memoized; only nodes at or above
-        // `lo` can).
-        let mut reach: IdMap<u32, bool> = IdMap::default();
-        let mut reaches = |cx: &Context, env: &Env, n: u32| -> bool {
-            let mut stack = vec![(n, false)];
-            while let Some((i, expanded)) = stack.pop() {
-                if reach.contains_key(&i) {
-                    continue;
+        // The overlay also reads the facts of a class's representative at its members.
+        // Representatives have the lowest index in their class, so nothing below `lo` changed.
+        let env = &self.store.env;
+        let mut from = changed;
+        from.sort_unstable();
+        from.dedup();
+        if (from.iter()).any(|i| env.has_equal_members(*i) && env.assumed.contains_key(i)) {
+            for k in 0..from.len() {
+                if let Some(members) = env.members.get(&from[k]) {
+                    from.extend_from_slice(members);
                 }
-                if i < lo
-                    || hit.contains_key(&i)
-                    || check_classes
-                        && env
-                            .root
-                            .get(&i)
-                            .is_some_and(|(rep, _)| hit.contains_key(rep))
-                {
-                    reach.insert(i, i >= lo);
-                    continue;
-                }
-                let node = cx.node(i);
-                if !expanded {
-                    stack.push((i, true));
-                    stack.extend(node.children().map(|c| (c, false)));
-                    continue;
-                }
-                let r = node.children().any(|c| reach.get(&c) == Some(&true));
-                reach.insert(i, r);
             }
-            reach[&n]
-        };
+        }
+        let above = self.store.env.cone.above(cx, lo, &from);
+        self.store.env.work += above.len() as u64;
+        // The entries among them, in the order they were recorded.
+        let env = &self.store.env;
+        let slot = |n: &u32| env.entry_slot.get(n).map(|&k| (k, *n));
+        let mut entries: Vec<(usize, u32)> = above.iter().filter_map(slot).collect();
+        entries.sort_unstable();
         let mut learned = false;
-        let entries: Vec<Expr> = self.store.entries.iter().map(|(e, _, _)| *e).collect();
-        for e in entries {
+        for (_, n) in entries {
             if self.store.infeasible.is_some() {
                 break;
             }
             if self.steps == 0 {
                 self.store.truncated = true;
                 break;
-            }
-            let n = cx.id(e)?;
-            if n < lo
-                || !cx
-                    .node(n)
-                    .children()
-                    .any(|c| reaches(cx, &self.store.env, c))
-            {
-                continue;
             }
             self.steps -= 1;
             let Some((f, rel)) = self.current(cx, n) else {

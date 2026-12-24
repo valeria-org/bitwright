@@ -65,15 +65,24 @@ fn covers(cx: &Context, mask: u32, t: u32) -> Test {
     }
 }
 
+/// The most operands one question about a remainder or a quotient visits: a chain of masks can
+/// be as long as the script, and a shared one has exponentially many paths.
+const MAX_VISITS: u32 = 256;
+
 fn reaches(cx: &Context, x: u32, t: u32) -> Option<Vec<Test>> {
+    reaches_within(cx, x, t, &mut { MAX_VISITS })
+}
+
+fn reaches_within(cx: &Context, x: u32, t: u32, left: &mut u32) -> Option<Vec<Test>> {
     if x == t {
         return Some(vec![]);
     }
+    *left = left.checked_sub(1)?;
     let n = cx.node(x);
     if n.op == URem {
         // x = a % b <= a <= t. Attaining t requires a = t and
         // either b = 0 or t < b. A submask of t cannot exceed t.
-        let mut tests = reaches(cx, n.a, t)?;
+        let mut tests = reaches_within(cx, n.a, t, left)?;
         tests.push(if subset(cx, n.b, t) {
             zero(cx, n.b)
         } else {
@@ -83,7 +92,7 @@ fn reaches(cx: &Context, x: u32, t: u32) -> Option<Vec<Test>> {
     }
     if n.op == And {
         for (a, b) in [(n.a, n.b), (n.b, n.a)] {
-            if let Some(mut tests) = reaches(cx, a, t) {
+            if let Some(mut tests) = reaches_within(cx, a, t, left) {
                 if !subset(cx, t, b) {
                     tests.push(covers(cx, b, t));
                 }
@@ -162,7 +171,7 @@ fn predicate(cx: &Context, id: u32) -> Option<(Predicate, bool)> {
         return Some((Predicate::NonzeroOrDoubleZero(b, x), neg));
     }
     // a=udiv(b,d) <= b unless d=0 and b<MAX.
-    if left.op == UDiv && left.a == b && odd_at_max(cx, left.b, b) {
+    if left.op == UDiv && left.a == b && odd_at_max(cx, left.b, b, &mut { MAX_VISITS }) {
         return Some((Predicate::IsZero(zero(cx, left.b)), !neg));
     }
     if let Some(q) = product(cx, a, b) {
@@ -319,15 +328,19 @@ fn doubled(cx: &Context, id: u32, x: u32) -> bool {
 
 /// A quotient can strictly exceed its dividend only at a zero
 /// divisor. If it is odd at MAX we need no separate MAX test.
-fn odd_at_max(cx: &Context, id: u32, x: u32) -> bool {
+fn odd_at_max(cx: &Context, id: u32, x: u32, left: &mut u32) -> bool {
     if id == x {
         return true;
     }
+    if *left == 0 {
+        return false;
+    }
+    *left -= 1;
     let n = cx.node(id);
     match n.op {
         Const => cx.const_val(id).is_some_and(|v| v.bit(0) == Some(true)),
-        And | Mul => odd_at_max(cx, n.a, x) && odd_at_max(cx, n.b, x),
-        Or => odd_at_max(cx, n.a, x) || odd_at_max(cx, n.b, x),
+        And | Mul => odd_at_max(cx, n.a, x, left) && odd_at_max(cx, n.b, x, left),
+        Or => odd_at_max(cx, n.a, x, left) || odd_at_max(cx, n.b, x, left),
         _ => false,
     }
 }

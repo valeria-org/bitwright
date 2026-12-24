@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.57.0
+
+- Solve more general bit-vector and array queries. The SAT search alternates focused and stable modes, aims at the best assignment found so far, keeps learned clauses in three tiers and backtracks chronologically where that saves work. Between restarts it shortens and removes clauses, merges equal literals and eliminates variables. Models still cover every variable, and proofs still check.
+- Start searching sooner on large queries. New assumptions update only the facts they can change, long conjunctions are read once, and simplification is limited in proportion to the size of a query with more than 1,024 nodes. Smaller queries keep the full budget.
+- Read SMT-LIB terms, `let`s and definitions nested to any depth. A definition is expanded once for each tuple of arguments. The former limit of 512 levels rejected scripts from symbolic execution tools.
+- Keep every solving stage active with an external SAT solver ([`Config::backend`](bitwright/src/solve.rs), `bitwright solve --cadical`). It now takes over the main search after `backend_after` conflicts and receives the clauses already built, along with later array and function lemmas. Short searches always use the native solver.
+- **CLI default change.** `bitwright solve --gates` now defaults to 16,000,000 instead of 4,000,000. The library default is unchanged.
+- **Error change.** A function defined through itself now reports `function definitions nested too deeply: a function is defined by itself`.
+- Add [`compare/smt_lib_sample.py`](compare/README.md#a-random-sample-of-smt-lib) to compare with Bitwuzla on a random sample of SMT-LIB.
+
 ## 0.56.1
 
 - Fix false `Proved` answers and wrong constants under assumptions ([#64](https://github.com/valeria-org/bitwright/issues/64)). When the assumptions reduced a difference to a single symbol of more than 16 bits, the MBA constant sweep took the symbol for a constant. This affected `prove::valid_under` and `Engine::run` with assumptions while the sweep was on, as it is by default. Rerun affected proofs.

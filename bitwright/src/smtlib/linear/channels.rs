@@ -372,7 +372,7 @@ fn substitute(atom: &Atom, defs: &BTreeMap<u32, Form>) -> Option<Atom> {
 #[cfg(test)]
 mod tests {
     use super::super::super::{
-        super::{Env, State, Sx},
+        super::{Bodies, Env, State, Sx},
         Theory,
     };
     use super::*;
@@ -415,7 +415,10 @@ mod tests {
                 }
             }
             while let Some(top) = sx.read(&src, &mut pos).unwrap() {
-                State::new(&mut cx, &mut env).command(&sx, top).unwrap();
+                let bodies = Bodies::default();
+                State::new(&mut cx, &mut env, &bodies)
+                    .command(&sx, top)
+                    .unwrap();
             }
             let t = env.arithmetic.as_ref().unwrap();
             let atoms: Vec<_> = t.atoms.iter().map(|(a, v, _)| (a, *v)).collect();

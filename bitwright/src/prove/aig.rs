@@ -33,10 +33,17 @@ pub struct Aig {
 }
 
 /// The structural hash of the gates: an open-addressed table of `(hash, node)` slots (node 0,
-/// the constant, marks an empty slot), probed linearly. A gate's operands are read from the
-/// graph's nodes, so a slot is two words and the table grows without reading a gate again. A
-/// prover question builds one graph and drops it: a general hash map, grown from empty and
-/// hashing each pair three times over, was a third of what a small question cost.
+/// the constant, marks an empty slot). A gate's operands are read from the graph's nodes, so a
+/// slot is two words. A prover question builds one graph and drops it: a general hash map,
+/// grown from empty and hashing each pair three times over, was a third of what a small
+/// question cost.
+///
+/// A gate goes in the few slots its later operand selects, where there is room, and else where
+/// its hash says. A circuit is built mostly out of what was built just before, so the slots used
+/// together lie together: a multiplier of a million gates looked each one up in memory far from
+/// the last. An operand of very many gates fills its own slots and no more. Those slots can be a
+/// packed half of the table, so the rest of the search leaves it by a step of the gate's own.
+/// Slots are never emptied: a search that meets an empty one has seen where its gate would be.
 #[derive(Debug)]
 struct Gates {
     slots: Vec<(u32, u32)>,
@@ -46,6 +53,10 @@ struct Gates {
 impl Gates {
     /// The slots of an empty table (a power of two).
     const INITIAL: usize = 1 << 10;
+
+    /// The slots an operand selects (a power of two): two nodes to every four slots, as the
+    /// table is at most half full.
+    const NEAR: usize = 4;
 
     fn new() -> Gates {
         Gates {
@@ -60,49 +71,66 @@ impl Gates {
         ((x ^ x >> 32).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 32) as u32
     }
 
-    /// The gate `a ∧ b` of `nodes`, or the slot it goes in and its hash.
+    /// The gate `a ∧ b` of `nodes` (`a` not after `b`), or the slot it goes in and its hash.
     #[inline]
     fn find(&self, nodes: &[Node], a: L, b: L) -> Result<L, (usize, u32)> {
         let h = Self::hash(a, b);
         let mask = self.slots.len() - 1;
-        let mut at = h as usize & mask;
+        let near = b as usize & mask & !(Self::NEAR - 1);
+        for (k, &(sh, n)) in self.slots[near..near + Self::NEAR].iter().enumerate() {
+            if n == 0 {
+                return Err((near + k, h));
+            }
+            if sh == h && Self::is(nodes, n, a, b) {
+                return Ok(n << 1);
+            }
+        }
+        // (An odd step visits every slot of a table of a power of two.)
+        let (mut at, step) = (h as usize & mask, (h >> 16 | 1) as usize);
         loop {
             let (sh, n) = self.slots[at];
             if n == 0 {
                 return Err((at, h));
             }
-            if sh == h
-                && let Node::And(x, y) = nodes[n as usize]
-                && x == a
-                && y == b
-            {
+            if sh == h && Self::is(nodes, n, a, b) {
                 return Ok(n << 1);
             }
-            at = (at + 1) & mask;
+            at = (at + step) & mask;
         }
     }
 
-    /// Puts node `n` (hash `h`) in the empty slot `at`, as [`find`](Self::find) gave them.
+    /// Whether node `n` is the gate `a ∧ b`.
     #[inline]
-    fn insert(&mut self, at: usize, h: u32, n: u32) {
+    fn is(nodes: &[Node], n: u32, a: L, b: L) -> bool {
+        matches!(nodes[n as usize], Node::And(x, y) if x == a && y == b)
+    }
+
+    /// Puts node `n` (hash `h`), the last of `nodes`, in the empty slot `at`, as
+    /// [`find`](Self::find) gave them.
+    #[inline]
+    fn insert(&mut self, nodes: &[Node], at: usize, h: u32, n: u32) {
         self.slots[at] = (h, n);
         self.len += 1;
         // At most half full.
         if self.len * 2 > self.slots.len() {
-            let old = std::mem::take(&mut self.slots);
-            // (Four times while it is small: most graphs are of some ten thousand gates, and
-            // are then moved three times, not seven.)
-            let times = if old.len() < 1 << 18 { 4 } else { 2 };
-            self.slots = vec![(0, 0); old.len() * times];
-            let mask = self.slots.len() - 1;
-            for (h, n) in old {
-                if n != 0 {
-                    let mut at = h as usize & mask;
-                    while self.slots[at].1 != 0 {
-                        at = (at + 1) & mask;
-                    }
-                    self.slots[at] = (h, n);
-                }
+            self.grow(nodes);
+        }
+    }
+
+    /// Moves the gates, in the order they were built, to a larger table.
+    fn grow(&mut self, nodes: &[Node]) {
+        // (Four times while it is small: most graphs are of some ten thousand gates, and are
+        // then moved three times, not seven.)
+        let times = if self.slots.len() < 1 << 18 { 4 } else { 2 };
+        let slots = self.slots.len() * times;
+        // (Dropped first: the two are never held together.)
+        self.slots = Vec::new();
+        self.slots = vec![(0, 0); slots];
+        for (n, node) in nodes.iter().enumerate() {
+            if let Node::And(a, b) = *node
+                && let Err((at, h)) = self.find(nodes, a, b)
+            {
+                self.slots[at] = (h, n as u32);
             }
         }
     }
@@ -211,7 +239,7 @@ impl Aig {
                 }
                 self.nodes.push(Node::And(a, b));
                 let n = (self.nodes.len() - 1) as u32;
-                self.gates.insert(at, h, n);
+                self.gates.insert(&self.nodes, at, h, n);
                 n << 1
             }
         }

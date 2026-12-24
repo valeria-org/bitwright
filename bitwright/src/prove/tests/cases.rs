@@ -215,11 +215,13 @@ fn a_payload_behind_needle_guards_is_refuted_by_its_cases() {
                & ((c ^ 0xabc) * 7 == 0x2f7c7b9f2a), \
                (y * 0x9e3779b97f4a7c15 ^ (y >>u 29)) * 0xbf58476d1ce4e5b9, 0x61e6fc733610c2c4)";
     let value = 0x61e6_fc73_3610_c2c4;
+    // (With more propagations the search alone finds the tags.)
+    let cfg = walk().with_max_propagations(4_000);
     let mut cx = Context::new();
-    let (out, _) = ask(&mut cx, src, value, &walk().with_escalation(false));
+    let (out, _) = ask(&mut cx, src, value, &cfg.with_escalation(false));
     assert!(matches!(out, Outcome::Unknown(_)), "{out:?}");
     let mut cx = Context::new();
-    let (out, e) = ask(&mut cx, src, value, &walk());
+    let (out, e) = ask(&mut cx, src, value, &cfg);
     refutes(&mut cx, e, value, &out);
 }
 

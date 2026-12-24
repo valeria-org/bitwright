@@ -4812,15 +4812,19 @@ fn bool_cone_reduce(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<
     {
         return Ok(Step::Normal(Fin::FINAL));
     }
-    // Collect a bounded BFS cone below `n`, stopping expansion at wide non-trivial leaves.
-    let mut visited: IdMap<u32, ()> = IdMap::default();
-    let mut expanded: IdMap<u32, ()> = IdMap::default();
-    let mut queue = std::collections::VecDeque::new();
-    visited.insert(n, ());
-    queue.push_back(n);
-    let mut order: Vec<u32> = Vec::new();
-    while let Some(u) = queue.pop_front() {
-        order.push(u);
+    // An operator that makes the cone more than bits combined with bits.
+    let mixes = |nd: &crate::expr::Node| {
+        nd.op == OpCode::Select || (nd.width > 1 && !matches!(nd.op, OpCode::Zext | OpCode::Sext))
+    };
+    // Collect a bounded BFS cone below `n`, stopping expansion at wide non-trivial leaves. The
+    // cone is small enough to search in place, and the pass reads one at every predicate.
+    let mut order: Vec<u32> = Vec::with_capacity(MAX_CONE);
+    let mut expanded: Vec<u32> = Vec::with_capacity(MAX_CONE);
+    order.push(n);
+    let mut at = 0;
+    let mut mixed = false;
+    while let Some(&u) = order.get(at) {
+        at += 1;
         let nd = cx.node(u);
         if cx.is_const(u)
             || nd.op == OpCode::Sym
@@ -4830,14 +4834,15 @@ fn bool_cone_reduce(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<
             continue;
         }
         // Only expand children if the total visited set stays within MAX_CONE.
-        let need: usize = nd.children().filter(|c| !visited.contains_key(c)).count();
-        if visited.len() + need > MAX_CONE {
+        let need: usize = nd.children().filter(|c| !order.contains(c)).count();
+        if order.len() + need > MAX_CONE {
             continue;
         }
-        expanded.insert(u, ());
+        expanded.push(u);
+        mixed |= mixes(&nd);
         for c in nd.children() {
-            if visited.insert(c, ()).is_none() {
-                queue.push_back(c);
+            if !order.contains(&c) {
+                order.push(c);
             }
         }
     }
@@ -4845,6 +4850,10 @@ fn bool_cone_reduce(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<
         return Ok(Step::Normal(Fin::FINAL));
     }
     r.meter.charge(Counter::PassWork, order.len() as u64)?;
+    // Only a cone with such an operator inside is rewritten below.
+    if !mixed {
+        return Ok(Step::Normal(Fin::FINAL));
+    }
     order.sort_by_key(|&u| cx.meta[u as usize].height);
     #[derive(Clone, Copy)]
     enum Dep {
@@ -4873,7 +4882,7 @@ fn bool_cone_reduce(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<
             dep.insert(u, Dep::Of(0));
             continue;
         }
-        let pure_expanded = expanded.contains_key(&u)
+        let pure_expanded = expanded.contains(&u)
             && !matches!(
                 nd.op,
                 OpCode::UDiv | OpCode::URem | OpCode::SDiv | OpCode::SRem
@@ -4938,8 +4947,7 @@ fn bool_cone_reduce(r: &mut Runner<'_, '_>, cx: &mut Context, n: u32) -> Result<
         if matches!(dep.get(&u), Some(Dep::Of(_))) && !cx.is_const(u) {
             let nd = cx.node(u);
             interior_cnt += 1;
-            has_mixed |= nd.op == OpCode::Select
-                || (nd.width > 1 && !matches!(nd.op, OpCode::Zext | OpCode::Sext));
+            has_mixed |= mixes(&nd);
             stack.extend(nd.children());
         }
     }

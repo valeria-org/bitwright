@@ -57,7 +57,7 @@ use super::import::arithmetic::Work;
 use super::import::rows::Shape as RowShape;
 use super::import::wide_arrays::{Part, Shape as WideShape, Validation};
 use super::import::{
-    AppFunction, ArraySort, CellSort, Env, EnvMark, Sort, State, Sx, Tok, Val, check,
+    AppFunction, ArraySort, Bodies, CellSort, Env, EnvMark, Scope, Sort, State, Sx, Tok, Val, check,
 };
 use crate::engine::{Clock, Deadline};
 use crate::error::Error;
@@ -412,7 +412,7 @@ impl<'a> Session<'a> {
     fn forms(&mut self, text: &str, out: &mut dyn Write) -> Result<(), Error> {
         let mut sx = Sx::default();
         let mut pos = 0;
-        while let Some(top) = sx.read_form(text, &mut pos, self.strings.is_some())? {
+        while let Some(top) = sx.read(text, &mut pos)? {
             self.env.begin_command();
             let env_mark = self.env.mark();
             let issued = self.env.arithmetic.as_ref().map_or(0, |t| t.issued_names());
@@ -463,8 +463,8 @@ impl<'a> Session<'a> {
     }
 
     /// The reader of one command.
-    fn state(&mut self) -> State<'_, '_> {
-        State::new(self.cx, &mut self.env)
+    fn state<'b>(&'b mut self, bodies: &'b Bodies) -> State<'b, 'b> {
+        State::new(self.cx, &mut self.env, bodies)
     }
 
     /// Runs one command: its response, if it prints one.
@@ -490,6 +490,7 @@ impl<'a> Session<'a> {
         if let Some(answer) = self.datatype_command(sx, id, head, args) {
             return answer;
         }
+        let bodies = Bodies::default();
         match sx.sym(head) {
             Some("set-logic")
                 if args.len() == 1
@@ -534,7 +535,7 @@ impl<'a> Session<'a> {
             Some("assert") => {
                 arity(args.len() == 1)?;
                 let name = named(sx, args[0]).map(str::to_string);
-                self.state().command(sx, id)?;
+                self.state(&bodies).command(sx, id)?;
                 // The assertion itself is the last the command added.
                 if let Some(e) = self.env.out.assertions.pop() {
                     for side in std::mem::take(&mut self.env.out.assertions) {
@@ -554,7 +555,7 @@ impl<'a> Session<'a> {
                         "optimization in arithmetic logic".into(),
                     ));
                 }
-                let Val::Bv(e) = self.state().term(sx, args[0])? else {
+                let Val::Bv(e) = self.state(&bodies).term(sx, args[0])? else {
                     return Err(sx.err(args[0], "an objective must be a bit-vector"));
                 };
                 self.sides()?;
@@ -630,7 +631,7 @@ impl<'a> Session<'a> {
                 let mut es = Vec::with_capacity(lits.len());
                 let mut texts = Vec::with_capacity(lits.len());
                 for &l in lits {
-                    let Val::Bool(e) = self.state().term(sx, l)? else {
+                    let Val::Bool(e) = self.state(&bodies).term(sx, l)? else {
                         return Err(sx.err(l, "an assumption must be Boolean"));
                     };
                     es.push(e);
@@ -742,7 +743,7 @@ impl<'a> Session<'a> {
                 let index = std::cell::OnceCell::new();
                 let indexed = terms.len() >= 8 && self.env.apps.len() >= 8;
                 for &t in terms {
-                    let mut state = State::new(self.cx, &mut self.env);
+                    let mut state = State::new(self.cx, &mut self.env, &bodies);
                     state.model = Some(&self.solver);
                     state.query_rows = indexed.then_some(&index);
                     let val = match state.term(sx, t)? {
@@ -1029,7 +1030,7 @@ impl<'a> Session<'a> {
             }
             _ => {
                 // Only `assert` adds assertions; nothing to move.
-                self.state().command(sx, id)?;
+                self.state(&bodies).command(sx, id)?;
                 Ok(None)
             }
         }
@@ -1089,7 +1090,8 @@ impl<'a> Session<'a> {
     }
 
     fn rows_text(&mut self, at: u32, shape: RowShape) -> Result<String, Error> {
-        let mut state = State::new(self.cx, &mut self.env);
+        let bodies = Bodies::default();
+        let mut state = State::new(self.cx, &mut self.env, &bodies);
         state.model = Some(&self.solver);
         let rows = state.model_rows(shape, at)?;
         let missing = || Error::Unsupported("no array model".into());
@@ -1295,7 +1297,8 @@ impl<'a> Session<'a> {
                     return Ok(status);
                 }
                 let mark = t.mark();
-                let mut state = State::new(self.cx, &mut self.env);
+                let bodies = Bodies::default();
+                let mut state = State::new(self.cx, &mut self.env, &bodies);
                 let result = state.refine(&mut self.solver, assumptions, work, max_conflicts);
                 let lemmas = match result {
                     Ok(lemmas) if !work.expired() => lemmas,

@@ -605,6 +605,11 @@ fn merge_cubes(a: &[INode], b: &[INode]) -> Option<Vec<INode>> {
     if a.len() != b.len() {
         return None;
     }
+    // Most pairs differ in more than one literal, which nothing below merges.
+    let differs = |a: &[INode], b: &[INode]| a.iter().filter(|l| !b.contains(l)).nth(1).is_some();
+    if differs(a, b) || differs(b, a) {
+        return None;
+    }
     let only_a: Vec<&INode> = a.iter().filter(|l| !b.contains(l)).collect();
     let only_b: Vec<&INode> = b.iter().filter(|l| !a.contains(l)).collect();
     let rest = || a.iter().filter(|l| b.contains(l)).cloned();
@@ -1347,17 +1352,24 @@ fn minimize_grid(
     }
 
     // 3. Prune unreachable variable pairs via `Assumptions` ordering relations.
-    if let Some(a) = assumptions {
-        for rel_entry in &a.store.relations {
-            let (Some(jx), Some(jy)) = (
-                sp.index_of(rel_entry.a.index()),
-                sp.index_of(rel_entry.b.index()),
-            ) else {
+    if let Some(a) = assumptions
+        && !a.store.env.relations.is_empty()
+    {
+        // Few variables against any number of orderings: look each pair up, in index order.
+        let mut ids: Vec<u32> = sp.vars.iter().map(GridVar::node_id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let pairs = (ids.iter().enumerate()).flat_map(|(k, &x)| {
+            let above = &ids[k + 1..];
+            above.iter().map(move |&y| (x, y))
+        });
+        for (x, y) in pairs {
+            let Some(&(worlds, rel)) = a.store.env.relations.get(&(x, y)) else {
                 continue;
             };
-            if jx == jy {
+            let (Some(jx), Some(jy)) = (sp.index_of(x), sp.index_of(y)) else {
                 continue;
-            }
+            };
             let (GridVar::Value(_, wx, cx_classes), GridVar::Value(_, wy, cy_classes)) =
                 (&sp.vars[jx], &sp.vars[jy])
             else {
@@ -1373,18 +1385,14 @@ fn minimize_grid(
                 }
                 let dx = sp.digit(i, jx);
                 let dy = sp.digit(i, jy);
-                if pair_intervals_disjoint_from_worlds(
-                    cx_classes[dx],
-                    cy_classes[dy],
-                    *wx,
-                    rel_entry.worlds,
-                ) {
+                if pair_intervals_disjoint_from_worlds(cx_classes[dx], cy_classes[dy], *wx, worlds)
+                {
                     cared[i / 64] &= !(1u64 << (i % 64));
                     pruned_any = true;
                 }
             }
             if pruned_any {
-                reliance |= rel_entry.rel;
+                reliance |= rel;
                 any_pruned = true;
             }
         }

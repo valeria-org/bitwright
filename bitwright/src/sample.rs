@@ -524,11 +524,9 @@ pub fn collect_until(
     }
     // Link symbol equality classes from `Assumptions` (`sym == rep_sym`).
     if let Some(a) = assumptions {
-        for &(member, rep, _) in &a.store.classes {
-            if let (Some(&mi), Some(&ri)) = (
-                node_to_idx.get(&member.index()),
-                node_to_idx.get(&rep.index()),
-            ) && mi != ri
+        for (member, (rep, _)) in &a.store.env.root {
+            if let (Some(&mi), Some(&ri)) = (node_to_idx.get(member), node_to_idx.get(rep))
+                && mi != ri
                 && syms[mi].width == syms[ri].width
             {
                 syms[mi].eq_rep = Some(ri);

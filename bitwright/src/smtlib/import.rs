@@ -13,6 +13,8 @@ use crate::{BitVec, SymbolKey, Width};
 #[cfg(feature = "prove")]
 #[path = "arithmetic.rs"]
 pub(super) mod arithmetic;
+#[path = "evaluate.rs"]
+mod evaluate;
 #[path = "fp_relations.rs"]
 mod fp_relations;
 #[path = "int.rs"]
@@ -32,12 +34,11 @@ pub(super) mod rows;
 mod wide;
 #[path = "wide_arrays.rs"]
 pub(super) mod wide_arrays;
+pub(super) use evaluate::Bodies;
+use evaluate::{Call, Calls, Fun, Shared};
 use wide::MAX_WIDE;
 pub(super) use wide::Wide;
 use wide_arrays::Shape as WideShape;
-
-/// The reader counts depth at the points where evaluation can recurse.
-const MAX_DEPTH: usize = 512;
 
 /// A script's declarations, definitions and assertions, in order.
 #[derive(Clone, Debug, Default)]
@@ -113,7 +114,8 @@ pub fn import(cx: &mut Context, script: &str) -> Result<Import, Error> {
     // A syntax error anywhere fails the import before any command runs.
     let mut env = Env::new(false);
     env.reserve(check(script)?);
-    let mut st = State::new(cx, &mut env);
+    let bodies = Bodies::default();
+    let mut st = State::new(cx, &mut env, &bodies);
     // Then one top-level form at a time: syntax buffers are bounded by the largest command.
     let mut sx = Sx::default();
     let mut pos = 0;
@@ -227,92 +229,37 @@ fn lex<'s>(src: &'s str, i: &mut usize) -> Result<Option<(Lex<'s>, usize, usize)
     Ok(None)
 }
 
-/// Checks the syntax of the whole script (balance, depth, quoted symbols and strings) without
+/// Checks the syntax of the whole script (balance, quoted symbols and strings) without
 /// building anything, reserving prefixes of numbered symbols for array reads.
 pub(super) fn check(src: &str) -> Result<HashSet<&str>, Error> {
-    // Every open list: its start, its depth, its elements so far, and its head.
-    let mut open: Vec<(usize, usize, usize, Option<&str>)> = Vec::new();
+    // Where every open list starts.
+    let mut open = Vec::new();
     let mut i = 0;
     let mut reserved_read_prefixes = HashSet::new();
     while let Some((lexeme, start, end)) = lex(src, &mut i)? {
         match lexeme {
-            Lex::Open => {
-                let depth = match open.last() {
-                    Some(&(_, d, items, head)) => d + list_depth(items, head, src, i, true)?,
-                    None => 0,
-                };
-                if depth >= MAX_DEPTH {
-                    return Err(syntax("nested too deeply", start, end));
-                }
-                open.push((start, depth, 0, None));
-            }
+            Lex::Open => open.push(start),
             Lex::Close => {
                 if open.pop().is_none() {
                     return Err(syntax("unbalanced ')'", start, end));
                 }
-                if let Some(parent) = open.last_mut() {
-                    parent.2 += 1;
-                }
             }
             Lex::Atom(tok) => {
-                if let Some(list) = open.last_mut() {
-                    if list.2 == 0
-                        && let Tok::Sym(head) = tok
+                // Few symbols end in a number after a dot, and every symbol is looked at.
+                if let Tok::Sym(name) = tok {
+                    let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
+                    if stem.len() < name.len()
+                        && let Some(prefix) = stem.strip_suffix('.')
                     {
-                        list.3 = Some(head);
+                        reserved_read_prefixes.insert(prefix);
                     }
-                    list.2 += 1;
-                }
-                if let Tok::Sym(name) = tok
-                    && let Some((prefix, index)) = name.rsplit_once('.')
-                    && !index.is_empty()
-                    && index.bytes().all(|b| b.is_ascii_digit())
-                {
-                    reserved_read_prefixes.insert(prefix);
                 }
             }
         }
     }
     match open.last() {
-        Some(&(start, ..)) => Err(syntax("unbalanced '('", start, src.len())),
+        Some(&start) => Err(syntax("unbalanced '('", start, src.len())),
         None => Ok(reserved_read_prefixes),
-    }
-}
-
-/// Consecutive stores and choices share one iterative evaluator. Let
-/// bodies and chains of a single associative operator are iterative too.
-/// Charge depth when crossing between these groups, where the reader
-/// can still make a recursive call.
-fn list_depth(
-    items: usize,
-    head: Option<&str>,
-    src: &str,
-    mut pos: usize,
-    strings: bool,
-) -> Result<usize, Error> {
-    match head {
-        Some("str.++")
-            if strings
-                && matches!(
-                    lex(src, &mut pos)?,
-                    Some((Lex::Atom(Tok::Sym("str.++")), ..))
-                ) =>
-        {
-            Ok(0)
-        }
-        Some("let") if items == 2 => Ok(0),
-        Some("store" | "ite")
-            if matches!(
-                lex(src, &mut pos)?,
-                Some((Lex::Atom(Tok::Sym("store" | "ite")), ..))
-            ) =>
-        {
-            Ok(0)
-        }
-        Some(op @ ("and" | "or" | "+" | "*")) if matches!(lex(src, &mut pos)?, Some((Lex::Atom(Tok::Sym(h)), ..)) if h == op) => {
-            Ok(0)
-        }
-        _ => Ok(1),
     }
 }
 
@@ -326,7 +273,7 @@ enum SpanTok {
 }
 
 /// One top-level form: its tokens with their spans in the script. The buffers are reused from
-/// one form to the next, or borrowed from a cached [`ParsedFun`].
+/// one form to the next, or borrowed from a [`ParsedBody`].
 #[derive(Default)]
 pub(super) struct Sx<'s> {
     /// The text the form was read from.
@@ -336,13 +283,12 @@ pub(super) struct Sx<'s> {
     kids: std::borrow::Cow<'s, [u32]>,
     /// While reading: the elements of the open lists read so far.
     stack: Vec<u32>,
-    /// While reading: each open list's start, where its elements begin in `stack`, and its
-    /// depth (see [`list_depth`]).
-    open: Vec<(usize, usize, usize)>,
+    /// While reading: each open list's start, and where its elements begin in `stack`.
+    open: Vec<(usize, usize)>,
 }
 
 /// Pre-parsed body of a parameterized `define-fun`, reused with zero re-lexing at every call.
-struct ParsedBody {
+pub(super) struct ParsedBody {
     src: String,
     nodes: Vec<(SpanTok, usize, usize)>,
     kids: Vec<u32>,
@@ -380,18 +326,6 @@ impl<'s> Sx<'s> {
     /// Reads the form at or after `*pos`, replacing the previous one: its root, or `None` at the
     /// end of the script.
     pub(super) fn read(&mut self, src: &'s str, pos: &mut usize) -> Result<Option<u32>, Error> {
-        self.read_form(src, pos, false)
-    }
-
-    /// During the syntax prepass a run of concatenations can be one
-    /// level. Only string sessions consume it iteratively. Check the
-    /// usual depth here for any other use of the same symbol.
-    pub(super) fn read_form(
-        &mut self,
-        src: &'s str,
-        pos: &mut usize,
-        strings: bool,
-    ) -> Result<Option<u32>, Error> {
         self.src = src;
         self.nodes.to_mut().clear();
         self.kids.to_mut().clear();
@@ -400,21 +334,11 @@ impl<'s> Sx<'s> {
         while let Some((lexeme, start, end)) = lex(src, pos)? {
             let node = match lexeme {
                 Lex::Open => {
-                    let depth = match self.open.last() {
-                        Some(&(_, base, d)) => {
-                            let head = self.stack.get(base).and_then(|&id| self.sym(id));
-                            d + list_depth(self.stack.len() - base, head, src, *pos, strings)?
-                        }
-                        None => 0,
-                    };
-                    if depth >= MAX_DEPTH {
-                        return Err(syntax("nested too deeply", start, end));
-                    }
-                    self.open.push((start, self.stack.len(), depth));
+                    self.open.push((start, self.stack.len()));
                     continue;
                 }
                 Lex::Close => {
-                    let Some((list_start, base, _)) = self.open.pop() else {
+                    let Some((list_start, base)) = self.open.pop() else {
                         return Err(syntax("unbalanced ')'", start, end));
                     };
                     let kids = self.kids.to_mut();
@@ -461,6 +385,13 @@ impl<'s> Sx<'s> {
     pub(super) fn text(&self, id: u32) -> &'s str {
         let (_, s, e) = self.nodes[id as usize];
         &self.src[s..e]
+    }
+
+    /// Whether the form `part` is written inside `id`, or is it.
+    fn contains(&self, id: u32, part: u32) -> bool {
+        let (_, start, end) = self.nodes[id as usize];
+        let (_, from, to) = self.nodes[part as usize];
+        start <= from && to <= end
     }
 
     pub(super) fn err(&self, id: u32, message: &str) -> Error {
@@ -533,7 +464,71 @@ impl<'s> Sx<'s> {
             .ok_or_else(|| self.err(id, "bit-vector widths must be 1..=512"))
     }
 
+    /// The sort written at `id`. Operands are read before the sorts around them, so a nested one
+    /// needs no stack, only to be refused.
     fn sort(&self, id: u32, defined: &HashMap<String, Sort>) -> Result<Sort, Error> {
+        let array = |id| {
+            self.list(id)
+                .filter(|k| k.len() == 3 && self.sym(k[0]) == Some("Array"))
+        };
+        let mut todo = vec![(id, false)];
+        let mut sorts = Vec::new();
+        while let Some((at, ready)) = todo.pop() {
+            let sort = match array(at) {
+                None => self.plain_sort(at, defined)?,
+                Some(k) if !ready => {
+                    todo.extend([(at, true), (k[2], false), (k[1], false)]);
+                    continue;
+                }
+                Some(k) => match (sorts.pop(), sorts.pop()) {
+                    (Some(element), Some(index)) => self.array_of(at, k, index, element)?,
+                    _ => unreachable!("both operands are read"),
+                },
+            };
+            sorts.push(sort);
+        }
+        Ok(sorts[0])
+    }
+
+    /// The sort `(Array index element)` written at `id`, whose elements are `k`.
+    fn array_of(&self, id: u32, k: &[u32], index: Sort, element: Sort) -> Result<Sort, Error> {
+        if index == Sort::Int && element == Sort::Int {
+            return Ok(Sort::IntArray);
+        }
+        if matches!(index, Sort::Wide(_)) || matches!(element, Sort::Wide(_)) {
+            let shape = WideShape::of(index, element)
+                .ok_or_else(|| self.err(id, "invalid wide array sort"))?;
+            return Ok(Sort::WideArray(shape));
+        }
+        let cell = |at, sort| {
+            CellSort::of(sort).ok_or_else(|| {
+                self.err(
+                    at,
+                    "expected a Boolean, bit-vector or declared sort, or a floating-point element",
+                )
+            })
+        };
+        if let Sort::Array(row) = element {
+            if !matches!(index, Sort::Bv(_) | Sort::Bool) {
+                return Err(self.err(k[1], "expected a Boolean or bit-vector outer index"));
+            }
+            return Ok(Sort::Rows(rows::Shape {
+                index: cell(k[1], index)?,
+                row,
+            }));
+        }
+        let element = match element {
+            Sort::Fp(f) => CellSort::Fp(f),
+            _ => cell(k[2], element)?,
+        };
+        Ok(Sort::Array(ArraySort {
+            index: cell(k[1], index)?,
+            element,
+        }))
+    }
+
+    /// A sort other than an array's.
+    fn plain_sort(&self, id: u32, defined: &HashMap<String, Sort>) -> Result<Sort, Error> {
         if let Some(&sort) = self.sym(id).and_then(|name| defined.get(name)) {
             return Ok(sort);
         }
@@ -569,46 +564,6 @@ impl<'s> Sx<'s> {
             }
             return Ok(Sort::Bv(self.width(k[2], n)?));
         }
-        if let Some(k) = self.list(id)
-            && k.len() == 3
-            && self.sym(k[0]) == Some("Array")
-        {
-            let index = self.sort(k[1], defined)?;
-            let element = self.sort(k[2], defined)?;
-            if index == Sort::Int && element == Sort::Int {
-                return Ok(Sort::IntArray);
-            }
-            if matches!(index, Sort::Wide(_)) || matches!(element, Sort::Wide(_)) {
-                let shape = WideShape::of(index, element)
-                    .ok_or_else(|| self.err(id, "invalid wide array sort"))?;
-                return Ok(Sort::WideArray(shape));
-            }
-            let cell = |at, sort| {
-                CellSort::of(sort).ok_or_else(|| {
-                    self.err(
-                        at,
-                        "expected a Boolean, bit-vector or declared sort, or a floating-point element",
-                    )
-                })
-            };
-            if let Sort::Array(row) = element {
-                if !matches!(index, Sort::Bv(_) | Sort::Bool) {
-                    return Err(self.err(k[1], "expected a Boolean or bit-vector outer index"));
-                }
-                return Ok(Sort::Rows(rows::Shape {
-                    index: cell(k[1], index)?,
-                    row,
-                }));
-            }
-            let element = match element {
-                Sort::Fp(f) => CellSort::Fp(f),
-                _ => cell(k[2], element)?,
-            };
-            return Ok(Sort::Array(ArraySort {
-                index: cell(k[1], index)?,
-                element,
-            }));
-        }
         Err(self.err(
             id,
             "unsupported sort (Bool, (_ BitVec n), an Array of them, a FloatingPoint sort or \
@@ -621,7 +576,7 @@ impl<'s> Sx<'s> {
 
 /// A term's value: a bit-vector, a Boolean as a 1-bit expression, a float as its encoding in its
 /// format, or a rounding mode (constants only).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Val {
     Bv(Expr),
     /// A value of an uninterpreted sort and its nominal sort identity.
@@ -663,7 +618,7 @@ pub(super) enum Val {
 }
 
 /// An array that is not a declared one at a version.
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
 enum Arr {
     /// `(ite c a b)`.
     Ite(Expr, Val, Val),
@@ -790,50 +745,91 @@ impl CellSort {
     }
 }
 
-/// `let` bindings: each name's values, innermost last, and the names in binding order.
-#[derive(Default)]
-struct Scope<'s> {
+/// One binding of a [`Scope`].
+struct Local<'s, V> {
+    name: &'s str,
     /// A binder has no value while visiting the closed labels of an
     /// unapplied function. Its name still hides any enclosing declaration.
-    values: HashMap<&'s str, Vec<Option<Val>>>,
-    order: Vec<&'s str>,
-    /// A named term may introduce locals, but may not refer to an outer local.
-    closed: Option<usize>,
+    value: Option<V>,
+    /// The binding of the same name that this one shadows, if the scope has an index.
+    shadowed: Option<u32>,
 }
 
-impl<'s> Scope<'s> {
-    fn len(&self) -> usize {
-        self.order.len()
+/// `let` bindings and parameters, innermost last.
+pub(super) struct Scope<'s, V = Val> {
+    locals: Vec<Local<'s, V>>,
+    /// The innermost binding of each name, kept from the time there are more than
+    /// [`SEARCHED`](Self::SEARCHED): the few of most function bodies are searched.
+    index: Option<HashMap<&'s str, u32>>,
+    /// A named term may introduce locals, but may not refer to an outer local.
+    pub(super) closed: Option<usize>,
+}
+
+impl<V> Default for Scope<'_, V> {
+    fn default() -> Self {
+        Scope {
+            locals: Vec::new(),
+            index: None,
+            closed: None,
+        }
+    }
+}
+
+impl<'s, V: Copy> Scope<'s, V> {
+    const SEARCHED: usize = 8;
+
+    pub(super) fn len(&self) -> usize {
+        self.locals.len()
     }
 
-    fn bind(&mut self, name: &'s str, v: Val) {
-        self.push(name, Some(v));
-    }
-
-    fn push(&mut self, name: &'s str, v: Option<Val>) {
-        self.values.entry(name).or_default().push(v);
-        self.order.push(name);
+    pub(super) fn push(&mut self, name: &'s str, value: Option<V>) {
+        let at = self.locals.len() as u32;
+        let shadowed = self.index.as_mut().and_then(|x| x.insert(name, at));
+        self.locals.push(Local {
+            name,
+            value,
+            shadowed,
+        });
+        if self.index.is_none() && self.locals.len() > Self::SEARCHED {
+            let mut index = HashMap::new();
+            for (local, at) in self.locals.iter_mut().zip(0..) {
+                local.shadowed = index.insert(local.name, at);
+            }
+            self.index = Some(index);
+        }
     }
 
     /// Drops the bindings after the first `len`.
-    fn truncate(&mut self, len: usize) {
-        while self.order.len() > len {
-            let name = self.order.pop().unwrap_or_default();
-            if let Some(vs) = self.values.get_mut(name) {
-                vs.pop();
-                if vs.is_empty() {
-                    self.values.remove(name);
-                }
+    pub(super) fn truncate(&mut self, len: usize) {
+        let Some(index) = &mut self.index else {
+            self.locals.truncate(len);
+            return;
+        };
+        while self.locals.len() > len {
+            if let Some(local) = self.locals.pop() {
+                match local.shadowed {
+                    Some(at) => index.insert(local.name, at),
+                    None => index.remove(local.name),
+                };
             }
         }
     }
 
-    fn get(&self, name: &str) -> Option<Val> {
-        self.values
-            .get(name)
-            .and_then(|vs| vs.last())
-            .copied()
-            .flatten()
+    /// The position of the innermost binding of `name`.
+    fn position(&self, name: &str) -> Option<usize> {
+        match &self.index {
+            Some(index) => index.get(name).map(|&at| at as usize),
+            None => self.locals.iter().rposition(|l| l.name == name),
+        }
+    }
+
+    pub(super) fn get(&self, name: &str) -> Option<V> {
+        self.locals[self.position(name)?].value
+    }
+
+    /// Whether `name` is bound outside the closed term being read.
+    pub(super) fn hides(&self, name: &str) -> bool {
+        (self.closed).is_some_and(|first| self.position(name).is_some_and(|at| at < first))
     }
 }
 
@@ -849,6 +845,11 @@ pub(super) struct Env {
     /// Defined functions with parameters, and their names in definition order.
     funs: HashMap<String, Rc<Fun>>,
     fun_journal: Vec<String>,
+    /// The number of the next function or label with a body.
+    next_fun: u32,
+    /// The applications of defined functions read so far, and how their arguments are named.
+    calls: Calls,
+    shared: Shared,
     /// Inline definitions in model queries outlive the model that printed them.
     #[cfg(feature = "prove")]
     labels: QueryLabels,
@@ -861,6 +862,9 @@ pub(super) struct Env {
     /// stands for each, and its sides), and every index an array was read or written at:
     /// an equality says its sides agree at each of them.
     arrs: Vec<Arr>,
+    /// The array each of these, or a store into a declared array, was read as. A constant
+    /// alone does not tell its array's sort.
+    derived: HashMap<(Arr, ArraySort), Val>,
     /// Memoized `(arr_id, index_node_id) -> elem_expr` for derived arrays (`Arr::Ite`/`Store`),
     /// avoiding exponential re-traversal of shared diamond `ite` chains.
     read_cache: HashMap<(u32, u32), Expr>,
@@ -903,16 +907,19 @@ pub(super) struct Env {
 #[cfg(feature = "prove")]
 #[derive(Default)]
 struct QueryLabels {
-    bodies: HashMap<String, Rc<ParsedBody>>,
+    bodies: HashMap<String, Rc<Fun>>,
     names: Vec<String>,
     /// A shared subexpression needs expanding at most once per command.
-    values: HashMap<String, Val>,
+    calls: Calls,
+    /// The text of the command being read, once it names a term.
+    command: Option<Rc<ParsedBody>>,
 }
 
 #[cfg(feature = "prove")]
 impl Env {
     pub(super) fn begin_command(&mut self) {
-        self.labels.values.clear();
+        self.labels.calls.truncate(0);
+        self.labels.command = None;
     }
 
     /// Keep a successful query's labels, discarding temporary model terms.
@@ -931,12 +938,16 @@ impl Env {
             journal: Vec::new(),
             funs: HashMap::new(),
             fun_journal: Vec::new(),
+            next_fun: 0,
+            calls: Calls::default(),
+            shared: Shared::default(),
             #[cfg(feature = "prove")]
             labels: QueryLabels::default(),
             ufs: HashMap::new(),
             uf_journal: Vec::new(),
             apps: Vec::new(),
             arrs: Vec::new(),
+            derived: HashMap::new(),
             read_cache: HashMap::new(),
             wide_div_cache: HashMap::new(),
             array_symbols: Vec::new(),
@@ -961,6 +972,11 @@ impl Env {
         }
     }
 
+    fn fun_id(&mut self) -> u32 {
+        self.next_fun += 1;
+        self.next_fun
+    }
+
     #[cfg(feature = "prove")]
     pub(super) fn has_declarations(&self) -> bool {
         !self.journal.is_empty()
@@ -982,6 +998,7 @@ impl Env {
             arithmetic: self.arithmetic.as_ref().map(|t| t.mark()),
             globals: self.journal.len(),
             funs: self.fun_journal.len(),
+            calls: self.calls.len(),
             #[cfg(feature = "prove")]
             labels: self.labels.names.len(),
             ufs: self.uf_journal.len(),
@@ -1010,7 +1027,7 @@ impl Env {
     pub(super) fn forget(&mut self, at: &EnvMark) {
         #[cfg(feature = "prove")]
         {
-            self.labels.values.clear();
+            self.labels.calls.truncate(0);
             for name in self.labels.names.drain(at.labels..) {
                 self.labels.bodies.remove(&name);
             }
@@ -1030,6 +1047,9 @@ impl Env {
         for name in self.fun_journal.drain(at.funs..) {
             self.funs.remove(&name);
         }
+        // What an application's reading asserted goes with the scope, so it is read again.
+        self.calls.truncate(at.calls);
+        self.shared.clear();
         for name in self.uf_journal.drain(at.ufs..) {
             self.ufs.remove(&name);
         }
@@ -1040,6 +1060,7 @@ impl Env {
         // to the others (assertions of the scope): made again, it is a new one.
         self.apps.truncate(at.apps);
         self.arrs.truncate(at.arrs);
+        self.derived.clear();
         self.read_cache.clear();
         self.wide_div_cache.clear();
         self.array_symbols.truncate(at.array_symbols);
@@ -1074,6 +1095,7 @@ pub(super) struct EnvMark {
     arithmetic: Option<arithmetic::Mark>,
     globals: usize,
     funs: usize,
+    calls: usize,
     #[cfg(feature = "prove")]
     labels: usize,
     ufs: usize,
@@ -1146,12 +1168,19 @@ pub(super) struct State<'a, 's> {
     pub(super) model: Option<&'a crate::solve::Solver>,
     #[cfg(feature = "prove")]
     pub(super) query_rows: Option<&'a std::cell::OnceCell<query_index::Rows>>,
+    /// The functions whose bodies this state reads.
+    bodies: &'s Bodies,
     /// How many function bodies are being expanded, one in another.
     expanding: u32,
+    /// The function whose body gives the value of the application just made.
+    call: Option<Call>,
     /// Closed annotations have already introduced their names.
     replaying: bool,
     /// `let` bindings.
     scope: Scope<'s>,
+    /// Where the last attempt to read a term as a real constant failed: every form around
+    /// this one fails too.
+    not_real: Option<u32>,
     /// How many times the term being read is read: the product of the domains of the
     /// quantifiers around it that are expanded.
     readings: u64,
@@ -1161,19 +1190,8 @@ pub(super) struct State<'a, 's> {
 /// for each value); quantifiers one in another, twice that in all.
 const QUANTIFIED_BITS: u32 = 12;
 
-/// A `define-fun` with parameters: its body is parsed once and reused at each application.
-struct Fun {
-    params: Vec<(String, Sort)>,
-    result: Sort,
-    body: ParsedBody,
-}
-
-/// The most function bodies expanded one in another (a body cannot name its own function, so
-/// deeper is a script error or a very long chain of definitions).
-const MAX_EXPANSION: u32 = 64;
-
 impl<'a, 's> State<'a, 's> {
-    pub(super) fn new(cx: &'a mut Context, env: &'a mut Env) -> Self {
+    pub(super) fn new(cx: &'a mut Context, env: &'a mut Env, bodies: &'s Bodies) -> Self {
         State {
             cx,
             env,
@@ -1181,9 +1199,12 @@ impl<'a, 's> State<'a, 's> {
             model: None,
             #[cfg(feature = "prove")]
             query_rows: None,
+            bodies,
             expanding: 0,
+            call: None,
             replaying: false,
             scope: Scope::default(),
+            not_real: None,
             readings: 1,
         }
     }
@@ -1330,12 +1351,12 @@ impl<'a, 's> State<'a, 's> {
                         return Err(sx.err(args[0], "already declared"));
                     }
                 }
-                let fun = Fun {
-                    params,
-                    result: self.sort(sx, args[2])?,
-                    body: ParsedBody::parse(sx.text(args[3]).to_string())?,
-                };
-                self.env.funs.insert(name.to_string(), Rc::new(fun));
+                let result = self.sort(sx, args[2])?;
+                let body = ParsedBody::parse(sx.text(args[3]).to_string())?;
+                let root = body.root;
+                let id = self.env.fun_id();
+                let fun = Fun::new(id, params, Some(result), Rc::new(body), root);
+                self.env.funs.insert(name.to_string(), fun);
                 self.env.fun_journal.push(name.to_string());
                 Ok(())
             }
@@ -1370,10 +1391,15 @@ impl<'a, 's> State<'a, 's> {
                 }
                 #[cfg(feature = "prove")]
                 let mark = self.env.arithmetic.as_deref().map(arithmetic::Theory::mark);
-                let e = self.assertion(sx, args[0], true)?;
                 #[cfg(feature = "prove")]
-                if let (Some(t), Some(m)) = (&mut self.env.arithmetic, mark) {
-                    t.finish_assertion(m);
+                let calls = self.env.calls.len();
+                let e = self.assertion(sx, args[0])?;
+                #[cfg(feature = "prove")]
+                if let (Some(t), Some(m)) = (&mut self.env.arithmetic, mark)
+                    && t.finish_assertion(m)
+                {
+                    self.env.calls.truncate(calls);
+                    self.env.shared.clear();
                 }
                 self.env.out.assertions.push(e);
                 Ok(())
@@ -1382,94 +1408,6 @@ impl<'a, 's> State<'a, 's> {
                 "the command {c} (or its arity)"
             ))),
             None => Err(sx.err(head, "expected a command name")),
-        }
-    }
-
-    /// An asserted term, or its negation's operand (`positive` false). A quantifier that
-    /// only asks for a witness here (`exists` asserted, `forall` denied) binds its
-    /// variables to new symbols, whatever their sorts' sizes — including through top-level
-    /// `not`, `and` (positive), `or`/`=>` (negative), and `let` bindings.
-    fn assertion(&mut self, sx: &Sx<'s>, id: u32, positive: bool) -> Result<Expr, Error> {
-        if let Some(&[head, ref args @ ..]) = sx.list(id) {
-            #[cfg(feature = "prove")]
-            if let (Some(op @ ("<" | "<=" | ">" | ">=")), &[lhs, rhs]) = (sx.sym(head), args)
-                && let Some(bound) = self.flat_bound(sx, op, lhs, rhs)
-            {
-                return bound;
-            }
-            match (sx.sym(head), args) {
-                (Some("not"), &[t]) => {
-                    let e = self.assertion(sx, t, !positive)?;
-                    return self.cx.un(UnOp::Not, e);
-                }
-                (Some(op @ ("and" | "or")), args)
-                    if (op == "and") == positive && !args.is_empty() =>
-                {
-                    let args = sx.operands(op, args, 1)?;
-                    let bin = if positive { BinOp::And } else { BinOp::Or };
-                    let mut acc = self.assertion(sx, args[0], positive)?;
-                    for &a in &args[1..] {
-                        let e = self.assertion(sx, a, positive)?;
-                        acc = self.cx.bin(bin, acc, e)?;
-                    }
-                    return Ok(acc);
-                }
-                (Some("=>"), args) if !positive && args.len() >= 2 => {
-                    // `(=> a b c)` = `a => (b => c)` = `!a | !b | c`; under negation, premises are
-                    // positive and conclusion is negative.
-                    // Read premises before the conclusion so it can refer
-                    // to inline definitions introduced by a premise.
-                    let mut premises = Vec::with_capacity(args.len() - 1);
-                    for &a in &args[..args.len() - 1] {
-                        premises.push(self.assertion(sx, a, true)?);
-                    }
-                    let mut acc = self.assertion(sx, *args.last().unwrap(), false)?;
-                    for p in premises.into_iter().rev() {
-                        let np = self.cx.un(UnOp::Not, p)?;
-                        acc = self.cx.bin(BinOp::Or, np, acc)?;
-                    }
-                    return Ok(acc);
-                }
-                (Some("let"), _) => {
-                    let outer = self.scope.len();
-                    let r = self
-                        .let_chain(sx, id)
-                        .and_then(|body| self.assertion(sx, body, positive));
-                    self.scope.truncate(outer);
-                    return r;
-                }
-                (Some(q @ ("exists" | "forall")), &[bindings, body])
-                    if (q == "exists") == positive =>
-                {
-                    let outer = self.scope.len();
-                    let bound = self.bound(sx, bindings)?;
-                    for (name, bsort) in bound {
-                        let val = match bsort {
-                            BoundSort::Free(id) => Val::Free(self.private_symbol(Width::W64)?, id),
-                            BoundSort::Bool => Val::Bool(self.private_symbol(Width::W1)?),
-                            BoundSort::Bv(w) => Val::Bv(self.private_symbol(w)?),
-                            BoundSort::Fp(f) => Val::Fp(self.private_symbol(f.width())?, f),
-                            BoundSort::Rm => {
-                                let w3 = Width::new(3).unwrap_or(Width::W1);
-                                let e = self.private_symbol(w3)?;
-                                let five = self.cx.constant(&BitVec::wrapping_from_u64(w3, 5))?;
-                                let in_range = self.cx.cmp(CmpOpExt::Ult, e, five)?;
-                                self.env.out.assertions.push(in_range);
-                                Val::RmVar(e)
-                            }
-                        };
-                        self.scope.bind(name, val);
-                    }
-                    let r = self.assertion(sx, body, positive);
-                    self.scope.truncate(outer);
-                    return r;
-                }
-                _ => {}
-            }
-        }
-        match self.term(sx, id)? {
-            Val::Bool(e) => Ok(e),
-            _ => Err(sx.err(id, "an assertion must be Boolean")),
         }
     }
 
@@ -1507,96 +1445,6 @@ impl<'a, 's> State<'a, 's> {
             out.push((name, bsort));
         }
         Ok(out)
-    }
-
-    /// `(forall (…) t)` or `(exists (…) t)` anywhere in a term: `t` read once for every
-    /// value of the variables, up to `2^QUANTIFIED_BITS` points (`RoundingMode` has 5 points).
-    fn quantifier(
-        &mut self,
-        sx: &Sx<'s>,
-        id: u32,
-        forall: bool,
-        args: &[u32],
-    ) -> Result<Val, Error> {
-        let &[bindings, body] = args else {
-            return Err(sx.err(id, "expected the bound variables and a term"));
-        };
-        let bound = self.bound(sx, bindings)?;
-        let limit = 1u64 << QUANTIFIED_BITS;
-        let mut total = 1u64;
-        for &(_, bsort) in &bound {
-            let card = match bsort {
-                BoundSort::Free(_) => {
-                    return Err(Error::Unsupported(
-                        "enumerating a quantified uninterpreted sort".into(),
-                    ));
-                }
-                BoundSort::Bool => 2u64,
-                BoundSort::Rm => 5u64,
-                BoundSort::Bv(w) => 1u64.checked_shl(u32::from(w.bits())).unwrap_or(u64::MAX),
-                BoundSort::Fp(f) => 1u64
-                    .checked_shl(u32::from(f.width().bits()))
-                    .unwrap_or(u64::MAX),
-            };
-            total = total.saturating_mul(card);
-        }
-        let prev_readings = self.readings;
-        self.readings = self.readings.saturating_mul(total);
-        if total > limit || self.readings > 1u64 << (2 * QUANTIFIED_BITS) {
-            self.readings = prev_readings;
-            return Err(Error::Unsupported(format!(
-                "a quantifier over more than {QUANTIFIED_BITS} bits, other than an asserted \
-                 exists or a denied forall"
-            )));
-        }
-        let outer = self.scope.len();
-        let mut acc = self.cx.bool(forall)?;
-        for point in 0..total {
-            let mut rem = point;
-            for &(name, bsort) in &bound {
-                let val = match bsort {
-                    BoundSort::Free(_) => unreachable!("checked above"),
-                    BoundSort::Rm => {
-                        let idx = (rem % 5) as usize;
-                        rem /= 5;
-                        Val::Rm(RoundingMode::ALL[idx])
-                    }
-                    BoundSort::Bool => {
-                        let bit = (rem & 1) != 0;
-                        rem >>= 1;
-                        Val::Bool(self.cx.bool(bit)?)
-                    }
-                    BoundSort::Bv(w) => {
-                        let bits = u32::from(w.bits());
-                        let v = self.cx.constant(&BitVec::wrapping_from_u64(w, rem))?;
-                        rem >>= bits;
-                        Val::Bv(v)
-                    }
-                    BoundSort::Fp(f) => {
-                        let w = f.width();
-                        let bits = u32::from(w.bits());
-                        let v = self.cx.constant(&BitVec::wrapping_from_u64(w, rem))?;
-                        rem >>= bits;
-                        Val::Fp(v, f)
-                    }
-                };
-                self.scope.bind(name, val);
-            }
-            let replaying = self.replaying;
-            self.replaying |= point > 0;
-            let r = self.term(sx, body);
-            self.replaying = replaying;
-            self.scope.truncate(outer);
-            let Val::Bool(e) = r? else {
-                self.readings = prev_readings;
-                return Err(sx.err(body, "a quantified term must be Boolean"));
-            };
-            acc = self
-                .cx
-                .bin(if forall { BinOp::And } else { BinOp::Or }, acc, e)?;
-        }
-        self.readings = prev_readings;
-        Ok(Val::Bool(acc))
     }
 
     fn bind_global(&mut self, sx: &Sx<'s>, id: u32, name: &str, v: Val) -> Result<(), Error> {
@@ -2035,57 +1883,6 @@ impl<'a, 's> State<'a, 's> {
             }
             r => r,
         }
-    }
-
-    /// `(f a…)` of a defined function: its body with the parameters bound, read in the
-    /// function's own scope (the caller's `let`s are not visible in it).
-    fn expand(
-        &mut self,
-        sx: &Sx<'s>,
-        id: u32,
-        op: &str,
-        args: &[(u32, Val)],
-    ) -> Result<Val, Error> {
-        if let Some(uf) = self.env.ufs.get(op).cloned() {
-            return self.apply_uf(sx, id, AppFunction::Declared(op.to_owned()), &uf, args);
-        }
-        let Some(fun) = self.env.funs.get(op).cloned() else {
-            return Err(Error::Unsupported(format!("the operator {op}")));
-        };
-        if fun.params.len() != args.len() {
-            return Err(sx.err(id, "wrong number of operands"));
-        }
-        for (&(_, sort), &(a, v)) in fun.params.iter().zip(args) {
-            self.check_sort(sx, a, v, sort)?;
-        }
-        if self.expanding >= MAX_EXPANSION {
-            return Err(sx.err(id, "function definitions nested too deeply"));
-        }
-        let body = fun.body.as_sx();
-        let root = fun.body.root;
-        // The body is its own pre-parsed form: read in a state of its own, the parameters its scope.
-        let mut inner = State {
-            cx: &mut *self.cx,
-            env: &mut *self.env,
-            #[cfg(feature = "prove")]
-            model: self.model,
-            #[cfg(feature = "prove")]
-            query_rows: self.query_rows,
-            expanding: self.expanding + 1,
-            replaying: true,
-            scope: Scope::default(),
-            readings: self.readings,
-        };
-        for ((name, _sort), &(_, v)) in fun.params.iter().zip(args) {
-            #[cfg(feature = "prove")]
-            let v = inner.promote_parameter(v, *_sort)?;
-            inner.scope.bind(name, v);
-        }
-        let v = inner.term(&body, root)?;
-        inner.check_sort(&body, root, v, fun.result)?;
-        #[cfg(feature = "prove")]
-        let v = inner.promote_parameter(v, fun.result)?;
-        Ok(v)
     }
 
     fn declare(&mut self, sx: &Sx<'s>, name_id: u32, sort_id: u32) -> Result<(), Error> {
@@ -2564,29 +2361,6 @@ impl<'a, 's> State<'a, 's> {
         self.cx.constant(&BitVec::wrapping_from_u64(w, k as u64))
     }
 
-    /// Evaluate the original closed term in this command's interpretation.
-    /// A label can appear in both later model queries and later assertions.
-    /// Only the latter should introduce symbolic applications and witnesses.
-    #[cfg(feature = "prove")]
-    fn read_label(&mut self, name: &str, body: &ParsedBody) -> Result<Val, Error> {
-        if let Some(&v) = self.env.labels.values.get(name) {
-            return Ok(v);
-        }
-        let sx = body.as_sx();
-        if self.expanding >= MAX_EXPANSION {
-            return Err(sx.err(body.root, "inline definitions nested too deeply"));
-        }
-        let mut state = State::new(self.cx, self.env);
-        state.expanding = self.expanding + 1;
-        state.model = self.model;
-        state.query_rows = self.query_rows;
-        state.replaying = true;
-        state.readings = self.readings;
-        let v = state.term(&sx, body.root)?;
-        self.env.labels.values.insert(name.to_owned(), v);
-        Ok(v)
-    }
-
     /// The value of a name a term reads, marking a global as read.
     fn lookup(&mut self, name: &str) -> Option<Val> {
         if let Some(v) = self.scope.get(name) {
@@ -2611,236 +2385,51 @@ impl<'a, 's> State<'a, 's> {
         }
     }
 
-    pub(super) fn term(&mut self, sx: &Sx<'s>, id: u32) -> Result<Val, Error> {
-        if !matches!(sx.list(id), Some(&[head, ..]) if sx.sym(head) == Some("let")) {
-            return self.term_in_scope(sx, id);
+    /// The array with the element `v` everywhere, of the sort written in `((as const S) v)`.
+    fn constant_array_of(
+        &mut self,
+        sx: &Sx<'s>,
+        id: u32,
+        sort: Sort,
+        v: (u32, Val),
+    ) -> Result<Val, Error> {
+        match sort {
+            #[cfg(feature = "prove")]
+            Sort::IntArray => self
+                .env
+                .arithmetic
+                .as_mut()
+                .ok_or_else(|| sx.err(id, "integer arrays require array logic"))?
+                .constant_array(v.1),
+            Sort::Rows(shape) => self.constant_rows(shape, v.1),
+            Sort::WideArray(shape) => self.constant_wide_array(sx, v, shape),
+            Sort::Array(shape) => {
+                let value = self.cell(sx, v, shape.element)?;
+                // With select, store and equality, extra indices can all
+                // have the same default value. A constant array can
+                // instead force a finite upper bound on the index sort.
+                if matches!(shape.index, CellSort::Free(_)) {
+                    return Err(Error::Unsupported(
+                        "constant array with an uninterpreted index sort".into(),
+                    ));
+                }
+                if self.env.session {
+                    let arr = self.cx.array_const(shape.index.width(), value)?;
+                    return Ok(Val::ArrNode(arr, shape));
+                }
+                Ok(self.derived(Arr::Const(value), shape))
+            }
+            _ => Err(sx.err(id, "expected an array sort")),
         }
-        let outer = self.scope.len();
-        let r = self
-            .let_chain(sx, id)
-            .and_then(|body| self.term_in_scope(sx, body));
-        self.scope.truncate(outer);
-        r
     }
 
-    /// Binds the `let`s of the chain starting at `id`, one in another's body, in a loop: the
-    /// last body.
-    fn let_chain(&mut self, sx: &Sx<'s>, mut id: u32) -> Result<u32, Error> {
-        while let Some(&[head, ref args @ ..]) = sx.list(id)
-            && sx.sym(head) == Some("let")
-        {
-            let [binds, body] = *args else {
-                return Err(sx.err(id, "let takes bindings and a body"));
-            };
-            let Some(bs) = sx.list(binds) else {
-                return Err(sx.err(binds, "expected let bindings"));
-            };
-            // Parallel: every binding is evaluated in the outer scope.
-            let mut new = Vec::with_capacity(bs.len());
-            for &b in bs {
-                match sx.list(b) {
-                    Some(&[n, t]) => {
-                        let name = sx.name(n)?;
-                        let v = self.term(sx, t)?;
-                        new.push((name, v));
-                    }
-                    _ => return Err(sx.err(b, "expected (name term)")),
-                }
-            }
-            for (name, v) in new {
-                self.scope.bind(name, v);
-            }
-            id = body;
-        }
-        Ok(id)
-    }
-
-    /// Stores and conditionals can alternate along a chain of updates.
-    /// Both take three operands. Remember each operator until its own
-    /// operands are ready, in the usual left-to-right binding order.
-    fn nested(&mut self, sx: &Sx<'s>, id: u32) -> Result<Val, Error> {
-        let mut tasks = vec![(id, None)];
-        let mut values = Vec::new();
-        while let Some((at, ready)) = tasks.pop() {
-            if let Some(op) = ready {
-                let base = values.len() - 3;
-                let v = self.apply(sx, at, op, &values[base..])?;
-                values.truncate(base);
-                values.push((at, v));
-            } else if let Some(&[head, ref args @ ..]) = sx.list(at)
-                && let Some(op @ ("store" | "ite")) = sx.sym(head)
-            {
-                if args.len() != 3 {
-                    return Err(sx.err(at, "wrong number of operands"));
-                }
-                tasks.push((at, Some(op)));
-                tasks.extend(args.iter().rev().map(|&a| (a, None)));
-            } else {
-                values.push((at, self.term(sx, at)?));
-            }
-        }
-        Ok(values[0].1)
-    }
-
-    /// A term that is not a `let`, in the current scope.
-    fn term_in_scope(&mut self, sx: &Sx<'s>, id: u32) -> Result<Val, Error> {
-        match sx.tok(id) {
-            Tok::Lit(s) => self.literal(sx, id, s),
-            Tok::Sym(s) => match s {
-                "true" => Ok(Val::Bool(self.cx.bool(true)?)),
-                "false" => Ok(Val::Bool(self.cx.bool(false)?)),
-                _ => {
-                    if let Some(first) = self.scope.closed
-                        && self.scope.values.contains_key(s)
-                        && !self.scope.order[first..].contains(&s)
-                    {
-                        return Err(sx.err(id, "a named term must be closed"));
-                    }
-                    if let Some(v) = self.lookup(s) {
-                        return match v {
-                            Val::RealKey(key) => self.read_projection(sx, id, key),
-                            Val::Projection(e, f) => self.project_real(sx, id, e, f),
-                            _ => Ok(v),
-                        };
-                    }
-                    #[cfg(feature = "prove")]
-                    if let Some(body) = self.env.labels.bodies.get(s).cloned() {
-                        return self.read_label(s, &body);
-                    }
-                    #[cfg(feature = "prove")]
-                    if s.starts_with('@')
-                        && let Some(v) = self.abstract_real(s)
-                    {
-                        return v;
-                    }
-                    rounding_mode(s)
-                        .map(Val::Rm)
-                        .ok_or_else(|| sx.err(id, "undeclared symbol"))
-                }
-            },
-            Tok::List(first, end) => {
-                let k = &sx.kids[first as usize..end as usize];
-                let Some((&head, args)) = k.split_first() else {
-                    return Err(sx.err(id, "empty term"));
-                };
-                #[cfg(feature = "prove")]
-                if sx.sym(head) == Some("as")
-                    && let &[name, sort] = args
-                    && let Some(name) = sx.sym(name)
-                    && name.starts_with('@')
-                    && self.model.is_some()
-                    && self.sort(sx, sort)? == Sort::Real
-                    && let Some(v) = self.abstract_real(name)
-                {
-                    return v;
-                }
-                // A rational literal can have a denominator much wider
-                // than a word. Read it before lowering its children as
-                // signed integers. Arithmetic sessions own their literals.
-                if sx.sym(head) == Some("/")
-                    && !self.env.funs.contains_key("/")
-                    && !self.env.ufs.contains_key("/")
-                {
-                    #[cfg(feature = "prove")]
-                    let word_session = self.env.arithmetic.is_none();
-                    #[cfg(not(feature = "prove"))]
-                    let word_session = true;
-                    if word_session && let Some(r) = real_constants::constant(sx, id) {
-                        return self.save_real(r);
-                    }
-                }
-                if matches!(sx.sym(head), Some("store" | "ite"))
-                    && args.iter().any(|&a| {
-                        matches!(sx.list(a), Some(&[h, ..]) if matches!(sx.sym(h), Some("store" | "ite")))
-                    })
-                {
-                    return self.nested(sx, id);
-                }
-                let flat;
-                let args = if let Some(op @ ("and" | "or" | "+" | "*")) = sx.sym(head) {
-                    if args.len() < 2 {
-                        return Err(sx.err(id, "wrong number of operands"));
-                    }
-                    flat = sx.operands(op, args, 2)?;
-                    flat.as_ref()
-                } else {
-                    args
-                };
-                if let Some(h) = sx.list(head) {
-                    // A constant array: `((as const (Array I E)) v)`.
-                    if let [a, c, sort] = *h
-                        && sx.sym(a) == Some("as")
-                        && sx.sym(c) == Some("const")
-                    {
-                        #[cfg(feature = "prove")]
-                        if self.sort(sx, sort)? == Sort::IntArray {
-                            let [v] = *args else {
-                                return Err(sx.err(id, "one array element expected"));
-                            };
-                            let value = self.term(sx, v)?;
-                            return self
-                                .env
-                                .arithmetic
-                                .as_mut()
-                                .ok_or_else(|| sx.err(id, "integer arrays require array logic"))?
-                                .constant_array(value);
-                        }
-                        let shape = self.sort(sx, sort)?;
-                        if let Sort::Rows(shape) = shape {
-                            let [v] = *args else {
-                                return Err(sx.err(id, "wrong number of operands"));
-                            };
-                            let value = self.term(sx, v)?;
-                            return self.constant_rows(shape, value);
-                        }
-                        if let Sort::WideArray(shape) = shape {
-                            let [v] = *args else {
-                                return Err(sx.err(id, "wrong number of operands"));
-                            };
-                            let value = self.term(sx, v)?;
-                            return self.constant_wide_array(sx, (v, value), shape);
-                        }
-                        let Sort::Array(shape) = shape else {
-                            return Err(sx.err(sort, "expected an array sort"));
-                        };
-                        let [v] = *args else {
-                            return Err(sx.err(id, "wrong number of operands"));
-                        };
-                        let value = self.term(sx, v)?;
-                        let value = self.cell(sx, (v, value), shape.element)?;
-                        // With select, store and equality, extra indices can all
-                        // have the same default value. A constant array can
-                        // instead force a finite upper bound on the index sort.
-                        if matches!(shape.index, CellSort::Free(_)) {
-                            return Err(Error::Unsupported(
-                                "constant array with an uninterpreted index sort".into(),
-                            ));
-                        }
-                        if self.env.session {
-                            let arr = self.cx.array_const(shape.index.width(), value)?;
-                            return Ok(Val::ArrNode(arr, shape));
-                        }
-                        self.env.arrs.push(Arr::Const(value));
-                        return Ok(Val::Arr(self.env.arrs.len() as u32 - 1, shape));
-                    }
-                    // An indexed operator applied: `((_ extract i j) t)`.
-                    return self.indexed(sx, id, h, args);
-                }
-                match sx.sym(head) {
-                    Some("_") => self.indexed_constant(sx, id, args),
-                    Some("!") => self.annotated(sx, id, args),
-                    Some(q @ ("forall" | "exists")) => self.quantifier(sx, id, q == "forall", args),
-                    Some(op) => {
-                        let mut vals = Vec::with_capacity(args.len());
-                        for &a in args {
-                            vals.push((a, self.term(sx, a)?));
-                        }
-                        self.apply(sx, id, op, &vals)
-                    }
-                    None => Err(sx.err(head, "expected an operator")),
-                }
-            }
-        }
+    /// The array made from others in this way, one for each way.
+    fn derived(&mut self, array: Arr, shape: ArraySort) -> Val {
+        let arrs = &mut self.env.arrs;
+        *self.env.derived.entry((array, shape)).or_insert_with(|| {
+            arrs.push(array);
+            Val::Arr(arrs.len() as u32 - 1, shape)
+        })
     }
 
     /// Definitions with parameters are expanded lazily, but their closed
@@ -2883,7 +2472,7 @@ impl<'a, 's> State<'a, 's> {
             match (sx.sym(head), args) {
                 (Some("!"), &[t, ref attrs @ ..]) => {
                     if attrs.iter().any(|&a| sx.sym(a) == Some(":named")) {
-                        self.annotated(sx, at, args)?;
+                        self.term(sx, at)?;
                     } else {
                         stack.push(Visit::Term(t));
                     }
@@ -2905,58 +2494,6 @@ impl<'a, 's> State<'a, 's> {
             }
         }
         Ok(())
-    }
-
-    /// `(! t :named n …)`: `t`, and `n` a name for it from here on. Other attributes are
-    /// read past.
-    fn annotated(&mut self, sx: &Sx<'s>, id: u32, args: &[u32]) -> Result<Val, Error> {
-        let Some((&t, attrs)) = args.split_first() else {
-            return Err(sx.err(id, "an annotation needs a term"));
-        };
-        let closed = self.scope.closed;
-        if attrs.iter().any(|&a| sx.sym(a) == Some(":named")) {
-            self.scope.closed = Some(self.scope.len());
-        }
-        let value = self.term(sx, t);
-        self.scope.closed = closed;
-        let v = value?;
-        // Nested annotations were already bound in postorder on the first read.
-        if self.replaying {
-            return Ok(v);
-        }
-        let mut k = 0;
-        while k < attrs.len() {
-            if sx.sym(attrs[k]) == Some(":named") {
-                let Some(&n) = attrs.get(k + 1) else {
-                    return Err(sx.err(id, ":named needs a name"));
-                };
-                let name = sx.name(n)?;
-                #[cfg(feature = "prove")]
-                if self.model.is_some() {
-                    if self.taken(name) {
-                        return Err(sx.err(n, "already declared"));
-                    }
-                    let body = ParsedBody::parse(sx.text(t).to_owned())?;
-                    let labels = &mut self.env.labels;
-                    labels.bodies.insert(name.to_owned(), Rc::new(body));
-                    labels.names.push(name.to_owned());
-                    labels.values.insert(name.to_owned(), v);
-                    k += 2;
-                    continue;
-                }
-                self.bind_global(sx, n, name, v)?;
-                if let Some(e) = v.expr() {
-                    self.env.out.definitions.push((name.to_string(), e));
-                }
-                k += 2;
-            } else {
-                // An attribute, and its value when the next element is not another keyword.
-                let valued = (attrs.get(k + 1))
-                    .is_some_and(|&a| !sx.sym(a).is_some_and(|s| s.starts_with(':')));
-                k += 1 + usize::from(valued);
-            }
-        }
-        Ok(v)
     }
 
     fn literal(&mut self, sx: &Sx<'s>, id: u32, s: &str) -> Result<Val, Error> {
@@ -3065,8 +2602,8 @@ impl<'a, 's> State<'a, 's> {
         ))
     }
 
-    /// `((_ op i …) t …)`.
-    fn indexed(&mut self, sx: &Sx<'s>, id: u32, head: &[u32], args: &[u32]) -> Result<Val, Error> {
+    /// The operator and numerals of `(_ op i …)`, the head of the application `id`.
+    fn index(&self, sx: &Sx<'s>, id: u32, head: &[u32]) -> Result<Index<'s>, Error> {
         let Some((&u, idx)) = head.split_first() else {
             return Err(sx.err(id, "expected an indexed operator"));
         };
@@ -3075,21 +2612,52 @@ impl<'a, 's> State<'a, 's> {
         }
         let op = sx.name(idx[0])?;
         // No indexed operator takes more than two indices.
-        let mut buf = [0u32; 2];
-        let Some(nums) = buf.get_mut(..idx.len() - 1) else {
+        let mut nums = [0u32; 2];
+        let len = idx.len() - 1;
+        let Some(places) = nums.get_mut(..len) else {
             return Err(sx.err(id, "too many indices"));
         };
-        for (n, &i) in nums.iter_mut().zip(&idx[1..]) {
+        for (n, &i) in places.iter_mut().zip(&idx[1..]) {
             *n = sx.numeral(i)?;
         }
-        let nums = &*nums;
-        if matches!(op, "to_fp" | "to_fp_unsigned" | "fp.to_ubv" | "fp.to_sbv") {
+        Ok(Index { op, nums, len })
+    }
+
+    /// What is wrong with `((_ op i …) t …)` before its operands are read.
+    fn check_indexed(&self, sx: &Sx<'s>, id: u32, head: &[u32], args: &[u32]) -> Result<(), Error> {
+        let x = self.index(sx, id, head)?;
+        if !x.is_float() {
+            return if args.len() == 1 {
+                Ok(())
+            } else {
+                Err(sx.err(id, "an indexed operator takes one operand"))
+            };
+        }
+        match (x.op, &x.nums[..x.len], args.len()) {
+            ("to_fp", &[eb, sb], 1) | ("to_fp" | "to_fp_unsigned", &[eb, sb], 2) => {
+                FpFormat::new(eb, sb).map_err(|e| sx.err(id, &e.to_string()))?;
+            }
+            ("fp.to_ubv" | "fp.to_sbv", &[m], 2) => {
+                sx.width(id, m)?;
+            }
+            _ => {
+                return Err(sx.err(id, "wrong operands of a floating-point conversion"));
+            }
+        }
+        Ok(())
+    }
+
+    /// `((_ op i …) t …)`.
+    fn indexed(&mut self, sx: &Sx<'s>, id: u32, args: &[(u32, Val)]) -> Result<Val, Error> {
+        let head = sx.list(id).and_then(|k| sx.list(k[0])).unwrap_or_default();
+        let x = self.index(sx, id, head)?;
+        let (op, nums) = (x.op, &x.nums[..x.len]);
+        if x.is_float() {
             return self.indexed_float(sx, id, op, nums, args);
         }
-        let [a] = args else {
+        let &[(a, v)] = args else {
             return Err(sx.err(id, "an indexed operator takes one operand"));
         };
-        let v = self.term(sx, *a)?;
         // A wide operand, or a result that is wide.
         let grows = match (v, op, nums) {
             (Val::Wide(_), ..) => true,
@@ -3114,7 +2682,7 @@ impl<'a, 's> State<'a, 's> {
         if let (Val::Int(i), "divisible", &[n]) = (v, op, nums) {
             return self.int_divisible(i, n);
         }
-        let x = self.bv(sx, *a, v)?;
+        let x = self.bv(sx, a, v)?;
         let w = u32::from(self.cx.width(x)?.bits());
         let e = match (op, nums) {
             ("extract", &[hi, lo]) => {
@@ -3240,13 +2808,16 @@ impl<'a, 's> State<'a, 's> {
             return Ok(match array {
                 Val::ArrNode(arr, _) => Val::ArrNode(self.cx.array_store(arr, i, v)?, shape),
                 Val::Array(m, at, _) => {
+                    let key = (Arr::Store(array, i, v), shape);
+                    if let Some(&v) = self.env.derived.get(&key) {
+                        return Ok(v);
+                    }
                     let mem = &mut self.env.out.arrays[m as usize].1;
-                    Val::Array(m, mem.store(self.cx, at, i, v)?, shape)
+                    let stored = Val::Array(m, mem.store(self.cx, at, i, v)?, shape);
+                    self.env.derived.insert(key, stored);
+                    stored
                 }
-                _ => {
-                    self.env.arrs.push(Arr::Store(array, i, v));
-                    Val::Arr(self.env.arrs.len() as u32 - 1, shape)
-                }
+                _ => self.derived(Arr::Store(array, i, v), shape),
             });
         }
         // Operators over bit-vectors.
@@ -3571,14 +3142,29 @@ impl<'a, 's> State<'a, 's> {
                                 .merge(self.cx, c, v1, v2)?;
                             return Ok(Val::Array(m1, merged, shape));
                         }
-                        self.env.arrs.push(Arr::Ite(c, t, f));
-                        Ok(Val::Arr(self.env.arrs.len() as u32 - 1, shape))
+                        Ok(self.derived(Arr::Ite(c, t, f), shape))
                     }
                     _ => Err(sx.err(id, "ite arms of different sorts")),
                 }
             }
             _ => self.expand(sx, id, op, args),
         }
+    }
+}
+
+/// The head `(_ op i …)` of an application.
+struct Index<'s> {
+    op: &'s str,
+    nums: [u32; 2],
+    len: usize,
+}
+
+impl Index<'_> {
+    fn is_float(&self) -> bool {
+        matches!(
+            self.op,
+            "to_fp" | "to_fp_unsigned" | "fp.to_ubv" | "fp.to_sbv"
+        )
     }
 }
 
@@ -3682,28 +3268,20 @@ impl<'s> State<'_, 's> {
         id: u32,
         op: &str,
         nums: &[u32],
-        args: &[u32],
+        args: &[(u32, Val)],
     ) -> Result<Val, Error> {
         let fmt = |eb: u32, sb: u32| FpFormat::new(eb, sb).map_err(|e| sx.err(id, &e.to_string()));
         match (op, nums, args) {
-            ("to_fp", &[eb, sb], &[x]) => {
+            ("to_fp", &[eb, sb], &[(x, v)]) => {
                 let f = fmt(eb, sb)?;
-                let v = self.term(sx, x)?;
                 let e = self.bv(sx, x, v)?;
                 if self.cx.width(e)? != f.width() {
                     return Err(sx.err(x, "the bit-vector is not the format's width"));
                 }
                 Ok(Val::Fp(e, f))
             }
-            ("to_fp" | "to_fp_unsigned", &[eb, sb], &[m, x]) => {
+            ("to_fp" | "to_fp_unsigned", &[eb, sb], &[(m, mode), (x, v)]) => {
                 let f = fmt(eb, sb)?;
-                let mode = self.term(sx, m)?;
-                if op == "to_fp"
-                    && let Some(r) = real_constants::constant(sx, x)
-                {
-                    return self.round_real(sx, m, mode, f, r);
-                }
-                let v = self.term(sx, x)?;
                 if op == "to_fp"
                     && let Some(r) = self.as_real(v)?
                 {
@@ -3719,10 +3297,8 @@ impl<'s> State<'_, 's> {
                 })?;
                 Ok(Val::Fp(e, f))
             }
-            ("fp.to_ubv" | "fp.to_sbv", &[m], &[r, x]) => {
+            ("fp.to_ubv" | "fp.to_sbv", &[m], &[(r, mode), (x, v)]) => {
                 let w = sx.width(id, m)?;
-                let mode = self.term(sx, r)?;
-                let v = self.term(sx, x)?;
                 let (e, f) = self.float(sx, x, v)?;
                 let result = self.rounded(sx, r, mode, |state, rm| {
                     let op = if op == "fp.to_sbv" {

@@ -10,6 +10,36 @@ use crate::testutil::{Gen, Rng, width};
 use crate::{BinOp, CmpOpExt, SymbolKey, UnOp};
 
 #[test]
+fn a_later_constraint_reaches_every_earlier_one_above_it() {
+    let w = width(32);
+    let mut cx = Context::new();
+    let [x, y] = ["x", "y"].map(|name| cx.symbol(name, w).unwrap());
+    let mixed = cx.xor(x, y).unwrap();
+    let five = cx.constant_u64(w, 5).unwrap();
+    let joined = cx.eq(mixed, five).unwrap();
+    // Constraints over later nodes alone, so the operands of `joined` are first read when the
+    // last constraint changes one of them.
+    let bounds: Vec<_> = (0..4)
+        .map(|i| {
+            let u = cx.symbol(format!("u{i}"), w).unwrap();
+            cx.ult(u, five).unwrap()
+        })
+        .collect();
+    let three = cx.constant_u64(w, 3).unwrap();
+    let last = cx.eq(y, three).unwrap();
+    let mut a = Assumptions::new();
+    a.assume_true(&mut cx, bounds[0]).unwrap();
+    let first = a.assume_true(&mut cx, joined).unwrap();
+    for &b in &bounds[1..] {
+        a.assume_true(&mut cx, b).unwrap();
+    }
+    let id = a.assume_true(&mut cx, last).unwrap();
+    let (facts, rel) = cx.facts_under(x, &a).unwrap().unwrap();
+    assert_eq!(facts.as_constant(), Some(BitVec::wrapping_from_u64(w, 6)));
+    assert!(rel.may_use(first) && rel.may_use(id));
+}
+
+#[test]
 fn original_constraint_predicates_match_facts_membership_exhaustively() {
     let mut rng = Rng(0x824a_139e_552c_0697);
     for bits in 1..=8 {

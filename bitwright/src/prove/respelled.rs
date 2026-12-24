@@ -515,12 +515,12 @@ fn collect_facts(
                 work.push((expr.index(), !cv.is_zero()));
             }
         }
-        for rel in &a.store.relations {
+        for (x, y, left, _) in a.store.env.sorted_relations() {
             if cmp_facts.len() >= MAX_FACTS {
                 break;
             }
-            if worlds::is_order(rel.worlds) {
-                cmp_facts.push((rel.a.index(), rel.b.index(), rel.worlds));
+            if worlds::is_order(left) {
+                cmp_facts.push((x, y, left));
             }
         }
     }
