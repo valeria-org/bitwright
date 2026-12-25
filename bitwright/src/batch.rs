@@ -4342,6 +4342,7 @@ impl Session {
             opaque: crate::prove::OPAQUE_DEPTH,
             in_lane_proof: false,
             handover: None,
+            lazy: None,
         };
         let before_build = cost.simplify;
         let mut second_cfg;

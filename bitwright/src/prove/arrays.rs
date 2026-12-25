@@ -150,6 +150,30 @@ impl ArrayState {
         }
     }
 
+    /// The bits the array terms of `active` nodes are made of: indices, stored values and
+    /// conditions. No predicate over those terms reads them through the graph.
+    pub(crate) fn operands_of(&self, active: &IdMap<u32, ()>, out: &mut Vec<L>) {
+        for a in &self.arr_nodes {
+            if !active.contains_key(&a.node) {
+                continue;
+            }
+            match &a.kind {
+                ArrKind::Sym { .. } => {}
+                ArrKind::Const { val_bits } => out.extend_from_slice(val_bits),
+                ArrKind::Store { idx, val_bits, .. } => {
+                    out.extend_from_slice(&self.idx_bits[idx.0 as usize].1);
+                    out.extend_from_slice(val_bits);
+                }
+                ArrKind::Ite { cond_bit, .. } => out.push(*cond_bit),
+            }
+        }
+        for r in &self.reads {
+            if active.contains_key(&r.node) || active.contains_key(&r.owner_eq) {
+                out.extend_from_slice(&self.idx_bits[r.idx.0 as usize].1);
+            }
+        }
+    }
+
     /// Drops array items referencing context nodes `>= cutoff` (for `Incremental::forget_since`).
     pub(crate) fn forget_since(&mut self, cutoff: u32) {
         self.arr_nodes.retain(|a| a.node < cutoff);

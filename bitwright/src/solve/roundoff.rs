@@ -511,6 +511,39 @@ pub(super) fn attempt(
     deadline: Option<Deadline<'_>>,
     has_arrays: bool,
 ) -> Result<Option<Decision>, crate::Error> {
+    // Which bits a float's NaN has is nothing to these proofs but one more assertion each.
+    let mut about = Vec::with_capacity(es.len());
+    for (i, &e) in es.iter().enumerate() {
+        if !cx.is_fp_one_nan(e)? {
+            about.push(i);
+        }
+    }
+    if about.len() == es.len() {
+        return attempt_on(cx, es, cfg, deadline, has_arrays);
+    }
+    let asked: Vec<Expr> = about.iter().map(|&i| es[i]).collect();
+    Ok(match attempt_on(cx, &asked, cfg, deadline, has_arrays)? {
+        Some((prove::IncrementalAnswer::Unsat(of), arrays)) => {
+            let of = of.into_iter().map(|i| about[i]).collect();
+            Some((prove::IncrementalAnswer::Unsat(of), arrays))
+        }
+        Some((prove::IncrementalAnswer::Sat(model), arrays)) => {
+            let model = super::complete(cx, es, &model)?;
+            let given = arrays.as_deref().unwrap_or(&[]);
+            let holds = super::holds_with_arrays_until(cx, es, &model, given, deadline)?;
+            (holds == Some(true)).then_some((prove::IncrementalAnswer::Sat(model), arrays))
+        }
+        other => other,
+    })
+}
+
+fn attempt_on(
+    cx: &mut Context,
+    es: &[Expr],
+    cfg: &mut prove::Config,
+    deadline: Option<Deadline<'_>>,
+    has_arrays: bool,
+) -> Result<Option<Decision>, crate::Error> {
     let previous = if has_arrays {
         refutation(cx, es, cfg, deadline)
     } else {

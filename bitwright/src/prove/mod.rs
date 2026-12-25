@@ -44,6 +44,7 @@ pub mod finite;
 mod fp;
 mod incremental;
 mod lanes;
+pub(crate) mod lazy;
 mod lean;
 pub mod lrat;
 pub(crate) mod miter;
@@ -60,6 +61,7 @@ mod respelled;
 mod rule;
 pub(crate) mod sample_words;
 pub mod sat;
+mod size;
 mod split;
 mod sums;
 mod sweep;
@@ -664,6 +666,9 @@ pub(crate) struct Env<'a> {
     pub(crate) in_lane_proof: bool,
     /// The solver that takes over a long search, if any.
     pub(crate) handover: Option<&'a relay::Handover>,
+    /// From which size products and divisions start as unknowns ([`lazy`]). None unless asked
+    /// for: a proof is then of the complete circuit.
+    pub(crate) lazy: Option<lazy::Floor>,
 }
 
 impl Env<'static> {
@@ -676,6 +681,7 @@ impl Env<'static> {
             opaque: OPAQUE_DEPTH,
             in_lane_proof: false,
             handover: None,
+            lazy: None,
         }
     }
 }
@@ -1154,8 +1160,10 @@ pub(crate) struct Blaster<'c> {
     lowered: IdMap<ExtCallKey, LoweredCall>,
     expanding: IdSet<u32>,
     udivrem_bits_cache: IdMap<(Bits, Bits), (Bits, Bits)>,
-    abstract_heavy: bool,
-    abstract_ops: IdMap<(OpCode, Bits, Bits), Bits>,
+    /// The floats read as such ([`fp`]).
+    floats: fp::Forms,
+    /// Where wide products and divisions go, unless they are built ([`lazy`]).
+    pub(crate) records: Option<lazy::Records>,
     max_nodes: usize,
     /// Blasting stopped at `max_nodes`.
     too_large: bool,
@@ -1183,8 +1191,8 @@ impl<'c> Blaster<'c> {
             lowered: IdMap::default(),
             expanding: IdSet::default(),
             udivrem_bits_cache: IdMap::default(),
-            abstract_heavy: false,
-            abstract_ops: IdMap::default(),
+            floats: fp::Forms::default(),
+            records: None,
             max_nodes,
             too_large: false,
         }
@@ -1242,12 +1250,20 @@ impl<'c> Blaster<'c> {
     /// The bits of node `root`.
     pub(crate) fn blast(&mut self, root: u32) -> Result<Bits, Error> {
         const MAX_SUM_TERMS: usize = 32;
-        let bits = &self.bits;
-        let order = self
-            .cx
-            .post_order_ids_pruned(&[root], |e| bits.contains_key(&e.index()));
+        if self.floats.has_result(root) && !self.bits.contains_key(&root) {
+            let bits = self.encode_result(root)?;
+            self.bits.insert(root, bits);
+        }
+        let (bits, floats) = (&self.bits, &self.floats);
+        let order = self.cx.post_order_ids_pruned(&[root], |e| {
+            bits.contains_key(&e.index()) || floats.has_result(e.index())
+        });
         if order.is_empty() {
             return Ok(self.bits[&root].clone());
+        }
+        let reads = fp::Reads::plan(self, &order, root);
+        if let Some(reads) = &reads {
+            self.encode_late(reads)?;
         }
         // Count local fanout within the un-memoized cone so single-parent `Add`/`Sub`/`Neg`
         // chains of >= 3 operands lower through one logarithmic-depth `blast::sum_csa` tree
@@ -1274,6 +1290,7 @@ impl<'c> Blaster<'c> {
             }
             stack.clear();
             claimed.clear();
+            let mut negated = false;
             if un.op == OpCode::Add {
                 stack.push((false, un.b));
                 stack.push((false, un.a));
@@ -1287,6 +1304,31 @@ impl<'c> Blaster<'c> {
                 let can_flatten = !self.bits.contains_key(&x)
                     && fanout.get(&x).copied().unwrap_or(0) == 1
                     && !sum_interior.contains_key(&x);
+                // Taking away costs what adding does, so what is negated is never worth an
+                // adder of its own here, shared or not. (Short searches gain nothing by it, and
+                // which models they find is a matter of the circuit's exact form: the kept
+                // circuit leaves a shared negation as it is.)
+                let negates = match xn.op {
+                    OpCode::Neg => Some(xn.a),
+                    OpCode::Mul if self.cx.const_val(xn.b).is_some_and(|c| c.is_ones()) => {
+                        Some(xn.a)
+                    }
+                    _ => None,
+                };
+                if let Some(y) = negates.filter(|_| {
+                    !self.bits.contains_key(&x)
+                        && (self.compact_adders || xn.op == OpCode::Neg && can_flatten)
+                }) {
+                    negated = true;
+                    if can_flatten {
+                        sum_interior.insert(x, ());
+                        claimed.push(x);
+                        stack.push((!neg, y));
+                    } else {
+                        items.push((!neg, y));
+                    }
+                    continue;
+                }
                 match xn.op {
                     OpCode::Add
                         if can_flatten && items.len() + stack.len() + 2 <= MAX_SUM_TERMS =>
@@ -1304,15 +1346,10 @@ impl<'c> Blaster<'c> {
                         stack.push((!neg, xn.b));
                         stack.push((neg, xn.a));
                     }
-                    OpCode::Neg if can_flatten && items.len() + stack.len() < MAX_SUM_TERMS => {
-                        sum_interior.insert(x, ());
-                        claimed.push(x);
-                        stack.push((!neg, xn.a));
-                    }
                     _ => items.push((neg, x)),
                 }
             }
-            if items.len() >= 3 {
+            if items.len() >= 3 || negated && self.compact_adders {
                 sum_plans.insert(u, items);
             } else {
                 for x in claimed.drain(..) {
@@ -1416,6 +1453,11 @@ impl<'c> Blaster<'c> {
                 self.too_large = true;
                 return Err(Error::Unsupported("the circuit is too large".into()));
             }
+            if let Some(reads) = &reads
+                && !self.read_floats(reads, i)?
+            {
+                continue;
+            }
             let b = if let Some(plan) = products.get(&i) {
                 let Some(bits) = self.g.bounded_gates(self.max_nodes, |g| {
                     plan.lower(
@@ -1423,6 +1465,7 @@ impl<'c> Blaster<'c> {
                         &self.bits,
                         self.carry_save_multiplication,
                         &mut shared_products,
+                        self.records.as_mut(),
                     )
                 }) else {
                     self.too_large = true;
@@ -1590,44 +1633,25 @@ impl<'c> Blaster<'c> {
                         self.selectors.extend(unknown);
                     }
                 }
-                if self.abstract_heavy
-                    && matches!(
-                        op,
-                        OpCode::UDiv | OpCode::URem | OpCode::SDiv | OpCode::SRem
-                    )
-                    && n.width >= 16
-                    && !self.cx.is_const(n.b)
-                {
-                    let key = (op, a.clone(), b.clone());
-                    return Ok(self
-                        .abstract_ops
-                        .entry(key)
-                        .or_insert_with(|| (0..w).map(|_| g.input()).collect())
-                        .clone());
-                }
-                if self.abstract_heavy
-                    && matches!(op, OpCode::Mul | OpCode::UMulHi | OpCode::SMulHi)
-                    && n.width >= 32
-                    && !self.cx.is_const(n.a)
-                    && !self.cx.is_const(n.b)
-                {
-                    let key = if a <= b {
-                        (op, a.clone(), b.clone())
-                    } else {
-                        (op, b.clone(), a.clone())
-                    };
-                    return Ok(self
-                        .abstract_ops
-                        .entry(key)
-                        .or_insert_with(|| (0..w).map(|_| g.input()).collect())
-                        .clone());
-                }
+                let records = &mut self.records;
                 match op {
+                    OpCode::UMulHi | OpCode::SMulHi
+                        if let Some(high) =
+                            lazy::high_product(records.as_mut(), g, a, b, op == OpCode::SMulHi) =>
+                    {
+                        high
+                    }
                     OpCode::Add if self.compact_adders => add_compact(g, a, b),
                     OpCode::Add => add(g, a, b),
                     OpCode::Sub if self.compact_adders => sub_compact(g, a, b),
                     OpCode::Sub => sub(g, a, b),
-                    OpCode::Mul => products::multiply(g, a, b, self.carry_save_multiplication),
+                    OpCode::Mul => products::multiply(
+                        g,
+                        a,
+                        b,
+                        self.carry_save_multiplication,
+                        records.as_mut(),
+                    ),
                     OpCode::UMulHi if self.carry_save_multiplication => {
                         mulhi_carry_save(g, a, b, false)
                     }
@@ -1641,24 +1665,8 @@ impl<'c> Blaster<'c> {
                         let qr = if let Some(entry) = self.udivrem_bits_cache.get(&key) {
                             entry
                         } else {
-                            let eff = (0..a.len())
-                                .rev()
-                                .find(|&k| a[k] != aig::FALSE || b[k] != aig::FALSE)
-                                .map_or(1, |k| k + 1);
                             let Some(built) = g.bounded_gates(self.max_nodes, |g| {
-                                let (mut q, mut r) = udivrem(g, &a[..eff], &b[..eff]);
-                                if eff < a.len() {
-                                    // Exact zero-extension when leading bits are constant zero:
-                                    // SMT-LIB `udiv(a, 0) == all-ones` (`b_zero = 1`), `urem(a, 0) == a` (`0`).
-                                    let b_nonzero = b[..eff]
-                                        .iter()
-                                        .copied()
-                                        .fold(aig::FALSE, |acc, bit| g.or(acc, bit));
-                                    let b_zero = b_nonzero ^ 1;
-                                    q.resize(a.len(), b_zero);
-                                    r.resize(a.len(), aig::FALSE);
-                                }
-                                (q, r)
+                                lazy::division(records.as_mut(), g, a, b)
                             }) else {
                                 self.too_large = true;
                                 return Err(Error::Unsupported("the circuit is too large".into()));
@@ -1672,8 +1680,16 @@ impl<'c> Blaster<'c> {
                         }
                     }
                     OpCode::SDiv | OpCode::SRem => {
-                        let build = if op == OpCode::SDiv { sdiv } else { srem };
-                        let Some(bits) = g.bounded_gates(self.max_nodes, |g| build(g, a, b)) else {
+                        let Some(bits) = g.bounded_gates(self.max_nodes, |g| {
+                            let divide = |g: &mut Aig, a: &[L], b: &[L]| {
+                                lazy::division(records.as_mut(), g, a, b)
+                            };
+                            if op == OpCode::SDiv {
+                                sdiv_by(g, a, b, divide)
+                            } else {
+                                srem_by(g, a, b, divide)
+                            }
+                        }) else {
                             self.too_large = true;
                             return Err(Error::Unsupported("the circuit is too large".into()));
                         };
@@ -1743,10 +1759,7 @@ impl<'c> Blaster<'c> {
                 vec![eq_bit]
             }
             op if op.as_ext().is_some() => self.ext(i)?,
-            _ => {
-                let kids: Vec<Bits> = n.children().map(|c| self.bits[&c].clone()).collect();
-                fp::blast(self, i, &kids)?
-            }
+            _ => self.float_node(i)?,
         })
     }
 
@@ -1986,7 +1999,9 @@ struct Search {
     swept: sweep::Work,
     ext_calls: Vec<ExtCall>,
     arrays: arrays::ArrayState,
-    /// Retained AIG and its construction cap for lazy array refinement.
+    /// The operations that are not in the circuit, and which of them the question reads.
+    records: Option<(lazy::Records, Vec<u32>)>,
+    /// Retained AIG and its construction cap for the refinement of arrays and records.
     aig: Option<(Aig, usize)>,
     certificate: bool,
     uf_refinements: u32,
@@ -2046,6 +2061,29 @@ pub struct Question {
     array_model: Option<crate::ArrayModel>,
     /// Whether another solver took over the search.
     handed_over: bool,
+    /// Whether an operation the question reads was not complete in the circuit when its
+    /// answer was found ([`Env::lazy`]).
+    abstracted: bool,
+    /// The question with complete circuits, while it may still be tried.
+    complete: Option<Complete>,
+    /// What that second search took, counted in the [`totals`](Self::totals).
+    complete_work: [u64; 4],
+    /// The goal and constraints of the form the circuit was not built from, where simplifying
+    /// left the question with two.
+    other: Option<(u32, Vec<u32>)>,
+}
+
+/// A second search of a question, over its complete circuit ([`Env::lazy`]), beside a long one
+/// over unknown operations. A model of some circuits is a matter of deciding their inputs,
+/// which facts told one candidate at a time come too late. It begins after [`COMPLETE_AFTER`]
+/// and goes on by turns with the first, for a share of the work that one has done
+/// ([`COMPLETE_SHARE`]): so about that is the most a question takes longer.
+enum Complete {
+    /// What to ask, in what configuration, and after how much work of the first search
+    /// ([`COMPLETE_AFTER`]).
+    Waiting(Expr, Box<Config>, Limits),
+    /// The second search, and what is left to it.
+    Asked(Box<Question>, Limits),
 }
 
 /// A question asked by the two sides of a check no search here decides
@@ -2078,6 +2116,8 @@ struct Escalation {
     selected_form: Option<(u32, u32)>,
     /// Cumulative counts, including preparation, at which the primary search can escalate.
     threshold: Limits,
+    /// [`Env::lazy`] of the question.
+    lazy: Option<lazy::Floor>,
 }
 
 /// The most nodes of a question that is simplified within the whole of its configured budget.
@@ -2219,6 +2259,7 @@ impl Question {
             opaque: OPAQUE_DEPTH,
             in_lane_proof: false,
             handover: None,
+            lazy: None,
         };
         Self::build(cx, p, assumptions, &[], cfg, env)
     }
@@ -2254,6 +2295,10 @@ impl Question {
             sides: None,
             array_model: None,
             handed_over: false,
+            abstracted: false,
+            complete: None,
+            complete_work: [0; 4],
+            other: None,
         };
         let decided = |mut q: Question, o: Outcome| {
             // A stopped walk can already have folded the last node. Check
@@ -3917,6 +3962,7 @@ impl Question {
                     residual,
                     selected_form,
                     threshold,
+                    lazy: env.lazy,
                 })
             })
         };
@@ -4183,6 +4229,31 @@ impl Question {
                 },
             }));
         }
+        // A form of fewer operations can have the larger circuit, and a search pays for the
+        // circuit. The simplified form is built unless it is clearly the larger one: by more
+        // than a twentieth, as the estimate is no more exact than that. Recovery after a
+        // search works on operations, so it keeps the simplified one.
+        let mut simplified: Option<(u32, Vec<u32>)> = None;
+        if cfg.simplify
+            && !cfg.certificate
+            && !env.escalated
+            && (goal_node != pi || cons.len() != external_constraints)
+        {
+            let mut roots = vec![goal_node];
+            roots.extend_from_slice(&cons);
+            let gates = size::gates(cx, &roots);
+            roots.truncate(1 + external_constraints);
+            roots[0] = pi;
+            let given = cons[..external_constraints].to_vec();
+            let asked = size::gates(cx, &roots);
+            if gates > asked.saturating_add(asked / 20) {
+                q.other = Some((goal_node, cons.clone()));
+                simplified = Some((goal_node, core::mem::replace(&mut cons, given)));
+                goal_node = pi;
+            } else {
+                q.other = Some((pi, given));
+            }
+        }
         if !cfg.certificate {
             // Factor common sub-sums across single-use `Add` chains before bit-blasting so
             // multi-round state words share one ripple/carry circuit instead of duplicating it.
@@ -4246,7 +4317,9 @@ impl Question {
             let why = q.guarded(Unknown::TooLarge { nodes });
             return decided(q, Outcome::Unknown(why));
         }
+        // (A search over unknown products starts with what this trial does.)
         if !cfg.certificate
+            && env.lazy.is_none()
             && has_heavy_div_or_mul(cx, goal_node, &cons)
             && matches!(
                 try_bounded_sat_probe(
@@ -4278,6 +4351,11 @@ impl Question {
             b.join_factoring = cfg.join_factoring || compact_retry;
             b.carry_save_multiplication = cfg.carry_save_multiplication || compact_retry;
             b.compact_adders = !cfg.certificate;
+            // A certificate is of the complete circuit.
+            b.records = env
+                .lazy
+                .filter(|_| !cfg.certificate)
+                .map(lazy::Records::new);
             if constant_goal {
                 b.bits.insert(goal_node, vec![aig::TRUE]);
             }
@@ -4348,8 +4426,9 @@ impl Question {
                 Ok(_) => {
                     let nodes = b.g.len();
                     drop(b);
+                    let (goal, cons) = simplified.take().unwrap_or((asked, cons));
                     q.escalation = prepare(
-                        use_residual.then_some((asked, cons, external_constraints)),
+                        use_residual.then_some((goal, cons, external_constraints)),
                         cfg.limits(),
                     );
                     if let Some(o) =
@@ -4365,8 +4444,9 @@ impl Question {
                     drop(b);
                     // (A circuit that passed its cap while it was built, as one that did after.)
                     if let Unknown::TooLarge { nodes } = why {
+                        let (goal, cons) = simplified.take().unwrap_or((asked, cons));
                         q.escalation = prepare(
-                            use_residual.then_some((asked, cons, external_constraints)),
+                            use_residual.then_some((goal, cons, external_constraints)),
                             cfg.limits(),
                         );
                         if let Some(o) =
@@ -4412,6 +4492,17 @@ impl Question {
         }
         let has_uf = !b.ext_calls.is_empty();
         let has_arrays = !b.arrays.is_empty();
+        let records = b.records.take().filter(|r| !r.is_empty());
+        if records.is_some() && b.g.len() < FOLD_NODES {
+            let mut ids = vec![goal_node];
+            if use_cons {
+                ids.extend_from_slice(&cons);
+            }
+            let constant = constant_when_complete(b.cx, &ids, false);
+            if constant[0] == Some(aig::TRUE) || constant[1..].contains(&Some(aig::FALSE)) {
+                return decided(q, Outcome::Proved(None));
+            }
+        }
         if has_arrays && cfg.certificate {
             return decided(
                 q,
@@ -4438,33 +4529,12 @@ impl Question {
         } else {
             (remaining_samples as u32).div_ceil(64)
         };
-        let pinned_inputs: Vec<Option<bool>> = if batches > 0
-            && let Some(eff) = eff_assumptions
-            && !eff.is_empty()
-        {
-            let mut pins = Vec::new();
-            let mut any_pin = false;
-            for &(sym_id, ref bits) in &b.symbols {
-                let sym_h = b.cx.handle(sym_id);
-                let known =
-                    b.cx.facts_under(sym_h, eff)
-                        .ok()
-                        .flatten()
-                        .map(|(f, _)| f.known());
-                for (j, &lit) in bits.iter().enumerate() {
-                    if lit > aig::TRUE {
-                        let pinned = known.as_ref().and_then(|kb| kb.bit(j as u16));
-                        any_pin |= pinned.is_some();
-                        pins.push(pinned);
-                    }
-                }
-            }
-            if any_pin { pins } else { Vec::new() }
-        } else {
-            Vec::new()
+        let pinned_inputs = match eff_assumptions {
+            Some(eff) if batches > 0 && !eff.is_empty() => pins(&mut b, eff),
+            _ => Vec::new(),
         };
         for batch in 0..batches {
-            let vals = b.g.eval_words(|k| {
+            let input = |k: u32| {
                 if let Some(&Some(bit_val)) = pinned_inputs.get(k as usize) {
                     return if bit_val { u64::MAX } else { 0 };
                 }
@@ -4472,7 +4542,11 @@ impl Question {
                     SampleMode::Random => sample(batch, k),
                     SampleMode::Small | SampleMode::Words => small_sample(batch, k),
                 }
-            });
+            };
+            let vals = match &records {
+                Some(records) => records.simulate(&b.g, input),
+                None => b.g.eval_words(input),
+            };
             q.stats.samples += 64;
             let mut bad = !Aig::word(&vals, goal);
             for &e in &extra {
@@ -4556,6 +4630,11 @@ impl Question {
             b.arrays
                 .encode_roots_since(arrays::ArrayMark::default(), &mut roots);
         }
+        let records = records.map(|records| {
+            let read = records.read_by(&b.g, roots.iter().copied());
+            records.operands(read.iter().copied(), &mut roots);
+            (records, read)
+        });
         let mut cnf = Cnf::encode_with_xor3(
             &b.g,
             &roots,
@@ -4584,8 +4663,8 @@ impl Question {
         if cfg.sweeping && !has_arrays {
             // The two sides of an equality, whose inner nodes a sweep can merge across.
             let sides = match b.cx.node(goal_node) {
-                n if n.op == OpCode::Eq => match (b.bits.get(&n.a), b.bits.get(&n.b)) {
-                    (Some(x), Some(y)) => Some((x.clone(), y.clone())),
+                n if n.op == OpCode::Eq => match (b.literals(n.a), b.literals(n.b)) {
+                    (Some(x), Some(y)) => Some((x, y)),
                     _ => None,
                 },
                 _ => None,
@@ -4605,6 +4684,7 @@ impl Question {
                 propagations: cfg.max_propagations.min(most.propagations) / 2,
             };
             swept = sweep::sweep(&pending, &cnf, &mut solver, share, env.deadline);
+            b.g = pending.aig;
             q.stats.sweeping = Sweeping {
                 ran: swept.ran,
                 skipped: swept.skipped,
@@ -4624,11 +4704,42 @@ impl Question {
         q.stats.conflicts = swept.conflicts;
         q.stats.decisions = swept.decisions;
         q.stats.propagations = solver.propagations + swept.propagations;
+        if records.is_some() {
+            let mut whole = goal_node;
+            if use_cons {
+                for &c in &cons {
+                    let nc = b.cx.c_un(crate::UnOp::Not, c)?;
+                    whole = b.cx.c_bin(crate::BinOp::Or, nc, whole)?;
+                }
+            }
+            let trial = Config {
+                simplify: false,
+                divisions: false,
+                shared_sums: false,
+                samples: 0,
+                enumeration_work: 0,
+                exhaustive_inputs: 0,
+                algebra_work: 0,
+                sweeping: false,
+                case_splits: 0,
+                escalation: false,
+                opaque_checks: false,
+                respell: false,
+                affine_bits_max_bits: 0,
+                max_nodes: cfg.max_nodes.min(COMPLETE_NODES),
+                ..*cfg
+            };
+            q.complete = Some(Complete::Waiting(
+                b.cx.handle(whole),
+                Box::new(trial),
+                COMPLETE_AFTER,
+            ));
+        }
         q.escalation = prepare(
-            Some(if use_cons {
-                (goal_node, cons, external_constraints)
-            } else {
-                (goal_node, Vec::new(), 0)
+            Some(match simplified {
+                Some((goal, cons)) => (goal, cons, external_constraints),
+                None if use_cons => (goal_node, cons, external_constraints),
+                None => (goal_node, Vec::new(), 0),
             }),
             cfg.limits(),
         );
@@ -4638,7 +4749,8 @@ impl Question {
             swept,
             ext_calls: b.ext_calls,
             arrays: b.arrays,
-            aig: has_arrays.then_some((b.g, cfg.max_nodes)),
+            aig: (has_arrays || records.is_some()).then_some((b.g, cfg.max_nodes)),
+            records,
             certificate: cfg.certificate,
             uf_refinements: 0,
             arr_refinements: 0,
@@ -4688,54 +4800,58 @@ impl Question {
                 "a question neither decided nor open".into(),
             ));
         }
-        // The question's totals: its solver's and its sweep's.
-        let totals = |s: &Search| {
-            (
-                s.solver.conflicts() + s.swept.conflicts,
-                s.solver.own.decisions + s.swept.decisions,
-                s.solver.propagations() + s.swept.propagations,
-                s.solver.own.lemmas + s.swept.lemmas,
-            )
-        };
-        let before = totals(self.search.as_ref().expect("checked"));
+        let before = self.totals();
         // A zero allowance pauses the question without searching.
         let searching = limits.conflicts != 0 && limits.propagations != 0;
+        self.stats.searches += u32::from(searching);
         let mut rem_limits = limits;
+        let spent = |l: Limits| l.conflicts == 0 || l.propagations == 0;
         let o = loop {
+            let rem_before = rem_limits;
+            let mut step = rem_limits;
+            if searching && let Some(ahead) = self.before_complete() {
+                if ahead.conflicts == 0 || ahead.propagations == 0 {
+                    if let Some(o) = self.complete_step(cx, &mut rem_limits, deadline)? {
+                        self.refresh_stats(before);
+                        if matches!(o, Outcome::Unknown(_)) {
+                            return Ok(o);
+                        }
+                        self.abstracted = false;
+                        break o;
+                    }
+                    if !spent(rem_limits) {
+                        continue;
+                    }
+                    step.conflicts = 0;
+                } else {
+                    step.conflicts = step.conflicts.min(ahead.conflicts);
+                    step.propagations = step.propagations.min(ahead.propagations);
+                }
+            }
             let answer = {
                 let s = self.search.as_mut().expect("checked");
                 let step_before = (s.solver.conflicts(), s.solver.propagations());
-                let ans = s.solver.solve_within(rem_limits);
+                let ans = s.solver.solve_within(step);
                 let dc = s.solver.conflicts() - step_before.0;
                 let dp = s.solver.propagations() - step_before.1;
                 rem_limits.conflicts = rem_limits.conflicts.saturating_sub(dc);
                 rem_limits.propagations = rem_limits.propagations.saturating_sub(dp);
                 ans
             };
-            let after = totals(self.search.as_ref().expect("checked"));
-            {
-                let s = self.search.as_ref().expect("checked");
-                self.stats.learned = s.solver.own.num_learnts();
-                self.stats.lemmas = after.3;
-                self.stats.fixed = s.solver.own.num_fixed();
-                self.handed_over = s.solver.handed_over();
-            }
-            self.stats.conflicts = after.0;
-            self.stats.decisions = after.1;
-            self.stats.propagations = after.2;
-            if searching {
-                self.stats.searches += 1;
-                self.stats.last_conflicts = after.0 - before.0;
-                self.stats.last_decisions = after.1 - before.1;
-                self.stats.last_propagations = after.2 - before.2;
-                self.stats.last_lemmas = after.3 - before.3;
-            }
+            let after = if searching {
+                self.refresh_stats(before)
+            } else {
+                self.totals()
+            };
             match answer {
+                // (The end of a step before the trial, not of the caller's limits.)
+                Answer::Unknown if step != rem_before && !spent(rem_limits) => {}
                 Answer::Unknown => {
                     // A cancellation slice is a pause, not a fresh simplification budget.
                     if searching
                         && self.escalation.as_ref().is_none_or(|e| {
-                            after.0 >= e.threshold.conflicts || after.2 >= e.threshold.propagations
+                            after[0] >= e.threshold.conflicts
+                                || after[2] >= e.threshold.propagations
                         })
                         && let Some(o) = self.escalate(cx, rem_limits, None, deadline)?
                     {
@@ -4745,11 +4861,12 @@ impl Question {
                         break o;
                     }
                     return Ok(Outcome::Unknown(self.guarded(Unknown::Budget {
-                        conflicts: after.0,
-                        propagations: after.2,
+                        conflicts: after[0],
+                        propagations: after[2],
                     })));
                 }
                 Answer::Unsat => {
+                    self.abstracted = self.open_records();
                     let s = self.search.as_mut().expect("checked");
                     let cert = s.solver.own.take_proof().map(|proof| Certificate {
                         vars: s.solver.own.num_vars(),
@@ -4762,13 +4879,15 @@ impl Question {
                 Answer::Sat(model) => {
                     let has_uf = !self.search.as_ref().expect("checked").ext_calls.is_empty();
                     let has_arrays = !self.search.as_ref().expect("checked").arrays.is_empty();
+                    let has_records = self.search.as_ref().expect("checked").records.is_some();
                     let ce = {
                         let cnf = &self.search.as_ref().expect("checked").cnf;
                         Question::counterexample(&self.symbols, |l| cnf.value(l, &model))
                     };
-                    if !has_uf && !has_arrays {
+                    if !has_uf && !has_arrays && !has_records {
                         break self.refuted(cx, ce)?;
                     }
+                    self.abstracted = self.open_records();
                     if has_arrays {
                         let res = {
                             let s = self.search.as_mut().expect("checked");
@@ -4796,14 +4915,14 @@ impl Question {
                                 s.arr_refinements += 1;
                                 if s.arr_refinements >= arrays::MAX_ARRAY_REFINEMENTS {
                                     break Outcome::Unknown(Unknown::Budget {
-                                        conflicts: after.0,
-                                        propagations: after.2,
+                                        conflicts: after[0],
+                                        propagations: after[2],
                                     });
                                 }
                                 if rem_limits.conflicts == 0 || rem_limits.propagations == 0 {
                                     return Ok(Outcome::Unknown(Unknown::Budget {
-                                        conflicts: after.0,
-                                        propagations: after.2,
+                                        conflicts: after[0],
+                                        propagations: after[2],
                                     }));
                                 }
                                 continue;
@@ -4821,7 +4940,7 @@ impl Question {
                                     self.array_model = Some(arr_model);
                                     break refuted;
                                 }
-                                if !has_uf {
+                                if !has_uf && !has_records {
                                     return Err(Error::Contract(format!(
                                         "the prover's array counterexample does not refute {}",
                                         cx.display(self.root)
@@ -4831,6 +4950,39 @@ impl Question {
                         }
                     } else if let Some(refuted) = self.try_refuted(cx, ce.clone())? {
                         break refuted;
+                    }
+                    if has_records {
+                        // No model: the outputs of some product or division are not what its
+                        // operands make.
+                        let s = self.search.as_mut().expect("checked");
+                        let (g, max_nodes) = s.aig.as_mut().expect("retained for records");
+                        let (records, read) = s.records.as_mut().expect("checked");
+                        let told =
+                            records.refine(g, &mut s.cnf, &mut s.solver, &model, read, *max_nodes);
+                        self.stats.nodes = g.len();
+                        match told {
+                            Err(why) => {
+                                // As for a circuit too large to begin with.
+                                match self.escalate(cx, rem_limits, None, deadline)? {
+                                    Some(o @ Outcome::Unknown(Unknown::Deadline)) => {
+                                        return Ok(o);
+                                    }
+                                    Some(o) => break o,
+                                    None => break Outcome::Unknown(self.guarded(why)),
+                                }
+                            }
+                            Ok(0) if !has_uf => {
+                                return Err(Error::Contract(format!(
+                                    "the prover's counterexample does not refute {}",
+                                    cx.display(self.root)
+                                )));
+                            }
+                            Ok(0) => {}
+                            Ok(_) if deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) => {
+                                return Ok(Outcome::Unknown(Unknown::Deadline));
+                            }
+                            Ok(_) => continue,
+                        }
                     }
                     let s = self.search.as_mut().expect("checked");
                     if s.certificate || s.uf_refinements >= 256 {
@@ -4846,8 +4998,8 @@ impl Question {
                     s.uf_refinements += 1;
                     if rem_limits.conflicts == 0 || rem_limits.propagations == 0 {
                         return Ok(Outcome::Unknown(Unknown::Budget {
-                            conflicts: after.0,
-                            propagations: after.2,
+                            conflicts: after[0],
+                            propagations: after[2],
                         }));
                     }
                 }
@@ -4856,6 +5008,146 @@ impl Question {
         self.search = None;
         self.outcome = Some(o.clone());
         Ok(o)
+    }
+
+    /// The question's conflicts, decisions, propagations and lemmas: its solver's, its sweep's
+    /// and those of its second search ([`Complete`]).
+    fn totals(&self) -> [u64; 4] {
+        let s = self.search.as_ref().expect("an open question");
+        [
+            s.solver.conflicts() + s.swept.conflicts + self.complete_work[0],
+            s.solver.own.decisions + s.swept.decisions + self.complete_work[1],
+            s.solver.propagations() + s.swept.propagations + self.complete_work[2],
+            s.solver.own.lemmas + s.swept.lemmas + self.complete_work[3],
+        ]
+    }
+
+    /// Reads the counts of a search that began at `before` ([`totals`](Self::totals)): those
+    /// of now.
+    fn refresh_stats(&mut self, before: [u64; 4]) -> [u64; 4] {
+        let after = self.totals();
+        let s = self.search.as_ref().expect("an open question");
+        self.stats.learned = s.solver.own.num_learnts();
+        self.stats.fixed = s.solver.own.num_fixed();
+        self.handed_over = s.solver.handed_over();
+        [
+            self.stats.conflicts,
+            self.stats.decisions,
+            self.stats.propagations,
+            self.stats.lemmas,
+        ] = after;
+        self.stats.last_conflicts = after[0] - before[0];
+        self.stats.last_decisions = after[1] - before[1];
+        self.stats.last_propagations = after[2] - before[2];
+        self.stats.last_lemmas = after[3] - before[3];
+        after
+    }
+
+    /// What the search does before it is the turn of the one over the complete circuit
+    /// ([`Complete`]): nothing if it is now, None if there is none to come.
+    fn before_complete(&self) -> Option<Limits> {
+        let s = &self.search.as_ref()?.solver;
+        // (Another solver took over a long search: it gets the rest.)
+        if s.handed_over() {
+            return None;
+        }
+        match self.complete.as_ref()? {
+            Complete::Waiting(.., after) => self.open_records().then(|| Limits {
+                conflicts: after.conflicts.saturating_sub(s.conflicts()),
+                propagations: after.propagations.saturating_sub(s.propagations()),
+            }),
+            Complete::Asked(q, _) => {
+                let due = q.complete_cost().saturating_mul(COMPLETE_SHARE);
+                let ahead = due.saturating_sub(s.propagations());
+                Some(Limits {
+                    conflicts: u64::MAX,
+                    // (Not in turns too short to be worth the change.)
+                    propagations: if ahead == 0 {
+                        0
+                    } else {
+                        ahead.max(COMPLETE_TURN)
+                    },
+                })
+            }
+        }
+    }
+
+    /// The work of building the question's circuit and searching it, in propagations: they
+    /// take the two searches the same time, though a larger circuit's miss the cache more.
+    fn complete_cost(&self) -> u64 {
+        (self.stats.propagations)
+            .saturating_add((self.stats.nodes as u64).saturating_mul(GATE_PROPAGATIONS))
+    }
+
+    /// Goes on with the search over the complete circuit for its turn, within `limits`, which
+    /// it takes its work from: the answer, where it has one. It is forgotten once its own
+    /// limits end, or at once if its circuit is too large beside the first search's.
+    fn complete_step(
+        &mut self,
+        cx: &mut Context,
+        limits: &mut Limits,
+        deadline: Option<crate::engine::Deadline<'_>>,
+    ) -> Result<Option<Outcome>, Error> {
+        let own = self.search.as_ref().map_or(0, |s| s.solver.propagations());
+        let (mut q, left) = match self.complete.take() {
+            Some(Complete::Asked(q, left)) => (q, left),
+            Some(Complete::Waiting(p, mut cfg, _)) => {
+                // (Building it is part of its share too.)
+                let share = usize::try_from(own / COMPLETE_SHARE / GATE_PROPAGATIONS);
+                let most = (self.stats.nodes.saturating_mul(COMPLETE_GROWTH))
+                    .min(share.unwrap_or(usize::MAX))
+                    .max(COMPLETE_SMALL);
+                cfg.max_nodes = cfg.max_nodes.min(most);
+                let env = Env {
+                    deadline,
+                    opaque: 0,
+                    ..Env::process()
+                };
+                let q = Question::build(cx, p, None, &[], &cfg, env)?;
+                (Box::new(q), COMPLETE_LIMITS)
+            }
+            None => return Ok(None),
+        };
+        let count = |s: &Stats| [s.conflicts, s.decisions, s.propagations, s.lemmas];
+        let before = count(&q.stats);
+        let turn = (own / COMPLETE_SHARE).saturating_sub(q.complete_cost());
+        let step = Limits {
+            conflicts: left.conflicts.min(limits.conflicts),
+            propagations: (left.propagations)
+                .min(limits.propagations)
+                .min(turn.max(COMPLETE_TURN / COMPLETE_SHARE)),
+        };
+        let out = q.solve_until(cx, step, deadline)?;
+        let after = count(&q.stats);
+        let work: [u64; 4] = core::array::from_fn(|k| after[k] - before[k]);
+        let minus = |a: Limits| Limits {
+            conflicts: a.conflicts.saturating_sub(work[0]),
+            propagations: a.propagations.saturating_sub(work[2]),
+        };
+        for (all, more) in self.complete_work.iter_mut().zip(work) {
+            *all += more;
+        }
+        *limits = minus(*limits);
+        let left = minus(left);
+        match out {
+            Outcome::Proved(_) => Ok(Some(Outcome::Proved(None))),
+            Outcome::Refuted(mut model) => {
+                complete_model(cx, self.root, &mut model)?;
+                let arrays = q.take_array_model().unwrap_or_default();
+                let refuted = self.try_refuted_with_arrays(cx, model, &arrays, deadline)?;
+                if !arrays.is_empty() && matches!(refuted, Some(Outcome::Refuted(_))) {
+                    self.array_model = Some(arrays);
+                }
+                Ok(refuted)
+            }
+            Outcome::Unknown(why) => {
+                let paused = matches!(why, Unknown::Deadline).then_some(Outcome::Unknown(why));
+                if q.outcome().is_none() && left.conflicts != 0 && left.propagations != 0 {
+                    self.complete = Some(Complete::Asked(q, left));
+                }
+                Ok(paused)
+            }
+        }
     }
 
     /// The answer by the two sides of the question's check ([`Sides`]), each searched within
@@ -5003,8 +5295,61 @@ impl Question {
         self.handed_over
     }
 
+    /// Whether the search reads an operation that is not complete in its circuit.
+    fn open_records(&self) -> bool {
+        (self.search.as_ref())
+            .and_then(|s| s.records.as_ref())
+            .is_some_and(|(records, read)| records.any_open(read))
+    }
+
+    /// Whether the answer was found with a product or division it reads not complete in the
+    /// circuit ([`Env::lazy`]).
+    pub(crate) fn abstracted(&self) -> bool {
+        self.abstracted
+    }
+
+    /// The answer was found by `other`, a question with the same answers.
+    pub(crate) fn answered_by(&mut self, other: &Question) {
+        self.abstracted = other.abstracted;
+    }
+
     pub(crate) fn take_array_model(&mut self) -> Option<crate::ArrayModel> {
         self.array_model.take()
+    }
+
+    /// The question in the form its circuit was not built from, once, if simplifying it left
+    /// two: an expression that holds exactly where the question does.
+    pub(crate) fn other_form(&mut self, cx: &mut Context) -> Result<Option<Expr>, Error> {
+        let Some((goal, cons)) = self.other.take() else {
+            return Ok(None);
+        };
+        let mut fails = cx.c_un(crate::UnOp::Not, goal)?;
+        for c in cons {
+            fails = cx.c_bin(crate::BinOp::And, fails, c)?;
+        }
+        let holds = cx.c_un(crate::UnOp::Not, fails)?;
+        Ok(Some(cx.handle(holds)))
+    }
+
+    /// A counterexample of [`other_form`](Self::other_form) as one of this question, or
+    /// `None` where evaluating the question does not confirm it.
+    pub(crate) fn refuted_by(
+        &self,
+        cx: &mut Context,
+        mut model: Model,
+        arrays: &[(SymbolKey, crate::ConcreteArray)],
+        deadline: Option<crate::engine::Deadline<'_>>,
+    ) -> Result<Option<Outcome>, Error> {
+        complete_model(cx, self.root, &mut model)?;
+        self.try_refuted_with_arrays(cx, model, arrays, deadline)
+    }
+
+    /// What of its limits is left to this question where another search shares them: with it,
+    /// the search ends and the recovery ([`Config::escalation`]) has its turn.
+    pub(crate) fn share(&mut self, limits: Limits) {
+        if let Some(e) = &mut self.escalation {
+            e.threshold = limits;
+        }
     }
 
     /// The work done on the question so far.
@@ -5198,10 +5543,12 @@ impl Question {
             in_lane_proof: false,
             // The other solver already searched the circuit this question comes from.
             handover: None,
+            lazy: e.lazy,
         };
         let mut again = Question::build(cx, e.p, e.assumptions.as_ref(), &[], &cfg, env)?;
         let out = again.solve_until(cx, cfg.limits(), deadline)?;
         self.stats.cases = again.stats.cases;
+        self.abstracted = again.abstracted;
         Ok(match out {
             Outcome::Proved(c) => Some(Outcome::Proved(c)),
             Outcome::Refuted(model) => self.side_refuted(cx, model)?,
@@ -5324,6 +5671,82 @@ impl Question {
             ))),
         }
     }
+}
+
+/// The values `scope` gives inputs of the circuit, by their place among all of them (none at
+/// all where it gives none). Not every input is a symbol's: those of [`lazy`] operations and of
+/// calls lie between.
+fn pins(b: &mut Blaster<'_>, scope: &Assumptions) -> Vec<Option<bool>> {
+    let mut pinned: IdMap<u32, bool> = IdMap::default();
+    for (symbol, bits) in &b.symbols {
+        let symbol = b.cx.handle(*symbol);
+        let Ok(Some((facts, _))) = b.cx.facts_under(symbol, scope) else {
+            continue;
+        };
+        let known = facts.known();
+        for (j, &l) in bits.iter().enumerate() {
+            if l > aig::TRUE
+                && let Some(value) = known.bit(j as u16)
+            {
+                pinned.insert(l >> 1, value);
+            }
+        }
+    }
+    if pinned.is_empty() {
+        return Vec::new();
+    }
+    (0..b.g.len())
+        .filter(|&n| b.g.is_input(n))
+        .map(|n| pinned.get(&(n as u32)).copied())
+        .collect()
+}
+
+/// What the search over unknown operations does before one over the complete circuit begins
+/// beside it ([`Complete`]): a second or so, in which most of what it decides is decided.
+const COMPLETE_AFTER: Limits = Limits {
+    conflicts: 20_000,
+    propagations: 10_000_000,
+};
+/// The second search does one part of work, the building of its circuit included, for so many
+/// of the first's. (On the longest of 145 queries with wide arithmetic and of 18 with
+/// floating-point numbers it takes a quarter to a third more time; at 3 that is up to a half,
+/// at 2 four fifths, and at 10 s none of them solves more than one query more.)
+const COMPLETE_SHARE: u64 = 4;
+/// The most that second search does.
+const COMPLETE_LIMITS: Limits = Limits {
+    conflicts: 30_000,
+    propagations: 30_000_000,
+};
+/// The propagations of a turn, at least.
+const COMPLETE_TURN: u64 = 1_000_000;
+/// The gates of the largest circuit it builds, and how many times those of the first search's.
+const COMPLETE_NODES: usize = 1 << 21;
+const COMPLETE_GROWTH: usize = 4;
+/// A circuit of so few gates is always built: beside the search before it that is nothing.
+const COMPLETE_SMALL: usize = 1 << 16;
+/// What building and encoding a gate takes, in propagations, about.
+const GATE_PROPAGATIONS: u64 = 3;
+
+/// The gates of a complete circuit built only to see whether it folds: a divider of 64 bits
+/// written out and the one it is compared with are within them.
+const FOLD_NODES: usize = 1 << 17;
+
+/// The literals of predicates `ids` that are constant in their complete circuits as these are
+/// built, within [`FOLD_NODES`] for all. A question that writes out what an operation's
+/// circuit does (long division beside `udiv`) has the same gates twice, which no fact about
+/// unknown outputs shows. `kept`: for a circuit kept across checks, where declared bits are
+/// not part of a symbol. (Adders stay as written, not compact: a compact one shares no gates
+/// with the rows of a divider.)
+fn constant_when_complete(cx: &mut Context, ids: &[u32], kept: bool) -> Vec<Option<L>> {
+    let mut b = Blaster::new(cx, FOLD_NODES);
+    b.hardwire_declared = !kept;
+    b.g.limit_nodes(FOLD_NODES);
+    ids.iter()
+        .map(|&i| {
+            let bits = b.blast(i).ok()?;
+            (bits[0] <= aig::TRUE).then_some(bits[0])
+        })
+        .collect()
 }
 
 /// Ask for a concrete inverse only where it was declared for these siblings.
@@ -6124,7 +6547,9 @@ fn try_bounded_sat_probe(
         return Ok(None);
     }
     let mut b = Blaster::new(cx, max_nodes);
-    b.abstract_heavy = abstract_heavy;
+    if abstract_heavy {
+        b.records = Some(lazy::Records::new(lazy::Floor::TRIAL));
+    }
     b.compact_adders = true;
     b.g.limit_nodes(max_nodes);
     let Ok(goal_bits) = b.blast(goal_node) else {
@@ -6161,7 +6586,9 @@ fn try_bounded_sat_probe(
     match solver.solve_within(limits) {
         Answer::Unsat => Ok(Some(ProbeOutcome::Proved)),
         Answer::Sat(assign)
-            if allow_refute && b.abstract_ops.is_empty() && b.ext_calls.is_empty() =>
+            if allow_refute
+                && b.records.as_ref().is_none_or(|r| r.is_empty())
+                && b.ext_calls.is_empty() =>
         {
             let mut syms = Vec::with_capacity(b.symbols.len());
             for (s, bits) in &b.symbols {

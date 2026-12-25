@@ -12,6 +12,7 @@ mod bitvectors;
 mod carry_save;
 mod cases;
 mod cuts;
+mod lazy;
 mod parity_encoding;
 mod peepholes;
 mod problems;
@@ -890,12 +891,309 @@ fn float_circuits_agree(formats: &[(u32, u32)]) {
     }
 }
 
+/// What reads the float `x` of format `f` in every way a result can be read without its
+/// encoding: the operations, then the other nodes, `y` being another operand.
+fn float_readers(
+    cx: &mut Context,
+    f: crate::fp::FpFormat,
+    rm: crate::fp::RoundingMode,
+    x: Expr,
+    y: Expr,
+) -> Vec<Expr> {
+    use crate::fp::{FpCmpOp, FpFormat, FpOp, FpTest};
+    let mut out = Vec::new();
+    let small = FpFormat::new(3, 5).unwrap();
+    for op in [
+        FpOp::Sqrt(rm),
+        FpOp::RoundToIntegral(rm),
+        FpOp::Convert { to: small, rm },
+        FpOp::ToSInt(rm, Width::new(4).unwrap()),
+        FpOp::ToUInt(rm, Width::new(3).unwrap()),
+    ] {
+        out.push(cx.fp(op, f, &[x]).unwrap());
+    }
+    let binary = [
+        FpOp::Add(rm),
+        FpOp::Mul(rm),
+        FpOp::Div(rm),
+        FpOp::Rem,
+        FpOp::Min,
+        FpOp::Max,
+        FpOp::Eq,
+        FpOp::Lt,
+        FpOp::Le,
+    ];
+    for op in binary {
+        out.push(cx.fp(op, f, &[x, y]).unwrap());
+        out.push(cx.fp(op, f, &[y, x]).unwrap());
+    }
+    out.push(cx.fp(FpOp::Fma(rm), f, &[x, y, x]).unwrap());
+    let (minus, size) = (cx.fp_neg(f, x).unwrap(), cx.fp_abs(f, x).unwrap());
+    let less = cx.fp_cmp(f, FpCmpOp::Lt, y, y).unwrap();
+    let nan = cx.fp_test(f, FpTest::Nan, y).unwrap();
+    let pick = cx.bin(BinOp::Or, less, nan).unwrap();
+    let either = cx.select(pick, minus, y).unwrap();
+    let both = cx.select(pick, x, size).unwrap();
+    let word = cx.select(pick, x, y).unwrap();
+    let one = f.from_uint(rm, &BitVec::one(Width::W1));
+    for value in [f.nan(), f.inf(true), f.zero(true), f.zero(false), one] {
+        let value = cx.constant(&value).unwrap();
+        for z in [x, minus, word] {
+            out.push(cx.cmp(CmpOpExt::Eq, z, value).unwrap());
+            out.push(cx.cmp(CmpOpExt::Ult, z, value).unwrap());
+            out.push(cx.cmp(CmpOpExt::Ule, value, z).unwrap());
+        }
+        out.push(cx.fp_cmp(f, FpCmpOp::Le, value, x).unwrap());
+    }
+    for z in [x, minus, size, either, both, word] {
+        out.push(cx.cmp(CmpOpExt::Eq, z, y).unwrap());
+        out.push(cx.cmp(CmpOpExt::Ne, y, z).unwrap());
+        out.push(cx.fp(FpOp::Add(rm), f, &[z, x]).unwrap());
+        out.push(cx.fp_cmp(f, FpCmpOp::Lt, z, y).unwrap());
+        for test in [
+            FpTest::Nan,
+            FpTest::Infinite,
+            FpTest::Zero,
+            FpTest::Subnormal,
+            FpTest::Normal,
+            FpTest::Negative,
+            FpTest::Positive,
+        ] {
+            out.push(cx.fp_test(f, test, z).unwrap());
+        }
+    }
+    out
+}
+
+/// Results read by another operation, or by what tests, compares, negates and selects floats,
+/// which are not encoded on the way: every operand combination in tiny formats, so that the
+/// result between is a zero, a subnormal, an infinity and a NaN too.
+#[test]
+fn chained_float_circuits_agree() {
+    use crate::fp::{FpFormat, FpOp, RoundingMode};
+    for (eb, sb, modes) in [(2, 2, 5), (2, 3, 2), (3, 2, 1)] {
+        let f = FpFormat::new(eb, sb).unwrap();
+        let w = f.width();
+        let n = 1u64 << w.bits();
+        for rm in RoundingMode::ALL.into_iter().take(modes) {
+            let firsts = [
+                FpOp::Add(rm),
+                FpOp::Mul(rm),
+                FpOp::Div(rm),
+                FpOp::Rem,
+                FpOp::Min,
+                FpOp::FromSInt(rm),
+            ];
+            for first in firsts {
+                let mut cx = Context::new();
+                let [a, b] = ["a", "b"].map(|s| cx.symbol(s, w).unwrap());
+                let x = cx.fp(first, f, &[a, b][..first.arity()]).unwrap();
+                for e in float_readers(&mut cx, f, rm, x, b) {
+                    for start in (0..n * n).step_by(64) {
+                        let lanes = start..(start + 64).min(n * n);
+                        let vals = |by: u64| -> Vec<BitVec> {
+                            (lanes.clone())
+                                .map(|c| BitVec::wrapping_from_u64(w, c / by % n))
+                                .collect()
+                        };
+                        check_lanes(&mut cx, e, &[(a, vals(1)), (b, vals(n))]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A circuit that is kept makes the encoding of a result when a later question reads its bits,
+/// and forgets the results of a discarded part of the arena.
+#[test]
+fn a_kept_circuit_reads_floats_either_way() {
+    use crate::fp::{FpCmpOp, FpFormat, FpOp, RoundingMode};
+    let f = FpFormat::F16;
+    let rm = RoundingMode::Rne;
+    let mut cx = Context::new();
+    let mut kept = Incremental::new(1 << 20);
+    let limits = Limits::conflicts(100_000);
+    let [a, b] = ["a", "b"].map(|s| cx.symbol(s, Width::W16).unwrap());
+    let one = cx
+        .constant(&f.from_uint(rm, &BitVec::one(Width::W8)))
+        .unwrap();
+    let two = cx
+        .constant(&f.from_uint(rm, &BitVec::from_u64(Width::W8, 2).unwrap()))
+        .unwrap();
+    let sum = cx.fp(FpOp::Add(rm), f, &[a, b]).unwrap();
+    let ones = [a, b].map(|x| cx.cmp(CmpOpExt::Eq, x, one).unwrap());
+    let as_float = cx.fp_cmp(f, FpCmpOp::Lt, sum, two).unwrap();
+    // (An exponent field of 16, and nothing else.)
+    let field = cx.extract(sum, 10, Width::new(5).unwrap()).unwrap();
+    let sixteen = cx
+        .constant(&BitVec::from_u64(Width::new(5).unwrap(), 16).unwrap())
+        .unwrap();
+    let as_bits = cx.cmp(CmpOpExt::Ne, field, sixteen).unwrap();
+    let mut ask = |cx: &mut Context, last: Expr| {
+        let answer = kept.solve(cx, &[ones[0], ones[1], last], limits).unwrap();
+        assert!(matches!(answer, IncrementalAnswer::Unsat(_)), "{answer:?}");
+    };
+    ask(&mut cx, as_float);
+    ask(&mut cx, as_bits);
+    for k in [3, 5] {
+        let at = cx.checkpoint();
+        let times = |cx: &mut Context, by: u64| {
+            let factor = BitVec::from_u64(Width::W8, by).unwrap();
+            cx.constant(&f.from_uint(rm, &factor)).unwrap()
+        };
+        // (In another order the second time, so that no node is what it was.)
+        let (factor, twice) = if k == 3 {
+            let factor = times(&mut cx, k);
+            (factor, times(&mut cx, 2 * k))
+        } else {
+            let twice = times(&mut cx, 2 * k);
+            (times(&mut cx, k), twice)
+        };
+        let product = cx.fp(FpOp::Mul(rm), f, &[sum, factor]).unwrap();
+        let wrong = cx.cmp(CmpOpExt::Ne, product, twice).unwrap();
+        let answer = kept
+            .solve(&mut cx, &[ones[0], ones[1], wrong], limits)
+            .unwrap();
+        assert!(matches!(answer, IncrementalAnswer::Unsat(_)), "{answer:?}");
+        kept.forget_since(at);
+        cx.rollback(at).unwrap();
+    }
+}
+
+/// Two formats may have one width. A result read in the other format is read by its bits, and
+/// a choice between results of the two is a float of neither.
+#[test]
+fn a_float_read_in_another_format_is_read_by_its_bits() {
+    use crate::fp::{FpFormat, FpOp, RoundingMode};
+    let rm = RoundingMode::Rne;
+    let w = Width::W8;
+    let formats = [(5, 3), (4, 4)].map(|(eb, sb)| FpFormat::new(eb, sb).unwrap());
+    for (f, g) in [(formats[0], formats[1]), (formats[1], formats[0])] {
+        let mut cx = Context::new();
+        let [a, b] = ["a", "b"].map(|s| cx.symbol(s, w).unwrap());
+        let [x, y] = [f, g].map(|f| cx.fp(FpOp::Mul(rm), f, &[a, b]).unwrap());
+        let less = cx.cmp(CmpOpExt::Ult, a, b).unwrap();
+        let pick = cx.select(less, x, y).unwrap();
+        let mut out = vec![
+            cx.fp(FpOp::Add(rm), g, &[x, y]).unwrap(),
+            cx.fp(FpOp::Sqrt(rm), g, &[pick]).unwrap(),
+            cx.cmp(CmpOpExt::Eq, x, y).unwrap(),
+        ];
+        for f in [f, g] {
+            let nan = cx.constant(&f.nan()).unwrap();
+            out.push(cx.cmp(CmpOpExt::Eq, pick, nan).unwrap());
+            out.push(cx.cmp(CmpOpExt::Eq, pick, x).unwrap());
+            out.push(cx.cmp(CmpOpExt::Eq, pick, y).unwrap());
+        }
+        for e in out {
+            for start in (0..1u64 << 16).step_by(64) {
+                let vals = |shift: u32| -> Vec<BitVec> {
+                    (start..start + 64)
+                        .map(|c| BitVec::wrapping_from_u64(w, c >> shift))
+                        .collect()
+                };
+                check_lanes(&mut cx, e, &[(a, vals(0)), (b, vals(8))]);
+            }
+        }
+    }
+}
+
+/// A kept circuit starts again for another arena, whose nodes have the numbers of the first
+/// one's; and it holds nothing of what is declared of a symbol, which may be withdrawn.
+#[test]
+fn a_kept_circuit_keeps_no_float_too_long() {
+    use crate::fp::{FpCmpOp, FpFormat, FpOp, FpTest, RoundingMode};
+    let (f, rm) = (FpFormat::F16, RoundingMode::Rne);
+    let limits = Limits::conflicts(100_000);
+    let mut kept = Incremental::new(1 << 20);
+    let three = f.from_uint(rm, &BitVec::from_u64(Width::W8, 3).unwrap());
+    for (op, result) in [(FpOp::Add(rm), 6u64), (FpOp::Mul(rm), 9)] {
+        let mut cx = Context::new();
+        let [a, b] = ["a", "b"].map(|s| cx.symbol(s, Width::W16).unwrap());
+        let x = cx.fp(op, f, &[a, b]).unwrap();
+        let three = cx.constant(&three).unwrap();
+        let want = f.from_uint(rm, &BitVec::from_u64(Width::W8, result).unwrap());
+        let want = cx.constant(&want).unwrap();
+        let given = [a, b].map(|s| cx.cmp(CmpOpExt::Eq, s, three).unwrap());
+        let right = cx.fp_cmp(f, FpCmpOp::Eq, x, want).unwrap();
+        let answer = kept.solve(&mut cx, &[given[0], given[1], right], limits);
+        assert!(matches!(answer, Ok(IncrementalAnswer::Sat(_))), "{op:?}");
+        let wrong = cx.not(right).unwrap();
+        let answer = kept.solve(&mut cx, &[given[0], given[1], wrong], limits);
+        assert!(matches!(answer, Ok(IncrementalAnswer::Unsat(_))), "{op:?}");
+    }
+    let mut cx = Context::new();
+    let mut kept = Incremental::new(1 << 20);
+    let a = cx.symbol("a", Width::W16).unwrap();
+    let root = cx.fp(FpOp::Sqrt(rm), f, &[a]).unwrap();
+    let nan = cx.fp_test(f, FpTest::Nan, root).unwrap();
+    // Between 1 and 2 there is no NaN.
+    let one = f.from_uint(rm, &BitVec::one(Width::W8));
+    let field = BitVec::from_u64(Width::W16, 0xfc00).unwrap();
+    let zeros = BitVec::bin_unchecked(BinOp::And, &field, &BitVec::un_unchecked(UnOp::Not, &one));
+    let number = crate::KnownBits::new(zeros, one).unwrap();
+    cx.declare_known(a, number).unwrap();
+    cx.facts(root).unwrap();
+    let answer = kept.solve(&mut cx, &[nan], limits);
+    assert!(matches!(answer, Ok(IncrementalAnswer::Unsat(_))));
+    let unknown = crate::KnownBits::unknown(Width::W16);
+    cx.declare_known(a, unknown).unwrap();
+    let answer = kept.solve(&mut cx, &[nan], limits);
+    assert!(matches!(answer, Ok(IncrementalAnswer::Sat(_))));
+}
+
+/// That the result of an operation is no NaN but the canonical one is not a question for the
+/// search: its form says so.
+#[test]
+fn a_result_is_known_to_have_one_nan() {
+    use crate::fp::{FpFormat, FpOp, RoundingMode};
+    let (f, rm) = (FpFormat::F16, RoundingMode::Rne);
+    for op in [
+        FpOp::Add(rm),
+        FpOp::Mul(rm),
+        FpOp::Div(rm),
+        FpOp::Fma(rm),
+        FpOp::Sqrt(rm),
+        FpOp::Rem,
+        FpOp::RoundToIntegral(rm),
+        FpOp::Min,
+        FpOp::FromSInt(rm),
+        FpOp::Convert {
+            to: FpFormat::F32,
+            rm,
+        },
+    ] {
+        let mut cx = Context::new();
+        let xs = ["a", "b", "c"].map(|s| cx.symbol(s, Width::W16).unwrap());
+        let x = cx.fp(op, f, &xs[..op.arity()]).unwrap();
+        let format = match op {
+            FpOp::Convert { to, .. } => to,
+            _ => f,
+        };
+        let one = cx.fp_one_nan(format, x).unwrap();
+        let i = cx.id(one).unwrap();
+        let bits = Blaster::new(&mut cx, usize::MAX).blast(i).unwrap();
+        assert_eq!(bits, [aig::TRUE], "{op:?}");
+        assert!(!cx.is_fp_one_nan(one).unwrap());
+        let of_symbol = cx.fp_one_nan(f, xs[0]).unwrap();
+        assert!(cx.is_fp_one_nan(of_symbol).unwrap());
+    }
+}
+
 /// Standard formats at random and special operands.
 #[test]
 fn float_circuits_agree_in_standard_formats() {
     use crate::fp::{FpFormat, FpOp, RoundingMode};
     let mut rng = Rng(0xf10a7);
-    for f in [FpFormat::F16, FpFormat::BF16, FpFormat::F32, FpFormat::F64] {
+    for f in [
+        FpFormat::F16,
+        FpFormat::BF16,
+        FpFormat::F32,
+        FpFormat::F64,
+        FpFormat::X87,
+        FpFormat::F128,
+    ] {
         let w = f.width();
         let special = |rng: &mut Rng| -> BitVec {
             let r = rng.next();
@@ -951,6 +1249,18 @@ fn float_circuits_agree_in_standard_formats() {
                 .map(|&x| (x, (0..64).map(|_| special(&mut rng)).collect()))
                 .collect();
             check_lanes(&mut cx, e, &syms);
+            if arity == 2 && cx.width(e).unwrap() == w && op != FpOp::Rem {
+                for rm in [RoundingMode::Rne, RoundingMode::Rtn] {
+                    let [a, b] = [xs[0], xs[1]];
+                    let product = cx.fp(FpOp::Mul(rm), f, &[e, a]).unwrap();
+                    let fused = cx.fp(FpOp::Fma(rm), f, &[e, b, product]).unwrap();
+                    let quotient = cx.fp(FpOp::Div(rm), f, &[a, fused]).unwrap();
+                    let sum = cx.fp(FpOp::Add(rm), f, &[quotient, e]).unwrap();
+                    for chain in [product, fused, quotient, sum] {
+                        check_lanes(&mut cx, chain, &syms);
+                    }
+                }
+            }
         }
     }
 }
@@ -1729,6 +2039,36 @@ fn propagation_bounded_solve_remaining_triggers_escalation() {
         "small incremental slice should not escalate prematurely: {:?} out={out_inc:?}",
         q_inc.stats()
     );
+}
+
+/// Where `w == y`, one remainder by `y` can be read as one by `w`, which saves the simplifier
+/// operations and builds a second divider next to the one everything else reads.
+#[test]
+fn a_question_is_not_built_larger_than_it_was_asked() {
+    let mut cx = Context::new();
+    let opts = ParseOptions::width(Width::W32);
+    let conjuncts = [
+        "((x == y) & (urem(z, y) == a) & (x + a <=u y + a)) | (b == c)",
+        "((w == y) & (urem(z, y) == b) & (w + a <=u y + a)) | (a == c)",
+        "(urem(z, y) == c) | (a == b)",
+        "0x10000 <u a * b",
+        "a * c <u 0x1000",
+        "x * c + w * b == 0x12345678",
+    ];
+    let mut all = cx.bool(true).unwrap();
+    for p in conjuncts {
+        let p = cx.parse(p, &opts).unwrap();
+        all = cx.bin(BinOp::And, all, p).unwrap();
+    }
+    let goal = cx.un(UnOp::Not, all).unwrap();
+    let cfg = Config::default().with_samples(0);
+    let asked = Question::valid(&mut cx, goal, &cfg.with_simplify(false)).unwrap();
+    let mut q = Question::valid(&mut cx, goal, &cfg).unwrap();
+    assert!(q.outcome().is_none());
+    let (nodes, most) = (q.stats().nodes, asked.stats().nodes);
+    assert!(nodes <= most + most / 8, "{nodes} gates, {most} as asked");
+    let out = q.solve(&mut cx, Limits::conflicts(100_000)).unwrap();
+    assert!(matches!(out, Outcome::Refuted(_)), "{out:?}");
 }
 
 #[test]

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.58.0
+
+- **Default change.** Solve wide multiplication and division without building their circuits first. Products, quotients and remainders start as unknown words. When a candidate model gets one wrong, the search learns a fact that holds for all operands, such as a bound, the trailing zeros or the exact low bits. The complete circuit follows once such facts have cost as much. This covers signed operations, high halves and floating-point multiplication, division and `fma`. Every model is still checked on the original question, and certificates still use complete circuits. [`Config::abstraction`](book/src/solving.md) and `bitwright solve --no-abstraction` turn it off.
+- `solve::Config::abstraction` used to be off and replaced each operation by its whole definition. `DecidedBy::Abstraction` now names answers found while an operation was still incomplete.
+- Build floating-point circuits of about half the size. Results stay unpacked from one operation to the next, and rounding uses what is known about the leading bit. SMT-LIB equations that define a floating-point constant now substitute it.
+- Compute in the narrow format where values are widened, combined and rounded back, as compilers write `float` arithmetic, if rounding twice always gives the same result.
+- Build masked merges as multiplexers and `x + -y` as one subtraction. Shifts by a variable amount and selections written with exclusive ors solve much faster.
+- Search a long question in two forms by turns, simplified and as asked, within the same limits. Build the question as asked where simplifying makes the circuit clearly larger.
+- Limit the quick search to 5,000,000 propagations as well as 1,000 conflicts ([`Config::quick`](bitwright/src/solve.rs)).
+
 ## 0.57.0
 
 - Solve more general bit-vector and array queries. The SAT search alternates focused and stable modes, aims at the best assignment found so far, keeps learned clauses in three tiers and backtracks chronologically where that saves work. Between restarts it shortens and removes clauses, merges equal literals and eliminates variables. Models still cover every variable, and proofs still check.

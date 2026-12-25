@@ -115,6 +115,12 @@ pub trait Backend: core::fmt::Debug + Send {
         self.add_clause(lits);
     }
 
+    /// Hints that `l` is likely in the next model: a search that decides its variable may try
+    /// that value first. The default ignores it.
+    fn suggest(&mut self, l: Lit) {
+        let _ = l;
+    }
+
     /// Whether the clauses and `assumptions` hold together, within `limits` of search
     /// counted from this call (a search that counts otherwise honours them as it can). The
     /// assumptions are of this call only; what the search learned stays.
@@ -150,6 +156,10 @@ impl Backend for Solver {
         Solver::add_clause_watching(self, lits, watches);
     }
 
+    fn suggest(&mut self, l: Lit) {
+        self.phases.suggest(l);
+    }
+
     fn solve_assuming(&mut self, assumptions: &[Lit], limits: Limits) -> Answer {
         Solver::solve_assuming(self, assumptions, limits)
     }
@@ -178,6 +188,10 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
 
     fn add_clause_watching(&mut self, lits: &[Lit], watches: [Lit; 2]) {
         (**self).add_clause_watching(lits, watches);
+    }
+
+    fn suggest(&mut self, l: Lit) {
+        (**self).suggest(l);
     }
 
     fn solve_assuming(&mut self, assumptions: &[Lit], limits: Limits) -> Answer {

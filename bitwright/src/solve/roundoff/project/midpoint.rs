@@ -172,7 +172,7 @@ impl Proof<'_, '_, '_> {
         if let Some(&v) = self.known.get(&id) {
             return Some(v);
         }
-        if let Some(&rhs) = self.links.rhs.get(&(id, self.f)) {
+        if let Some(rhs) = self.links.definition((id, self.f)) {
             let v = self.node(rhs, depth + 1)?;
             self.known.insert(id, v);
             return Some(v);

@@ -30,6 +30,7 @@ use crate::ops::{BinOp, CmpOp, UnOp};
 
 use super::aig::{self, Cnf};
 use super::anf;
+use super::lazy;
 use super::sat::{Answer, Solver};
 use super::{Blaster, Config, Limits, sample_words};
 
@@ -882,11 +883,12 @@ fn mini_sat_probe(
         return Ok(MiniSat::Unknown);
     }
     let mut b = Blaster::new(cx, max_nodes);
-    b.abstract_heavy = true;
+    b.records = Some(lazy::Records::new(lazy::Floor::TRIAL));
     b.g.limit_nodes(max_nodes);
     b.compact_adders = true;
     let result = b.blast(goal);
     let within_budget = charge_work(allowance, b.g.len() as u64);
+    let records = b.records.as_ref().is_some_and(|r| !r.is_empty());
     let lit = match result {
         Ok(bits) if within_budget && b.g.len() <= max_nodes => bits[0],
         _ => return Ok(MiniSat::Unknown),
@@ -898,10 +900,10 @@ fn mini_sat_probe(
         return Ok(MiniSat::Proved);
     }
     if lit == aig::FALSE {
-        return Ok(if b.abstract_ops.is_empty() {
-            MiniSat::Disproved
-        } else {
+        return Ok(if records {
             MiniSat::Unknown
+        } else {
+            MiniSat::Disproved
         });
     }
     let algebra_work = allowance
@@ -916,7 +918,7 @@ fn mini_sat_probe(
         }
         match verdict {
             anf::Verdict::Valid => return Ok(MiniSat::Proved),
-            anf::Verdict::Fails(_) if b.abstract_ops.is_empty() => return Ok(MiniSat::Disproved),
+            anf::Verdict::Fails(_) if !records => return Ok(MiniSat::Disproved),
             anf::Verdict::Fails(_) | anf::Verdict::Unknown => {}
         }
     }
@@ -946,7 +948,7 @@ fn mini_sat_probe(
     }
     Ok(match answer {
         Answer::Unsat => MiniSat::Proved,
-        Answer::Sat(_) if b.abstract_ops.is_empty() => MiniSat::Disproved,
+        Answer::Sat(_) if !records => MiniSat::Disproved,
         Answer::Sat(_) | Answer::Unknown => MiniSat::Unknown,
     })
 }

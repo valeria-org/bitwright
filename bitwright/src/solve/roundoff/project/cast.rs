@@ -11,7 +11,7 @@ impl Links {
     pub(super) fn resolve(&self, cx: &Context, mut id: u32, f: FpFormat) -> Option<u32> {
         for _ in 0..16 {
             let key = self.root((id, f));
-            if let Some(&rhs) = self.rhs.get(&key) {
+            if let Some(rhs) = self.definition(key) {
                 id = rhs;
                 continue;
             }

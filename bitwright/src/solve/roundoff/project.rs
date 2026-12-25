@@ -24,6 +24,9 @@ struct Links {
     fixed: IdMap<u32, u32>,
     parent: IdMap<Key, Key>,
     rhs: IdMap<Key, u32>,
+    /// The same of words that are equal, and of what they equal, whatever is read of them.
+    same: IdMap<u32, u32>,
+    words: IdMap<u32, u32>,
 }
 
 // Recognize exactly +inf <u (x & signless_mask). The number of
@@ -101,25 +104,50 @@ fn equality(cx: &Context, eq: u32, guard: u32) -> Option<(Key, Key)> {
 }
 
 impl Links {
-    fn root(&self, mut x: Key) -> Key {
+    /// What the word `x` is called by: words that are equal are equal floats of every format.
+    fn word(&self, mut x: u32) -> u32 {
+        while let Some(&next) = self.same.get(&x) {
+            x = next;
+        }
+        x
+    }
+
+    fn root(&self, (x, f): Key) -> Key {
+        let mut x = (self.word(x), f);
         while let Some(&next) = self.parent.get(&x) {
             x = next;
         }
         x
     }
 
+    /// What defines `x`, the root of its class, as a float or as a word.
+    fn definition(&self, x: Key) -> Option<u32> {
+        self.rhs.get(&x).or_else(|| self.words.get(&x.0)).copied()
+    }
+
+    fn defines_none(&self) -> bool {
+        self.rhs.is_empty() && self.words.is_empty()
+    }
+
     fn collect(&mut self, cx: &Context, atoms: &[(u32, bool)]) {
         let mut assignments = Vec::new();
+        let mut words = Vec::new();
         let mut copies = Vec::new();
+        let mut floats = Vec::new();
         for &(id, pos) in atoms {
             let n = cx.node(id);
             if n.op == if pos { OpCode::Eq } else { OpCode::Ne } {
                 for (x, y) in [(n.a, n.b), (n.b, n.a)] {
                     if cx.node(x).op == OpCode::Sym {
+                        let op = cx.node(y).op;
                         if cx.is_const(y) {
                             self.fixed.insert(x, y);
-                        } else if cx.node(y).op == OpCode::Sym {
+                        } else if op == OpCode::Sym {
                             copies.push((x, y));
+                        } else if op == OpCode::Select {
+                            words.push((x, y));
+                        } else if let Some(f) = cx.fp_desc(y).and_then(|d| d.result()) {
+                            assignments.push(((x, f), y));
                         }
                     }
                 }
@@ -128,17 +156,27 @@ impl Links {
                 && let Some((x, y)) = equality(cx, n.a, n.b).or_else(|| equality(cx, n.b, n.a))
             {
                 match (cx.node(x.0).op, cx.node(y.0).op) {
-                    (OpCode::Sym, OpCode::Sym) => {
-                        let (a, b) = (self.root(x), self.root(y));
-                        if a != b {
-                            self.parent.insert(a.max(b), a.min(b));
-                        }
-                    }
+                    (OpCode::Sym, OpCode::Sym) => floats.push((x, y)),
                     (OpCode::Sym, _) => assignments.push((x, y.0)),
                     (_, OpCode::Sym) => assignments.push((y, x.0)),
                     _ => {}
                 }
             }
+        }
+        for &(x, y) in &copies {
+            let (a, b) = (self.word(x), self.word(y));
+            if a != b {
+                self.same.insert(a.max(b), a.min(b));
+            }
+        }
+        for (x, y) in floats {
+            let (a, b) = (self.root(x), self.root(y));
+            if a != b {
+                self.parent.insert(a.max(b), a.min(b));
+            }
+        }
+        for (x, y) in words {
+            self.words.insert(self.word(x), y);
         }
         // A short chain of raw word equalities can carry a fixed mode
         // or an asserted flag. No floating-point links enter this map.
@@ -242,7 +280,7 @@ impl Projection<'_, '_, '_> {
         }
         let (id, f) = key;
         let n = self.cx.node(id);
-        let value = if let Some(&rhs) = self.links.rhs.get(&key) {
+        let value = if let Some(rhs) = self.links.definition(key) {
             self.term((rhs, f), depth + 1)?
         } else if let Some(c) = self.cx.const_val(*self.links.fixed.get(&id).unwrap_or(&id)) {
             self.out.constant(&c).ok()?
@@ -403,7 +441,7 @@ fn project(cx: &Context, es: &[Expr], meter: &mut Meter<'_>) -> Option<bool> {
     if midpoint::conflict(cx, &atoms, &links, meter) == Some(true) {
         return Some(true);
     }
-    if links.rhs.is_empty()
+    if links.defines_none()
         && !es.iter().any(|e| {
             cx.has_arrays(e.index())
                 || cx.meta[e.index() as usize].ops & (1 << OpCode::Select as u8) != 0

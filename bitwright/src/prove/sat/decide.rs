@@ -386,6 +386,19 @@ impl Phases {
         self.initial[v as usize] = value;
     }
 
+    /// The variable of `l` is decided so next, unless its phases change first.
+    pub(super) fn suggest(&mut self, l: Lit) {
+        let v = l.var() as usize;
+        self.saved[v] = !l.is_neg();
+        if self.target[v] != Value::Unset {
+            self.target[v] = if l.is_neg() {
+                Value::False
+            } else {
+                Value::True
+            };
+        }
+    }
+
     /// The initial phases again.
     pub(super) fn reset(&mut self) {
         self.saved.copy_from_slice(&self.initial);

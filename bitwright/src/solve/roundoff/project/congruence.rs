@@ -120,7 +120,7 @@ impl Proof<'_, '_, '_> {
         }
         let n = self.cx.node(id);
         let fixed = *self.links.fixed.get(&id).unwrap_or(&id);
-        let mut v = if let Some(&rhs) = self.links.rhs.get(&key) {
+        let mut v = if let Some(rhs) = self.links.definition(key) {
             self.value(rhs, depth + 1)?
         } else if let Some(c) = self.cx.const_val(fixed) {
             let sign = 1u64 << (self.f.width().bits() - 1);

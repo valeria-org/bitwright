@@ -31,7 +31,7 @@ commands:
   solve <file.smt2 | -> [--timeout <ms>] [--conflicts <n>] [--gates <n>] [--quick-conflicts <n>]
         [--no-simplify] [--no-quick] [--strict] [--proved-words] [--cadical] [--answers <file>]
         [--rules <file.bwr>]... [--no-halves] [--no-hensel] [--no-incremental] [--no-equations]
-        [--no-slice] [--local-search <n>] [--abstraction] [--algebra-work <n>]
+        [--no-slice] [--local-search <n>] [--no-abstraction] [--algebra-work <n>]
         [--no-opaque-checks] [--no-sweeping]
         run an SMT-LIB 2 script as a solver (`-`: from standard input, each command answered
         as it arrives, so a program may drive it through a pipe): `sat`,
@@ -42,7 +42,9 @@ commands:
         (default 16,000,000).
         --no-simplify disables the prover's simplifier. Model probes can still answer.
         --no-quick disables the preliminary search. --quick-conflicts sets that search's
-        budget (default 1,000). --timeout answers `unknown` for a check
+        budget (default 1,000). Wide products and divisions start as unknowns that are told
+        facts as the search gets them wrong (--abstraction, the default): --no-abstraction
+        builds their complete circuits first. --timeout answers `unknown` for a check
         still searching after that many milliseconds. --cadical gives the long searches
         to CaDiCaL (in a build with the `cadical` feature). --strict simplifies without the
         limb-arithmetic pass, the one that commits what it derived without a proof, and
@@ -512,6 +514,7 @@ fn solve(rest: &[String]) -> Result<String, Fail> {
             "no-slice",
             "local-search",
             "abstraction",
+            "no-abstraction",
             "algebra-work",
             "no-opaque-checks",
             "no-sweeping",
@@ -528,6 +531,7 @@ fn solve(rest: &[String]) -> Result<String, Fail> {
             "no-equations",
             "no-slice",
             "abstraction",
+            "no-abstraction",
             "no-opaque-checks",
             "no-sweeping",
         ],
@@ -567,7 +571,7 @@ fn solve(rest: &[String]) -> Result<String, Fail> {
         .with_incremental(!a.flag("no-incremental"))
         .with_solve_equations(!a.flag("no-equations"))
         .with_slice(!a.flag("no-slice"))
-        .with_abstraction(a.flag("abstraction"));
+        .with_abstraction(!a.flag("no-abstraction"));
     if let Some(n) = a.value("local-search") {
         let n = n
             .parse::<u32>()

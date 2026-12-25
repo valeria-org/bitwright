@@ -4,6 +4,7 @@
 
 use super::aig::{Aig, FALSE, L, TRUE};
 use super::blast::{self, Bits};
+use super::lazy::{self, Records};
 use crate::expr::{Context, Node, OpCode};
 use crate::facts::known::{bv_not, low_mask, trailing_zeros};
 use crate::hash::IdMap;
@@ -148,11 +149,12 @@ impl Plan {
         bits: &IdMap<u32, Bits>,
         carry_save: bool,
         shared: &mut IdMap<u32, Shared>,
+        mut records: Option<&mut Records>,
     ) -> Bits {
         let factors = |end: usize| (&bits[&self.a][..end], &bits[&self.b][..end]);
-        let build = |g: &mut Aig, end| {
+        let mut build = |g: &mut Aig, end| {
             let (a, b) = factors(end);
-            multiply(g, a, b, carry_save)
+            multiply(g, a, b, carry_save, records.as_deref_mut())
         };
         // An unrecognized use forced the full product. In that case all
         // consumers read it, including tests behind skipped private wrappers.
@@ -191,13 +193,21 @@ impl Plan {
 /// The word-level canonical order may reverse when two inputs are truncated.
 /// Orient by the actual bit vectors so a sliced product and an explicit
 /// narrow multiply share partial products, compressor rows and carries.
-pub(super) fn multiply(g: &mut Aig, a: &[L], b: &[L], carry_save: bool) -> Bits {
+pub(super) fn multiply(
+    g: &mut Aig,
+    a: &[L],
+    b: &[L],
+    carry_save: bool,
+    records: Option<&mut Records>,
+) -> Bits {
     let (a, b) = if a <= b { (a, b) } else { (b, a) };
-    if carry_save {
-        blast::mul_carry_save(g, a, b)
-    } else {
-        blast::mul(g, a, b)
-    }
+    lazy::product(records, g, a, b, |g, a, b| {
+        if carry_save {
+            blast::mul_carry_save(g, a, b)
+        } else {
+            blast::mul(g, a, b)
+        }
+    })
 }
 
 /// Removing high zeros and copies of the previous bit cannot change the

@@ -587,7 +587,7 @@ fn invert_odd_bv(d: &BitVec) -> BitVec {
 }
 
 /// Signed-digit (CSD / Booth) non-zero weight of `c`, bounding how many adders `x * c` requires.
-fn coeff_mul_adders(c: &BitVec) -> u32 {
+pub(crate) fn coeff_mul_adders(c: &BitVec) -> u32 {
     let w = c.width().bits();
     if c.is_zero() {
         return 0;

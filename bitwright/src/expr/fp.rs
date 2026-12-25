@@ -124,8 +124,9 @@ impl Context {
     /// same mode); `(−a) · (−b) = a · b` and likewise for `/`; negation reverses
     /// the order (`−a < −b` is `b < a`, `−a = −b` is `a = b`); `x < x` is false; rounding to
     /// an integral value a rounded value or a converted integer changes nothing; a signed
-    /// conversion of a zero or sign extension converts the operand itself; and an integer that
-    /// converts exactly converts back to itself, extended.
+    /// conversion of a zero or sign extension converts the operand itself; an integer that
+    /// converts exactly converts back to itself, extended; and an operation done in a wider
+    /// format and then narrowed is the narrow one where rounding twice changes nothing.
     fn fp_identity(&mut self, d: Desc, k: &[u32]) -> Result<Option<u32>, Error> {
         let f = d.format;
         if !matches!(
@@ -366,7 +367,7 @@ impl Context {
                         None
                     }
                 } else {
-                    None
+                    self.fp_narrow_operation(f, k[0], rm, to)?
                 }
             }
             FpOp::FromSInt(rm) | FpOp::FromUInt(rm) => {
@@ -380,6 +381,123 @@ impl Context {
             _ => None,
         };
         Ok(r)
+    }
+
+    /// Node `i`, an operation in `wide` rounded to `to`: the operation in `to` itself, when its
+    /// operands are values of `to` and rounding twice is rounding once
+    /// ([`rounds_once`](Self::rounds_once)). What a compiler writes for `float` arithmetic
+    /// promoted to `double`.
+    fn fp_narrow_operation(
+        &mut self,
+        wide: FpFormat,
+        i: u32,
+        rm: RoundingMode,
+        to: FpFormat,
+    ) -> Result<Option<u32>, Error> {
+        use super::OpCode::{FAdd, FDiv, FFma, FMul, FSqrt};
+        let n = self.node(i);
+        if !matches!(n.op, FAdd | FMul | FDiv | FSqrt | FFma) {
+            return Ok(None);
+        }
+        let Some(inner) = self.fp_desc(i) else {
+            return Ok(None);
+        };
+        if inner.format != wide || !Self::rounds_once(inner.op, wide, rm, to) {
+            return Ok(None);
+        }
+        let op = match inner.op {
+            FpOp::Add(_) => FpOp::Add(rm),
+            FpOp::Mul(_) => FpOp::Mul(rm),
+            FpOp::Div(_) => FpOp::Div(rm),
+            FpOp::Sqrt(_) => FpOp::Sqrt(rm),
+            _ => FpOp::Fma(rm),
+        };
+        let mut args = [n.a, n.b, n.c];
+        let args = &mut args[..op.arity()];
+        for a in args.iter_mut() {
+            let Some(narrow) = self.fp_as_narrow(wide, *a, to)? else {
+                return Ok(None);
+            };
+            *a = narrow;
+        }
+        Ok(Some(self.c_fp(Desc { op, format: to }, args)?))
+    }
+
+    /// The value in `to` that node `i` of the format `wide` is the lossless widening of: a
+    /// conversion from a format `to` contains, a constant `to` has, or the negation of one.
+    /// (A NaN may come back as another NaN: every operation that reads it gives the same.)
+    fn fp_as_narrow(&mut self, wide: FpFormat, i: u32, to: FpFormat) -> Result<Option<u32>, Error> {
+        if let Some(c) = self.const_val(i) {
+            let narrow = wide.convert(to, RoundingMode::Rne, &c)?;
+            return if to.convert(wide, RoundingMode::Rne, &narrow)? == c {
+                Ok(Some(self.mk_const(&narrow)?))
+            } else {
+                Ok(None)
+            };
+        }
+        let negated = self.fneg_of(wide, i);
+        let n = self.node(negated.unwrap_or(i));
+        if n.op != super::OpCode::FConvert {
+            return Ok(None);
+        }
+        let Some(from) = (self.fp_desc(negated.unwrap_or(i)))
+            .filter(|d| matches!(d.op, FpOp::Convert { to: w, .. } if w == wide))
+            .map(|d| d.format)
+        else {
+            return Ok(None);
+        };
+        if from.eb() > to.eb() || from.sb() > to.sb() {
+            return Ok(None);
+        }
+        let narrow = if from == to {
+            n.a
+        } else {
+            let rm = RoundingMode::Rne;
+            let op = FpOp::Convert { rm, to };
+            self.c_fp(Desc { op, format: from }, &[n.a])?
+        };
+        Ok(Some(match negated {
+            None => narrow,
+            Some(_) => {
+                let sign = self.mk_const(&sign_mask(to))?;
+                self.c_bin(BinOp::Xor, narrow, sign)?
+            }
+        }))
+    }
+
+    /// Whether `op` of values of `to`, rounded to `wide` and then by `rm` to `to`, is `op`
+    /// rounded by `rm` to `to` at once. `wide` has to contain `to`, and one of:
+    ///
+    /// - The result in `wide` is exact, as a product is with room for both significands and for
+    ///   twice the exponents.
+    /// - Both roundings go the same way, down, up or toward zero: the bound in `to` is a value
+    ///   of `wide`, so rounding to `wide` never passes it.
+    /// - Both round to nearest even and `wide` has at least `2p + 2` bits for the `p` of `to`:
+    ///   no sum, product, quotient or root of `p`-bit values is so close to a midpoint of `to`
+    ///   without being one (Figueroa, "When is double rounding innocuous?", 1995). `wide` must
+    ///   have this precision down to half the smallest value of `to`, too.
+    pub(crate) fn rounds_once(op: FpOp, wide: FpFormat, rm: RoundingMode, to: FpFormat) -> bool {
+        use RoundingMode::{Rne, Rtn, Rtp, Rtz};
+        if wide.eb() < to.eb() || wide.sb() < to.sb() {
+            return false;
+        }
+        let emin = |f: FpFormat| 2 - (1i64 << (f.eb() - 1));
+        let (p, wide_p) = (i64::from(to.sb()), i64::from(wide.sb()));
+        // The exponent of the smallest positive value.
+        let least = emin(to) - p + 1;
+        // (One more bit of exponent doubles both ends of the range.)
+        let exact = matches!(op, FpOp::Mul(_)) && wide_p >= 2 * p && wide.eb() > to.eb();
+        let nearest = !matches!(op, FpOp::Fma(_))
+            && wide_p >= 2 * p + 2
+            // (Sums below the normal range are exact.)
+            && (matches!(op, FpOp::Add(_)) || emin(wide) < least);
+        exact
+            || op.rounding_mode() == Some(rm)
+                && match rm {
+                    Rtn | Rtp | Rtz => true,
+                    Rne => nearest,
+                    RoundingMode::Rna => false,
+                }
     }
 
     /// Compare a lossless widening against a constant in the original
@@ -754,6 +872,50 @@ impl Context {
         let a = self.id(a)?;
         let i = self.c_ftest(format, t, a)?;
         Ok(self.handle(i))
+    }
+
+    /// Whether `a` is no NaN but the canonical one.
+    #[cfg(any(feature = "smtlib", feature = "prove"))]
+    pub(crate) fn fp_one_nan(&mut self, format: FpFormat, a: Expr) -> Result<Expr, Error> {
+        let nan = self.fp_test(format, FpTest::Nan, a)?;
+        let number = self.un(crate::UnOp::Not, nan)?;
+        let canonical = self.constant(&format.nan())?;
+        let canonical = self.cmp(CmpOp::Eq, a, canonical)?;
+        self.bin(BinOp::Or, number, canonical)
+    }
+
+    /// Whether `e` is [`fp_one_nan`](Self::fp_one_nan) of a symbol: what a float's declaration
+    /// says of its encoding, and nothing of its value.
+    #[cfg(feature = "prove")]
+    pub(crate) fn is_fp_one_nan(&mut self, e: Expr) -> Result<bool, Error> {
+        let n = self.node(self.id(e)?);
+        if n.op != super::OpCode::Or {
+            return Ok(false);
+        }
+        for i in [n.a, n.b] {
+            let n = self.node(i);
+            if n.op != super::OpCode::Eq {
+                continue;
+            }
+            for (x, k) in [(n.a, n.b), (n.b, n.a)] {
+                let Some(k) = self.const_val(k) else { continue };
+                if self.node(x).op != super::OpCode::Sym || k.width().bits() < 4 {
+                    continue;
+                }
+                // The canonical NaN's ones are its exponent and the first bit after it.
+                let w = u32::from(k.width().bits());
+                let ones = (1..w).take_while(|i| k.bit((w - 1 - i) as u16) == Some(true));
+                let eb = (ones.count() as u32).saturating_sub(1);
+                let Ok(f) = FpFormat::new(eb, w.saturating_sub(eb)) else {
+                    continue;
+                };
+                if k == f.nan() {
+                    let x = self.handle(x);
+                    return Ok(self.fp_one_nan(f, x)? == e);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// The x87 load of an 80-bit extended-precision encoding, as a value of

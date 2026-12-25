@@ -837,6 +837,160 @@ fn widening_thresholds_preserve_all_comparisons_in_both_orders() {
     }
 }
 
+/// Every pair of values, in small formats around each of the conditions: where rounding twice
+/// is said to be rounding once, it is, and no condition allows less than it could by much
+/// (binary32 in binary64 has them all).
+#[test]
+fn an_operation_in_a_wider_format_rounds_once_where_it_is_said_to() {
+    let all = |f: FpFormat| -> Vec<BitVec> {
+        (0..1u64 << f.width().bits())
+            .map(|v| BitVec::wrapping_from_u64(f.width(), v))
+            .collect()
+    };
+    let mut allowed = std::collections::BTreeMap::<&str, u32>::new();
+    for (eb, sb) in [(2, 2), (2, 3), (2, 4), (3, 2), (3, 3), (4, 2)] {
+        let to = FpFormat::new(eb, sb).unwrap();
+        let values = all(to);
+        for (wide_eb, wide_sb) in (eb..=eb + 3).flat_map(|e| (sb..=2 * sb + 3).map(move |s| (e, s)))
+        {
+            let wide = FpFormat::new(wide_eb, wide_sb).unwrap();
+            let widened: Vec<BitVec> = (values.iter())
+                .map(|v| to.convert(wide, RoundingMode::Rne, v).unwrap())
+                .collect();
+            for (first, rm) in (RoundingMode::ALL.into_iter())
+                .flat_map(|a| RoundingMode::ALL.into_iter().map(move |b| (a, b)))
+            {
+                let narrow = |v: &BitVec| wide.convert(to, rm, v).unwrap();
+                let mut allows = |name, op| {
+                    let yes = Context::rounds_once(op, wide, rm, to);
+                    *allowed.entry(name).or_default() += u32::from(yes);
+                    yes
+                };
+                let (add, mul, div, sqrt, fma) = (
+                    allows("add", FpOp::Add(first)),
+                    allows("mul", FpOp::Mul(first)),
+                    allows("div", FpOp::Div(first)),
+                    allows("sqrt", FpOp::Sqrt(first)),
+                    allows("fma", FpOp::Fma(first)),
+                );
+                let at = |a: &BitVec, b: &BitVec| {
+                    format!("{a:?} {b:?} {to:?} {wide:?} {first:?} {rm:?}")
+                };
+                for (a, wa) in values.iter().zip(&widened) {
+                    if sqrt {
+                        let twice = narrow(&wide.sqrt(first, wa).unwrap());
+                        assert_eq!(twice, to.sqrt(rm, a).unwrap(), "sqrt {}", at(a, a));
+                    }
+                    for (b, wb) in values.iter().zip(&widened) {
+                        if add {
+                            let twice = narrow(&wide.add(first, wa, wb).unwrap());
+                            assert_eq!(twice, to.add(rm, a, b).unwrap(), "add {}", at(a, b));
+                        }
+                        if mul {
+                            let twice = narrow(&wide.mul(first, wa, wb).unwrap());
+                            assert_eq!(twice, to.mul(rm, a, b).unwrap(), "mul {}", at(a, b));
+                        }
+                        if div {
+                            let twice = narrow(&wide.div(first, wa, wb).unwrap());
+                            assert_eq!(twice, to.div(rm, a, b).unwrap(), "div {}", at(a, b));
+                        }
+                        if fma && eb + sb <= 5 && wide_eb <= eb + 1 {
+                            for (c, wc) in values.iter().zip(&widened) {
+                                let twice = narrow(&wide.fma(first, wa, wb, wc).unwrap());
+                                let once = to.fma(rm, a, b, c).unwrap();
+                                assert_eq!(twice, once, "fma {} {c:?}", at(a, b));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(allowed.values().all(|&n| n > 100), "{allowed:?}");
+    use RoundingMode::{Rne, Rtz};
+    let (f, d) = (FpFormat::F32, FpFormat::F64);
+    for op in [
+        FpOp::Add(Rne),
+        FpOp::Mul(Rtz),
+        FpOp::Div(Rne),
+        FpOp::Sqrt(Rne),
+    ] {
+        assert!(Context::rounds_once(op, d, Rne, f));
+    }
+    // 2p + 2 bits are not enough where the wide format has no more of a range: 65·2^-16 is just
+    // above the midpoint 2^-10 below the smallest value, and rounded to 10 bits it is on it.
+    let (tiny, wide) = (FpFormat::new(4, 4).unwrap(), FpFormat::new(4, 10).unwrap());
+    let small = |n: f64| {
+        let v = BitVec::from_f64(n / 256.0);
+        FpFormat::F64.convert(tiny, Rne, &v).unwrap()
+    };
+    let (a, b) = (small(5.0), small(13.0));
+    let widen = |v: &BitVec| tiny.convert(wide, Rne, v).unwrap();
+    let product = wide.mul(Rne, &widen(&a), &widen(&b)).unwrap();
+    let twice = wide.convert(tiny, Rne, &product).unwrap();
+    assert!(twice.is_zero() && !tiny.mul(Rne, &a, &b).unwrap().is_zero());
+    assert!(!Context::rounds_once(FpOp::Mul(Rne), wide, Rne, tiny));
+    assert!(!Context::rounds_once(FpOp::Fma(Rne), d, Rne, f));
+    assert!(!Context::rounds_once(FpOp::Div(Rtz), d, Rne, f));
+}
+
+/// Arithmetic promoted to a wider format and rounded back is written in the narrow one, with
+/// negated and constant operands too; and not with a constant the narrow format lacks.
+#[test]
+fn promoted_arithmetic_is_narrowed() {
+    let (f, d) = (FpFormat::F16, FpFormat::F64);
+    let rm = RoundingMode::Rne;
+    let mut cx = Context::new();
+    let x = cx.symbol("x", f.width()).unwrap();
+    let y = cx.symbol("y", f.width()).unwrap();
+    let widen = |cx: &mut Context, e| cx.fp(FpOp::Convert { to: d, rm }, f, &[e]).unwrap();
+    let (wx, wy) = (widen(&mut cx, x), widen(&mut cx, y));
+    let minus = cx.fp_neg(d, wy).unwrap();
+    let constant = |cx: &mut Context, v: f64| cx.constant(&BitVec::from_f64(v)).unwrap();
+    let (half, tenth) = (constant(&mut cx, 0.5), constant(&mut cx, 0.1));
+    let neg_y = cx.fp_neg(f, y).unwrap();
+    let small_half = cx
+        .constant(&d.convert(f, rm, &BitVec::from_f64(0.5)).unwrap())
+        .unwrap();
+    let back = |cx: &mut Context, op, args: &[Expr]| {
+        let e = cx.fp(op, d, args).unwrap();
+        cx.fp(FpOp::Convert { to: f, rm }, d, &[e]).unwrap()
+    };
+    for (op, wide, narrow) in [
+        (FpOp::Add(rm), [wx, minus], [x, neg_y]),
+        (FpOp::Mul(rm), [wx, wy], [x, y]),
+        (FpOp::Mul(rm), [wx, half], [x, small_half]),
+        (FpOp::Div(rm), [wy, wx], [y, x]),
+    ] {
+        let (got, want) = (back(&mut cx, op, &wide), cx.fp(op, f, &narrow).unwrap());
+        assert_eq!(cx.display(got).to_string(), cx.display(want).to_string());
+    }
+    let kept = back(&mut cx, FpOp::Mul(rm), &[wx, tenth]);
+    assert!(cx.display(kept).to_string().starts_with("fp.convert"));
+    // Nor with an operand of a format between the two, whose values the narrow one lacks.
+    let middle = FpFormat::F32;
+    let z = cx.symbol("z", middle.width()).unwrap();
+    let wz = cx.fp(FpOp::Convert { to: d, rm }, middle, &[z]).unwrap();
+    for args in [[wx, wz], [wz, wx], [wz, half]] {
+        let kept = back(&mut cx, FpOp::Mul(rm), &args);
+        assert!(cx.display(kept).to_string().starts_with("fp.convert"));
+        // 1 + 2^-12 is a value of binary32 and rounds to 1 in binary16.
+        let near = FpFormat::F64
+            .convert(middle, rm, &BitVec::from_f64(1.0 + 1.0 / 4096.0))
+            .unwrap();
+        let x3 = FpFormat::F64
+            .convert(f, rm, &BitVec::from_f64(1025.0))
+            .unwrap();
+        let env = [(SymbolKey::from("x"), x3), (SymbolKey::from("z"), near)];
+        let factor = if args[1] == half { 0.5 } else { 1025.0 };
+        let exact = (1.0 + 1.0 / 4096.0) * factor;
+        let want = FpFormat::F64
+            .convert(f, rm, &BitVec::from_f64(exact))
+            .unwrap();
+        assert_eq!(cx.eval(&[kept], &env[..]).unwrap(), [want]);
+    }
+}
+
 #[test]
 fn distant_integral_comparison_thresholds_skip_the_round() {
     let f = FpFormat::new(4, 3).unwrap();

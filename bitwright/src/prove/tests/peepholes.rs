@@ -233,3 +233,83 @@ fn native_positive_target_factoring_has_checked_complete_certificates() {
         cert.check().unwrap();
     }
 }
+
+/// `((a ^ b) & c) ^ b` in every polarity and operand order is the multiplexer it computes,
+/// where a parity on each side of the conjunction would take twice the gates.
+#[test]
+fn a_masked_merge_is_a_multiplexer() {
+    for signs in 0..16u32 {
+        for order in 0..8u32 {
+            let mut g = Aig::new();
+            let [a, b, c] = [g.input(), g.input(), g.input()];
+            let sign = |k: u32| signs >> k & 1;
+            let pair = |x, y, k: u32| if order >> k & 1 == 0 { [x, y] } else { [y, x] };
+            let [x, y] = pair(a, b ^ sign(0), 0);
+            let differ = blast::xor(&mut g, &[x], &[y])[0] ^ sign(1);
+            let [x, y] = pair(differ, c ^ sign(2), 1);
+            let changed = g.and(x, y);
+            let [x, y] = pair(changed, b ^ sign(3), 2);
+            let merged = blast::xor(&mut g, &[x], &[y])[0];
+            assert!(g.mux_children(merged).is_some(), "{signs:04b} {order:03b}");
+            for input in 0..8u32 {
+                let vals = g.eval_all(|k| input >> k & 1 == 1);
+                let bit = |k: u32| input >> k & 1;
+                let differ = bit(0) ^ bit(1) ^ sign(0) ^ sign(1);
+                let want = (differ & (bit(2) ^ sign(2))) ^ bit(1) ^ sign(3);
+                assert_eq!(u32::from(Aig::value(&vals, merged)), want);
+            }
+        }
+    }
+}
+
+/// A sum with a negated operand takes no more gates than the difference it is, also where
+/// the negation is read elsewhere, and whichever way the negation is written.
+#[test]
+fn a_negated_operand_is_taken_away_not_negated_first() {
+    let gates = |p: &str| {
+        let mut cx = Context::new();
+        let e = cx.parse(p, &ParseOptions::width(Width::W32)).unwrap();
+        let i = cx.id(e).unwrap();
+        let mut b = Blaster::new(&mut cx, usize::MAX);
+        b.compact_adders = true;
+        let bits = b.blast(i).unwrap();
+        let (_, gates, _) = b.g.cone(&bits);
+        let symbols = b.symbols.clone();
+        let vals = b.g.eval_words(|k| Rng(u64::from(k) + 7).next());
+        let words = |bits: &[aig::L]| -> Vec<u64> {
+            let lanes = (0..64).map(|lane| {
+                bits.iter().enumerate().fold(0u64, |v, (j, &l)| {
+                    v | (Aig::word(&vals, l) >> lane & 1) << j
+                })
+            });
+            lanes.collect()
+        };
+        let inputs: Vec<Vec<u64>> = symbols.iter().map(|(_, s)| words(s)).collect();
+        let got = words(&bits);
+        drop(b);
+        let keys: Vec<SymbolKey> = symbols
+            .iter()
+            .map(|&(s, _)| {
+                let id = cx.symbol_id(cx.handle(s)).unwrap().unwrap();
+                cx.symbol_key(id).unwrap().clone()
+            })
+            .collect();
+        for (lane, &got) in got.iter().enumerate() {
+            let env: std::collections::HashMap<SymbolKey, BitVec> = (keys.iter().cloned())
+                .zip(inputs.iter())
+                .map(|(k, v)| (k, BitVec::wrapping_from_u64(Width::W32, v[lane])))
+                .collect();
+            let want = cx.eval(&[e], &env).unwrap()[0].to_u64().unwrap();
+            assert_eq!(got, want, "{p}");
+        }
+        gates.len()
+    };
+    let difference = gates("y - x");
+    for p in ["y + -x", "-x + y", "y + x * 0xffffffff"] {
+        assert!(gates(p) <= difference, "{p}");
+    }
+    let two = gates("(y - x) ^ (z - x)");
+    assert!(gates("(y + -x) ^ (z + -x)") <= two);
+    // The negated sum is read by its negation alone, which is read twice.
+    assert!(gates("(y + -(x + z)) ^ (z + -(x + z))") <= gates("(y - (x + z)) ^ (z - (x + z))"));
+}

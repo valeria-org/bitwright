@@ -760,6 +760,7 @@ fn track7_cli_saturate_cases_version_and_flags() {
         "--local-search",
         "16",
         "--abstraction",
+        "--no-abstraction",
         "--algebra-work",
         "0",
         "--no-opaque-checks",

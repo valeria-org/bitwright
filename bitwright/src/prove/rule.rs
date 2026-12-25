@@ -259,7 +259,7 @@ impl Sym<'_> {
                 for &a in &f.args {
                     kids.push(self.bits(a)?);
                 }
-                SVal::Bv(super::fp::circuit(&mut self.g, d, &kids)?)
+                SVal::Bv(super::fp::circuit(&mut self.g, d, &kids))
             }
         })
     }

@@ -38,8 +38,9 @@
 //! simplifier, then a circuit of its own), which is asked what is left of the slice once
 //! each assertion that defines a symbol (`x == t`, `t` without `x`) is solved for it and `t`
 //! put in its place ([`Config::solve_equations`]): the same question of fewer symbols, whose
-//! model gives the symbol its value back. [`Solver::decided_by`] says which was the last
-//! needed.
+//! model gives the symbol its value back. Where that search goes on for long, one of the
+//! question before it was simplified joins it, and the two go on by turns within one budget.
+//! [`Solver::decided_by`] says which stage was the last needed.
 //!
 //! **Cores.** After `Unsat`, [`Solver::unsat_core`] names assertions and assumptions that are
 //! unsatisfiable together: the slice that is, less each member the quick attempt shows is
@@ -48,6 +49,7 @@
 mod clauses;
 pub(crate) mod domains;
 mod equality;
+mod forms;
 mod guards;
 mod lookups;
 #[cfg(feature = "smtlib")]
@@ -75,7 +77,8 @@ pub struct Config {
     /// The quick attempt before it, if any. Before incremental search,
     /// simplification may decide a word predicate or a small conjunction within the prover's budget.
     /// The quick circuit itself defaults to no simplifier or sweeping, with
-    /// 1,000 conflicts and 50,000 circuit nodes. This settles most
+    /// 1,000 conflicts, 5,000,000 propagations (on a large circuit the conflicts alone take
+    /// seconds) and 50,000 circuit nodes. This settles most
     /// satisfiable path conditions for a fraction of what simplifying them first costs.
     pub quick: Option<prove::Config>,
     /// Propagate bounds on a graph of word orders and search small finite
@@ -108,10 +111,14 @@ pub struct Config {
     /// Off by default: the simplifier that follows reads the terms as they were written, and
     /// a question it decides by their form can be one it no longer decides.
     pub unconstrained: bool,
-    /// Whether a question the quick search leaves open is asked again with its products,
-    /// quotients and remainders of two unknowns as unknowns of their own, each defined only
-    /// when a model gets it wrong: unsatisfiable so is unsatisfiable, and a model that
-    /// satisfies what was asked is a model.
+    /// Whether products, quotients and remainders of wide words (floating-point ones of
+    /// significands too) start as unknowns of a circuit, not as complete multipliers and
+    /// dividers. A candidate the search finds is checked on the assertions; if it is no model,
+    /// each operation it gets wrong is told a fact that holds for all operands and that the
+    /// candidate breaks, and in the end its complete circuit. Unsatisfiable with less than the
+    /// complete circuits is unsatisfiable. Both the kept circuit
+    /// ([`incremental`](Self::incremental)) and the prover do so; an attempt that is to give a
+    /// certificate ([`prove::Config::certificate`]) builds every circuit. On by default.
     pub abstraction: bool,
     /// Whether [`Solver::unsat_core`] drops what the quick attempt shows is not needed.
     pub minimize_cores: bool,
@@ -201,7 +208,7 @@ impl Default for Config {
             local_search: 0,
             learn_budgets: false,
             unconstrained: false,
-            abstraction: false,
+            abstraction: true,
             minimize_cores: true,
             minimize_cores_up_to: 64,
             slice: true,
@@ -245,12 +252,19 @@ setters!(Config {
 });
 
 impl Config {
+    /// From which size an attempt leaves operations out of its circuit
+    /// ([`abstraction`](Self::abstraction)).
+    fn floor(&self, attempt: &prove::Config) -> Option<prove::lazy::Floor> {
+        (self.abstraction && !attempt.certificate).then_some(prove::lazy::Floor::SEARCH)
+    }
+
     /// The default [`quick`](Self::quick) attempt.
     pub fn quick_default() -> prove::Config {
         prove::Config::default()
             .with_simplify(false)
             .with_sweeping(false)
             .with_max_conflicts(1_000)
+            .with_max_propagations(5_000_000)
             .with_max_nodes(50_000)
             .with_enumeration_work(0)
     }
@@ -364,8 +378,9 @@ pub enum DecidedBy {
     Clauses,
     /// [`Config::quick`], on the circuit the solver keeps ([`Config::incremental`]).
     Incremental,
-    /// [`Config::abstraction`]: products and divisions as unknowns, defined where a model
-    /// needed it.
+    /// [`Config::abstraction`]: the prover, with a product or a division the question reads not
+    /// complete in the circuit, or the kept circuit, on a question with such operations while
+    /// one of the circuit's was not complete.
     Abstraction,
     /// 2-adic Hensel root-lifting on causal T-function equations.
     Hensel,
@@ -1408,7 +1423,8 @@ impl Solver {
                 name.tried_kept = can_search(&quick);
             }
             if let Some((decided, arr_m)) = self.kept_attempt(cx, es, &quick, deadline)? {
-                return self.finish_slice(
+                let open = (self.circuit.as_ref()).is_some_and(prove::Incremental::abstracted);
+                let mut answer = self.finish_slice(
                     cx,
                     es,
                     caching,
@@ -1418,7 +1434,11 @@ impl Solver {
                     arr_m,
                     DecidedBy::Incremental,
                     Tier::Search,
-                );
+                )?;
+                if open {
+                    answer.2 = DecidedBy::Abstraction;
+                }
+                return Ok(answer);
             }
             if !has_arrays {
                 // Quick incremental SAT did not decide (e.g., wide nonlinear mul/div/shift/FP);
@@ -1440,54 +1460,6 @@ impl Solver {
                     }
                     _ => {}
                 }
-            }
-        }
-        // Optional abstraction over nonlinear products/divisions before prover preprocessing.
-        if !has_arrays && self.cfg.abstraction {
-            if passed(deadline) {
-                return Ok((
-                    Err(Unknown::Deadline),
-                    None,
-                    DecidedBy::Abstraction,
-                    None,
-                    None,
-                ));
-            }
-            let (limits, max_nodes) = match self.cfg.quick {
-                Some(q) => (q.limits(), q.max_nodes.max(self.cfg.prove.max_nodes)),
-                None => (self.cfg.prove.limits(), self.cfg.prove.max_nodes),
-            };
-            match abstracted(
-                cx,
-                es,
-                limits,
-                max_nodes,
-                self.cfg.backend.as_ref(),
-                deadline,
-            )? {
-                Ok(Some(decided)) => {
-                    return self.finish_slice(
-                        cx,
-                        es,
-                        caching,
-                        key,
-                        named,
-                        decided,
-                        None,
-                        DecidedBy::Abstraction,
-                        Tier::Search,
-                    );
-                }
-                Err(Unknown::Deadline) => {
-                    return Ok((
-                        Err(Unknown::Deadline),
-                        None,
-                        DecidedBy::Abstraction,
-                        None,
-                        None,
-                    ));
-                }
-                _ => {}
             }
         }
         // On the way to the prover solve any remaining definitions.
@@ -1671,8 +1643,9 @@ impl Solver {
         let mut unknown = None;
         for (cfg, mut by, handover) in attempts {
             let Some(cfg) = cfg else { continue };
-            let (outcome, handed_over) = satisfy_within(cx, all, &cfg, handover, deadline)?;
-            if handed_over {
+            let (outcome, found) =
+                satisfy_within(cx, all, &cfg, handover, self.cfg.floor(&cfg), deadline)?;
+            if found.handed_over {
                 by = DecidedBy::Backend;
             }
             let (answer, arr_ans) = match outcome {
@@ -1711,6 +1684,9 @@ impl Solver {
             }
             if let (Some(answers), Some(name)) = (&mut self.answers, named) {
                 answers.learn(name, &answer, by, None);
+            }
+            if found.abstracted && !found.handed_over {
+                by = DecidedBy::Abstraction;
             }
             return Ok((Ok(answer), arr_ans, by, Some(tier), None));
         }
@@ -1847,6 +1823,7 @@ impl Solver {
         let circuit = (self.circuit).get_or_insert_with(|| {
             prove::Incremental::new(self.cfg.incremental_nodes.max(1) * 2)
                 .with_question_nodes(quick.max_nodes)
+                .with_records(self.cfg.floor(quick))
         });
         let before = circuit.conflicts();
         let answer = circuit.solve_until(cx, es, quick.limits(), deadline)?;
@@ -3484,6 +3461,7 @@ impl Solver {
         {
             let mut inc =
                 prove::Incremental::new(quick.max_nodes.saturating_mul(core.len().max(1)).max(1))
+                    .with_records(self.cfg.floor(&quick))
                     .with_question_nodes(quick.max_nodes);
             let mut i = 0;
             while i < core.len() && core.len() > 1 {
@@ -4910,6 +4888,15 @@ fn definition(
     Ok(None)
 }
 
+/// How the prover came to its answer.
+#[derive(Copy, Clone, Default)]
+struct Found {
+    /// Another solver did part of the search.
+    handed_over: bool,
+    /// A product or division the question reads was never complete in the circuit.
+    abstracted: bool,
+}
+
 /// [`prove::satisfy`] that also stops at a deadline: the search runs in slices, the clock
 /// read between them.
 #[allow(clippy::type_complexity)]
@@ -4918,20 +4905,33 @@ fn satisfy_within(
     p: Expr,
     cfg: &prove::Config,
     handover: Option<&prove::relay::Handover>,
+    lazy: Option<prove::lazy::Floor>,
     deadline: Option<Deadline<'_>>,
-) -> Result<(Satisfied, bool), Error> {
+) -> Result<(Satisfied, Found), Error> {
     if deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
-        return Ok((Err(Unknown::Deadline), false));
+        return Ok((Err(Unknown::Deadline), Found::default()));
     }
     let np = cx.un(UnOp::Not, p)?;
     let env = prove::Env {
         deadline,
         handover,
+        lazy,
         ..prove::Env::process()
     };
     let mut q = Question::build(cx, np, None, &[], cfg, env)?;
-    let answer = satisfy_question(cx, &mut q, cfg.limits(), deadline)?;
-    Ok((answer, q.handed_over()))
+    // (Another solver goes on with one circuit, and with all the limits leave.)
+    let answer = if handover.is_some() {
+        satisfy_question(cx, &mut q, cfg.limits(), deadline)?
+    } else {
+        forms::search(cx, &mut q, cfg, forms::TURNS, deadline, |cx, p, cfg| {
+            Question::build(cx, p, None, &[], cfg, env)
+        })?
+    };
+    let found = Found {
+        handed_over: q.handed_over(),
+        abstracted: q.abstracted(),
+    };
+    Ok((answer, found))
 }
 
 /// Gives each symbol solved for the value `found` makes of the term it equals.
@@ -5201,188 +5201,6 @@ fn probe_with_best(cx: &mut Context, es: &[Expr], tries: u32) -> Result<ProbeHit
     }
     Ok(ProbeHit::Best(best.map(|(_, m)| m)))
 }
-
-/// The rounds of [`abstracted`], and the definitions a round may add.
-const ABSTRACTION_ROUNDS: usize = 12;
-/// See [`ABSTRACTION_ROUNDS`].
-const ABSTRACTION_LEMMAS: usize = 4;
-
-/// `es` with every product, quotient and remainder of two unknowns (16 bits or more) as an
-/// unknown of its own: whether they hold together, a definition added for each unknown a
-/// model gave another value than its operands make. `None` when there is none to take out,
-/// or the rounds or `limits` end first.
-fn abstracted(
-    cx: &mut Context,
-    es: &[Expr],
-    limits: prove::Limits,
-    max_nodes: usize,
-    backend: Option<&Backend>,
-    deadline: Option<Deadline<'_>>,
-) -> Result<Result<Option<prove::IncrementalAnswer>, Unknown>, Error> {
-    use crate::View;
-    enum Hard {
-        Bin(Expr, BinOp, Expr, Expr),
-        Fp(Expr, crate::fp::node::Desc, Vec<Expr>),
-    }
-    let mut hard: Vec<Hard> = Vec::new();
-    for e in cx.post_order(es)? {
-        match cx.view(e)? {
-            View::Bin(
-                op @ (BinOp::Mul
-                | BinOp::UMulHi
-                | BinOp::SMulHi
-                | BinOp::UDiv
-                | BinOp::URem
-                | BinOp::SDiv
-                | BinOp::SRem),
-                a,
-                b,
-            ) if cx.width(e)?.bits() >= 16
-                && cx.as_const(a)?.is_none()
-                && cx.as_const(b)?.is_none() =>
-            {
-                hard.push(Hard::Bin(e, op, a, b));
-            }
-            View::Fp { op, format, args }
-                if matches!(
-                    op,
-                    crate::fp::FpOp::Mul(_)
-                        | crate::fp::FpOp::Div(_)
-                        | crate::fp::FpOp::Fma(_)
-                        | crate::fp::FpOp::Sqrt(_)
-                        | crate::fp::FpOp::Rem
-                ) && format.width().bits() >= 16 =>
-            {
-                let mut nonconst = 0usize;
-                for &a in args.as_slice() {
-                    if cx.as_const(a)?.is_none() {
-                        nonconst += 1;
-                    }
-                }
-                let heavy = match op {
-                    crate::fp::FpOp::Sqrt(_) => nonconst >= 1,
-                    crate::fp::FpOp::Div(_) | crate::fp::FpOp::Rem
-                        if format.width().bits() >= 32 =>
-                    {
-                        nonconst >= 1
-                    }
-                    _ => nonconst >= 2,
-                };
-                if heavy {
-                    hard.push(Hard::Fp(
-                        e,
-                        crate::fp::node::Desc { op, format },
-                        args.as_slice().to_vec(),
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-    if hard.is_empty() {
-        return Ok(Ok(None));
-    }
-    let mut map = Vec::with_capacity(hard.len());
-    for h in &hard {
-        let e = match *h {
-            Hard::Bin(e, ..) | Hard::Fp(e, ..) => e,
-        };
-        let w = cx.width(e)?;
-        map.push((e, cx.fresh_symbol(w)?));
-    }
-    let asked = cx.substitute(es, &map)?;
-    // Each unknown is what its operator makes of its operands, as abstracted.
-    let mut definitions = Vec::with_capacity(hard.len());
-    for (k, h) in hard.iter().enumerate() {
-        let made = match h {
-            Hard::Bin(_, op, a, b) => {
-                let ab = cx.substitute(&[*a, *b], &map)?;
-                cx.bin(*op, ab[0], ab[1])?
-            }
-            Hard::Fp(_, d, args) => {
-                let sub = cx.substitute(args, &map)?;
-                let ids: Vec<u32> = sub.iter().map(|e| e.index()).collect();
-                let id = cx.c_fp(*d, &ids)?;
-                cx.handle(id)
-            }
-        };
-        definitions.push(cx.cmp(crate::CmpOpExt::Eq, map[k].1, made)?);
-    }
-    let search: Box<dyn prove::Backend> = match backend {
-        Some(make) => (make.0)(),
-        None => Box::new(prove::sat::Solver::new()),
-    };
-    let mut circuit = prove::Incremental::on(search, max_nodes.max(1));
-    let mut question = asked;
-    let expired = || deadline.is_some_and(|d| d.clock.now_ticks() >= d.at);
-    for round in 0..ABSTRACTION_ROUNDS {
-        if round > 0 && expired() {
-            return Ok(Err(Unknown::Deadline));
-        }
-        // Under a deadline the search runs in slices with the clock read between them (it
-        // reads none itself); what it learned stays for the next slice.
-        let answer = match deadline {
-            None => circuit.solve(cx, &question, limits)?,
-            Some(_) => {
-                let (c0, p0) = (circuit.conflicts(), circuit.propagations());
-                let (mut left_c, mut left_p) = (limits.conflicts, limits.propagations);
-                loop {
-                    let slice = Limits {
-                        conflicts: left_c.min(ABSTRACTION_SLICE.conflicts),
-                        propagations: left_p.min(ABSTRACTION_SLICE.propagations),
-                    };
-                    let before = (circuit.conflicts(), circuit.propagations());
-                    let a = circuit.solve(cx, &question, slice)?;
-                    let now = (circuit.conflicts(), circuit.propagations());
-                    left_c = limits.conflicts.saturating_sub(now.0 - c0);
-                    left_p = limits.propagations.saturating_sub(now.1 - p0);
-                    // (A slice that made no progress is the last.)
-                    match a {
-                        prove::IncrementalAnswer::Unknown(Unknown::Budget { .. })
-                            if left_c > 0 && left_p > 0 && now != before =>
-                        {
-                            if expired() {
-                                return Ok(Err(Unknown::Deadline));
-                            }
-                        }
-                        a => break a,
-                    }
-                }
-            }
-        };
-        match answer {
-            prove::IncrementalAnswer::Sat(m) => {
-                if holds(cx, es, &m)? {
-                    return Ok(Ok(Some(prove::IncrementalAnswer::Sat(m))));
-                }
-                let values = eval_in(cx, &definitions, &m)?;
-                let wrong: Vec<Expr> = (definitions.iter().zip(&values))
-                    .filter(|&(d, v)| v.is_zero() && !question.contains(d))
-                    .map(|(&d, _)| d)
-                    .take(ABSTRACTION_LEMMAS)
-                    .collect();
-                if wrong.is_empty() {
-                    return Ok(Ok(None));
-                }
-                question.extend(wrong);
-            }
-            prove::IncrementalAnswer::Unsat(_) => {
-                // (Which of the assertions conflict is not read off the abstraction.)
-                return Ok(Ok(Some(prove::IncrementalAnswer::Unsat(
-                    (0..es.len()).collect(),
-                ))));
-            }
-            _ => return Ok(Ok(None)),
-        }
-    }
-    Ok(Ok(None))
-}
-
-/// One slice of an abstraction round's search under a deadline: about a tenth of a second.
-const ABSTRACTION_SLICE: Limits = Limits {
-    conflicts: 10_000,
-    propagations: 1 << 20,
-};
 
 /// The predicates a repair makes true one after another, and the operators it looks through
 /// for all of them, before it gives up.
@@ -7105,56 +6923,60 @@ mod tests {
         assert!(left[0] == e && trail.is_empty());
     }
 
-    /// Products as unknowns: unsatisfiable without them is unsatisfiable, and a model is one
-    /// of what was asked, by definitions added where a model got a product wrong.
+    /// Products as unknowns: what is unsatisfiable without them is unsatisfiable, and a model
+    /// is one of what was asked. Switched off, the circuit has them.
     #[test]
     fn products_are_abstracted_and_refined() {
         let o = ParseOptions::width(Width::W64);
-        let mut cx = Context::new();
-        // Whatever `a * b` is, it is not above and below `c` at once.
-        // Leave the contradiction for the abstraction stage.
-        let cfg = Config::default()
-            .with_orders(false)
-            .with_probes(0)
-            .with_incremental(false)
-            .with_quick(Some(Config::quick_default().with_max_conflicts(50)))
-            .with_abstraction(true);
-        let mut s = Solver::new(cfg);
-        for t in [
-            "a * b * a >u c + (b * a)",
-            "c + (a * b) >=u (a * b) * a",
-            "a >u 0x10000",
-        ] {
-            let e = cx.parse(t, &o).unwrap();
-            s.assert(&cx, e).unwrap();
+        for kept in [true, false] {
+            for abstraction in [true, false] {
+                let mut cx = Context::new();
+                let mut check = |ts: &[&str], conflicts| {
+                    // Leave the question for the search.
+                    let cfg = Config::default()
+                        .with_orders(false)
+                        .with_probes(0)
+                        .with_incremental(kept)
+                        .with_quick(kept.then(Config::quick_default))
+                        .with_prove(
+                            prove::Config::default()
+                                .with_simplify(false)
+                                .with_escalation(false)
+                                .with_max_conflicts(conflicts),
+                        )
+                        .with_abstraction(abstraction);
+                    let mut s = Solver::new(cfg);
+                    for t in ts {
+                        let e = cx.parse(t, &o).unwrap();
+                        s.assert(&cx, e).unwrap();
+                    }
+                    let status = s.check(&mut cx).unwrap();
+                    (status, s.decided_by() == Some(DecidedBy::Abstraction))
+                };
+                // Whatever a product is, it is not above `c + d` and below less than that at once.
+                assert_eq!(
+                    check(
+                        &["(a * b) * a >u c + d", "c + d >u e", "e >u (a * b) * a",],
+                        1_000
+                    ),
+                    (Status::Unsat, abstraction)
+                );
+                // A model needs the product to be the product.
+                let (status, _) = check(
+                    &["x * y == 35", "x >u 1", "y >u 1", "x <u 16", "y <u 16"],
+                    100_000,
+                );
+                assert_eq!(status, Status::Sat);
+                // Unsatisfiable only by what a product is.
+                let (status, _) = check(&["x * y == 35", "x == 2"], 100_000);
+                assert_eq!(status, Status::Unsat);
+                // Nothing to take out.
+                assert_eq!(
+                    check(&["x + 3 == y", "y == 1"], 1_000),
+                    (Status::Sat, false)
+                );
+            }
         }
-        assert_eq!(s.check(&mut cx).unwrap(), Status::Unsat);
-        assert_eq!(s.decided_by(), Some(DecidedBy::Abstraction));
-        // A model needs the product to be the product: found after refinement, and checked.
-        let direct = |cx: &mut Context, ts: &[&str]| {
-            let es: Vec<Expr> = ts.iter().map(|t| cx.parse(t, &o).unwrap()).collect();
-            let a = abstracted(cx, &es, Limits::conflicts(100_000), 1 << 22, None, None)
-                .unwrap()
-                .unwrap();
-            (es, a)
-        };
-        let (es, a) = direct(
-            &mut cx,
-            &["x * y == 35", "x >u 1", "y >u 1", "x <u 16", "y <u 16"],
-        );
-        let Some(prove::IncrementalAnswer::Sat(m)) = a else {
-            panic!("{a:?}")
-        };
-        assert!(holds(&mut cx, &es, &m).unwrap());
-        // Unsatisfiable only by what a product is: every definition is asked for, or the
-        // rounds end; never a wrong answer.
-        let (_, a) = direct(&mut cx, &["x * y == 35", "x == 2"]);
-        assert!(
-            !matches!(a, Some(prove::IncrementalAnswer::Sat(_))),
-            "{a:?}"
-        );
-        // Nothing to take out.
-        assert!(direct(&mut cx, &["x + 3 == y"]).1.is_none());
     }
 
     /// The local search returns only models, and finds some the repair alone does not.
@@ -8299,14 +8121,10 @@ mod tests {
             .with_prove(
                 prove::Config::default()
                     .with_simplify(false)
-                    .with_max_conflicts(50),
+                    .with_max_conflicts(1_000),
             );
         let mut s = Solver::new(cfg);
-        for t in [
-            "a * b * a >u c + (b * a)",
-            "c + (a * b) >=u (a * b) * a",
-            "a >u 0x10000",
-        ] {
+        for t in ["(a * b) * a >u c + d", "c + d >u e", "e >u (a * b) * a"] {
             let e = cx.parse(t, &o).unwrap();
             s.assert(&cx, e).unwrap();
         }

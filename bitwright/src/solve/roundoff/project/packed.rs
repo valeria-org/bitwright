@@ -256,7 +256,7 @@ pub(super) fn conflict(
     links: &Links,
     meter: &mut Meter<'_>,
 ) -> Option<bool> {
-    if links.rhs.is_empty() || atoms.len() > 48 {
+    if links.defines_none() || atoms.len() > 48 {
         return Some(false);
     }
     let mut goals = atoms

@@ -56,7 +56,9 @@ fn xor_bits(g: &mut Aig, a: &[L], b: &[L], cancel_input: bool) -> Bits {
         .map(|(i, (&x, &y))| {
             // Low-bit parity cones are small; wider bits cancel one shared input by
             // rebuilding only its XOR path, retaining the surrounding arithmetic branches.
-            if i < 2 {
+            if let Some(selected) = g.xor_selected(x, y) {
+                selected
+            } else if i < 2 {
                 g.xor_simplified(x, y)
             } else if cancel_input {
                 g.xor_cancel_input(x, y)
@@ -298,7 +300,7 @@ pub(super) fn sub_compact(g: &mut Aig, a: &[L], b: &[L]) -> Bits {
     add_wrapping_compact(g, a, &nb, TRUE)
 }
 
-fn add_wrapping_compact(g: &mut Aig, a: &[L], b: &[L], cin: L) -> Bits {
+pub(super) fn add_wrapping_compact(g: &mut Aig, a: &[L], b: &[L], cin: L) -> Bits {
     let mut carry = cin;
     let mut out = Vec::with_capacity(a.len());
     for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
@@ -972,19 +974,39 @@ fn abs(g: &mut Aig, a: &[L]) -> (Bits, L) {
 /// Signed division truncating toward zero, SMT-LIB's (by zero: 1 for a negative dividend, −1
 /// otherwise).
 pub fn sdiv(g: &mut Aig, a: &[L], b: &[L]) -> Bits {
+    sdiv_by(g, a, b, udivrem)
+}
+
+/// Signed remainder with the dividend's sign (by zero: the dividend).
+pub fn srem(g: &mut Aig, a: &[L], b: &[L]) -> Bits {
+    srem_by(g, a, b, udivrem)
+}
+
+/// [`sdiv`] with `divide` for the unsigned division of the absolute values.
+pub(super) fn sdiv_by(
+    g: &mut Aig,
+    a: &[L],
+    b: &[L],
+    divide: impl FnOnce(&mut Aig, &[L], &[L]) -> (Bits, Bits),
+) -> Bits {
     let (ua, sa) = abs(g, a);
     let (ub, sb) = abs(g, b);
-    let (q, _) = udivrem(g, &ua, &ub);
+    let (q, _) = divide(g, &ua, &ub);
     let differ = g.xor(sa, sb);
     let nq = neg(g, &q);
     mux(g, differ, &nq, &q)
 }
 
-/// Signed remainder with the dividend's sign (by zero: the dividend).
-pub fn srem(g: &mut Aig, a: &[L], b: &[L]) -> Bits {
+/// [`srem`] with `divide` for the unsigned division of the absolute values.
+pub(super) fn srem_by(
+    g: &mut Aig,
+    a: &[L],
+    b: &[L],
+    divide: impl FnOnce(&mut Aig, &[L], &[L]) -> (Bits, Bits),
+) -> Bits {
     let (ua, sa) = abs(g, a);
     let (ub, _) = abs(g, b);
-    let (_, r) = udivrem(g, &ua, &ub);
+    let (_, r) = divide(g, &ua, &ub);
     let nr = neg(g, &r);
     mux(g, sa, &nr, &r)
 }

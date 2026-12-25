@@ -137,6 +137,10 @@ impl Backend for Relay {
         self.current().add_clause_watching(lits, watches);
     }
 
+    fn suggest(&mut self, l: Lit) {
+        self.current().suggest(l);
+    }
+
     fn solve_assuming(&mut self, assumptions: &[Lit], limits: Limits) -> Answer {
         if assumptions.is_empty() {
             self.solve_within(limits)

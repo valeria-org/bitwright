@@ -502,6 +502,29 @@ impl Aig {
         Some(out ^ polarity)
     }
 
+    /// `a ⊕ b` where one of them is the other changed under a selector: `(c ∧ (b ⊕ t)) ⊕ b` is
+    /// `c ? t : b`. Masked merges are written so, by hand and by the simplifier, as the word
+    /// form has one operation less. As a circuit it is the longer one, and it hides from the
+    /// search that a bit of the result is a bit of one of the two.
+    pub(super) fn xor_selected(&mut self, a: L, b: L) -> Option<L> {
+        for (p, b) in [(a, b), (b, a)] {
+            let Node::And(x, y) = self.nodes[(p >> 1) as usize] else {
+                continue;
+            };
+            for (c, s) in [(x, y), (y, x)] {
+                let Some((u, v)) = self.xor_children(s) else {
+                    continue;
+                };
+                for (u, v) in [(u, v), (v, u)] {
+                    if u >> 1 == b >> 1 {
+                        return Some(self.mux(c, v ^ ((u ^ b) & 1), b) ^ (p & 1));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn xor_raw(&mut self, a: L, b: L) -> L {
         // Complemented inputs use the same parity node. Shared AND internals are
         // handled independently when selecting the CNF gate representations.
@@ -533,6 +556,12 @@ impl Aig {
         }
         if c == FALSE {
             return e;
+        }
+        if t == TRUE || t == c {
+            return self.or(c, e);
+        }
+        if e == TRUE || e == c ^ 1 {
+            return self.or(c ^ 1, t);
         }
         let p = self.and(c, t);
         let q = self.and(c ^ 1, e);
@@ -687,6 +716,12 @@ impl Aig {
     /// The value of every node for 64 input assignments at once: bit `j` of input `k`'s word
     /// is its value in assignment `j`.
     pub fn eval_words(&self, input: impl Fn(u32) -> u64) -> Vec<u64> {
+        self.eval_words_after(|k, _| input(k))
+    }
+
+    /// [`eval_words`](Self::eval_words) with inputs that may depend on nodes made before
+    /// them, whose words `input` is given: there are as many as the input's own number.
+    pub(super) fn eval_words_after(&self, mut input: impl FnMut(u32, &[u64]) -> u64) -> Vec<u64> {
         let mut vals: Vec<u64> = Vec::with_capacity(self.nodes.len());
         let mut k = 0;
         for n in &self.nodes {
@@ -694,7 +729,7 @@ impl Aig {
                 Node::Const => 0,
                 Node::Input => {
                     k += 1;
-                    input(k - 1)
+                    input(k - 1, &vals)
                 }
                 Node::And(a, b) => {
                     let get = |l: L| {

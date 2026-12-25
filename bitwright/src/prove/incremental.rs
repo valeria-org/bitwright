@@ -5,14 +5,16 @@ mod extensions;
 use super::aig::{self, Aig, Cnf, L};
 use super::arrays::{self, ArrayState};
 use super::blast::Bits;
+use super::fp::Forms;
+use super::lazy::{self, Floor, Records};
 use super::sat::{self, Backend, Limits, Lit, Solver};
 use super::{
     Blaster, Config, ExtCall, LoweredCall, Model, Question, SampleMode, Simplifiers, Unknown,
-    refine_ext_calls,
+    constant_when_complete, refine_ext_calls,
 };
 use crate::error::Error;
 use crate::expr::{Context, Expr, ExtCallKey, OpCode};
-use crate::hash::IdMap;
+use crate::hash::{IdMap, IdSet};
 use crate::{BitVec, Checkpoint, SymbolKey, Width};
 
 /// What an [`Incremental`] answers.
@@ -71,6 +73,7 @@ pub struct Incremental<B = Solver> {
     g: Aig,
     bits: IdMap<u32, Bits>,
     pending_inputs: IdMap<u32, Bits>,
+    floats: Forms,
     symbols: Vec<(u32, Bits)>,
     ext_calls: Vec<ExtCall>,
     /// Node to position in `symbols` or `ext_calls`, distinguished by opcode.
@@ -78,7 +81,16 @@ pub struct Incremental<B = Solver> {
     expansions: IdMap<u32, u32>,
     lowered: IdMap<ExtCallKey, LoweredCall>,
     arrays: ArrayState,
+    /// The operations that are not in the circuit, with what they were told: it holds for
+    /// every question.
+    records: Option<Records>,
+    /// Predicates whose complete circuits are constant zeros ([`constant_when_complete`]),
+    /// which are not in this one.
+    refuted: IdSet<u32>,
     last_array_model: Option<crate::ArrayModel>,
+    /// Whether the last answer was found with operations like the question's not complete in
+    /// the circuit.
+    last_abstracted: bool,
     /// The gates each predicate added, including progress on refused attempts.
     added: IdMap<u32, u32>,
     cnf: Cnf,
@@ -112,13 +124,17 @@ impl<B: Backend> Incremental<B> {
             g: Aig::new(),
             bits: IdMap::default(),
             pending_inputs: IdMap::default(),
+            floats: Forms::default(),
             symbols: Vec::new(),
             ext_calls: Vec::new(),
             input_slots: IdMap::default(),
             expansions: IdMap::default(),
             lowered: IdMap::default(),
             arrays: ArrayState::default(),
+            records: None,
+            refuted: IdSet::default(),
             last_array_model: None,
+            last_abstracted: false,
             added: IdMap::default(),
             cnf: Cnf::empty(false),
             solver: backend,
@@ -133,12 +149,15 @@ impl<B: Backend> Incremental<B> {
         self.cnf = Cnf::empty(false);
         self.bits.clear();
         self.pending_inputs.clear();
+        self.floats.clear();
         self.symbols.clear();
         self.ext_calls.clear();
         self.input_slots.clear();
         self.expansions.clear();
         self.lowered.clear();
         self.arrays = ArrayState::default();
+        self.records = self.records.take().map(|r| r.emptied());
+        self.refuted.clear();
         self.added.clear();
         self.last_array_model = None;
     }
@@ -237,6 +256,14 @@ impl<B: Backend> Incremental<B> {
         self
     }
 
+    /// Has wide products and divisions start as unknowns, told what they are as candidates
+    /// get them wrong ([`super::lazy`]), from the size `floor` on.
+    #[must_use]
+    pub(crate) fn with_records(mut self, floor: Option<Floor>) -> Self {
+        self.records = floor.map(Records::new);
+        self
+    }
+
     /// The gates of the circuit so far.
     pub fn nodes(&self) -> usize {
         self.g.len()
@@ -291,19 +318,38 @@ impl<B: Backend> Incremental<B> {
         deadline: Option<crate::engine::Deadline<'_>>,
     ) -> Result<Answer, Error> {
         self.last_array_model = None;
+        self.last_abstracted = false;
         let ids = cx.ids(predicates)?;
         let arena = cx.arena_revision().0;
         if self.arena.replace(arena).is_some_and(|old| old != arena) {
             self.clear_circuit();
         }
         let mut roots = Vec::with_capacity(ids.len());
-        let unseen = ids.iter().filter(|i| !self.bits.contains_key(i)).count();
-        let growth = self.question_nodes.saturating_mul(unseen.max(1));
+        let mut unseen = ids.clone();
+        unseen.retain(|i| !self.bits.contains_key(i));
+        let growth = self.question_nodes.saturating_mul(unseen.len().max(1));
+        if self.records.is_some() {
+            unseen.retain(|&i| {
+                cx.meta[i as usize].ops & lazy::OPS_MASK != 0 && cx.width_of(i) == Width::W1
+            });
+            if !unseen.is_empty() {
+                let constant = constant_when_complete(cx, &unseen, true);
+                self.refuted.extend(
+                    (unseen.iter().zip(constant))
+                        .filter(|&(_, l)| l == Some(aig::FALSE))
+                        .map(|(&i, _)| i),
+                );
+            }
+            if let Some(k) = ids.iter().position(|i| self.refuted.contains(i)) {
+                return Ok(Answer::Unsat(vec![k]));
+            }
+        }
         // (Read before the circuit is handed over: its size is part of the allowance.)
         let allowed = (self.max_nodes).min(self.g.len().saturating_add(growth));
         let prev_symbols = self.symbols.len();
         let prev_ext_len = self.ext_calls.len();
         let prev_arr_mark = self.arrays.mark();
+        let prev_records = self.records.as_ref().map_or(0, Records::len);
         let new_axioms: Vec<L>;
         let mut failure = None;
         {
@@ -317,7 +363,9 @@ impl<B: Backend> Incremental<B> {
                 allowed,
             );
             b.pending_inputs = core::mem::take(&mut self.pending_inputs);
+            b.floats = core::mem::take(&mut self.floats);
             b.lowered = core::mem::take(&mut self.lowered);
+            b.records = self.records.take();
             for &i in &ids {
                 if b.cx.width_of(i) != crate::Width::W1 {
                     failure = Some(Err(Error::Unsupported("a predicate must be 1 bit".into())));
@@ -341,6 +389,8 @@ impl<B: Backend> Incremental<B> {
             self.expansions.extend(b.expansions.drain());
             self.lowered = core::mem::take(&mut b.lowered);
             self.pending_inputs = core::mem::take(&mut b.pending_inputs);
+            self.floats = core::mem::take(&mut b.floats);
+            self.records = b.records.take();
             (
                 self.g,
                 self.bits,
@@ -377,6 +427,9 @@ impl<B: Backend> Incremental<B> {
         }
         self.arrays
             .encode_roots_since(prev_arr_mark, &mut encode_roots);
+        if let Some(records) = &self.records {
+            records.operands(prev_records as u32..records.len() as u32, &mut encode_roots);
+        }
         if !encode_roots.is_empty() {
             self.cnf
                 .extend(&self.g, &encode_roots, &mut self.solver, false);
@@ -415,6 +468,7 @@ impl<B: Backend> Incremental<B> {
         let mut uf_refinements = 0u32;
         let mut arr_refinements = 0u32;
         let mut active_calls = None;
+        let mut read_records: Option<Vec<u32>> = None;
         loop {
             let step_before = (self.solver.conflicts(), self.solver.propagations());
             let ans = self.solver.solve_assuming(&lits, rem_limits);
@@ -458,7 +512,8 @@ impl<B: Backend> Incremental<B> {
                         }
                     }
                     let out = self.read_model(cx, inputs, &model);
-                    if !inputs.arrays && inputs.calls.is_empty() {
+                    let has_records = self.records.as_ref().is_some_and(|r| !r.is_empty());
+                    if !inputs.arrays && inputs.calls.is_empty() && !has_records {
                         return Ok(Answer::Sat(out));
                     }
                     // Slices are cheap for small models. With many inputs a linear
@@ -475,14 +530,50 @@ impl<B: Backend> Incremental<B> {
                         return Ok(Answer::Unknown(Unknown::Deadline));
                     };
                     if vals.iter().all(|v| !v.is_zero()) {
+                        self.last_abstracted = self.has_open(cx, &ids);
                         if inputs.arrays {
                             self.last_array_model = Some(arr_model);
                         }
                         return Ok(Answer::Sat(out));
                     }
+                    if has_records {
+                        let records = self.records.as_mut().expect("checked");
+                        let read = read_records.get_or_insert_with(|| {
+                            // What theory terms are made of is not in the predicates' cones.
+                            let mut theory = Vec::new();
+                            self.arrays.operands_of(&inputs.array_filter, &mut theory);
+                            for &slot in &inputs.calls {
+                                theory.extend(self.ext_calls[slot].arg_bits.iter().flatten());
+                            }
+                            records
+                                .read_by(&self.g, theory.into_iter().chain(roots.iter().copied()))
+                        });
+                        let before = self.g.len();
+                        let told = records.refine(
+                            &mut self.g,
+                            &mut self.cnf,
+                            &mut self.solver,
+                            &model,
+                            read,
+                            allowed,
+                        );
+                        let grew = self.g.len() - before;
+                        if grew > 0 {
+                            let total = self.added.entry(ids[0]).or_default();
+                            *total = total.saturating_add(u32::try_from(grew).unwrap_or(u32::MAX));
+                        }
+                        match told {
+                            Err(why) => return Ok(Answer::Unknown(why)),
+                            Ok(0) => {}
+                            Ok(_) if deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) => {
+                                return Ok(Answer::Unknown(Unknown::Deadline));
+                            }
+                            Ok(_) => continue,
+                        }
+                    }
                     if inputs.calls.is_empty() {
                         return Ok(Answer::Unknown(Unknown::Unsupported(
-                            "array model verification disagreed with SAT assignment".into(),
+                            "model verification disagreed with SAT assignment".into(),
                         )));
                     }
                     let active_ext = active_calls.get_or_insert_with(|| {
@@ -549,6 +640,7 @@ impl<B: Backend> Incremental<B> {
                     if core.is_empty() && pred_count > 0 {
                         core = (0..pred_count).collect();
                     }
+                    self.last_abstracted = self.has_open(cx, &ids);
                     return Ok(Answer::Unsat(core));
                 }
                 sat::Answer::Unknown => {
@@ -559,6 +651,21 @@ impl<B: Backend> Incremental<B> {
                 }
             }
         }
+    }
+
+    /// Whether predicates `ids` have an operation of a kind that is not everywhere complete in
+    /// the circuit. (Which of them they read would take a walk of their whole circuit.)
+    fn has_open(&self, cx: &Context, ids: &[u32]) -> bool {
+        self.records.as_ref().is_some_and(|r| r.open() != 0)
+            && ids
+                .iter()
+                .any(|&i| cx.meta[i as usize].ops & lazy::OPS_MASK != 0)
+    }
+
+    /// Whether the last answer, to a question with products or divisions, was found with some
+    /// not complete in the circuit ([`with_records`](Self::with_records)).
+    pub(crate) fn abstracted(&self) -> bool {
+        self.last_abstracted
     }
 
     /// Concrete array values from the last [`Answer::Sat`] over an array formula, if any.
@@ -586,6 +693,8 @@ impl<B: Backend> Incremental<B> {
         self.expansions.retain(|&node, _| node < at.nodes());
         self.bits.retain(|&i, _| i < at.nodes());
         self.pending_inputs.retain(|&i, _| i < at.nodes());
+        self.refuted.retain(|&i| i < at.nodes());
+        self.floats.forget_since(at.nodes());
         self.symbols.retain(|&(i, _)| i < at.nodes());
         self.ext_calls
             .retain(|c| c.node < at.nodes() && c.args.iter().all(|&a| a < at.nodes()));

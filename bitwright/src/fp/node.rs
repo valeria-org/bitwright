@@ -187,6 +187,16 @@ impl Desc {
         }
     }
 
+    /// The format of the result, if that is a float.
+    #[cfg(any(feature = "smtlib", feature = "prove"))]
+    pub(crate) fn result(&self) -> Option<FpFormat> {
+        match self.op {
+            FpOp::Eq | FpOp::Lt | FpOp::Le | FpOp::ToSInt(..) | FpOp::ToUInt(..) => None,
+            FpOp::Convert { to, .. } => Some(to),
+            _ => Some(self.format),
+        }
+    }
+
     /// `aux` and the attribute kept in `b` (0 unless a conversion between formats).
     pub(crate) fn encode(&self) -> (u8, u32) {
         let rm = self.op.rounding_mode().unwrap_or(RoundingMode::Rne);

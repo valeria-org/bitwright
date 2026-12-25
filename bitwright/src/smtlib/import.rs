@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::error::Error;
-use crate::expr::{Context, Expr};
+use crate::expr::{Context, Expr, View};
 use crate::fp::{FpCmpOp, FpFormat, FpOp, FpTest, RoundingMode};
 use crate::ops::{BinOp, CmpOpExt, UnOp};
 use crate::text::SyntaxError;
@@ -874,6 +874,11 @@ pub(super) struct Env {
     /// Only declared arrays belong in a session's model, even when a
     /// definition or a named term refers to the same array node.
     pub(super) array_symbols: Vec<(String, crate::ArrayExpr, ArraySort)>,
+    /// The declared floats, and those of them asserted to be no NaN but the canonical one.
+    floats: HashMap<Expr, FpFormat>,
+    float_journal: Vec<Expr>,
+    one_nan: HashSet<Expr>,
+    one_nan_journal: Vec<Expr>,
     pub(super) rows: rows::Arrays,
     pub(super) wide_arrays: wide_arrays::Arrays,
     /// The bit-vectors above 512 bits made so far, and the declared ones by name.
@@ -951,6 +956,10 @@ impl Env {
             read_cache: HashMap::new(),
             wide_div_cache: HashMap::new(),
             array_symbols: Vec::new(),
+            floats: HashMap::new(),
+            float_journal: Vec::new(),
+            one_nan: HashSet::new(),
+            one_nan_journal: Vec::new(),
             rows: rows::Arrays::default(),
             wide_arrays: wide_arrays::Arrays::default(),
             wides: Vec::new(),
@@ -1005,6 +1014,8 @@ impl Env {
             apps: self.apps.len(),
             arrs: self.arrs.len(),
             array_symbols: self.array_symbols.len(),
+            floats: self.float_journal.len(),
+            one_nan: self.one_nan_journal.len(),
             rows: self.rows.mark(),
             wide_arrays: self.wide_arrays.mark(),
             wides: self.wides.len(),
@@ -1064,6 +1075,13 @@ impl Env {
         self.read_cache.clear();
         self.wide_div_cache.clear();
         self.array_symbols.truncate(at.array_symbols);
+        for e in self.float_journal.drain(at.floats..) {
+            self.floats.remove(&e);
+        }
+        // What was asserted of a float in the scope goes with it.
+        for e in self.one_nan_journal.drain(at.one_nan..) {
+            self.one_nan.remove(&e);
+        }
         self.rows.forget(&at.rows);
         self.wide_arrays.forget(at.wide_arrays);
         self.wides.truncate(at.wides);
@@ -1102,6 +1120,8 @@ pub(super) struct EnvMark {
     apps: usize,
     arrs: usize,
     array_symbols: usize,
+    floats: usize,
+    one_nan: usize,
     rows: rows::Mark,
     wide_arrays: (usize, usize, usize),
     wides: usize,
@@ -1818,20 +1838,95 @@ impl<'a, 's> State<'a, 's> {
                 let b = self.env.wides[b as usize].clone();
                 self.wide_eq(&a, &b)
             }
-            (Val::Fp(a, f), Val::Fp(b, _)) => {
-                let bits = self.cx.cmp(CmpOpExt::Eq, a, b)?;
-                let (na, nb) = (
-                    self.cx.fp_test(f, FpTest::Nan, a)?,
-                    self.cx.fp_test(f, FpTest::Nan, b)?,
-                );
-                let nans = self.cx.bin(BinOp::And, na, nb)?;
-                self.cx.bin(BinOp::Or, bits, nans)
-            }
+            (Val::Fp(a, f), Val::Fp(b, _)) => self.equal_floats(f, a, b, false),
             _ => match (x.expr(), y.expr()) {
                 (Some(a), Some(b)) => self.cx.cmp(CmpOpExt::Eq, a, b),
                 _ => Err(Error::Unsupported("equality of values without bits".into())),
             },
         }
+    }
+
+    /// Whether two floats are one value. Where neither can be a NaN but the canonical one, that
+    /// is equality of their bits, which defines a constant by an operation; elsewhere the bits
+    /// may differ in two NaNs.
+    ///
+    /// Where an equality `may_define`, a session makes the declared constants in it so: no
+    /// term of the theory tells their NaNs apart, so to assert which bits they have changes
+    /// no answer. The assertion belongs to the scope the equality is read in, as every term
+    /// that relies on it does; a float no equality reads costs nothing. An import cannot do
+    /// it, because its definitions are read without its assertions.
+    fn equal_floats(
+        &mut self,
+        f: FpFormat,
+        a: Expr,
+        b: Expr,
+        may_define: bool,
+    ) -> Result<Expr, Error> {
+        let bits = self.cx.cmp(CmpOpExt::Eq, a, b)?;
+        // (A query of a model must not add to what it is a model of.)
+        #[cfg(feature = "prove")]
+        let asks = self.model.is_some();
+        #[cfg(not(feature = "prove"))]
+        let asks = false;
+        let mut open = Vec::new();
+        if self.has_one_nan(f, a, &mut open)?
+            && self.has_one_nan(f, b, &mut open)?
+            && (open.is_empty() || may_define && self.env.session && !asks)
+        {
+            for x in open {
+                if !self.env.one_nan.contains(&x) {
+                    // (Built first: a float is not marked unless this is asserted of it.)
+                    let one = self.cx.fp_one_nan(f, x)?;
+                    self.env.out.assertions.push(one);
+                    self.env.one_nan.insert(x);
+                    self.env.one_nan_journal.push(x);
+                }
+            }
+            return Ok(bits);
+        }
+        let (na, nb) = (
+            self.cx.fp_test(f, FpTest::Nan, a)?,
+            self.cx.fp_test(f, FpTest::Nan, b)?,
+        );
+        let nans = self.cx.bin(BinOp::And, na, nb)?;
+        self.cx.bin(BinOp::Or, bits, nans)
+    }
+
+    /// Whether the canonical NaN is the only one the bits `e` of a float of `f` can be, as far
+    /// as a short look tells, once that is asserted of the declared constants added to `open`:
+    /// so are the results of operations, and what is chosen among them. Not of a constant whose
+    /// bits the caller has declared something of, which may contradict it.
+    fn has_one_nan(&self, f: FpFormat, e: Expr, open: &mut Vec<Expr>) -> Result<bool, Error> {
+        const LOOK: usize = 64;
+        let mut todo = vec![e];
+        for _ in 0..LOOK {
+            let Some(e) = todo.pop() else {
+                return Ok(true);
+            };
+            let fine = match self.cx.view(e)? {
+                View::Const(v) => !f.test(FpTest::Nan, &v)? || v == f.nan(),
+                View::Sym(_) if self.env.floats.get(&e) == Some(&f) => {
+                    let said = self.env.one_nan.contains(&e);
+                    if !said {
+                        open.push(e);
+                    }
+                    said || self.cx.declared_known(e)?.is_none()
+                }
+                View::Fp { .. } => {
+                    let desc = self.cx.fp_desc(e.index());
+                    desc.and_then(|d| d.result()) == Some(f)
+                }
+                View::Select { then, els, .. } => {
+                    todo.extend([then, els]);
+                    true
+                }
+                _ => false,
+            };
+            if !fine {
+                return Ok(false);
+            }
+        }
+        Ok(false)
     }
 
     /// The lexer never includes a vertical bar in a script symbol. Also skip keys already
@@ -2023,6 +2118,10 @@ impl<'a, 's> State<'a, 's> {
             _ => Val::Bv(e),
         };
         self.bind_global(sx, name_id, name, v)?;
+        if let Sort::Fp(f) = sort {
+            self.env.floats.insert(e, f);
+            self.env.float_journal.push(e);
+        }
         self.env.out.symbols.push((name.to_string(), e));
         Ok(())
     }
@@ -3574,14 +3673,8 @@ impl<'s> State<'_, 's> {
         if g != f {
             return Err(sx.err(id, "floats of different formats"));
         }
-        let nan = xs
-            .iter()
-            .map(|&x| self.cx.fp_test(f, FpTest::Nan, x))
-            .collect::<Result<Vec<_>, _>>()?;
         self.comparisons(xs.len(), op == "distinct", |this, i, j| {
-            let same_bits = this.cx.cmp(CmpOpExt::Eq, xs[i], xs[j])?;
-            let both_nan = this.cx.bin(BinOp::And, nan[i], nan[j])?;
-            let equal = this.cx.bin(BinOp::Or, same_bits, both_nan)?;
+            let equal = this.equal_floats(f, xs[i], xs[j], op == "=")?;
             if op == "=" {
                 Ok(equal)
             } else {

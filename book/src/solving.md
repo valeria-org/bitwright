@@ -154,14 +154,28 @@ says which:
    T-function system over `1..=512`-bit words, bit-by-bit root lifting from the low bit up
    either produces a model or proves unsatisfiability directly without bit-blasting
    (`DecidedBy::Hensel`).
-11. **A quick search** (1,000 conflicts by default) on a circuit the solver keeps: each
-   assertion is built once, and what one search learns the next ones use. Uninterpreted
+11. **A quick search** (1,000 conflicts and 5,000,000 propagations by default) on a circuit
+   the solver keeps: each assertion is built once, and what one search learns the next ones
+   use. Uninterpreted
    extension operations are handled natively through Ackermann functional-consistency axioms,
    declared injectivity, and lazy point-evaluation (`ExtOp::eval`) CEGAR refinement.
 12. **The prover**: definitions solved (`x == t` puts `t` for `x`, including invertible
    extensions and split-register `concat` equations), the simplifier with its word-level
    procedures, then a circuit and a search of its own (with Wallace-tree 3:2 carry-save
-   blasting for multi-operand sums and products).
+   blasting for multi-operand sums and products). Where simplifying made the circuit clearly larger,
+   it is built from the question as it was. A search that goes on for long is joined by one
+   of the other form. The two take turns, the second one much shorter ones, within the
+   limits given for one. Circuits of more than 2^20 gates, and those another SAT solver
+   takes over, are searched in one form.
+
+In both searches a wide product, quotient or remainder, those of floating-point significands
+included, starts as an unknown word and not as a multiplier or divider
+(`Config::abstraction`, on by default). When a candidate gets one wrong, the search is told a
+fact that holds for all operands and that the candidate breaks: a bound, the zeros below the
+lowest set bit, the exact low bits, or what follows for a whole range of operands. The complete
+circuit comes when such facts have cost as many gates. (After Niemetz, Preiner and Zohar,
+["Scalable Bit-Blasting with Abstractions"](https://bitwuzla.github.io/data/NiemetzPZ-CAV24.pdf),
+CAV 2024.) Turn it off with `with_abstraction(false)` or `bitwright solve --no-abstraction`.
 
 The solver evaluates candidate assignments against the original assertions.
 A failed candidate leaves the next stage available. The `DecidedBy` values
@@ -524,7 +538,7 @@ multiplication done limb by limb) it mostly does not.
 | Answer | By | What it rests on |
 |---|---|---|
 | `Sat` | any stage | the model, checked by evaluation |
-| `Unsat` | the kept circuit, the search | bitwright's circuit and SAT search; `lean_theorem` for an independent check |
+| `Unsat` | the kept circuit, the search | bitwright's circuit and SAT search, and the facts told of wide products and divisions (`with_abstraction(false)` builds their circuits); `lean_theorem` for an independent check |
 | `Unsat` | the prover's simplifier | proved rules and passes that are decision procedures, and the limb-arithmetic pass, which commits what it derives without a proof. [`prove::Config::strict`](https://docs.rs/bitwright/latest/bitwright/prove/struct.Config.html#structfield.strict) (`solve --strict`) leaves that pass out, and `proved_words` (`solve --proved-words`) has it write only what a circuit and a search prove: of 24 hard limb questions the default decides 24, that 20, and `strict` 13 |
 | `Unsat` | `Remembered` | an earlier answer, by the hashes of the question |
 
