@@ -358,9 +358,10 @@ pub unsafe extern "C" fn bw_saturate(
         if es.is_empty() {
             return Ok(());
         }
-        let c = unsafe { cfg.as_ref() }
-            .copied()
-            .unwrap_or_else(|| bw_eqsat_config_default());
+        let c = match unsafe { cfg.as_ref() } {
+            Some(c) => *c,
+            None => bw_eqsat_config_default(),
+        };
         let names: Vec<String> = if c.n_groups > 0 {
             let ptrs = unsafe { slice(c.groups, c.n_groups, "cfg->groups") }?;
             ptrs.iter()

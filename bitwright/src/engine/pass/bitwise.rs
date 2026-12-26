@@ -7614,6 +7614,24 @@ pub(super) fn is_bare_swar_add(cx: &Context, n: u32) -> bool {
     check_pair(cn.a, cn.b) || check_pair(cn.b, cn.a)
 }
 
+/// The pass's state for a call.
+#[derive(Default)]
+pub(crate) struct State {
+    /// The bitwise pass's truth tables, per node.
+    pub(crate) info: crate::hash::IdMap<u32, Info>,
+    /// The bitwise pass's tables over up to six atoms, per node (read where three hide some).
+    pub(crate) wide: crate::hash::IdMap<u32, Wide>,
+    /// Nodes whose bitwise region is beyond the bitwise pass's reading with constants (see
+    /// `pass::bitwise`): so is every region above them.
+    pub(crate) beyond: crate::hash::IdMap<u32, ()>,
+    /// Candidate `(root, dominator)` pairs already tested for value-level inverse composition.
+    pub(crate) composed_tried: crate::hash::IdMap<(u32, u32), ()>,
+    /// Words already read for byte lanes in this root (see `pass::lanes`).
+    pub(crate) lanes_tried: crate::hash::IdMap<u32, ()>,
+    /// The fewest nodes below a lane adder the prover left undecided in this root.
+    pub(crate) lanes_floor: Option<usize>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7791,22 +7809,4 @@ mod tests {
             assert_eq!(out2.expr, out.expr, "not idempotent on {src}");
         }
     }
-}
-
-/// The pass's state for a call.
-#[derive(Default)]
-pub(crate) struct State {
-    /// The bitwise pass's truth tables, per node.
-    pub(crate) info: crate::hash::IdMap<u32, Info>,
-    /// The bitwise pass's tables over up to six atoms, per node (read where three hide some).
-    pub(crate) wide: crate::hash::IdMap<u32, Wide>,
-    /// Nodes whose bitwise region is beyond the bitwise pass's reading with constants (see
-    /// `pass::bitwise`): so is every region above them.
-    pub(crate) beyond: crate::hash::IdMap<u32, ()>,
-    /// Candidate `(root, dominator)` pairs already tested for value-level inverse composition.
-    pub(crate) composed_tried: crate::hash::IdMap<(u32, u32), ()>,
-    /// Words already read for byte lanes in this root (see `pass::lanes`).
-    pub(crate) lanes_tried: crate::hash::IdMap<u32, ()>,
-    /// The fewest nodes below a lane adder the prover left undecided in this root.
-    pub(crate) lanes_floor: Option<usize>,
 }

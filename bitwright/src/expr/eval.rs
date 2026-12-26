@@ -359,615 +359,6 @@ impl Plan {
     }
 }
 
-#[cfg(test)]
-mod plan_tests {
-    use super::*;
-    use crate::{BinOp, UnOp};
-
-    fn interpreted(cx: &mut Context, roots: &[Expr], env: &(impl Env + ?Sized)) -> Vec<BitVec> {
-        let ids = cx.ids(roots).unwrap();
-        let mut values = IdMap::default();
-        for id in cx.post_order_ids(&ids) {
-            let v = cx
-                .eval_node(id, |i| values[&i], |k, w| env.value(k, w))
-                .unwrap();
-            values.insert(id, v);
-        }
-        ids.iter().map(|i| values[i]).collect()
-    }
-
-    #[test]
-    fn many_array_bindings_preserve_first_match_and_missing_defaults() -> Result<(), Error> {
-        let w = Width::W8;
-        let mut cx = Context::new();
-        let k = cx.constant_u64(w, 0)?;
-        let mut roots = Vec::new();
-        let mut model = Vec::new();
-        let mut expected = Vec::new();
-        let word = |x| BitVec::wrapping_from_u64(w, x);
-        for id in 0..96 {
-            let key = SymbolKey::U64(id);
-            let a = cx.array_symbol(key.clone(), w, w)?;
-            roots.push(cx.array_select(a, k)?);
-            if id == 23 {
-                expected.push(word(0));
-            } else {
-                model.push((key, ConcreteArray::constant(w, word(id))));
-                expected.push(word(id));
-            }
-        }
-        let env: &[(SymbolKey, BitVec)] = &[];
-        assert_eq!(cx.eval_with_arrays(&roots, env, &model)?, expected);
-        model.insert(
-            13,
-            (SymbolKey::U64(13), ConcreteArray::constant(w, word(201))),
-        );
-        expected[13] = word(201);
-        assert_eq!(cx.eval_with_arrays(&roots, env, &model)?, expected);
-        model.reverse();
-        expected[13] = word(13);
-        assert_eq!(cx.eval_with_arrays(&roots, env, &model)?, expected);
-        Ok(())
-    }
-
-    #[test]
-    fn pending_writes_match_every_two_bit_table() -> Result<(), Error> {
-        let w = Width::new(2)?;
-        let keys = [0, 1, 2, 3].map(|i| BitVec::wrapping_from_u64(w, i));
-        let bits = [BitVec::from_bool(false), BitVec::from_bool(true)];
-        let mut updates = vec![None];
-        for k in &keys {
-            for v in &bits {
-                updates.push(Some((k, v)));
-            }
-        }
-        let mut cases = Vec::new();
-        for default in bits {
-            for mask in 0..16 {
-                let mut a = ConcreteArray::constant(w, default);
-                for (i, k) in keys.iter().enumerate() {
-                    let v = bits[(mask >> i) & 1];
-                    if v != default || i % 2 == 0 {
-                        a.entries.insert(*k, v);
-                    }
-                }
-                for &update in &updates {
-                    let expected = match update {
-                        Some((k, v)) => a.store(*k, *v),
-                        None => a.clone(),
-                    };
-                    cases.push((a.clone(), update, keys.map(|k| expected.get(&k))));
-                }
-            }
-        }
-        for (a, left, x) in &cases {
-            for (b, right, y) in &cases {
-                assert_eq!(a.equal_after(b, left.as_slice(), right.as_slice()), x == y);
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn deferred_stores_coalesce_aliases_and_flush_at_capacity() {
-        let word = |x| BitVec::wrapping_from_u64(Width::W8, x);
-        let mut expected = ConcreteArray::constant(Width::W8, word(0));
-        for k in 0..128 {
-            expected.set(word(k), word(1));
-        }
-        let original = ArrayVersion::new(expected.clone());
-        let mut branch = original.clone();
-        let mut words = IdMap::default();
-        for i in 0..(2 * DEFERRED + 2) as u32 {
-            // Consecutive pairs alias, and every second write restores
-            // the default, masking a non-default entry of the base.
-            let k = word(u64::from(i / 2));
-            let v = word(if i % 2 == 0 { 2 } else { 0 });
-            words.insert(i, k);
-            words.insert(100 + i, v);
-            branch.store(&words, i, 100 + i);
-            expected.set(k, v);
-            let shared = i < 2 * DEFERRED as u32;
-            assert_eq!(Rc::ptr_eq(&branch.base, &original.base), shared);
-            assert_eq!(branch.get(&words, &k), v);
-            assert_eq!(original.get(&words, &k), word(1));
-            let changes = branch.pending(&words);
-            assert!(branch.base.equal_after(&expected, &changes, &[]));
-            assert!(!branch.base.equal_after(&original.base, &changes, &[]));
-            assert_eq!(branch.clone().finish(&words), expected);
-        }
-    }
-
-    #[test]
-    fn deferred_stores_survive_choices_reads_and_later_writes() -> Result<(), Error> {
-        let mut cx = Context::new();
-        let w = Width::W8;
-        let a = cx.array_symbol("a", w, w)?;
-        let i = cx.symbol("i", w)?;
-        let j = cx.symbol("j", w)?;
-        let cond = cx.symbol("cond", Width::W1)?;
-        let zero = cx.constant_u64(w, 0)?;
-        let one = cx.constant_u64(w, 1)?;
-        let two = cx.constant_u64(w, 2)?;
-        let left = cx.array_store(a, i, zero)?;
-        let right = cx.array_store(a, j, one)?;
-        let choose = cx.array_ite(cond, left, right)?;
-        let next = cx.array_store(choose, j, two)?;
-        let read = cx.array_select(choose, i)?;
-        let compare = cx.array_eq(next, right)?;
-        let aliased = cx.array_eq(left, right)?;
-        let word = |x| BitVec::wrapping_from_u64(w, x);
-        let mut base = ConcreteArray::constant(w, word(0));
-        for k in 0..128 {
-            base.entries.insert(word(k), word(1));
-        }
-        let arrays = [(SymbolKey::from("a"), base.clone())];
-        for j in [3, 5, 200] {
-            for c in [false, true] {
-                let env = [
-                    (SymbolKey::from("cond"), BitVec::from_bool(c)),
-                    (SymbolKey::from("i"), word(3)),
-                    (SymbolKey::from("j"), word(j)),
-                ];
-                let l = base.store(word(3), word(0));
-                let r = base.store(word(j), word(1));
-                let chosen = if c { &l } else { &r };
-                let expected = chosen.store(word(j), word(2));
-                assert_eq!(cx.eval_array(choose, &env[..], &arrays)?, *chosen);
-                assert_eq!(cx.eval_array(next, &env[..], &arrays)?, expected);
-                assert_eq!(
-                    cx.eval_with_arrays(&[read, compare, aliased], &env[..], &arrays)?,
-                    [
-                        chosen.get(&word(3)),
-                        BitVec::from_bool(false),
-                        BitVec::from_bool(false)
-                    ]
-                );
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn array_schedules_refresh_bindings_and_clear_reused_indices() -> Result<(), Error> {
-        let mut cx = Context::new();
-        let w = Width::W8;
-        let env: &[(SymbolKey, BitVec)] = &[];
-        for name in ["x", "z"] {
-            let a = cx.array_symbol(name, w, w)?;
-            let k = cx.zero(w)?;
-            let v = cx.array_select(a, k)?;
-            for byte in [5, 8] {
-                let value = BitVec::wrapping_from_u64(w, byte);
-                let arrays = [(SymbolKey::from(name), ConcreteArray::constant(w, value))];
-                assert_eq!(cx.eval_with_arrays(&[v], env, &arrays)?, [value]);
-                assert!(cx.eval_plan.as_ref().unwrap().arrays.is_some());
-            }
-            assert_eq!(cx.eval(&[k], env)?, [BitVec::zero(w)]);
-            assert_eq!(cx.eval_with_arrays(&[v], env, &[])?, [BitVec::zero(w)]);
-            cx.clear();
-            assert!(cx.eval_plan.as_ref().unwrap().arrays.is_none());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn stopped_array_replay_exposes_no_partial_values() -> Result<(), Error> {
-        use crate::engine::{Clock, Deadline};
-        use core::cell::Cell;
-        struct Counter(Cell<u64>);
-        impl Clock for Counter {
-            fn now_ticks(&self) -> u64 {
-                self.0.set(self.0.get() + 1);
-                self.0.get()
-            }
-        }
-        let clock = Counter(Cell::new(0));
-        let mut cx = Context::new();
-        let base = cx.array_symbol("a", Width::W8, Width::W1)?;
-        let mut writes = base;
-        let v = cx.bool(true)?;
-        for i in 0..64 {
-            let at = cx.constant_u64(Width::W8, i)?;
-            writes = cx.array_store(writes, at, v)?;
-        }
-        let eq = cx.array_eq(base, writes)?;
-        // First pass records last uses. Stop partway through actual stores.
-        let deadline = Deadline::new(&clock, 175).with_check_every(1);
-        let empty: &[(SymbolKey, BitVec)] = &[];
-        assert!(
-            cx.eval_with_arrays_until(&[eq], empty, &[], Some(deadline))?
-                .is_none()
-        );
-        assert_eq!(
-            cx.eval_with_arrays(&[eq], empty, &[])?,
-            [BitVec::from_bool(false)]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn evaluation_plans_agree_with_interpretation_at_width_boundaries() {
-        for bits in [1, 7, 8, 31, 63, 64, 65, 127, 128, 129, 512] {
-            let w = Width::new(bits).unwrap();
-            let mut cx = Context::new();
-            let a = cx.symbol("a", w).unwrap();
-            let b = cx.symbol("b", w).unwrap();
-            let c = cx.symbol("c", Width::W1).unwrap();
-            let mut roots = vec![a, cx.select(c, a, b).unwrap()];
-            let mut fallback = Vec::new();
-            for op in OpCode::ALL {
-                if let Some(u) = op.as_un() {
-                    if u != UnOp::Bswap || bits % 8 == 0 {
-                        roots.push(cx.un(u, a).unwrap());
-                    }
-                } else if let Some(bin) = op.as_bin() {
-                    let e = cx.bin(bin, a, b).unwrap();
-                    if bits > 64 && matches!(bin, BinOp::UMulHi | BinOp::SMulHi) {
-                        fallback.push(e);
-                    } else {
-                        roots.push(e);
-                    }
-                } else if let Some(cmp) = op.as_cmp() {
-                    roots.push(cx.cmp(cmp, a, b).unwrap());
-                }
-            }
-            if bits > 1 {
-                let half = Width::new(bits / 2).unwrap();
-                let low = cx.extract(a, 0, half).unwrap();
-                let high = cx
-                    .extract(b, bits / 2, Width::new(bits - bits / 2).unwrap())
-                    .unwrap();
-                roots.extend([
-                    low,
-                    high,
-                    cx.concat(high, low).unwrap(),
-                    cx.zext(low, w).unwrap(),
-                    cx.sext(low, w).unwrap(),
-                ]);
-            }
-            let wide = cx.zero(Width::W512).unwrap();
-            let mut mixed = roots.clone();
-            mixed.push(wide);
-            let points = [
-                BitVec::zero(w),
-                BitVec::one(w),
-                BitVec::ones(w),
-                BitVec::smin(w),
-                BitVec::wrapping_from_limbs(w, &[0xaaaa_aaaa_aaaa_aaaa; 8]),
-            ];
-            for (i, &av) in points.iter().enumerate() {
-                for (j, &bv) in points.iter().enumerate() {
-                    let env: HashMap<_, _> = [
-                        (SymbolKey::from("a"), av),
-                        (SymbolKey::from("b"), bv),
-                        (SymbolKey::from("c"), BitVec::from_bool((i + j) % 2 == 0)),
-                    ]
-                    .into_iter()
-                    .collect();
-                    let want = interpreted(&mut cx, &roots, &env);
-                    assert_eq!(cx.eval(&roots, &env).unwrap(), want, "width {bits}");
-                    assert_eq!(cx.eval(&roots, &env).unwrap(), want, "warm width {bits}");
-                    assert_eq!(cx.eval_plan.as_ref().unwrap().narrow, bits <= 128);
-                    let mut mixed_want = want.clone();
-                    mixed_want.push(BitVec::zero(Width::W512));
-                    assert_eq!(
-                        cx.eval(&mixed, &env).unwrap(),
-                        mixed_want,
-                        "mixed width {bits}"
-                    );
-                    assert_eq!(
-                        cx.eval(&mixed, &env).unwrap(),
-                        mixed_want,
-                        "warm mixed width {bits}"
-                    );
-                    if !fallback.is_empty() {
-                        let want = interpreted(&mut cx, &fallback, &env);
-                        assert_eq!(cx.eval(&fallback, &env).unwrap(), want);
-                        assert!(!cx.eval_plan.as_ref().unwrap().narrow);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn evaluation_plans_refresh_inputs_roots_and_context_generations() {
-        let mut cx = Context::new();
-        let x = cx.symbol("x", Width::W8).unwrap();
-        let y = cx.symbol("y", Width::W8).unwrap();
-        let sum = cx.add(x, y).unwrap();
-        let env = |a, b| {
-            FnEnv(move |k: &SymbolKey, w| {
-                Some(BitVec::wrapping_from_u64(
-                    w,
-                    if k == &SymbolKey::from("x") { a } else { b },
-                ))
-            })
-        };
-        assert_eq!(
-            cx.eval(&[sum, x, sum], &env(2, 3))
-                .unwrap()
-                .iter()
-                .map(BitVec::to_u64)
-                .collect::<Vec<_>>(),
-            vec![Some(5), Some(2), Some(5)]
-        );
-        assert_eq!(
-            cx.eval(&[sum, x, sum], &env(7, 9)).unwrap()[0].to_u64(),
-            Some(16)
-        );
-        assert!(
-            cx.eval(&[sum, x, sum], &FnEnv(|_: &SymbolKey, _| None))
-                .is_err()
-        );
-        assert!(matches!(
-            cx.eval(
-                &[sum, x, sum],
-                &FnEnv(|_: &SymbolKey, _| Some(BitVec::zero(Width::W16)))
-            ),
-            Err(Error::EnvWidth { .. })
-        ));
-        assert_eq!(
-            cx.eval(&[sum, x, sum], &env(1, 4)).unwrap()[0].to_u64(),
-            Some(5)
-        );
-        assert_eq!(cx.eval(&[y, sum], &env(1, 4)).unwrap()[0].to_u64(), Some(4));
-        assert!(cx.eval(&[], &env(1, 4)).unwrap().is_empty());
-        cx.clear();
-        let x2 = cx.symbol("x", Width::W8).unwrap();
-        let y2 = cx.symbol("y", Width::W8).unwrap();
-        let product = cx.bin(BinOp::Mul, x2, y2).unwrap();
-        assert_eq!(product.index(), sum.index());
-        assert!(matches!(cx.eval(&[sum], &env(2, 3)), Err(Error::StaleExpr)));
-        assert_eq!(
-            cx.eval(&[product], &env(2, 3)).unwrap()[0].to_u64(),
-            Some(6)
-        );
-    }
-
-    #[test]
-    fn sparse_evaluation_plans_only_store_reachable_values_and_read_shared_symbols_once() {
-        let mut cx = Context::new();
-        let x = cx.symbol("x", Width::W64).unwrap();
-        let y = cx.symbol("y", Width::W64).unwrap();
-        let sum = cx.add(x, y).unwrap();
-        for i in 0..10_000 {
-            cx.symbol(SymbolKey::U64(i), Width::W512).unwrap();
-        }
-        let reads = std::cell::RefCell::new(Vec::new());
-        let env = FnEnv(|key: &SymbolKey, w| {
-            reads.borrow_mut().push(key.clone());
-            Some(BitVec::one(w))
-        });
-        let want_order = cx
-            .post_order(&[sum, x, sum])
-            .unwrap()
-            .into_iter()
-            .filter_map(|e| cx.symbol_id(e).unwrap())
-            .map(|s| cx.symbol_key(s).unwrap().clone())
-            .collect::<Vec<_>>();
-        for _ in 0..2 {
-            reads.borrow_mut().clear();
-            cx.eval(&[sum, x, sum], &env).unwrap();
-            assert_eq!(*reads.borrow(), want_order);
-            let plan = cx.eval_plan.as_ref().unwrap();
-            assert_eq!(plan.instructions.len(), 3);
-            assert_eq!(plan.words.len(), 3);
-            assert!(plan.values.is_empty());
-        }
-    }
-
-    #[test]
-    fn mixed_evaluation_plans_only_materialize_values_needed_by_fallbacks() {
-        let mut cx = Context::new();
-        let x = cx.symbol("x", Width::W64).unwrap();
-        let one = cx.one(Width::W64).unwrap();
-        let mut root = x;
-        for _ in 0..1000 {
-            root = cx.add(root, one).unwrap();
-        }
-        let wide = cx.zero(Width::W512).unwrap();
-        let reads = std::cell::Cell::new(0);
-        let env = FnEnv(|_: &SymbolKey, w| {
-            reads.set(reads.get() + 1);
-            Some(BitVec::one(w))
-        });
-        let expected = BitVec::from_u64(Width::W64, 1001).unwrap();
-        for _ in 0..2 {
-            let values = cx.eval(&[root, wide, root], &env).unwrap();
-            assert_eq!(values, [expected, BitVec::zero(Width::W512), expected]);
-            let plan = cx.eval_plan.as_ref().unwrap();
-            // The independent wide root must not require a BitVec for every narrow node.
-            assert_eq!(plan.values.len(), 1);
-        }
-        assert_eq!(reads.get(), 2);
-        assert!(matches!(
-            cx.eval(&[root, wide, root], &FnEnv(|_: &SymbolKey, _| None)),
-            Err(Error::UnboundSymbol { .. })
-        ));
-        assert!(matches!(
-            cx.eval(
-                &[root, wide, root],
-                &FnEnv(|_: &SymbolKey, _| Some(BitVec::one(Width::W128)))
-            ),
-            Err(Error::EnvWidth { .. })
-        ));
-        assert_eq!(
-            cx.eval(&[root, wide, root], &env).unwrap()[0].to_u64(),
-            Some(1001)
-        );
-        assert_eq!(cx.eval(&[root], &env).unwrap()[0].to_u64(), Some(1001));
-        assert!(cx.eval_plan.as_ref().unwrap().narrow);
-    }
-
-    #[test]
-    fn mixed_evaluation_plans_cross_width_and_kernel_boundaries() {
-        for bits in [129, 192, 255, 256, 511, 512] {
-            let w = Width::new(bits).unwrap();
-            let mut cx = Context::new();
-            let x = cx.symbol("x", w).unwrap();
-            let y = cx.symbol("y", Width::W64).unwrap();
-            let lo = cx.extract(x, 0, Width::W64).unwrap();
-            let hi = cx.extract(x, bits - 64, Width::W64).unwrap();
-            let sum = cx.add(lo, y).unwrap();
-            let extended = cx.sext(sum, w).unwrap();
-            let wide = cx.add(x, extended).unwrap();
-            let predicate = cx.cmp(crate::CmpOpExt::Slt, x, wide).unwrap();
-            let selected = cx.select(predicate, sum, hi).unwrap();
-            let wide_selected = cx.select(predicate, wide, extended).unwrap();
-            let truncated = cx.extract(wide_selected, bits - 64, Width::W64).unwrap();
-            let round_trip = cx.add(truncated, selected).unwrap();
-            let lhs = cx.concat(hi, lo).unwrap();
-            let rhs = cx.sext(sum, Width::W128).unwrap();
-            let mut roots = vec![sum, wide, predicate, selected, wide_selected, round_trip];
-            for op in [BinOp::UMulHi, BinOp::SMulHi] {
-                let product = cx.bin(op, lhs, rhs).unwrap();
-                let resumed = cx.add(product, lhs).unwrap();
-                roots.extend([product, resumed]);
-            }
-            let roots2 = roots
-                .iter()
-                .rev()
-                .copied()
-                .chain([round_trip, sum])
-                .collect::<Vec<_>>();
-            for value in [
-                BitVec::zero(w),
-                BitVec::one(w),
-                BitVec::ones(w),
-                BitVec::smin(w),
-                BitVec::wrapping_from_limbs(w, &[0x0123_4567_89ab_cdef; 8]),
-            ] {
-                let env = [
-                    (SymbolKey::from("x"), value),
-                    (
-                        SymbolKey::from("y"),
-                        BitVec::wrapping_from_u64(Width::W64, value.limbs()[0]),
-                    ),
-                ];
-                for roots in [&roots, &roots, &roots2, &roots2] {
-                    let want = interpreted(&mut cx, roots, &env[..]);
-                    assert_eq!(cx.eval(roots, &env[..]).unwrap(), want, "width {bits}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn mixed_evaluation_plans_cross_floating_point_boundaries() {
-        use crate::fp::{FpCmpOp, FpFormat, FpOp, RoundingMode};
-        for format in [FpFormat::F32, FpFormat::F64, FpFormat::F128] {
-            let mut cx = Context::new();
-            let x = cx.symbol("x", Width::W64).unwrap();
-            let y = cx.symbol("y", format.width()).unwrap();
-            let one = cx.one(Width::W64).unwrap();
-            let incremented = cx.add(x, one).unwrap();
-            let f = cx
-                .fp(FpOp::FromUInt(RoundingMode::Rne), format, &[incremented])
-                .unwrap();
-            let fsum = cx
-                .fp(FpOp::Add(RoundingMode::Rne), format, &[f, y])
-                .unwrap();
-            let fma = cx
-                .fp(FpOp::Fma(RoundingMode::Rne), format, &[f, y, fsum])
-                .unwrap();
-            let converted = cx
-                .fp(
-                    FpOp::Convert {
-                        to: FpFormat::F32,
-                        rm: RoundingMode::Rne,
-                    },
-                    format,
-                    &[fma],
-                )
-                .unwrap();
-            let raw_bits = cx.extract(converted, 0, Width::W8).unwrap();
-            let resumed = cx.add(raw_bits, raw_bits).unwrap();
-            let integer = cx
-                .fp(FpOp::ToUInt(RoundingMode::Rtz, Width::W64), format, &[fsum])
-                .unwrap();
-            let predicate = cx.fp_cmp(format, FpCmpOp::Lt, y, f).unwrap();
-            let selected = cx.select(predicate, integer, incremented).unwrap();
-            let result = cx.add(selected, one).unwrap();
-            let roots = [
-                incremented,
-                fsum,
-                fma,
-                converted,
-                resumed,
-                integer,
-                predicate,
-                result,
-            ];
-            for fv in [
-                format.zero(false),
-                format.zero(true),
-                format.inf(false),
-                format.nan(),
-                format.from_uint(
-                    RoundingMode::Rne,
-                    &BitVec::from_u64(Width::W64, 17).unwrap(),
-                ),
-            ] {
-                let env = [
-                    (
-                        SymbolKey::from("x"),
-                        BitVec::from_u64(Width::W64, 42).unwrap(),
-                    ),
-                    (SymbolKey::from("y"), fv),
-                ];
-                let want = interpreted(&mut cx, &roots, &env[..]);
-                for _ in 0..2 {
-                    assert_eq!(cx.eval(&roots, &env[..]).unwrap(), want, "{format:?}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn mixed_evaluation_plans_cross_extension_boundaries() {
-        use crate::ext::{ExtOp, ExtSig, Registry};
-        struct WidePair;
-        impl ExtOp for WidePair {
-            fn name(&self) -> &str {
-                "test.widepair"
-            }
-            fn signature(&self, args: &[Width]) -> Result<ExtSig, String> {
-                match args {
-                    [w] => Ok(ExtSig::new(&[("wide", Width::W512), ("inverted", *w)])),
-                    _ => Err("one argument".into()),
-                }
-            }
-            fn eval(&self, args: &[BitVec], out: &mut [BitVec]) {
-                out[0] = args[0].zext(Width::W512).unwrap();
-                out[1] = BitVec::apply_un(UnOp::Not, &args[0]).unwrap();
-            }
-        }
-        let registry = std::sync::Arc::new(Registry::builder().register(WidePair).unwrap().build());
-        let op = registry.id("test.widepair").unwrap();
-        let mut cx = Context::with_registry(crate::ContextConfig::default(), registry);
-        let x = cx.symbol("x", Width::W64).unwrap();
-        let one = cx.one(Width::W64).unwrap();
-        let incremented = cx.add(x, one).unwrap();
-        let outputs = cx.ext(op, &[incremented]).unwrap();
-        let low = cx.extract(outputs[0], 0, Width::W64).unwrap();
-        let sum = cx.add(low, outputs[1]).unwrap();
-        let again = cx.ext(op, &[sum]).unwrap();
-        let roots = [incremented, outputs[0], outputs[1], sum, again[0], again[1]];
-        for value in [0, 1, u64::MAX, 0x0123_4567_89ab_cdef] {
-            let env = [(
-                SymbolKey::from("x"),
-                BitVec::from_u64(Width::W64, value).unwrap(),
-            )];
-            let want = interpreted(&mut cx, &roots, &env[..]);
-            for _ in 0..2 {
-                assert_eq!(cx.eval(&roots, &env[..]).unwrap(), want);
-            }
-        }
-    }
-}
-
 /// A concrete array value: a default element for all unmentioned indices, plus a finite
 /// map of overrides at specific indices.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1815,5 +1206,614 @@ impl Substitution {
             cx.id(p)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+    use crate::{BinOp, UnOp};
+
+    fn interpreted(cx: &mut Context, roots: &[Expr], env: &(impl Env + ?Sized)) -> Vec<BitVec> {
+        let ids = cx.ids(roots).unwrap();
+        let mut values = IdMap::default();
+        for id in cx.post_order_ids(&ids) {
+            let v = cx
+                .eval_node(id, |i| values[&i], |k, w| env.value(k, w))
+                .unwrap();
+            values.insert(id, v);
+        }
+        ids.iter().map(|i| values[i]).collect()
+    }
+
+    #[test]
+    fn many_array_bindings_preserve_first_match_and_missing_defaults() -> Result<(), Error> {
+        let w = Width::W8;
+        let mut cx = Context::new();
+        let k = cx.constant_u64(w, 0)?;
+        let mut roots = Vec::new();
+        let mut model = Vec::new();
+        let mut expected = Vec::new();
+        let word = |x| BitVec::wrapping_from_u64(w, x);
+        for id in 0..96 {
+            let key = SymbolKey::U64(id);
+            let a = cx.array_symbol(key.clone(), w, w)?;
+            roots.push(cx.array_select(a, k)?);
+            if id == 23 {
+                expected.push(word(0));
+            } else {
+                model.push((key, ConcreteArray::constant(w, word(id))));
+                expected.push(word(id));
+            }
+        }
+        let env: &[(SymbolKey, BitVec)] = &[];
+        assert_eq!(cx.eval_with_arrays(&roots, env, &model)?, expected);
+        model.insert(
+            13,
+            (SymbolKey::U64(13), ConcreteArray::constant(w, word(201))),
+        );
+        expected[13] = word(201);
+        assert_eq!(cx.eval_with_arrays(&roots, env, &model)?, expected);
+        model.reverse();
+        expected[13] = word(13);
+        assert_eq!(cx.eval_with_arrays(&roots, env, &model)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_writes_match_every_two_bit_table() -> Result<(), Error> {
+        let w = Width::new(2)?;
+        let keys = [0, 1, 2, 3].map(|i| BitVec::wrapping_from_u64(w, i));
+        let bits = [BitVec::from_bool(false), BitVec::from_bool(true)];
+        let mut updates = vec![None];
+        for k in &keys {
+            for v in &bits {
+                updates.push(Some((k, v)));
+            }
+        }
+        let mut cases = Vec::new();
+        for default in bits {
+            for mask in 0..16 {
+                let mut a = ConcreteArray::constant(w, default);
+                for (i, k) in keys.iter().enumerate() {
+                    let v = bits[(mask >> i) & 1];
+                    if v != default || i % 2 == 0 {
+                        a.entries.insert(*k, v);
+                    }
+                }
+                for &update in &updates {
+                    let expected = match update {
+                        Some((k, v)) => a.store(*k, *v),
+                        None => a.clone(),
+                    };
+                    cases.push((a.clone(), update, keys.map(|k| expected.get(&k))));
+                }
+            }
+        }
+        for (a, left, x) in &cases {
+            for (b, right, y) in &cases {
+                assert_eq!(a.equal_after(b, left.as_slice(), right.as_slice()), x == y);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_stores_coalesce_aliases_and_flush_at_capacity() {
+        let word = |x| BitVec::wrapping_from_u64(Width::W8, x);
+        let mut expected = ConcreteArray::constant(Width::W8, word(0));
+        for k in 0..128 {
+            expected.set(word(k), word(1));
+        }
+        let original = ArrayVersion::new(expected.clone());
+        let mut branch = original.clone();
+        let mut words = IdMap::default();
+        for i in 0..(2 * DEFERRED + 2) as u32 {
+            // Consecutive pairs alias, and every second write restores
+            // the default, masking a non-default entry of the base.
+            let k = word(u64::from(i / 2));
+            let v = word(if i % 2 == 0 { 2 } else { 0 });
+            words.insert(i, k);
+            words.insert(100 + i, v);
+            branch.store(&words, i, 100 + i);
+            expected.set(k, v);
+            let shared = i < 2 * DEFERRED as u32;
+            assert_eq!(Rc::ptr_eq(&branch.base, &original.base), shared);
+            assert_eq!(branch.get(&words, &k), v);
+            assert_eq!(original.get(&words, &k), word(1));
+            let changes = branch.pending(&words);
+            assert!(branch.base.equal_after(&expected, &changes, &[]));
+            assert!(!branch.base.equal_after(&original.base, &changes, &[]));
+            assert_eq!(branch.clone().finish(&words), expected);
+        }
+    }
+
+    #[test]
+    fn deferred_stores_survive_choices_reads_and_later_writes() -> Result<(), Error> {
+        let mut cx = Context::new();
+        let w = Width::W8;
+        let a = cx.array_symbol("a", w, w)?;
+        let i = cx.symbol("i", w)?;
+        let j = cx.symbol("j", w)?;
+        let cond = cx.symbol("cond", Width::W1)?;
+        let zero = cx.constant_u64(w, 0)?;
+        let one = cx.constant_u64(w, 1)?;
+        let two = cx.constant_u64(w, 2)?;
+        let left = cx.array_store(a, i, zero)?;
+        let right = cx.array_store(a, j, one)?;
+        let choose = cx.array_ite(cond, left, right)?;
+        let next = cx.array_store(choose, j, two)?;
+        let read = cx.array_select(choose, i)?;
+        let compare = cx.array_eq(next, right)?;
+        let aliased = cx.array_eq(left, right)?;
+        let word = |x| BitVec::wrapping_from_u64(w, x);
+        let mut base = ConcreteArray::constant(w, word(0));
+        for k in 0..128 {
+            base.entries.insert(word(k), word(1));
+        }
+        let arrays = [(SymbolKey::from("a"), base.clone())];
+        for j in [3, 5, 200] {
+            for c in [false, true] {
+                let env = [
+                    (SymbolKey::from("cond"), BitVec::from_bool(c)),
+                    (SymbolKey::from("i"), word(3)),
+                    (SymbolKey::from("j"), word(j)),
+                ];
+                let l = base.store(word(3), word(0));
+                let r = base.store(word(j), word(1));
+                let chosen = if c { &l } else { &r };
+                let expected = chosen.store(word(j), word(2));
+                assert_eq!(cx.eval_array(choose, &env[..], &arrays)?, *chosen);
+                assert_eq!(cx.eval_array(next, &env[..], &arrays)?, expected);
+                assert_eq!(
+                    cx.eval_with_arrays(&[read, compare, aliased], &env[..], &arrays)?,
+                    [
+                        chosen.get(&word(3)),
+                        BitVec::from_bool(false),
+                        BitVec::from_bool(false)
+                    ]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn array_schedules_refresh_bindings_and_clear_reused_indices() -> Result<(), Error> {
+        let mut cx = Context::new();
+        let w = Width::W8;
+        let env: &[(SymbolKey, BitVec)] = &[];
+        for name in ["x", "z"] {
+            let a = cx.array_symbol(name, w, w)?;
+            let k = cx.zero(w)?;
+            let v = cx.array_select(a, k)?;
+            for byte in [5, 8] {
+                let value = BitVec::wrapping_from_u64(w, byte);
+                let arrays = [(SymbolKey::from(name), ConcreteArray::constant(w, value))];
+                assert_eq!(cx.eval_with_arrays(&[v], env, &arrays)?, [value]);
+                assert!(cx.eval_plan.as_ref().unwrap().arrays.is_some());
+            }
+            assert_eq!(cx.eval(&[k], env)?, [BitVec::zero(w)]);
+            assert_eq!(cx.eval_with_arrays(&[v], env, &[])?, [BitVec::zero(w)]);
+            cx.clear();
+            assert!(cx.eval_plan.as_ref().unwrap().arrays.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stopped_array_replay_exposes_no_partial_values() -> Result<(), Error> {
+        use crate::engine::{Clock, Deadline};
+        use core::cell::Cell;
+        struct Counter(Cell<u64>);
+        impl Clock for Counter {
+            fn now_ticks(&self) -> u64 {
+                self.0.set(self.0.get() + 1);
+                self.0.get()
+            }
+        }
+        let clock = Counter(Cell::new(0));
+        let mut cx = Context::new();
+        let base = cx.array_symbol("a", Width::W8, Width::W1)?;
+        let mut writes = base;
+        let v = cx.bool(true)?;
+        for i in 0..64 {
+            let at = cx.constant_u64(Width::W8, i)?;
+            writes = cx.array_store(writes, at, v)?;
+        }
+        let eq = cx.array_eq(base, writes)?;
+        // First pass records last uses. Stop partway through actual stores.
+        let deadline = Deadline::new(&clock, 175).with_check_every(1);
+        let empty: &[(SymbolKey, BitVec)] = &[];
+        assert!(
+            cx.eval_with_arrays_until(&[eq], empty, &[], Some(deadline))?
+                .is_none()
+        );
+        assert_eq!(
+            cx.eval_with_arrays(&[eq], empty, &[])?,
+            [BitVec::from_bool(false)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn evaluation_plans_agree_with_interpretation_at_width_boundaries() {
+        for bits in [1, 7, 8, 31, 63, 64, 65, 127, 128, 129, 512] {
+            let w = Width::new(bits).unwrap();
+            let mut cx = Context::new();
+            let a = cx.symbol("a", w).unwrap();
+            let b = cx.symbol("b", w).unwrap();
+            let c = cx.symbol("c", Width::W1).unwrap();
+            let mut roots = vec![a, cx.select(c, a, b).unwrap()];
+            let mut fallback = Vec::new();
+            for op in OpCode::ALL {
+                if let Some(u) = op.as_un() {
+                    if u != UnOp::Bswap || bits % 8 == 0 {
+                        roots.push(cx.un(u, a).unwrap());
+                    }
+                } else if let Some(bin) = op.as_bin() {
+                    let e = cx.bin(bin, a, b).unwrap();
+                    if bits > 64 && matches!(bin, BinOp::UMulHi | BinOp::SMulHi) {
+                        fallback.push(e);
+                    } else {
+                        roots.push(e);
+                    }
+                } else if let Some(cmp) = op.as_cmp() {
+                    roots.push(cx.cmp(cmp, a, b).unwrap());
+                }
+            }
+            if bits > 1 {
+                let half = Width::new(bits / 2).unwrap();
+                let low = cx.extract(a, 0, half).unwrap();
+                let high = cx
+                    .extract(b, bits / 2, Width::new(bits - bits / 2).unwrap())
+                    .unwrap();
+                roots.extend([
+                    low,
+                    high,
+                    cx.concat(high, low).unwrap(),
+                    cx.zext(low, w).unwrap(),
+                    cx.sext(low, w).unwrap(),
+                ]);
+            }
+            let wide = cx.zero(Width::W512).unwrap();
+            let mut mixed = roots.clone();
+            mixed.push(wide);
+            let points = [
+                BitVec::zero(w),
+                BitVec::one(w),
+                BitVec::ones(w),
+                BitVec::smin(w),
+                BitVec::wrapping_from_limbs(w, &[0xaaaa_aaaa_aaaa_aaaa; 8]),
+            ];
+            for (i, &av) in points.iter().enumerate() {
+                for (j, &bv) in points.iter().enumerate() {
+                    let env: HashMap<_, _> = [
+                        (SymbolKey::from("a"), av),
+                        (SymbolKey::from("b"), bv),
+                        (SymbolKey::from("c"), BitVec::from_bool((i + j) % 2 == 0)),
+                    ]
+                    .into_iter()
+                    .collect();
+                    let want = interpreted(&mut cx, &roots, &env);
+                    assert_eq!(cx.eval(&roots, &env).unwrap(), want, "width {bits}");
+                    assert_eq!(cx.eval(&roots, &env).unwrap(), want, "warm width {bits}");
+                    assert_eq!(cx.eval_plan.as_ref().unwrap().narrow, bits <= 128);
+                    let mut mixed_want = want.clone();
+                    mixed_want.push(BitVec::zero(Width::W512));
+                    assert_eq!(
+                        cx.eval(&mixed, &env).unwrap(),
+                        mixed_want,
+                        "mixed width {bits}"
+                    );
+                    assert_eq!(
+                        cx.eval(&mixed, &env).unwrap(),
+                        mixed_want,
+                        "warm mixed width {bits}"
+                    );
+                    if !fallback.is_empty() {
+                        let want = interpreted(&mut cx, &fallback, &env);
+                        assert_eq!(cx.eval(&fallback, &env).unwrap(), want);
+                        assert!(!cx.eval_plan.as_ref().unwrap().narrow);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn evaluation_plans_refresh_inputs_roots_and_context_generations() {
+        let mut cx = Context::new();
+        let x = cx.symbol("x", Width::W8).unwrap();
+        let y = cx.symbol("y", Width::W8).unwrap();
+        let sum = cx.add(x, y).unwrap();
+        let env = |a, b| {
+            FnEnv(move |k: &SymbolKey, w| {
+                Some(BitVec::wrapping_from_u64(
+                    w,
+                    if k == &SymbolKey::from("x") { a } else { b },
+                ))
+            })
+        };
+        assert_eq!(
+            cx.eval(&[sum, x, sum], &env(2, 3))
+                .unwrap()
+                .iter()
+                .map(BitVec::to_u64)
+                .collect::<Vec<_>>(),
+            vec![Some(5), Some(2), Some(5)]
+        );
+        assert_eq!(
+            cx.eval(&[sum, x, sum], &env(7, 9)).unwrap()[0].to_u64(),
+            Some(16)
+        );
+        assert!(
+            cx.eval(&[sum, x, sum], &FnEnv(|_: &SymbolKey, _| None))
+                .is_err()
+        );
+        assert!(matches!(
+            cx.eval(
+                &[sum, x, sum],
+                &FnEnv(|_: &SymbolKey, _| Some(BitVec::zero(Width::W16)))
+            ),
+            Err(Error::EnvWidth { .. })
+        ));
+        assert_eq!(
+            cx.eval(&[sum, x, sum], &env(1, 4)).unwrap()[0].to_u64(),
+            Some(5)
+        );
+        assert_eq!(cx.eval(&[y, sum], &env(1, 4)).unwrap()[0].to_u64(), Some(4));
+        assert!(cx.eval(&[], &env(1, 4)).unwrap().is_empty());
+        cx.clear();
+        let x2 = cx.symbol("x", Width::W8).unwrap();
+        let y2 = cx.symbol("y", Width::W8).unwrap();
+        let product = cx.bin(BinOp::Mul, x2, y2).unwrap();
+        assert_eq!(product.index(), sum.index());
+        assert!(matches!(cx.eval(&[sum], &env(2, 3)), Err(Error::StaleExpr)));
+        assert_eq!(
+            cx.eval(&[product], &env(2, 3)).unwrap()[0].to_u64(),
+            Some(6)
+        );
+    }
+
+    #[test]
+    fn sparse_evaluation_plans_only_store_reachable_values_and_read_shared_symbols_once() {
+        let mut cx = Context::new();
+        let x = cx.symbol("x", Width::W64).unwrap();
+        let y = cx.symbol("y", Width::W64).unwrap();
+        let sum = cx.add(x, y).unwrap();
+        for i in 0..10_000 {
+            cx.symbol(SymbolKey::U64(i), Width::W512).unwrap();
+        }
+        let reads = std::cell::RefCell::new(Vec::new());
+        let env = FnEnv(|key: &SymbolKey, w| {
+            reads.borrow_mut().push(key.clone());
+            Some(BitVec::one(w))
+        });
+        let want_order = cx
+            .post_order(&[sum, x, sum])
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| cx.symbol_id(e).unwrap())
+            .map(|s| cx.symbol_key(s).unwrap().clone())
+            .collect::<Vec<_>>();
+        for _ in 0..2 {
+            reads.borrow_mut().clear();
+            cx.eval(&[sum, x, sum], &env).unwrap();
+            assert_eq!(*reads.borrow(), want_order);
+            let plan = cx.eval_plan.as_ref().unwrap();
+            assert_eq!(plan.instructions.len(), 3);
+            assert_eq!(plan.words.len(), 3);
+            assert!(plan.values.is_empty());
+        }
+    }
+
+    #[test]
+    fn mixed_evaluation_plans_only_materialize_values_needed_by_fallbacks() {
+        let mut cx = Context::new();
+        let x = cx.symbol("x", Width::W64).unwrap();
+        let one = cx.one(Width::W64).unwrap();
+        let mut root = x;
+        for _ in 0..1000 {
+            root = cx.add(root, one).unwrap();
+        }
+        let wide = cx.zero(Width::W512).unwrap();
+        let reads = std::cell::Cell::new(0);
+        let env = FnEnv(|_: &SymbolKey, w| {
+            reads.set(reads.get() + 1);
+            Some(BitVec::one(w))
+        });
+        let expected = BitVec::from_u64(Width::W64, 1001).unwrap();
+        for _ in 0..2 {
+            let values = cx.eval(&[root, wide, root], &env).unwrap();
+            assert_eq!(values, [expected, BitVec::zero(Width::W512), expected]);
+            let plan = cx.eval_plan.as_ref().unwrap();
+            // The independent wide root must not require a BitVec for every narrow node.
+            assert_eq!(plan.values.len(), 1);
+        }
+        assert_eq!(reads.get(), 2);
+        assert!(matches!(
+            cx.eval(&[root, wide, root], &FnEnv(|_: &SymbolKey, _| None)),
+            Err(Error::UnboundSymbol { .. })
+        ));
+        assert!(matches!(
+            cx.eval(
+                &[root, wide, root],
+                &FnEnv(|_: &SymbolKey, _| Some(BitVec::one(Width::W128)))
+            ),
+            Err(Error::EnvWidth { .. })
+        ));
+        assert_eq!(
+            cx.eval(&[root, wide, root], &env).unwrap()[0].to_u64(),
+            Some(1001)
+        );
+        assert_eq!(cx.eval(&[root], &env).unwrap()[0].to_u64(), Some(1001));
+        assert!(cx.eval_plan.as_ref().unwrap().narrow);
+    }
+
+    #[test]
+    fn mixed_evaluation_plans_cross_width_and_kernel_boundaries() {
+        for bits in [129, 192, 255, 256, 511, 512] {
+            let w = Width::new(bits).unwrap();
+            let mut cx = Context::new();
+            let x = cx.symbol("x", w).unwrap();
+            let y = cx.symbol("y", Width::W64).unwrap();
+            let lo = cx.extract(x, 0, Width::W64).unwrap();
+            let hi = cx.extract(x, bits - 64, Width::W64).unwrap();
+            let sum = cx.add(lo, y).unwrap();
+            let extended = cx.sext(sum, w).unwrap();
+            let wide = cx.add(x, extended).unwrap();
+            let predicate = cx.cmp(crate::CmpOpExt::Slt, x, wide).unwrap();
+            let selected = cx.select(predicate, sum, hi).unwrap();
+            let wide_selected = cx.select(predicate, wide, extended).unwrap();
+            let truncated = cx.extract(wide_selected, bits - 64, Width::W64).unwrap();
+            let round_trip = cx.add(truncated, selected).unwrap();
+            let lhs = cx.concat(hi, lo).unwrap();
+            let rhs = cx.sext(sum, Width::W128).unwrap();
+            let mut roots = vec![sum, wide, predicate, selected, wide_selected, round_trip];
+            for op in [BinOp::UMulHi, BinOp::SMulHi] {
+                let product = cx.bin(op, lhs, rhs).unwrap();
+                let resumed = cx.add(product, lhs).unwrap();
+                roots.extend([product, resumed]);
+            }
+            let roots2 = roots
+                .iter()
+                .rev()
+                .copied()
+                .chain([round_trip, sum])
+                .collect::<Vec<_>>();
+            for value in [
+                BitVec::zero(w),
+                BitVec::one(w),
+                BitVec::ones(w),
+                BitVec::smin(w),
+                BitVec::wrapping_from_limbs(w, &[0x0123_4567_89ab_cdef; 8]),
+            ] {
+                let env = [
+                    (SymbolKey::from("x"), value),
+                    (
+                        SymbolKey::from("y"),
+                        BitVec::wrapping_from_u64(Width::W64, value.limbs()[0]),
+                    ),
+                ];
+                for roots in [&roots, &roots, &roots2, &roots2] {
+                    let want = interpreted(&mut cx, roots, &env[..]);
+                    assert_eq!(cx.eval(roots, &env[..]).unwrap(), want, "width {bits}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_evaluation_plans_cross_floating_point_boundaries() {
+        use crate::fp::{FpCmpOp, FpFormat, FpOp, RoundingMode};
+        for format in [FpFormat::F32, FpFormat::F64, FpFormat::F128] {
+            let mut cx = Context::new();
+            let x = cx.symbol("x", Width::W64).unwrap();
+            let y = cx.symbol("y", format.width()).unwrap();
+            let one = cx.one(Width::W64).unwrap();
+            let incremented = cx.add(x, one).unwrap();
+            let f = cx
+                .fp(FpOp::FromUInt(RoundingMode::Rne), format, &[incremented])
+                .unwrap();
+            let fsum = cx
+                .fp(FpOp::Add(RoundingMode::Rne), format, &[f, y])
+                .unwrap();
+            let fma = cx
+                .fp(FpOp::Fma(RoundingMode::Rne), format, &[f, y, fsum])
+                .unwrap();
+            let converted = cx
+                .fp(
+                    FpOp::Convert {
+                        to: FpFormat::F32,
+                        rm: RoundingMode::Rne,
+                    },
+                    format,
+                    &[fma],
+                )
+                .unwrap();
+            let raw_bits = cx.extract(converted, 0, Width::W8).unwrap();
+            let resumed = cx.add(raw_bits, raw_bits).unwrap();
+            let integer = cx
+                .fp(FpOp::ToUInt(RoundingMode::Rtz, Width::W64), format, &[fsum])
+                .unwrap();
+            let predicate = cx.fp_cmp(format, FpCmpOp::Lt, y, f).unwrap();
+            let selected = cx.select(predicate, integer, incremented).unwrap();
+            let result = cx.add(selected, one).unwrap();
+            let roots = [
+                incremented,
+                fsum,
+                fma,
+                converted,
+                resumed,
+                integer,
+                predicate,
+                result,
+            ];
+            for fv in [
+                format.zero(false),
+                format.zero(true),
+                format.inf(false),
+                format.nan(),
+                format.from_uint(
+                    RoundingMode::Rne,
+                    &BitVec::from_u64(Width::W64, 17).unwrap(),
+                ),
+            ] {
+                let env = [
+                    (
+                        SymbolKey::from("x"),
+                        BitVec::from_u64(Width::W64, 42).unwrap(),
+                    ),
+                    (SymbolKey::from("y"), fv),
+                ];
+                let want = interpreted(&mut cx, &roots, &env[..]);
+                for _ in 0..2 {
+                    assert_eq!(cx.eval(&roots, &env[..]).unwrap(), want, "{format:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_evaluation_plans_cross_extension_boundaries() {
+        use crate::ext::{ExtOp, ExtSig, Registry};
+        struct WidePair;
+        impl ExtOp for WidePair {
+            fn name(&self) -> &str {
+                "test.widepair"
+            }
+            fn signature(&self, args: &[Width]) -> Result<ExtSig, String> {
+                match args {
+                    [w] => Ok(ExtSig::new(&[("wide", Width::W512), ("inverted", *w)])),
+                    _ => Err("one argument".into()),
+                }
+            }
+            fn eval(&self, args: &[BitVec], out: &mut [BitVec]) {
+                out[0] = args[0].zext(Width::W512).unwrap();
+                out[1] = BitVec::apply_un(UnOp::Not, &args[0]).unwrap();
+            }
+        }
+        let registry = std::sync::Arc::new(Registry::builder().register(WidePair).unwrap().build());
+        let op = registry.id("test.widepair").unwrap();
+        let mut cx = Context::with_registry(crate::ContextConfig::default(), registry);
+        let x = cx.symbol("x", Width::W64).unwrap();
+        let one = cx.one(Width::W64).unwrap();
+        let incremented = cx.add(x, one).unwrap();
+        let outputs = cx.ext(op, &[incremented]).unwrap();
+        let low = cx.extract(outputs[0], 0, Width::W64).unwrap();
+        let sum = cx.add(low, outputs[1]).unwrap();
+        let again = cx.ext(op, &[sum]).unwrap();
+        let roots = [incremented, outputs[0], outputs[1], sum, again[0], again[1]];
+        for value in [0, 1, u64::MAX, 0x0123_4567_89ab_cdef] {
+            let env = [(
+                SymbolKey::from("x"),
+                BitVec::from_u64(Width::W64, value).unwrap(),
+            )];
+            let want = interpreted(&mut cx, &roots, &env[..]);
+            for _ in 0..2 {
+                assert_eq!(cx.eval(&roots, &env[..]).unwrap(), want);
+            }
+        }
     }
 }
