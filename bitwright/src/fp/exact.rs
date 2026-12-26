@@ -88,6 +88,18 @@ impl Rational {
         }
     }
 
+    /// From magnitudes in 64-bit limbs, lowest first. The denominator is not zero.
+    #[cfg(feature = "prove")]
+    pub(crate) fn from_limbs(negative: bool, num: &[u64], den: &[u64]) -> Self {
+        Self::new(negative, Wide::from_limbs(num), Wide::from_limbs(den))
+    }
+
+    /// The sign, and the magnitudes of numerator and denominator.
+    #[cfg(feature = "prove")]
+    pub(crate) fn limbs(&self) -> (bool, [u64; 20], [u64; 20]) {
+        (self.negative, words(self.num), words(self.den))
+    }
+
     pub(crate) fn decimal(s: &str) -> Option<Self> {
         let (whole, frac) = match s.split_once('.') {
             Some(("", _) | (_, "")) => return None,

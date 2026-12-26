@@ -9,9 +9,9 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 mod read;
-mod regular;
+pub(in crate::smtlib) mod regular;
 mod solve;
-mod value;
+pub(in crate::smtlib) mod value;
 
 type Id = usize;
 use value::Word;
@@ -37,7 +37,7 @@ impl Sort {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Value {
+pub(in crate::smtlib) enum Value {
     Bool(bool),
     Int(i128),
     Str(Word),
@@ -45,7 +45,7 @@ enum Value {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Op {
+pub(in crate::smtlib) enum Op {
     Var(usize),
     Const(Value),
     Ite,
@@ -168,6 +168,13 @@ pub(super) struct Theory {
     last: Option<Status>,
     model: Option<Model>,
     assumptions: Vec<String>,
+}
+
+impl Theory {
+    /// The answer to the last check.
+    pub(super) fn last(&self) -> Option<&Status> {
+        self.last.as_ref()
+    }
 }
 
 impl Session<'_> {
@@ -582,7 +589,7 @@ impl Theory {
     }
 }
 
-struct Work<'a> {
+pub(in crate::smtlib) struct Work<'a> {
     limit: u64,
     used: u64,
     deadline: Option<Deadline<'a>>,
@@ -596,6 +603,12 @@ impl<'a> Work<'a> {
             deadline,
         }
     }
+
+    /// Room for so many steps, for a ground evaluation in another session.
+    pub(in crate::smtlib) fn steps(limit: u64) -> Self {
+        Self::new(limit, None)
+    }
+
     fn spend(&mut self, n: usize) -> Result<(), Unknown> {
         if self.deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
             return Err(Unknown::Deadline);

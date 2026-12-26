@@ -852,7 +852,7 @@ impl Cnf {
     }
 
     /// An encoding of nothing yet (see [`extend`](Self::extend)).
-    pub(super) fn empty(keep: bool) -> Cnf {
+    pub(crate) fn empty(keep: bool) -> Cnf {
         Cnf {
             var: Vec::new(),
             clauses: Vec::new(),
@@ -1212,7 +1212,7 @@ impl Cnf {
         self.var == other.var
     }
 
-    pub(super) fn mapped_lit(&self, l: L) -> Option<Lit> {
+    pub(crate) fn mapped_lit(&self, l: L) -> Option<Lit> {
         let &v = self.var.get((l >> 1) as usize)?;
         (v != NONE).then(|| Lit::new(v, l & 1 == 0))
     }

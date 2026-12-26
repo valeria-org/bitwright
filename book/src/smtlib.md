@@ -261,6 +261,52 @@ to check this behavior. The `solve` command prints the whole transcript and
 exits with status 1 if any command failed. A check that returns `unknown`
 counts as a successful command.
 
+### Any mixture of theories
+
+`(set-logic ALL)`, the name of a mixed logic such as `QF_UFDTNIA`, or no logic at all accept
+every theory on this page in one script. Integers and reals have any size there. Sorts nest
+freely: arrays of datatypes, functions of strings, datatypes with parameters, arrays indexed by
+floats. Sorts and functions with parameters (`declare-sort`, `define-sort`, `match`) are read too.
+
+```smt2
+(set-logic ALL)
+(declare-datatypes ((Order 0))
+  (((order (price Int) (count (_ BitVec 8)) (note String)))))
+(declare-const orders (Array Int Order))
+(define-fun cost ((o Order)) Int (* (price o) (bv2nat (count o))))
+(assert (= 1001 (+ (cost (select orders 0)) (cost (select orders 1)))))
+(assert (> (price (select orders 0)) (price (select orders 1)) 1))
+(assert (= (count (select orders 0)) (bvmul #x02 (count (select orders 1)))))
+(assert (str.prefixof "gift" (note (select orders 0))))
+(check-sat)
+(get-value ((select orders 0) (select orders 1)))
+```
+
+The answer is `sat`, for example with prices 4 and 3 and counts 182 and 91.
+
+A session first looks at what a script uses. A script that stays within one of the logics below
+gets the engine of that logic, whatever its `set-logic` says, so `ALL` costs nothing there.
+Anything else goes to one search over all theories. When a later command needs more, the session
+continues on another engine with the same declarations, scopes and names. The same happens when
+the engine of a logic gives up on a check, or in a script that names its logic, when a number
+gets too large for it. A time or work limit covers all engines a check goes through.
+
+What to expect of mixtures:
+
+- `sat` always means that the assertions evaluated to true in the model.
+- A quantifier over `Bool`, `RoundingMode`, short words or a finite datatype is expanded. An
+  asserted `exists` and a denied `forall` get a witness. A script with any other quantifier
+  can be `unsat`, and is `unknown` otherwise.
+- Products of variables are handled by lemmas. A system whose only solutions are irrational is
+  `unknown`.
+- An uninterpreted sort has at least one element. Nothing assumes that there are more.
+- Words have at most 512 bits.
+- Division by zero, `hd` of an empty list and `fp.to_real` of a NaN have some value, the same
+  for the same arguments.
+- If an assertion cannot be read, the session reports an error, and `unknown` in place of a later
+  `sat` as long as the scope of that assertion is open.
+- Numeric optimization and `get-proof` are unsupported.
+
 ### Real values in floating-point scripts
 
 Real literals and constant arithmetic can supply an exact argument to
@@ -299,8 +345,8 @@ numerator and denominator of each intermediate result must fit the
 2 to 11 exponent bits and 2 to 53 significand bits. Comparison constants
 can be fractions with up to 90 bits on each side after reduction, or
 values exactly representable in binary64. These scripts support real
-projections and ground terms. Use an arithmetic logic to declare free
-real variables. Arithmetic on symbolic projections is unsupported.
+projections and ground terms. Use [`ALL`](#any-mixture-of-theories) to declare free
+real variables or to calculate with projections.
 
 ### String sessions
 
@@ -449,7 +495,8 @@ redundant entries.
 ### Arithmetic sessions
 
 Select a logic before declaring variables. The session supports the following
-quantifier-free fragments. Use `reset` to change logic.
+quantifier-free fragments. Use `reset` to change logic, or [`ALL`](#any-mixture-of-theories)
+to combine them with other theories.
 
 | Logic | Variable sort | Typical constraint |
 | --- | --- | --- |
@@ -605,7 +652,8 @@ of vertices. It then subtracts one unit from each strict upper bound.
 This leaves every positive simple cycle nonnegative and exposes a zero
 cycle containing a strict inequality as a contradiction. Dividing a
 witness by the scale gives a rational model. The resulting integer
-weights in both difference logics must fit in `[-2^88, 2^88 - 1]`.
+weights in both difference logics must fit in `[-2^88, 2^88 - 1]`. Larger ones go
+to the [combined search](#any-mixture-of-theories).
 
 When both branches of a Boolean choice limit the same difference,
 Bitwright can use the weaker bound immediately. For example, if
@@ -742,9 +790,10 @@ must pass all original constraints. Failure to find a schedule leaves
 the question open for exact search.
 
 Variables have no fixed word width. Arithmetic uses checked signed
-128-bit numerators and denominators. A term outside the supported
-fragment, an unrepresentable literal or an oversized intermediate can
-produce a command error or `unknown`. Integer search can also reach
+128-bit numerators and denominators. Where they do not fit, the
+[combined search](#any-mixture-of-theories) with numbers of any size gets
+a turn. A term outside the supported fragment can produce a command
+error or `unknown`. Integer search can also reach
 a work limit. A limit never proves infeasibility. Use
 `(get-info :reason-unknown)` after an inconclusive check.
 

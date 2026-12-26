@@ -3,7 +3,7 @@
 
 use super::*;
 mod edits;
-pub(super) use edits::Word;
+pub(in crate::smtlib) use edits::Word;
 use std::fmt::Write;
 
 pub(super) const MAX_WORD: usize = 4_000_000;
@@ -26,7 +26,7 @@ fn escape(s: &str) -> Option<(u32, usize)> {
     (v <= 0x2ffff).then_some((v, used))
 }
 
-pub(super) fn literal(t: &str) -> Option<Word> {
+pub(in crate::smtlib) fn literal(t: &str) -> Option<Word> {
     let mut s = t.strip_prefix('"')?.strip_suffix('"')?;
     let mut word = Vec::new();
     while let Some(&first) = s.as_bytes().first() {
@@ -64,7 +64,7 @@ fn write_chars(s: &mut String, word: &[u32]) {
     }
 }
 
-pub(super) fn quote(word: &[u32]) -> String {
+pub(in crate::smtlib) fn quote(word: &[u32]) -> String {
     let mut s = String::from("\"");
     write_chars(&mut s, word);
     s.push('"');
@@ -344,7 +344,11 @@ impl Terms {
     }
 }
 
-pub(super) fn apply(op: &Op, a: &[&Value], work: &mut Work<'_>) -> Result<Value, Unknown> {
+pub(in crate::smtlib) fn apply(
+    op: &Op,
+    a: &[&Value],
+    work: &mut Work<'_>,
+) -> Result<Value, Unknown> {
     use Op::*;
     use Value::*;
     let x = a[0];

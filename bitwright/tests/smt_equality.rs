@@ -135,14 +135,16 @@ fn scoped_sorts_and_existential_witnesses() -> Result<(), Error> {
 fn an_uninterpreted_index_is_not_known_to_have_more_than_one_value() -> Result<(), Error> {
     // Satisfiable on a singleton. Treating the index as a fixed width
     // word here would give a spurious refutation.
-    let out = run("(declare-sort I 0) (declare-const i I)
+    let script = "(declare-sort I 0) (declare-const i I)
         (assert (= (store ((as const (Array I Bool)) false) i true)
                      ((as const (Array I Bool)) true)))
-        (check-sat)")?;
+        (check-sat)";
+    let out = run(&format!("(set-logic QF_AX) {script}"))?;
     assert!(
         out.contains("constant array with an uninterpreted index sort") && !out.contains("unsat"),
         "{out}"
     );
+    assert_eq!(run(script)?, "unknown\n");
     Ok(())
 }
 

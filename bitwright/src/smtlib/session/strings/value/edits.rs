@@ -12,7 +12,7 @@ const MAX_MATCHES: usize = 8192;
 const MAX_PIECES: usize = 512;
 
 #[derive(Clone, Debug)]
-pub(in super::super) struct Word(Repr);
+pub(in crate::smtlib) struct Word(Repr);
 
 #[derive(Clone, Debug)]
 enum Repr {

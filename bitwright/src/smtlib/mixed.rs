@@ -115,6 +115,9 @@ impl<'s> State<'_, 's> {
         v: Val,
         sort: Sort,
     ) -> Result<Val, Error> {
+        if let (Sort::Term(sort), Val::Term(t)) = (sort, v) {
+            return Ok(Val::Term(self.parts().coerce(t, sort)?));
+        }
         if sort == Sort::Real
             && let Some(t) = &mut self.env.arithmetic
         {

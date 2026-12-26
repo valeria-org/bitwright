@@ -422,7 +422,7 @@ impl Records {
 
     /// The records `roots` read, through the operands of records too, in the order they were
     /// made.
-    pub(super) fn read_by(&self, g: &Aig, roots: impl IntoIterator<Item = L>) -> Vec<u32> {
+    pub(crate) fn read_by(&self, g: &Aig, roots: impl IntoIterator<Item = L>) -> Vec<u32> {
         let mut seen = vec![0u64; g.len().div_ceil(64)];
         let mut found = vec![false; self.list.len()];
         let mut stack: Vec<L> = roots.into_iter().collect();
@@ -450,7 +450,7 @@ impl Records {
     }
 
     /// The operands of records `which`, whose values a candidate has to give.
-    pub(super) fn operands(&self, which: impl IntoIterator<Item = u32>, out: &mut Vec<L>) {
+    pub(crate) fn operands(&self, which: impl IntoIterator<Item = u32>, out: &mut Vec<L>) {
         for k in which {
             let r = &self.list[k as usize];
             out.extend(r.a.iter().chain(&r.b).copied().filter(|&l| l > TRUE));
@@ -460,7 +460,7 @@ impl Records {
     /// Tells each record of `which` that `model` gets wrong something the model breaks, in
     /// clauses for `solver`, and how many records that were. (All of them at once: on 145
     /// queries at 10 s one at a time solves 85, four 86, all 90.)
-    pub(super) fn refine<S: Backend + ?Sized>(
+    pub(crate) fn refine<S: Backend + ?Sized>(
         &mut self,
         g: &mut Aig,
         cnf: &mut Cnf,

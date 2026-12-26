@@ -13,6 +13,9 @@ use crate::{BitVec, SymbolKey, Width};
 #[cfg(feature = "prove")]
 #[path = "arithmetic.rs"]
 pub(super) mod arithmetic;
+#[cfg(feature = "prove")]
+#[path = "combined/mod.rs"]
+pub(super) mod combined;
 #[path = "evaluate.rs"]
 mod evaluate;
 #[path = "fp_relations.rs"]
@@ -615,6 +618,9 @@ pub(super) enum Val {
     Abstract(u32, u32),
     #[cfg(feature = "prove")]
     IntArray(u32),
+    /// A term of the combined theories.
+    #[cfg(feature = "prove")]
+    Term(u32),
 }
 
 /// An array that is not a declared one at a version.
@@ -656,7 +662,7 @@ impl Val {
             | Val::Projection(..)
             | Val::Wide(_) => None,
             #[cfg(feature = "prove")]
-            Val::Arithmetic(_) | Val::Abstract(..) | Val::IntArray(_) => None,
+            Val::Arithmetic(_) | Val::Abstract(..) | Val::IntArray(_) | Val::Term(_) => None,
         }
     }
 }
@@ -668,6 +674,8 @@ enum BoundSort {
     Bv(Width),
     Fp(FpFormat),
     Rm,
+    #[cfg(feature = "prove")]
+    Term(combined::Sort),
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -687,6 +695,9 @@ pub(super) enum Sort {
     Int,
     /// Real variables are available in real and mixed arithmetic sessions.
     Real,
+    /// A sort of the combined theories without expressions.
+    #[cfg(feature = "prove")]
+    Term(combined::Sort),
 }
 
 /// Index and element sorts retain their identities even when their
@@ -838,6 +849,8 @@ impl<'s, V: Copy> Scope<'s, V> {
 pub(super) struct Env {
     #[cfg(feature = "prove")]
     pub(super) arithmetic: Option<Box<arithmetic::Theory>>,
+    #[cfg(feature = "prove")]
+    pub(super) combined: Option<Box<combined::Theory>>,
     /// Declared and defined names, and whether a term has read each so far.
     pub(super) globals: HashMap<String, (Val, bool)>,
     /// Those names in the order they were bound: a scope's are the ones after its start.
@@ -939,6 +952,8 @@ impl Env {
         Env {
             #[cfg(feature = "prove")]
             arithmetic: None,
+            #[cfg(feature = "prove")]
+            combined: None,
             globals: HashMap::new(),
             journal: Vec::new(),
             funs: HashMap::new(),
@@ -1005,6 +1020,8 @@ impl Env {
         EnvMark {
             #[cfg(feature = "prove")]
             arithmetic: self.arithmetic.as_ref().map(|t| t.mark()),
+            #[cfg(feature = "prove")]
+            combined: self.combined.as_ref().map(|t| t.mark()),
             globals: self.journal.len(),
             funs: self.fun_journal.len(),
             calls: self.calls.len(),
@@ -1051,6 +1068,15 @@ impl Env {
                 .forget(mark);
         } else {
             self.arithmetic = None;
+        }
+        #[cfg(feature = "prove")]
+        if let Some(mark) = at.combined {
+            self.combined
+                .as_mut()
+                .expect("combined theories")
+                .forget(mark);
+        } else {
+            self.combined = None;
         }
         for name in self.journal.drain(at.globals..) {
             self.globals.remove(&name);
@@ -1111,6 +1137,8 @@ impl Env {
 pub(super) struct EnvMark {
     #[cfg(feature = "prove")]
     arithmetic: Option<arithmetic::Mark>,
+    #[cfg(feature = "prove")]
+    combined: Option<combined::Mark>,
     globals: usize,
     funs: usize,
     calls: usize,
@@ -1236,6 +1264,13 @@ impl<'a, 's> State<'a, 's> {
         let Some((&head, args)) = k.split_first() else {
             return Err(sx.err(id, "empty command"));
         };
+        #[cfg(feature = "prove")]
+        if self.env.combines()
+            && let Some(name) = sx.sym(head)
+            && self.combined_command(sx, id, name, args)?
+        {
+            return Ok(());
+        }
         match sx.sym(head) {
             Some(
                 "set-logic" | "set-info" | "set-option" | "check-sat" | "get-model" | "get-value"
@@ -1270,7 +1305,10 @@ impl<'a, 's> State<'a, 's> {
                 if self.taken(name) {
                     return Err(sx.err(args[0], "already declared"));
                 }
-                let argument = |sort: Sort, at: u32| {
+                let read = params.iter().chain([&args[2]]);
+                let read = read.map(|&p| Ok((self.sort(sx, p)?, p)));
+                let mut sorts = read.collect::<Result<Vec<_>, Error>>()?;
+                let argument = |(sort, at): (Sort, u32)| {
                     #[cfg(feature = "prove")]
                     if let Some(theory) = &self.env.arithmetic {
                         return if matches!(sort, Sort::Bool | Sort::Free(_))
@@ -1295,11 +1333,11 @@ impl<'a, 's> State<'a, 's> {
                         )),
                     }
                 };
-                let mut sorts = Vec::with_capacity(params.len());
-                for &p in params {
-                    sorts.push(argument(self.sort(sx, p)?, p)?);
-                }
-                let result = argument(self.sort(sx, args[2])?, args[2])?;
+                let result = argument(sorts.pop().expect("the result"))?;
+                let sorts = sorts
+                    .into_iter()
+                    .map(argument)
+                    .collect::<Result<Vec<_>, _>>()?;
                 #[cfg(feature = "prove")]
                 let use_table = self.env.session && self.env.arithmetic.is_none();
                 #[cfg(not(feature = "prove"))]
@@ -1450,6 +1488,8 @@ impl<'a, 's> State<'a, 's> {
                 Sort::Bv(w) => BoundSort::Bv(w),
                 Sort::Fp(f) => BoundSort::Fp(f),
                 Sort::Rm => BoundSort::Rm,
+                #[cfg(feature = "prove")]
+                Sort::Term(sort) => BoundSort::Term(sort),
                 Sort::Rows(_)
                 | Sort::Array(..)
                 | Sort::WideArray(_)
@@ -1491,13 +1531,21 @@ impl<'a, 's> State<'a, 's> {
         {
             return true;
         }
+        #[cfg(feature = "prove")]
+        if self.env.combined.as_ref().is_some_and(|t| t.taken(name)) {
+            return true;
+        }
         self.env.globals.contains_key(name)
             || self.env.funs.contains_key(name)
             || self.env.ufs.contains_key(name)
     }
 
     /// The sort written at `id`, a defined one included.
-    fn sort(&self, sx: &Sx<'s>, id: u32) -> Result<Sort, Error> {
+    fn sort(&mut self, sx: &Sx<'s>, id: u32) -> Result<Sort, Error> {
+        #[cfg(feature = "prove")]
+        if self.env.combines() {
+            return self.combined_sort(sx, id);
+        }
         match sx.sort(id, &self.env.sorts)? {
             Sort::IntArray => {
                 #[cfg(feature = "prove")]
@@ -1905,6 +1953,8 @@ impl<'a, 's> State<'a, 's> {
             };
             let fine = match self.cx.view(e)? {
                 View::Const(v) => !f.test(FpTest::Nan, &v)? || v == f.nan(),
+                #[cfg(feature = "prove")]
+                View::Sym(_) if self.is_combined_float(e, f) => true,
                 View::Sym(_) if self.env.floats.get(&e) == Some(&f) => {
                     let said = self.env.one_nan.contains(&e);
                     if !said {
@@ -1983,6 +2033,10 @@ impl<'a, 's> State<'a, 's> {
     fn declare(&mut self, sx: &Sx<'s>, name_id: u32, sort_id: u32) -> Result<(), Error> {
         let name = sx.name(name_id)?;
         let sort = self.sort(sx, sort_id)?;
+        #[cfg(feature = "prove")]
+        if let Sort::Term(sort) = sort {
+            return self.combined_constant(sx, name_id, name, sort);
+        }
         #[cfg(feature = "prove")]
         if let Some(theory) = &self.env.arithmetic
             && sort != Sort::Bool
@@ -2109,6 +2163,8 @@ impl<'a, 's> State<'a, 's> {
             | Sort::IntArray => {
                 unreachable!("declared above")
             }
+            #[cfg(feature = "prove")]
+            Sort::Term(_) => unreachable!("declared above"),
         };
         let e = self.symbol_of(name, w)?;
         let v = match sort {
@@ -2136,6 +2192,13 @@ impl<'a, 's> State<'a, 's> {
             (Val::WideArray(_, actual), Sort::WideArray(expected)) => actual == expected,
             (Val::Int(_), Sort::Int)
             | (Val::Real(_) | Val::RealKey(_) | Val::Projection(..), Sort::Real) => true,
+            #[cfg(feature = "prove")]
+            (Val::Term(_), Sort::Term(b)) => {
+                let t = self.env.combined.as_ref();
+                t.and_then(|t| t.sort_of(v)).is_some_and(|a| {
+                    a == b || (a, b) == (combined::Sort::Int, combined::Sort::Real)
+                })
+            }
             #[cfg(feature = "prove")]
             (Val::Abstract(_, a), Sort::Free(b)) => a == b,
             #[cfg(feature = "prove")]
@@ -2596,6 +2659,12 @@ impl<'a, 's> State<'a, 's> {
     }
 
     fn literal(&mut self, sx: &Sx<'s>, id: u32, s: &str) -> Result<Val, Error> {
+        #[cfg(feature = "prove")]
+        if self.env.combines()
+            && let Some(v) = self.combined_literal(sx, id, s)?
+        {
+            return Ok(v);
+        }
         let (bits_per, digits) = if let Some(d) = s.strip_prefix("#b") {
             (1u32, d)
         } else if let Some(d) = s.strip_prefix("#x") {
@@ -2724,6 +2793,11 @@ impl<'a, 's> State<'a, 's> {
 
     /// What is wrong with `((_ op i …) t …)` before its operands are read.
     fn check_indexed(&self, sx: &Sx<'s>, id: u32, head: &[u32], args: &[u32]) -> Result<(), Error> {
+        #[cfg(feature = "prove")]
+        if self.env.combines() {
+            // Its indices can be names and long numerals. Each operator checks its own.
+            return Ok(());
+        }
         let x = self.index(sx, id, head)?;
         if !x.is_float() {
             return if args.len() == 1 {
@@ -2749,6 +2823,15 @@ impl<'a, 's> State<'a, 's> {
     /// `((_ op i …) t …)`.
     fn indexed(&mut self, sx: &Sx<'s>, id: u32, args: &[(u32, Val)]) -> Result<Val, Error> {
         let head = sx.list(id).and_then(|k| sx.list(k[0])).unwrap_or_default();
+        #[cfg(feature = "prove")]
+        if self.env.combines() {
+            if head.first().is_some_and(|&h| sx.sym(h) == Some("as")) {
+                return self.combined_qualified(sx, id, head, args);
+            }
+            if let Some(v) = self.combined_indexed(sx, id, head, args)? {
+                return Ok(v);
+            }
+        }
         let x = self.index(sx, id, head)?;
         let (op, nums) = (x.op, &x.nums[..x.len]);
         if x.is_float() {
@@ -2838,6 +2921,12 @@ impl<'a, 's> State<'a, 's> {
                 Err(sx.err(id, "wrong number of operands"))
             }
         };
+        #[cfg(feature = "prove")]
+        if self.env.combines()
+            && let Some(v) = self.combined_apply(sx, id, op, args)?
+        {
+            return Ok(v);
+        }
         if (!self.env.funs.is_empty() || !self.env.ufs.is_empty())
             && args
                 .iter()
@@ -3075,7 +3164,7 @@ impl<'a, 's> State<'a, 's> {
                     Val::Free(..) => 7,
                     Val::Rows(..) => 8,
                     #[cfg(feature = "prove")]
-                    Val::Arithmetic(_) | Val::Abstract(..) | Val::IntArray(_) => {
+                    Val::Arithmetic(_) | Val::Abstract(..) | Val::IntArray(_) | Val::Term(_) => {
                         unreachable!("handled with the integer operators")
                     }
                 };
@@ -3442,6 +3531,13 @@ impl<'s> State<'_, 's> {
                     }
                     if state.cx.as_const(ok)?.is_some_and(|b| !b.is_zero()) {
                         return Ok(bits);
+                    }
+                    #[cfg(feature = "prove")]
+                    if state.env.combines() {
+                        let name =
+                            format!("{}{rm:?}", if signed { "fp.to_sbv" } else { "fp.to_ubv" });
+                        let any = state.open_conversion(&name, Val::Fp(e, f), w)?;
+                        return state.cx.select(ok, bits, any);
                     }
                     let uf = Uf {
                         params: vec![Sort::Fp(f)],

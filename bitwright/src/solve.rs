@@ -394,6 +394,8 @@ pub enum DecidedBy {
     Backend,
     /// [`Config::affine_bits`]: exact bit-affine sum preimage inversion on bit-table hash guards.
     AffineBits,
+    /// Boolean search over atoms of several theories at once.
+    Theories,
 }
 
 /// A member of an unsatisfiable core.

@@ -1,9 +1,10 @@
 //! An SMT-LIB 2 solver session: a script's commands run in order against a
 //! [`Solver`](crate::solve::Solver), their responses written as the standard prescribes.
 
+mod choose;
 #[path = "datatype.rs"]
 mod datatype;
-mod strings;
+pub(in crate::smtlib) mod strings;
 
 /// Keep only the new nodes needed by the closed definitions introduced
 /// in a successful model query. Previously allocated IDs remain stable,
@@ -92,6 +93,15 @@ pub struct Summary {
 /// `reset-assertions`, `get-assertions`, `get-option`, `get-proof` (after `unsat`: the core as
 /// a Lean 4 theorem for `lean` to prove again, in a string) and `exit`.
 ///
+/// `(set-logic ALL)`, the name of a mixed logic or no logic at all accept any mixture of
+/// integers and reals of any size, strings, datatypes, arrays, uninterpreted functions and
+/// sorts, bit-vectors and floating point. The session looks at what a script uses: one theory
+/// alone goes to the engine of its own logic below, a mixture to one search over all of them.
+/// It changes the engine when a later command needs it or a check stays open, and keeps its
+/// scopes and names. Quantifiers are expanded over finite sorts and replaced by witnesses
+/// where that is enough; with others a check answers `unsat` or `unknown`. Where an assertion
+/// could not be read, `sat` becomes `unknown`.
+///
 /// Select `QF_DT` for monomorphic free datatypes and `QF_UFDT` to combine
 /// them with uninterpreted functions and nullary uninterpreted sorts.
 /// Both logics support scoped declarations, assumptions and ground models.
@@ -108,8 +118,8 @@ pub struct Summary {
 /// Use `QF_ALIA` for linear integer arithmetic with arrays of sort `(Array Int Int)` or `QF_AUFLIA` to include functions over those arrays.
 /// These sessions allow Boolean combinations of constraints, scoped
 /// assertions, assumptions, models and cores. Numbers use checked 128-bit
-/// rational arithmetic. Scaled difference bounds must fit signed 89-bit
-/// integers. Numeric optimization and Lean proofs in these logics are unsupported.
+/// rational arithmetic, and the combined search takes over where they do not fit. Numeric
+/// optimization and Lean proofs in these logics are unsupported.
 ///
 /// A command that fails (an unsupported one, an ill-sorted term) answers `(error "…")` and the
 /// script goes on, as the standard has it; what it had declared before failing stays. The
@@ -224,6 +234,7 @@ pub struct Session<'a> {
     consumed: usize,
     /// Of `pending`: how much is scanned, and the scanner's state there.
     scan: Scan,
+    choice: choose::Choice,
 }
 
 #[derive(Clone)]
@@ -282,6 +293,7 @@ impl<'a> Session<'a> {
             pending: String::new(),
             consumed: 0,
             scan: Scan::default(),
+            choice: choose::Choice::default(),
         }
     }
 
@@ -340,7 +352,7 @@ impl<'a> Session<'a> {
                 Ok(prefixes) => {
                     self.env.reserve(prefixes);
                     // Well formed, so reading it cannot fail.
-                    self.forms(&piece, out)?;
+                    self.forms(&piece, false, out)?;
                 }
                 Err(e) => {
                     self.summary.errors += 1;
@@ -405,45 +417,15 @@ impl<'a> Session<'a> {
     pub fn script(&mut self, script: &str, out: &mut dyn Write) -> Result<(), Error> {
         let prefixes = check(script)?;
         self.env.reserve(prefixes);
-        self.forms(script, out)
+        self.forms(script, true, out)
     }
 
-    /// Runs the commands of well-formed text in order.
-    fn forms(&mut self, text: &str, out: &mut dyn Write) -> Result<(), Error> {
+    /// Runs the commands of well-formed text in order. The text may be the `whole` script.
+    fn forms(&mut self, text: &str, whole: bool, out: &mut dyn Write) -> Result<(), Error> {
         let mut sx = Sx::default();
         let mut pos = 0;
         while let Some(top) = sx.read(text, &mut pos)? {
-            self.env.begin_command();
-            let env_mark = self.env.mark();
-            let issued = self.env.arithmetic.as_ref().map_or(0, |t| t.issued_names());
-            let said = self.command(&sx, top);
-            if said.is_ok()
-                && (self.env.arithmetic.is_some()
-                    || self.env.wide_arrays.query_read
-                    || self.env.rows.in_use())
-                && sx
-                    .list(top)
-                    .and_then(|k| k.first())
-                    .and_then(|&id| sx.sym(id))
-                    == Some("get-value")
-            {
-                // Numeric conditionals and wide addresses may use the current
-                // model. Their temporary bindings must stay local.
-                self.env.finish_query(env_mark);
-            } else if said.is_ok() {
-                // What reading the command asserted besides what it says (rounding-mode
-                // bounds, UF congruence, array extensionality): of the current scope.
-                self.sides()?;
-            } else {
-                // Roll back partial bindings/applications and discard any pending side
-                // constraints from the failed command so the solver's state stays intact.
-                self.env.forget(&env_mark);
-                if let Some(t) = &mut self.env.arithmetic {
-                    t.restore_names(issued);
-                }
-                self.env.out.assertions.clear();
-            }
-            let said = match said {
+            let said = match self.step(&sx, top, whole.then(|| &text[pos..])) {
                 Ok(Some(text)) => text,
                 Ok(None) if self.print_success => "success".to_string(),
                 Ok(None) => String::new(),
@@ -460,6 +442,41 @@ impl<'a> Session<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Runs one command on the current engine, all of it or, if it fails, nothing.
+    fn execute(&mut self, sx: &Sx<'_>, id: u32) -> Result<Option<String>, Error> {
+        self.env.begin_command();
+        let env_mark = self.env.mark();
+        let issued = self.env.arithmetic.as_ref().map_or(0, |t| t.issued_names());
+        let said = self.command(sx, id);
+        if said.is_ok()
+            && (self.env.arithmetic.is_some()
+                || self.env.wide_arrays.query_read
+                || self.env.rows.in_use())
+            && sx
+                .list(id)
+                .and_then(|k| k.first())
+                .and_then(|&id| sx.sym(id))
+                == Some("get-value")
+        {
+            // Numeric conditionals and wide addresses may use the current
+            // model. Their temporary bindings must stay local.
+            self.env.finish_query(env_mark);
+        } else if said.is_ok() {
+            // What reading the command asserted besides what it says (rounding-mode
+            // bounds, UF congruence, array extensionality): of the current scope.
+            self.sides()?;
+        } else {
+            // Roll back partial bindings/applications and discard any pending side
+            // constraints from the failed command so the solver's state stays intact.
+            self.env.forget(&env_mark);
+            if let Some(t) = &mut self.env.arithmetic {
+                t.restore_names(issued);
+            }
+            self.env.out.assertions.clear();
+        }
+        said
     }
 
     /// The reader of one command.
@@ -529,7 +546,7 @@ impl<'a> Session<'a> {
                 self.env.arithmetic = Some(Box::new(super::import::arithmetic::Theory::new(logic)));
                 Ok(None)
             }
-            Some("set-logic") if self.env.arithmetic.is_some() => {
+            Some("set-logic") if self.env.arithmetic.is_some() || self.env.combines() => {
                 Err(sx.err(id, "use reset before changing logic"))
             }
             Some("assert") => {
@@ -550,7 +567,7 @@ impl<'a> Session<'a> {
             }
             Some("minimize" | "maximize") => {
                 arity(args.len() == 1)?;
-                if self.env.arithmetic.is_some() {
+                if self.env.arithmetic.is_some() || self.env.combines() {
                     return Err(Error::Unsupported(
                         "optimization in arithmetic logic".into(),
                     ));
@@ -683,6 +700,20 @@ impl<'a> Session<'a> {
                         }
                     }
                 }
+                if let Some(theory) = &self.env.combined {
+                    for name in &self.env.journal {
+                        let Some(&(v, _)) = self.env.globals.get(name) else {
+                            continue;
+                        };
+                        if let Some(sort) = theory.declared_sort(v, name) {
+                            let sort = theory.sort_text(sort);
+                            let value = theory.value(self.cx, v)?;
+                            let _ =
+                                write!(text, "\n  (define-fun {} () {sort} {value})", Symbol(name));
+                        }
+                    }
+                    theory.functions(&mut text)?;
+                }
                 for (name, at) in self.env.wide_symbols.clone() {
                     let wide = self.env.wides[at as usize].clone();
                     if let Some(value) = self.wide_text(&wide)? {
@@ -760,6 +791,7 @@ impl<'a> Session<'a> {
                             | Val::Arithmetic(_)
                             | Val::Abstract(..)
                             | Val::IntArray(_)
+                            | Val::Term(_)
                     ) {
                         let zero = self.cx.bool(false)?;
                         vals.push((t, val, zero));
@@ -791,6 +823,12 @@ impl<'a> Session<'a> {
                         item.2 = e;
                     }
                 }
+                if let Some(theory) = &self.env.combined {
+                    let roots: Vec<_> = vals.iter().map(|&(_, _, e)| e).collect();
+                    for (item, e) in vals.iter_mut().zip(theory.instantiate(self.cx, &roots)?) {
+                        item.2 = e;
+                    }
+                }
                 // Evaluate all scalar answers, including every limb of a
                 // wide answer, in one traversal of the final model. A shared
                 // subexpression then costs the same as a single reference.
@@ -815,6 +853,10 @@ impl<'a> Session<'a> {
                     if let Val::Real(i) = val {
                         let value = self.env.reals[i as usize];
                         parts.push(format!("({} {value})", sx.text(t)));
+                        continue;
+                    }
+                    if let (Val::Term(_), Some(theory)) = (val, &self.env.combined) {
+                        parts.push(format!("({} {})", sx.text(t), theory.value(self.cx, val)?));
                         continue;
                     }
                     if let Val::IntArray(i) = val {
@@ -911,10 +953,8 @@ impl<'a> Session<'a> {
             }
             Some("get-proof") => {
                 arity(args.is_empty())?;
-                if self.env.arithmetic.is_some() {
-                    return Err(Error::Unsupported(
-                        "Lean proofs of integer differences".into(),
-                    ));
+                if self.env.arithmetic.is_some() || self.env.combines() {
+                    return Err(Error::Unsupported("Lean proofs in this logic".into()));
                 }
                 self.need(Status::Unsat, "no proof: the last check was not unsat")?;
                 // What Lean is to prove again: the core, as a theorem, in a string.
@@ -952,7 +992,11 @@ impl<'a> Session<'a> {
                                 "false"
                             }
                         }
-                        Some(":produce-proofs") if self.env.arithmetic.is_some() => "false",
+                        Some(":produce-proofs")
+                            if self.env.arithmetic.is_some() || self.env.combines() =>
+                        {
+                            "false"
+                        }
                         // Always available, whatever a script sets.
                         Some(
                             ":produce-models"
@@ -1228,8 +1272,20 @@ impl<'a> Session<'a> {
         deadline: Option<Deadline<'_>>,
     ) -> Result<Status, Error> {
         if self.objectives.is_empty() {
-            let status = if let Some(theory) = &mut self.env.arithmetic {
-                let mut work = Work::new(self.solver.config().prove.max_propagations, deadline);
+            let status = if let Some(theory) = &mut self.env.combined {
+                let named: Vec<bool> = self.names.iter().map(Option::is_some).collect();
+                theory.check(
+                    self.cx,
+                    &mut self.solver,
+                    assumptions,
+                    &named,
+                    self.choice.trial,
+                    deadline,
+                )?
+            } else if let Some(theory) = &mut self.env.arithmetic {
+                let limit = self.solver.config().prove.max_propagations;
+                let trial = self.choice.trial.unwrap_or(u64::MAX);
+                let mut work = Work::new(limit, deadline).at_most(trial);
                 let status = if !theory.needs_interpretation() {
                     theory.check(self.cx, &mut self.solver, assumptions, &mut work)?
                 } else {
@@ -1723,6 +1779,7 @@ impl fmt::Display for SortText<'_> {
             Sort::Int => f.write_str("Int"),
             Sort::Real => f.write_str("Real"),
             Sort::IntArray => f.write_str("(Array Int Int)"),
+            Sort::Term(_) => f.write_str("a combined sort"),
             Sort::Rm => f.write_str("RoundingMode"),
             Sort::Fp(format) => write!(f, "(_ FloatingPoint {} {})", format.eb(), format.sb()),
             Sort::Bv(w) => write!(f, "(_ BitVec {})", w.bits()),
@@ -1752,6 +1809,11 @@ impl fmt::Display for SortText<'_> {
 /// A value as a term of its sort. Abstract elements always have the same
 /// name across all results, function tables and array entries of a model.
 struct Value<'v>(Sort, &'v BitVec, &'v [String]);
+
+/// A value of a sort without declared names, as a term.
+pub(in crate::smtlib) fn word_text(sort: Sort, v: &BitVec) -> String {
+    Value(sort, v, &[]).to_string()
+}
 
 impl fmt::Display for Value<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

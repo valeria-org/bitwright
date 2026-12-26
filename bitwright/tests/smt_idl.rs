@@ -132,16 +132,23 @@ fn difference_logic_limits_do_not_publish_a_boolean_candidate() -> Result<(), Er
 #[test]
 fn reject_unsupported_integer_theories_and_proofs() {
     for s in [
-        "(declare-const x Int)",
         "(set-logic QF_LRA)(declare-const x Real)(assert (< (* x x) 9.0))",
         "(set-logic QF_IDL)(declare-const x Int)(assert (< (* x x) 9))",
         "(set-logic QF_IDL)(declare-const x Int)(declare-const y Int)(assert (<= (+ x y) 9))",
-        "(set-logic QF_IDL)(declare-const x Int)(assert (< x 10000000000000000000000000000000000))",
         "(set-logic QF_IDL)(declare-const x Int)(assert (= x true))",
         "(set-logic QF_IDL)(declare-const x Int)(assert (< x 0))(assert (> x 0))(check-sat)(get-proof)",
     ] {
         assert!(run(s).unwrap().contains("(error "), "{s}");
     }
+}
+
+#[test]
+fn a_bound_of_any_size_is_read() -> Result<(), Error> {
+    let out = run("(set-logic QF_IDL)(declare-const x Int)
+        (assert (< x 10000000000000000000000000000000000))(check-sat)
+        (assert (> x 9999999999999999999999999999999999))(check-sat)")?;
+    assert_eq!(out, "sat\nunsat\n");
+    Ok(())
 }
 
 #[test]

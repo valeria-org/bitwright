@@ -7,11 +7,27 @@
 //! So a level's part of the trail may have literals of lower levels ([`Solver::mixed`]).
 //! They stay when it is undone, and are propagated again. A literal of level 0 is never put
 //! above it: the trail up to the first decision is what is fixed.
+//!
+//! A theory follows the trail from its end, so there the levels have to stay in order. The
+//! literal then gets the level it is put on, and when that one is undone but not the lower one
+//! it belongs to, it is assigned once more ([`Solver::reinstate`]).
 
 use super::{Conflict, Lit, ORDERED, Reason, Solver, Value};
 
 /// Conflicts this many levels above the one of the learned clause undo one level.
 const FAR: u32 = 100;
+/// The same with a theory, whose part of the work to undo and redo is the larger.
+pub(super) const AWAY: u32 = 8;
+
+/// A literal assigned at a level above the one it belongs to.
+#[derive(Copy, Clone)]
+pub(super) struct Early {
+    lit: Lit,
+    /// The level it was put on.
+    at: u32,
+    /// The highest level of its reason.
+    belongs: u32,
+}
 
 impl Solver {
     pub(super) fn cancel_until(&mut self, level: u32) {
@@ -42,6 +58,37 @@ impl Solver {
         self.qhead = keep;
         if self.mixed > level {
             self.mixed = if lower { level } else { ORDERED };
+        }
+        while let Some(&e) = self.early.last()
+            && e.at > level
+        {
+            self.early.pop();
+            if e.belongs <= level {
+                let reason = self.vars[e.lit.var() as usize].reason;
+                self.waiting.push((e.lit, reason, e.belongs));
+            }
+        }
+    }
+
+    /// Assigns a literal on the current level that belongs to `level`, this one or below.
+    pub(super) fn assign_early(&mut self, l: Lit, reason: Reason, level: u32) {
+        self.assign(l, reason);
+        if level < self.decision_level() {
+            self.early.push(Early {
+                lit: l,
+                at: self.decision_level(),
+                belongs: level,
+            });
+        }
+    }
+
+    /// Assigns the literals again that the last backtrack undid but not their reasons. (One
+    /// that is false by now makes its reason a conflict, which propagation finds.)
+    pub(super) fn reinstate(&mut self) {
+        while let Some((l, reason, level)) = self.waiting.pop() {
+            if level <= self.decision_level() && self.value(l) == Value::Unset {
+                self.assign_early(l, reason, level);
+            }
         }
     }
 

@@ -170,7 +170,7 @@ fn arithmetic_logics_keep_their_own_sorts_and_product_rules() -> Result<(), Erro
 }
 
 #[test]
-fn unrelated_overflow_and_unknown_leave_the_next_query_usable() -> Result<(), Error> {
+fn an_overflow_is_decided_and_leaves_the_next_query_usable() -> Result<(), Error> {
     let out = run("(set-logic QF_NRA)
         (declare-const x Real)(declare-const y Real)
         (define-fun large () Real (* x x))
@@ -184,7 +184,7 @@ fn unrelated_overflow_and_unknown_leave_the_next_query_usable() -> Result<(), Er
         (get-value (small))")?;
     assert_eq!(
         out,
-        "sat\n((small (/ 1.0 64.0)))\nunknown\nsat\n((small (/ 1.0 64.0)))\n"
+        "sat\n((small (/ 1.0 64.0)))\nsat\nsat\n((small (/ 1.0 64.0)))\n"
     );
     Ok(())
 }

@@ -345,6 +345,89 @@ struct Assigned {
 /// No part of the trail has a literal of another level.
 const ORDERED: u32 = u32::MAX;
 
+/// A theory that follows a search. Closures do, without a say in decisions beyond a hint.
+pub(crate) trait Follow<E> {
+    /// The trail, how much of it is as in the last call, and the conflicts and propagations
+    /// so far. Returns a lemma, or may ask for a decision.
+    fn step(
+        &mut self,
+        trail: &[Lit],
+        retained: usize,
+        conflicts: u64,
+        propagations: u64,
+        hint: &mut Option<Lit>,
+    ) -> Result<Option<Vec<Lit>>, E>;
+
+    /// The value to try first for a variable about to be decided.
+    fn phase(&mut self, _v: Var) -> Option<bool> {
+        None
+    }
+
+    /// What to decide next, once the assumptions are.
+    fn next(&mut self) -> Next {
+        Next::Own
+    }
+
+    /// What the search has most of its work with.
+    fn style(&self) -> Style {
+        Style::Mixed
+    }
+}
+
+/// What a theory asks of the search it follows.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Style {
+    Mixed,
+    /// Atoms of the theory, long trails of them: little of the trail is given up for a
+    /// conflict.
+    Atoms,
+    /// Circuits: all the search does for a formula without a theory helps here.
+    Circuits,
+}
+
+/// The next decision of a search with a theory.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum Next {
+    /// The search's own choice.
+    Own,
+    /// This unassigned literal.
+    Decide(Lit),
+    /// None: the assignment is enough, whatever the other variables are.
+    Enough,
+}
+
+impl<E, F> Follow<E> for F
+where
+    F: FnMut(&[Lit], usize, u64, u64, &mut Option<Lit>) -> Result<Option<Vec<Lit>>, E>,
+{
+    fn step(
+        &mut self,
+        trail: &[Lit],
+        retained: usize,
+        conflicts: u64,
+        propagations: u64,
+        hint: &mut Option<Lit>,
+    ) -> Result<Option<Vec<Lit>>, E> {
+        self(trail, retained, conflicts, propagations, hint)
+    }
+}
+
+/// No theory: the clauses alone.
+struct Alone;
+
+impl Follow<core::convert::Infallible> for Alone {
+    fn step(
+        &mut self,
+        _trail: &[Lit],
+        _retained: usize,
+        _conflicts: u64,
+        _propagations: u64,
+        _hint: &mut Option<Lit>,
+    ) -> Result<Option<Vec<Lit>>, core::convert::Infallible> {
+        Ok(None)
+    }
+}
+
 /// Who asks for a search.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Kind {
@@ -386,6 +469,14 @@ pub struct Solver {
     /// The first decision level whose part of the trail has a literal of a lower level
     /// ([`backtrack`]), or [`ORDERED`].
     mixed: u32,
+    /// A theory follows the search, so the trail stays in the order of the levels.
+    followed: bool,
+    /// Under a theory, how many levels a conflict may give up at once.
+    away: u32,
+    /// Literals assigned at a higher level than their reason needs (see `backtrack`).
+    early: Vec<backtrack::Early>,
+    /// Those a backtrack undid without undoing their reason, to be assigned again.
+    waiting: Vec<(Lit, Reason, u32)>,
     order: Order,
     phases: Phases,
     removed: Removed,
@@ -580,6 +671,10 @@ impl Solver {
             trail_lim: Vec::new(),
             qhead: 0,
             mixed: ORDERED,
+            followed: false,
+            away: u32::MAX,
+            early: Vec::new(),
+            waiting: Vec::new(),
             order: Order::default(),
             phases: Phases::default(),
             removed: Removed::default(),
@@ -987,10 +1082,8 @@ impl Solver {
     /// where it stopped: the next call goes on from there. A zero allowance pauses an
     /// undecided search without work; a contradiction already established is still returned.
     pub fn solve_within(&mut self, limits: Limits) -> Answer {
-        self.search(limits, &[], Kind::Whole, |_, _, _, _, _| {
-            Ok::<_, core::convert::Infallible>(None)
-        })
-        .unwrap_or_else(|e| match e {})
+        self.search(limits, &[], Kind::Whole, Alone)
+            .unwrap_or_else(|e| match e {})
     }
 
     /// Check a theory on each propagated partial trail. The second argument
@@ -1018,6 +1111,26 @@ impl Solver {
         self.search(limits, &[], Kind::Theory, theory)
     }
 
+    /// [`solve_guided`](Self::solve_guided) under assumptions, decided first and in order.
+    /// After [`Answer::Unsat`], [`failed`](Self::failed) names those that conflict with the
+    /// clauses and the theory's lemmas.
+    pub(crate) fn solve_guided_under<E>(
+        &mut self,
+        assumptions: &[Lit],
+        limits: Limits,
+        theory: impl Follow<E>,
+    ) -> Result<Answer, E> {
+        self.failed.clear();
+        let answer = self.search(limits, assumptions, Kind::Theory, theory);
+        self.cancel_until(0);
+        answer
+    }
+
+    /// The assumptions the last refutation under assumptions rests on.
+    pub(crate) fn failed(&self) -> &[Lit] {
+        &self.failed
+    }
+
     /// Solves under `assumptions`, decided first and in order, within `limits` counted from
     /// this call. [`Answer::Unsat`] when the clauses and the assumptions together are
     /// contradictory; the clauses alone are then still satisfiable unless
@@ -1030,9 +1143,7 @@ impl Solver {
     pub(super) fn solve_assuming(&mut self, assumptions: &[Lit], limits: Limits) -> Answer {
         self.failed.clear();
         let answer = self
-            .search(limits, assumptions, Kind::Assuming, |_, _, _, _, _| {
-                Ok::<_, core::convert::Infallible>(None)
-            })
+            .search(limits, assumptions, Kind::Assuming, Alone)
             .unwrap_or_else(|e| match e {});
         self.cancel_until(0);
         answer
@@ -1044,7 +1155,7 @@ impl Solver {
         limits: Limits,
         assumptions: &[Lit],
         kind: Kind,
-        mut theory: impl FnMut(&[Lit], usize, u64, u64, &mut Option<Lit>) -> Result<Option<Vec<Lit>>, E>,
+        mut theory: impl Follow<E>,
     ) -> Result<Answer, E> {
         if self.unsat {
             return Ok(Answer::Unsat);
@@ -1060,6 +1171,9 @@ impl Solver {
             Kind::Theory => {
                 // The theory reads the trail: every variable is on it, in the order of the
                 // levels.
+                if !assumptions.is_empty() {
+                    self.admit(assumptions);
+                }
                 self.restore_all();
                 if self.mixed != ORDERED {
                     self.cancel_until(0);
@@ -1075,6 +1189,13 @@ impl Solver {
         self.propagations -= beyond;
         self.upkeep.debt += beyond;
         let mut retained = 0;
+        self.followed = kind == Kind::Theory;
+        let style = theory.style();
+        self.away = match style {
+            Style::Atoms => backtrack::AWAY,
+            _ => u32::MAX,
+        };
+        let opens = kind != Kind::Theory || style == Style::Circuits;
         loop {
             if self.upkeep.debt > 0 {
                 self.propagations += self.pay(propagation_stop - self.propagations);
@@ -1085,6 +1206,7 @@ impl Solver {
             // Backjumping resets qhead to the exact surviving prefix,
             // before the new asserting literal is propagated.
             retained = retained.min(self.qhead);
+            self.reinstate();
             let learned = if let Some(c) = self.propagate_until(propagation_stop) {
                 // (A theory is told how much of the trail is as it was: levels go from the end.)
                 let chronological = kind != Kind::Theory && self.pace.opening.is_none();
@@ -1094,7 +1216,7 @@ impl Solver {
                     return Ok(Answer::Unknown);
                 }
                 let mut hint = None;
-                let lemma = theory(
+                let lemma = theory.step(
                     &self.trail,
                     retained,
                     self.conflicts - c0,
@@ -1112,9 +1234,7 @@ impl Solver {
                     }
                     self.learn_theory(clause)
                 } else {
-                    if kind != Kind::Theory
-                        && (self.pace.opening).is_some_and(|end| self.propagations >= end)
-                    {
+                    if opens && (self.pace.opening).is_some_and(|end| self.propagations >= end) {
                         self.end_opening();
                         continue;
                     }
@@ -1146,16 +1266,34 @@ impl Solver {
                             }
                             Value::Unset => a,
                         }
-                    } else if let Some(l) = hint.filter(|&l| self.value(l) == Value::Unset) {
-                        l
-                    } else if let Some(v) = self.order.take(&self.values) {
-                        Lit::new(v, self.phases.of(v, self.order.stable()))
                     } else {
-                        let mut model: Vec<bool> =
-                            self.values.iter().map(|v| v[0] == Value::True).collect();
-                        self.removed.extend(&mut model);
-                        self.cancel_until(0);
-                        return Ok(Answer::Sat(model));
+                        let next = match hint.filter(|&l| self.value(l) == Value::Unset) {
+                            Some(l) => Next::Decide(l),
+                            // What the last conflicts were about goes first.
+                            None => match theory.next() {
+                                Next::Decide(_) if self.order.hot(&self.values) => Next::Own,
+                                next => next,
+                            },
+                        };
+                        let own = match next {
+                            Next::Decide(l) if self.value(l) == Value::Unset => Some(l),
+                            Next::Enough => None,
+                            _ => self.order.take(&self.values).map(|v| {
+                                let phase = theory.phase(v);
+                                Lit::new(
+                                    v,
+                                    phase.unwrap_or_else(|| self.phases.of(v, self.order.stable())),
+                                )
+                            }),
+                        };
+                        let Some(l) = own else {
+                            let mut model: Vec<bool> =
+                                self.values.iter().map(|v| v[0] == Value::True).collect();
+                            self.removed.extend(&mut model);
+                            self.cancel_until(0);
+                            return Ok(Answer::Sat(model));
+                        };
+                        l
                     };
                     self.decisions += 1;
                     self.trail_lim.push(self.trail.len());
@@ -1191,14 +1329,14 @@ impl Solver {
             .map(|(i, l)| (self.vars[l.var() as usize].level, i + 1))
             .max()
             .unwrap_or((0, 0));
-        self.cancel_until(level);
         let reason = if level == 0 {
+            self.cancel_until(0);
             Reason::NONE
         } else {
             clause.swap(1, at);
             self.attach(clause, true, clause.len() as u32)
         };
-        self.assign(clause[0], reason);
+        self.assign_early(clause[0], reason, level);
     }
 
     fn learn_theory(&mut self, clause: Vec<Lit>) -> bool {
@@ -1239,6 +1377,8 @@ impl Solver {
         }
         let to = if chronological && back > 0 && back >= fixed {
             self.chronological_level(back)
+        } else if self.followed && back > 0 && self.decision_level() - back > self.away {
+            self.decision_level() - 1
         } else {
             back
         };
@@ -1252,7 +1392,12 @@ impl Solver {
         if let Because::Clause(c) = reason.why() {
             self.arena.set_used(c, if glue <= TIER2 { 2 } else { 1 });
         }
-        self.assign_at(learnt[0], reason, back);
+        if self.followed {
+            self.assign_early(learnt[0], reason, back);
+            self.reinstate();
+        } else {
+            self.assign_at(learnt[0], reason, back);
+        }
         self.learnt_lits = learnt;
         if self.pace.opening.is_some() {
             if let Because::Clause(c) = reason.why() {

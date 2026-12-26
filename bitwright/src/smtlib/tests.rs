@@ -2285,7 +2285,8 @@ fn a_session_answers_checks_models_and_cores() {
     // A failing command answers an error and the script goes on; `exit` ends it.
     assert_eq!(
         session(
-            "(set-option :print-success true)
+            "(set-logic QF_BV)
+             (set-option :print-success true)
              (declare-const q Int)
              (declare-const b (_ BitVec 3))
              (assert (= b #b101))
@@ -2298,7 +2299,7 @@ fn a_session_answers_checks_models_and_cores() {
              (check-sat)"
         ),
         "success\n(error \"unsupported: a variable of sort Int (integers are read where a \
-         bit-vector bounds them) (at bytes 63..66)\")\n\
+         bit-vector bounds them) (at bytes 94..97)\")\n\
          success\nsuccess\nsat\n((b #b101))\n\"done\"\n(:name \"bitwright\")\n"
     );
     // A float's value is its bits; a reset forgets the declarations too.
@@ -2959,11 +2960,15 @@ fn integers_are_read_where_bit_vectors_bound_them() {
         .unwrap();
         assert_eq!(squeeze(&out), squeeze(expected), "{body}");
     }
-    // An integer variable has no range, and a division by an unknown no meaning to give.
+    // In a logic of words an integer variable has no range, and a division by an unknown no
+    // meaning to give.
     for (script, why) in [
-        ("(declare-const i Int)", "a variable of sort Int"),
         (
-            "(declare-const x (_ BitVec 8)) (assert (= (div 7 (bv2nat x)) 1))",
+            "(set-logic QF_BV) (declare-const i Int)",
+            "a variable of sort Int",
+        ),
+        (
+            "(set-logic QF_BV) (declare-const x (_ BitVec 8)) (assert (= (div 7 (bv2nat x)) 1))",
             "by anything but a constant",
         ),
     ] {

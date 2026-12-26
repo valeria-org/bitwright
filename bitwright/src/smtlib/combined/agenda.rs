@@ -1,0 +1,486 @@
+//! What a partial assignment still has to settle. The assertions must hold, a
+//! disjunction through one of its sides, and only the terms met on the way have to mean
+//! anything. The search decides what comes next here, and stops when nothing does,
+//! however many atoms it never looked at.
+
+use super::engine::{Engine, Relevant};
+use super::terms::{Atom, Id, Leaf, Op, Sort};
+use crate::expr::OpCode;
+use crate::hash::IdSet;
+use crate::prove::sat::Lit;
+
+/// How deep to look for the value of a formula without a variable of its own.
+const LOOK: u32 = 8;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Duty {
+    /// This formula has this value, or any if none is given.
+    Formula(u32, Option<bool>),
+    /// This term means what its operator says.
+    Term(Id),
+    /// The arm this conditional term takes does.
+    Arm(Id),
+    /// One literal of this lemma holds.
+    Lemma(u32),
+    /// This formula has a value, true if nothing speaks against it.
+    Either(u32),
+}
+
+#[derive(Default)]
+pub(super) struct Agenda {
+    pub(super) duties: Vec<Duty>,
+    next: usize,
+    seen: IdSet<u64>,
+    order: Vec<u64>,
+    /// Where things stood before what was done at each length of the trail.
+    log: Vec<(usize, usize, usize, usize)>,
+}
+
+pub(super) enum Step {
+    Decide(Lit),
+    /// Nothing is left.
+    Enough,
+    /// The search has to go on by itself.
+    Lost,
+}
+
+impl Agenda {
+    pub(super) fn restart(&mut self, duties: impl Iterator<Item = Duty>) {
+        self.duties.clear();
+        self.duties.extend(duties);
+        self.next = 0;
+        self.seen.clear();
+        self.order.clear();
+        self.log.clear();
+    }
+
+    /// Takes back what relied on more of the trail than its first `keep` literals.
+    pub(super) fn backtrack(&mut self, keep: usize) {
+        while let Some(&(trail, duties, next, seen)) = self.log.last() {
+            if trail <= keep {
+                break;
+            }
+            self.duties.truncate(duties);
+            self.next = next;
+            for k in self.order.drain(seen..) {
+                self.seen.remove(&k);
+            }
+            self.log.pop();
+        }
+    }
+
+    fn begin(&mut self, trail: usize) {
+        if self.log.last().is_none_or(|l| l.0 != trail) {
+            let state = (trail, self.duties.len(), self.next, self.order.len());
+            self.log.push(state);
+        }
+    }
+
+    fn add(&mut self, duty: Duty) {
+        let key = match duty {
+            Duty::Formula(e, None) => u64::from(e) << 3,
+            Duty::Formula(e, Some(v)) => u64::from(e) << 3 | 1 | u64::from(v) << 1,
+            Duty::Term(t) => u64::from(t) << 3 | 4,
+            Duty::Arm(t) => u64::from(t) << 3 | 5,
+            Duty::Lemma(_) | Duty::Either(_) => unreachable!("only at the start"),
+        };
+        if self.seen.insert(key) {
+            self.order.push(key);
+            self.duties.push(duty);
+        }
+    }
+}
+
+impl Engine<'_, '_> {
+    /// Goes through the members of a conjunction, given as a conjunction that holds or a
+    /// disjunction that does not. Each is a formula and the value it has to have. Inner
+    /// ones the clauses treat as part of the whole are not members themselves. Stops
+    /// when `f` says so.
+    fn members(&self, e: u32, positive: bool, mut f: impl FnMut(u32, bool) -> bool) {
+        let mut rest: Vec<(u32, bool)> = Vec::new();
+        let (mut e, mut whole) = (e, true);
+        let mut p = positive;
+        loop {
+            let n = self.cx.node(e);
+            let inner = match n.op {
+                OpCode::Not => {
+                    (e, p) = (n.a, !p);
+                    whole = false;
+                    continue;
+                }
+                OpCode::And => p,
+                OpCode::Or => !p,
+                _ => false,
+            };
+            if inner && (whole || self.known_literal(e).is_none()) {
+                whole = false;
+                rest.push((n.b, p));
+                e = n.a;
+                continue;
+            }
+            if !f(e, p) {
+                return;
+            }
+            let Some(next) = rest.pop() else { return };
+            (e, p) = next;
+        }
+    }
+
+    /// The value of a formula as far as the assignment fixes it.
+    fn known(&self, e: u32, depth: u32) -> Option<bool> {
+        if let Some(v) = self.known_literal(e).and_then(|l| self.value(l)) {
+            return Some(v);
+        }
+        let n = self.cx.node(e);
+        if n.op == OpCode::Sym {
+            // Without a variable it makes no difference to any clause.
+            return self.known_literal(e).is_none().then_some(false);
+        }
+        if depth == 0 {
+            return None;
+        }
+        match n.op {
+            OpCode::Const => self.cx.const_val(e).map(|v| !v.is_zero()),
+            OpCode::Not => self.known(n.a, depth - 1).map(|v| !v),
+            OpCode::And | OpCode::Or => {
+                let and = n.op == OpCode::And;
+                let mut all = Some(and);
+                self.members(e, and, |x, p| {
+                    match self.known(x, depth - 1) {
+                        Some(v) if v == p => {}
+                        Some(_) => all = Some(!and),
+                        None => all = None,
+                    }
+                    all != Some(!and)
+                });
+                all
+            }
+            OpCode::Select => {
+                let side = if self.known(n.a, depth - 1)? {
+                    n.b
+                } else {
+                    n.c
+                };
+                self.known(side, depth - 1)
+            }
+            OpCode::Eq | OpCode::Ne | OpCode::Xor if self.cx.wid(n.a) == 1 => {
+                let same = self.known(n.a, depth - 1)? == self.known(n.b, depth - 1)?;
+                Some(same == (n.op == OpCode::Eq))
+            }
+            _ => None,
+        }
+    }
+
+    /// The value a formula has if undecided comparisons go by the numbers now.
+    fn likely(&self, e: u32, depth: u32) -> bool {
+        if let Some(l) = self.known_literal(e)
+            && let Some(v) = self.value(l).or_else(|| self.leaning(l))
+        {
+            return v;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let n = self.cx.node(e);
+        let of = |x| self.likely(x, depth - 1);
+        match n.op {
+            OpCode::Const => self.cx.const_val(e).is_some_and(|v| !v.is_zero()),
+            OpCode::Not => !of(n.a),
+            OpCode::And | OpCode::Or => {
+                let and = n.op == OpCode::And;
+                let mut all = true;
+                self.members(e, and, |x, p| {
+                    all = of(x) == p;
+                    all
+                });
+                all == and
+            }
+            OpCode::Select => of(if of(n.a) { n.b } else { n.c }),
+            OpCode::Eq => of(n.a) == of(n.b),
+            OpCode::Ne | OpCode::Xor => of(n.a) != of(n.b),
+            _ => false,
+        }
+    }
+
+    pub(super) fn is_settled(&self) -> bool {
+        self.agenda.next == self.agenda.duties.len()
+    }
+
+    /// The next literal to decide.
+    pub(super) fn next_duty(&mut self) -> Step {
+        let trail = self.trail_length();
+        self.agenda.begin(trail);
+        while let Some(&duty) = self.agenda.duties.get(self.agenda.next) {
+            match self.perform(duty) {
+                None => self.agenda.next += 1,
+                Some(step) => return step,
+            }
+        }
+        Step::Enough
+    }
+
+    /// Settles a duty, perhaps by adding others, or says what is missing.
+    fn perform(&mut self, duty: Duty) -> Option<Step> {
+        match duty {
+            Duty::Formula(e, want) => return self.justify(e, want),
+            Duty::Term(t) => {
+                if let Some(d) = self.definitions.get(&t) {
+                    for e in d {
+                        self.agenda.add(Duty::Formula(e.index(), Some(true)));
+                    }
+                }
+                let term = self.store.get(t);
+                // As an argument a truth value has to be one.
+                if term.sort == Sort::Bool
+                    && let Some(e) = self.store.known_expr(t)
+                {
+                    self.agenda.add(Duty::Formula(e.index(), None));
+                }
+                match term.op {
+                    Op::Word(_) => {}
+                    Op::If(c) => {
+                        self.agenda.add(Duty::Formula(c.index(), None));
+                        self.agenda.add(Duty::Arm(t));
+                    }
+                    _ => {
+                        for &a in &term.args {
+                            self.agenda.add(Duty::Term(a));
+                        }
+                    }
+                }
+            }
+            Duty::Arm(t) => {
+                let term = self.store.get(t);
+                let Op::If(c) = term.op else {
+                    unreachable!("a conditional term")
+                };
+                let Some(v) = self.known(c.index(), LOOK) else {
+                    return Some(Step::Lost);
+                };
+                self.agenda.add(Duty::Term(term.args[usize::from(!v)]));
+            }
+            Duty::Lemma(i) => {
+                let mut held = None;
+                let mut open = None;
+                for &(l, e) in &self.lemmas[i as usize] {
+                    match self.value(l) {
+                        Some(true) if e.is_none() => return None,
+                        Some(true) => held = held.or(e),
+                        Some(false) => {}
+                        None if e.is_some_and(|e| self.likely(e, LOOK)) => open = Some((l, e)),
+                        None => open = open.or(Some((l, e))),
+                    }
+                }
+                match (held, open) {
+                    (Some(e), _) => self.agenda.add(Duty::Formula(e, Some(true))),
+                    (None, Some((_, Some(e)))) => return Some(self.towards(e, true)),
+                    (None, Some((l, None))) => return Some(Step::Decide(l)),
+                    (None, None) => return Some(Step::Lost),
+                }
+            }
+            Duty::Either(e) => {
+                if self.known(e, LOOK).is_none() {
+                    return Some(self.towards(e, true));
+                }
+                self.agenda.add(Duty::Formula(e, None));
+            }
+        }
+        None
+    }
+
+    /// Goes from a formula to the parts that give it its value. Only parts whose value is
+    /// known are followed, so nothing followed has to be reconsidered before a conflict.
+    fn justify(&mut self, e: u32, want: Option<bool>) -> Option<Step> {
+        let Some(v) = self.known(e, LOOK) else {
+            let want = want.unwrap_or_else(|| self.likely(e, LOOK));
+            return Some(self.towards(e, want));
+        };
+        if want.is_some_and(|w| w != v) {
+            return Some(self.overdue(e));
+        }
+        if let Some(&leaf) = self.store.leaves.get(&e) {
+            match leaf {
+                Leaf::Term(t) => self.agenda.add(Duty::Term(t)),
+                Leaf::Atom(a) => match self.store.atoms[a as usize].0 {
+                    Atom::Below { row, .. } => {
+                        for (t, _) in &self.store.rows[row as usize].terms {
+                            self.agenda.add(Duty::Term(*t));
+                        }
+                    }
+                    Atom::Same(x, y) => {
+                        self.agenda.add(Duty::Term(x));
+                        self.agenda.add(Duty::Term(y));
+                    }
+                    Atom::Test(_, x) | Atom::Truth(x) => self.agenda.add(Duty::Term(x)),
+                },
+            }
+            return None;
+        }
+        let n = self.cx.node(e);
+        match n.op {
+            OpCode::Const | OpCode::Sym => {}
+            OpCode::Not => self.agenda.add(Duty::Formula(n.a, Some(!v))),
+            OpCode::And | OpCode::Or => {
+                let and = n.op == OpCode::And;
+                let mut found = Vec::new();
+                if v == and {
+                    self.members(e, and, |x, p| {
+                        found.push((x, p));
+                        true
+                    });
+                } else {
+                    // One member with the value will do.
+                    self.members(e, and, |x, p| {
+                        if self.known(x, LOOK) == Some(!p) {
+                            found.push((x, !p));
+                        }
+                        found.is_empty()
+                    });
+                    if found.is_empty() {
+                        return Some(self.towards(e, v));
+                    }
+                }
+                for (x, p) in found {
+                    self.agenda.add(Duty::Formula(x, Some(p)));
+                }
+            }
+            OpCode::Select => {
+                let Some(c) = self.known(n.a, LOOK) else {
+                    return Some(self.towards(e, v));
+                };
+                self.agenda.add(Duty::Formula(n.a, Some(c)));
+                self.agenda
+                    .add(Duty::Formula(if c { n.b } else { n.c }, Some(v)));
+            }
+            OpCode::Eq | OpCode::Ne | OpCode::Xor => {
+                let Some(x) = self.known(n.a, LOOK) else {
+                    return Some(self.towards(e, v));
+                };
+                let same = (n.op == OpCode::Eq) == v;
+                self.agenda.add(Duty::Formula(n.a, Some(x)));
+                self.agenda.add(Duty::Formula(n.b, Some(x == same)));
+            }
+            _ => return Some(Step::Lost),
+        }
+        None
+    }
+
+    /// Finds an open literal below a formula, and the side of it that brings the formula
+    /// closer to a value.
+    fn towards(&self, mut e: u32, mut want: bool) -> Step {
+        loop {
+            let n = self.cx.node(e);
+            if n.op == OpCode::Sym {
+                let l = self.known_literal(e).expect("a symbol has a variable");
+                if self.value(l).is_some() {
+                    return self.overdue(e);
+                }
+                return Step::Decide(if want { l } else { !l });
+            }
+            let of = |x| self.known(x, LOOK);
+            match n.op {
+                OpCode::Not => (e, want) = (n.a, !want),
+                OpCode::And | OpCode::Or => {
+                    let and = n.op == OpCode::And;
+                    let mut open = None;
+                    self.members(e, and, |x, p| {
+                        if of(x).is_some() {
+                            return true;
+                        }
+                        // Where one member is enough, one that holds for the numbers now.
+                        let good = want == and || self.likely(x, LOOK) != p;
+                        if good || open.is_none() {
+                            open = Some((x, p == (want == and)));
+                        }
+                        !good
+                    });
+                    match open {
+                        Some(next) => (e, want) = next,
+                        None => return self.overdue(e),
+                    }
+                }
+                OpCode::Select => match of(n.a) {
+                    None => (e, want) = (n.a, self.likely(n.a, LOOK)),
+                    Some(c) => e = if c { n.b } else { n.c },
+                },
+                OpCode::Eq | OpCode::Ne | OpCode::Xor => {
+                    let same = (n.op == OpCode::Eq) == want;
+                    (e, want) = match (of(n.a), of(n.b)) {
+                        (None, Some(y)) => (n.a, y == same),
+                        (Some(x), None) => (n.b, x == same),
+                        (None, None) => (n.a, self.likely(n.a, LOOK)),
+                        _ => return self.overdue(e),
+                    };
+                }
+                _ => return self.overdue(e),
+            }
+        }
+    }
+
+    /// Finds a gate whose parts give it a value that propagation has not: a choice between
+    /// two sides that agree, with the condition open.
+    fn overdue(&self, e: u32) -> Step {
+        let mut seen = IdSet::default();
+        let mut stack = vec![e];
+        while let Some(e) = stack.pop() {
+            if !seen.insert(e) || self.store.leaves.contains_key(&e) {
+                continue;
+            }
+            if let Some(l) = self.known_literal(e)
+                && self.value(l).is_none()
+                && let Some(v) = self.known(e, LOOK)
+            {
+                return Step::Decide(if v { l } else { !l });
+            }
+            let n = self.cx.node(e);
+            match n.op {
+                OpCode::Not => stack.push(n.a),
+                OpCode::And | OpCode::Or => stack.extend([n.b, n.a]),
+                OpCode::Select => stack.extend([n.c, n.b, n.a]),
+                OpCode::Eq | OpCode::Ne | OpCode::Xor => stack.extend([n.b, n.a]),
+                _ => {}
+            }
+        }
+        Step::Lost
+    }
+
+    /// The terms and atoms the finished agenda went through.
+    pub(super) fn settled(&self) -> Relevant {
+        let mut out = Relevant::default();
+        for duty in &self.agenda.duties {
+            match *duty {
+                Duty::Term(t) => out.terms.push(t),
+                Duty::Formula(e, _) => {
+                    if let Some(&Leaf::Atom(a)) = self.store.leaves.get(&e)
+                        && let Some(l) = self.known_literal(e)
+                    {
+                        out.atoms.push((a, self.value(l) == Some(true)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Whether every formula here is about atoms alone. Circuits of words need all their bits.
+    pub(super) fn is_logical(&self, e: u32) -> bool {
+        let n = self.cx.node(e);
+        let leaf = match self.store.leaves.get(&e) {
+            Some(&Leaf::Term(_)) => false,
+            Some(&Leaf::Atom(_)) => true,
+            None => false,
+        };
+        leaf || self.cx.wid(e) == 1
+            && matches!(
+                n.op,
+                OpCode::Const
+                    | OpCode::Sym
+                    | OpCode::Not
+                    | OpCode::And
+                    | OpCode::Or
+                    | OpCode::Select
+            )
+            || matches!(n.op, OpCode::Eq | OpCode::Ne | OpCode::Xor) && self.cx.wid(n.a) == 1
+    }
+}

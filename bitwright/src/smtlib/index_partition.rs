@@ -193,7 +193,7 @@ impl Theory {
             a.terms.len() + a.cells.len() + a.equations.len() + ps.len() + self.variables.len();
         if (a.cells.is_empty() && a.equations.is_empty())
             || size > cfg.max_nodes.min(100_000)
-            || work.limit != u64::MAX
+            || !work.unlimited
             || cfg.max_conflicts <= work.conflicts
             || !cfg.simplify
         {

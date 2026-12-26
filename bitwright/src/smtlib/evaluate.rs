@@ -175,6 +175,9 @@ enum Task<'s> {
     Indexed(u32, usize),
     ConstantArray(u32, Sort),
     Quantifier(Box<Enumeration<'s>>),
+    /// Reads this case of a `match`, or chooses between them all.
+    #[cfg(feature = "prove")]
+    Match(u32, u32, Vec<Expr>),
     /// The parts of an assertion.
     Formula(u32),
     Not,
@@ -310,6 +313,13 @@ impl<'a, 's> State<'a, 's> {
                 Task::Quantifier(q) => {
                     self.enumerate(sx, q, &mut tasks, &mut values)?;
                     continue;
+                }
+                #[cfg(feature = "prove")]
+                Task::Match(at, k, conditions) => {
+                    match self.case(sx, at, k, conditions, &mut tasks, &mut values)? {
+                        Some(v) => (at, v),
+                        None => continue,
+                    }
                 }
                 Task::Formula(at) => {
                     let &(_, v) = values.last().expect("formula");
@@ -493,6 +503,12 @@ impl<'a, 's> State<'a, 's> {
             let Some(h) = sx.list(head) else {
                 return Err(sx.err(head, "expected an operator"));
             };
+            #[cfg(feature = "prove")]
+            if self.env.combines() {
+                tasks.push(Task::Indexed(at, args.len()));
+                tasks.extend(args.iter().rev().map(|&a| Task::Read(a, Goal::Term)));
+                return Ok(None);
+            }
             // A constant array: `((as const (Array I E)) v)`.
             if let [a, c, sort] = *h
                 && sx.sym(a) == Some("as")
@@ -555,9 +571,34 @@ impl<'a, 's> State<'a, 's> {
                 return Ok(None);
             }
             "forall" | "exists" => {
+                #[cfg(feature = "prove")]
+                if self.env.combines() {
+                    return match self.quantifier(sx, at, op == "forall", args) {
+                        Ok(q) => {
+                            tasks.push(Task::Quantifier(Box::new(q)));
+                            Ok(None)
+                        }
+                        // Too many values to list. The rest may be contradictory without it.
+                        Err(Error::Unsupported(_)) => self.vague_formula().map(Some),
+                        Err(e) => Err(e),
+                    };
+                }
                 let q = self.quantifier(sx, at, op == "forall", args)?;
                 tasks.push(Task::Quantifier(Box::new(q)));
                 return Ok(None);
+            }
+            #[cfg(feature = "prove")]
+            "match" if self.env.combines() => {
+                let &[x, _] = args else {
+                    return Err(sx.err(at, "expected a term and its cases"));
+                };
+                tasks.push(Task::Match(at, 0, Vec::new()));
+                tasks.push(Task::Read(x, Goal::Term));
+                return Ok(None);
+            }
+            #[cfg(feature = "prove")]
+            "as" if self.env.combines() => {
+                return self.combined_qualified(sx, at, k, &[]).map(Some);
             }
             #[cfg(feature = "prove")]
             "as" => {
@@ -575,7 +616,7 @@ impl<'a, 's> State<'a, 's> {
             // lowering its children as signed integers. Arithmetic sessions own their literals.
             "/" if !self.env.funs.contains_key("/") && !self.env.ufs.contains_key("/") => {
                 #[cfg(feature = "prove")]
-                let word_session = self.env.arithmetic.is_none();
+                let word_session = self.env.arithmetic.is_none() && !self.env.combines();
                 #[cfg(not(feature = "prove"))]
                 let word_session = true;
                 if word_session && let Some(r) = self.real_constant(sx, at) {
@@ -638,6 +679,12 @@ impl<'a, 's> State<'a, 's> {
         {
             return v;
         }
+        #[cfg(feature = "prove")]
+        if self.env.combines()
+            && let Some(v) = self.combined_symbol(sx, id, s)?
+        {
+            return Ok(v);
+        }
         rounding_mode(s)
             .map(Val::Rm)
             .ok_or_else(|| sx.err(id, "undeclared symbol"))
@@ -683,6 +730,51 @@ impl<'a, 's> State<'a, 's> {
         Ok(())
     }
 
+    /// Reads case `k` of the `match` at `at` with its pattern bound, or gives the value of
+    /// the first case that applies. The term matched is below the values of the cases.
+    #[cfg(feature = "prove")]
+    fn case(
+        &mut self,
+        sx: &Sx<'s>,
+        at: u32,
+        k: u32,
+        mut conditions: Vec<Expr>,
+        tasks: &mut Vec<Task<'s>>,
+        values: &mut Vec<(u32, Val)>,
+    ) -> Result<Option<Val>, Error> {
+        let cases = sx.list(at).and_then(|l| sx.list(l[2]));
+        let cases = cases.filter(|c| !c.is_empty());
+        let cases = cases.ok_or_else(|| sx.err(at, "expected the cases of a match"))?;
+        let base = values.len() - k as usize;
+        let (_, x) = values[base - 1];
+        if let Some(&c) = cases.get(k as usize) {
+            let Some(&[pattern, body]) = sx.list(c) else {
+                return Err(sx.err(c, "expected (pattern term)"));
+            };
+            let (is, bound) = self.pattern(sx, pattern, x)?;
+            conditions.push(is);
+            tasks.push(Task::Match(at, k + 1, conditions));
+            tasks.push(Task::Leave(self.scope.len(), body));
+            for (name, v) in bound {
+                self.scope.push(name, Some(v));
+            }
+            tasks.push(Task::Read(body, Goal::Term));
+            return Ok(None);
+        }
+        let mut all = values
+            .drain(base - 1..)
+            .skip(1)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev();
+        // The cases cover every constructor, so the last one needs no test.
+        let mut v = all.next().expect("at least one case").1;
+        for ((i, w), c) in all.zip(conditions.into_iter().rev().skip(1)) {
+            v = self.apply(sx, i, "ite", &[(at, Val::Bool(c)), (i, w), (at, v)])?;
+        }
+        Ok(Some(v))
+    }
+
     /// A new symbol for a variable of a quantifier that asks for a witness.
     fn witness(&mut self, sort: BoundSort) -> Result<Val, Error> {
         Ok(match sort {
@@ -690,6 +782,8 @@ impl<'a, 's> State<'a, 's> {
             BoundSort::Bool => Val::Bool(self.private_symbol(Width::W1)?),
             BoundSort::Bv(w) => Val::Bv(self.private_symbol(w)?),
             BoundSort::Fp(f) => Val::Fp(self.private_symbol(f.width())?, f),
+            #[cfg(feature = "prove")]
+            BoundSort::Term(sort) => self.combined_witness(sort),
             BoundSort::Rm => {
                 let w3 = Width::new(3).unwrap_or(Width::W1);
                 let e = self.private_symbol(w3)?;
@@ -722,6 +816,10 @@ impl<'a, 's> State<'a, 's> {
                         "enumerating a quantified uninterpreted sort".into(),
                     ));
                 }
+                #[cfg(feature = "prove")]
+                BoundSort::Term(sort) => self.combined_count(sort).ok_or_else(|| {
+                    Error::Unsupported("enumerating a quantified sort without end".into())
+                })?,
                 BoundSort::Bool => 2u64,
                 BoundSort::Rm => 5u64,
                 BoundSort::Bv(w) => 1u64.checked_shl(u32::from(w.bits())).unwrap_or(u64::MAX),
@@ -780,6 +878,13 @@ impl<'a, 's> State<'a, 's> {
         for &(name, bsort) in &q.bound {
             let v = match bsort {
                 BoundSort::Free(_) => unreachable!("not enumerated"),
+                #[cfg(feature = "prove")]
+                BoundSort::Term(sort) => {
+                    let count = self.combined_count(sort).expect("enumerated");
+                    let v = self.combined_value(sort, rem % count)?;
+                    rem /= count;
+                    v
+                }
                 BoundSort::Rm => {
                     let mode = RoundingMode::ALL[(rem % 5) as usize];
                     rem /= 5;
@@ -797,9 +902,13 @@ impl<'a, 's> State<'a, 's> {
                 }
                 BoundSort::Fp(f) => {
                     let w = f.width();
-                    let v = self.cx.constant(&BitVec::wrapping_from_u64(w, rem))?;
+                    let mut v = BitVec::wrapping_from_u64(w, rem);
+                    if f.test(crate::fp::FpTest::Nan, &v)? {
+                        // All of them are one value.
+                        v = f.nan();
+                    }
                     rem >>= u32::from(w.bits());
-                    Val::Fp(v, f)
+                    Val::Fp(self.cx.constant(&v)?, f)
                 }
             };
             self.scope.push(name, Some(v));

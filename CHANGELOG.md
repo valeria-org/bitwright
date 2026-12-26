@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.59.0
+
+- Solve scripts that mix theories. `(set-logic ALL)` and the names of mixed logics accept integers and reals of any size, uninterpreted functions and sorts, arrays, datatypes, strings, bit-vectors and floating point in one script, nested in any way. One search decides them together. A `sat` answer counts only after the original assertions evaluate to true in the model. See [Any mixture of theories](book/src/smtlib.md#any-mixture-of-theories).
+- Choose the engine by what a script uses. `ALL`, a mixed logic or no logic at all run at the speed of the dedicated engine when a script stays within one theory. A session moves to another engine when a later command needs it.
+- **Behavior change.** Scripts without `set-logic` may declare variables of sort `Int`, `Real` and `String`, and datatypes. They used to answer with an error. Under `ALL` or a mixed logic, `sat` becomes `unknown` while an assertion that could not be read is in scope.
+- Read sorts and datatypes with parameters, `match`, `define-sort`, quantifiers over finite datatypes, `fp.to_real` in arithmetic and `to_fp` of a real variable.
+- Continue with unlimited numbers when a script in a linear, nonlinear, string or datatype logic needs a larger numerator or denominator. Such checks used to be `unknown` or an error. Under `ALL`, the combined search also takes over when the engine of a logic gives up. Time and work limits cover both.
+- Add `DecidedBy::Theories` for answers of the combined search.
+
 ## 0.58.0
 
 - **Default change.** Solve wide multiplication and division without building their circuits first. Products, quotients and remainders start as unknown words. When a candidate model gets one wrong, the search learns a fact that holds for all operands, such as a bound, the trailing zeros or the exact low bits. The complete circuit follows once such facts have cost as much. This covers signed operations, high halves and floating-point multiplication, division and `fma`. Every model is still checked on the original question, and certificates still use complete circuits. [`Config::abstraction`](book/src/solving.md) and `bitwright solve --no-abstraction` turn it off.

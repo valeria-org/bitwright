@@ -8,7 +8,7 @@ mod derivative;
 const LAST: u32 = 0x2ffff;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
-pub(super) enum Language {
+pub(in crate::smtlib) enum Language {
     Empty,
     Any,
     Range(u32, u32),
@@ -17,14 +17,18 @@ pub(super) enum Language {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
-pub(super) struct Group {
+pub(in crate::smtlib) struct Group {
     pub(super) op: Op,
     pub(super) parts: Vec<Language>,
     size: usize,
     depth: usize,
 }
 
-pub(super) fn apply(op: &Op, a: &[&Value], work: &mut Work<'_>) -> Result<Language, Unknown> {
+pub(in crate::smtlib) fn apply(
+    op: &Op,
+    a: &[&Value],
+    work: &mut Work<'_>,
+) -> Result<Language, Unknown> {
     if *op == Op::ToRe {
         let Value::Str(w) = a[0] else { unreachable!() };
         return Ok(Language::Exact(w.clone()));
@@ -44,7 +48,11 @@ pub(super) fn apply(op: &Op, a: &[&Value], work: &mut Work<'_>) -> Result<Langua
 }
 
 impl Language {
-    pub(super) fn group(op: Op, parts: Vec<Self>, work: &mut Work<'_>) -> Result<Self, Unknown> {
+    pub(in crate::smtlib) fn group(
+        op: Op,
+        parts: Vec<Self>,
+        work: &mut Work<'_>,
+    ) -> Result<Self, Unknown> {
         if let Op::Loop(lo, hi) = op {
             if lo > hi || (lo > 0 && matches!(parts[0], Self::Empty)) {
                 return Ok(Self::Empty);
@@ -126,7 +134,11 @@ impl Language {
         }
     }
 
-    pub(super) fn accepts(&self, w: &[u32], work: &mut Work<'_>) -> Result<bool, Unknown> {
+    pub(in crate::smtlib) fn accepts(
+        &self,
+        w: &[u32],
+        work: &mut Work<'_>,
+    ) -> Result<bool, Unknown> {
         match self {
             Self::Empty => Ok(false),
             Self::Any => Ok(true),
@@ -212,7 +224,7 @@ impl Language {
         }
     }
 
-    pub(super) fn witness(&self, work: &mut Work<'_>) -> Result<Option<Word>, Unknown> {
+    pub(in crate::smtlib) fn witness(&self, work: &mut Work<'_>) -> Result<Option<Word>, Unknown> {
         // The least permitted number of copies of a shortest word is
         // itself a shortest witness. Never size a buffer from the index
         // before checking its product with the word length.
@@ -300,7 +312,7 @@ impl Language {
     /// An upper bound on the length of an accepted word, if available.
     /// A finite union needs a bound on each alternative. For an
     /// intersection, any one operand can supply a bound.
-    pub(super) fn max_length(&self) -> Option<u128> {
+    pub(in crate::smtlib) fn max_length(&self) -> Option<u128> {
         match self {
             Self::Empty => Some(0),
             Self::Range(..) => Some(1),

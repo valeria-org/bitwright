@@ -223,7 +223,7 @@ fn zero_other_factor_does_not_constrain_a_variable() -> Result<(), Error> {
 }
 
 #[test]
-fn wide_product_fails_closed_and_does_not_poison_next_check() -> Result<(), Error> {
+fn a_wide_product_goes_to_unlimited_numbers_and_back() -> Result<(), Error> {
     let out = run("(set-logic QF_NIA)
       (declare-const x Int)(declare-const y Int)
       (assert (and (>= x 100000000000000000000) (<= x 100000000000000000032)))
@@ -231,7 +231,7 @@ fn wide_product_fails_closed_and_does_not_poison_next_check() -> Result<(), Erro
       (check-sat)
       (check-sat-assuming ((> (* x y) 0)))
       (check-sat)")?;
-    assert_eq!(out.trim(), "sat\nunknown\nsat");
+    assert_eq!(out.trim(), "sat\nsat\nsat");
     Ok(())
 }
 

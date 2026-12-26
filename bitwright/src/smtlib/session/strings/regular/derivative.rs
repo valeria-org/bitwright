@@ -293,6 +293,117 @@ impl Machine {
 }
 
 impl Language {
+    /// A word of the language as long as `fixed`, with its known letters in place, that
+    /// `taken` does not refuse. The outer `None` means that every word was refused, or that
+    /// too many were, and an inner one that there is no word.
+    #[expect(
+        clippy::option_option,
+        reason = "refused and absent are different answers"
+    )]
+    pub(in crate::smtlib) fn fill(
+        &self,
+        fixed: &[Option<u32>],
+        mut taken: impl FnMut(&[u32]) -> bool,
+        work: &mut Work<'_>,
+    ) -> Result<Option<Option<Vec<u32>>>, Unknown> {
+        const TRIES: usize = 256;
+        const SPREAD: u32 = 16;
+        let mut m = Machine::new()?;
+        let root = m.compile(self, false, work)?;
+        let starts = m.alphabet();
+        // The states at each position, forwards, and then which of them can finish.
+        let mut layers = vec![vec![root]];
+        for &f in fixed {
+            let mut next = Vec::new();
+            for &s in layers.last().expect("a layer") {
+                match f {
+                    Some(c) => next.push(m.step(s, c, work, 0)?),
+                    None => {
+                        for &c in &starts {
+                            next.push(m.step(s, c, work, 0)?);
+                        }
+                    }
+                }
+            }
+            next.sort_unstable();
+            next.dedup();
+            work.spend(next.len() + 1)?;
+            layers.push(next);
+        }
+        let mut alive: Vec<HashSet<Id>> = Vec::with_capacity(layers.len());
+        let last = layers.pop().expect("a layer");
+        alive.push(last.into_iter().filter(|&s| m.nullable[s]).collect());
+        for (&f, layer) in fixed.iter().zip(&layers).rev() {
+            let after = alive.last().expect("a layer");
+            let mut here = HashSet::new();
+            for &s in layer {
+                let one = [f.unwrap_or(0)];
+                let letters = if f.is_some() { &one[..] } else { &starts };
+                for &c in letters {
+                    if after.contains(&m.step(s, c, work, 0)?) {
+                        here.insert(s);
+                        break;
+                    }
+                }
+            }
+            alive.push(here);
+        }
+        alive.reverse();
+        if !alive[0].contains(&root) {
+            return Ok(Some(None));
+        }
+        // Depth first through what can finish: each entry has the letters left to try.
+        let options = |m: &mut Machine, s: Id, at: usize, work: &mut Work<'_>| {
+            let mut out = Vec::new();
+            if let Some(c) = fixed[at] {
+                out.push((c, m.step(s, c, work, 0)?));
+            } else {
+                for (i, &c) in starts.iter().enumerate() {
+                    let end = starts.get(i + 1).map_or(LAST + 1, |&e| e);
+                    let to = m.step(s, c, work, 0)?;
+                    if alive[at + 1].contains(&to) {
+                        // Prefer letters one can read.
+                        let from = if c < 97 && 97 < end { 97 } else { c };
+                        out.extend((from..end.min(from + SPREAD)).map(|c| (c, to)));
+                    }
+                }
+                out.reverse();
+            }
+            Ok::<_, Unknown>(out)
+        };
+        let mut word = Vec::with_capacity(fixed.len());
+        let mut stack = Vec::new();
+        let mut state = root;
+        let mut tries = 0;
+        loop {
+            if word.len() == fixed.len() {
+                if !taken(&word) {
+                    return Ok(Some(Some(word)));
+                }
+                tries += 1;
+                if tries == TRIES {
+                    return Ok(None);
+                }
+            } else {
+                let next = options(&mut m, state, word.len(), work)?;
+                stack.push(next);
+            }
+            loop {
+                let depth = stack.len();
+                let Some(top) = stack.last_mut() else {
+                    return Ok(None);
+                };
+                word.truncate(depth - 1);
+                if let Some((c, to)) = top.pop() {
+                    word.push(c);
+                    state = to;
+                    break;
+                }
+                stack.pop();
+            }
+        }
+    }
+
     /// Shortest matches in order of start. Only single replacement admits
     /// the empty match, which takes precedence at the very first position.
     pub(in super::super) fn matches(

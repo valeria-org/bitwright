@@ -51,8 +51,19 @@ use quadratic_value::{Field, Scalar};
 use real_root::{Element as ModelScalar, Root};
 use tower::{Tower, Value as TowerValue};
 
+const LARGE: &str = "arithmetic needs a larger numerator or denominator";
+
 fn large() -> Error {
-    Error::Unsupported("arithmetic needs a larger numerator or denominator".into())
+    Error::Unsupported(LARGE.into())
+}
+
+/// Whether the numbers here were too small for something.
+pub(in crate::smtlib) fn is_too_large(e: &Error) -> bool {
+    matches!(e, Error::Unsupported(m) if says_too_large(m))
+}
+
+pub(in crate::smtlib) fn says_too_large(why: &str) -> bool {
+    why.contains(LARGE)
 }
 
 type Row = Rc<[(u32, Number)]>;
@@ -529,6 +540,8 @@ pub(in crate::smtlib) struct Work<'a> {
     conflicts: u64,
     propagations: u64,
     limit: u64,
+    /// The check has no limit of its own, though this try of it may.
+    pub(in crate::smtlib) unlimited: bool,
     deadline: Option<Deadline<'a>>,
     // Private to one check. Its assumptions stay fixed and the only
     // change to the context is the addition of proved theory lemmas.
@@ -546,6 +559,7 @@ impl<'a> Work<'a> {
             conflicts: 0,
             propagations: 0,
             limit,
+            unlimited: limit == u64::MAX,
             deadline,
             incremental: false,
             spread_indices: false,
@@ -553,6 +567,12 @@ impl<'a> Work<'a> {
             cycle_threshold: 0,
             circuit: None,
         }
+    }
+
+    /// A try that gives up after so much work.
+    pub(in crate::smtlib) fn at_most(mut self, limit: u64) -> Self {
+        self.limit = self.limit.min(limit);
+        self
     }
 
     pub(in crate::smtlib) fn refine(&mut self, t: &Theory) {
@@ -877,7 +897,7 @@ impl Theory {
         self.conflict = None;
         if (!self.values.is_empty() || (self.exact.is_some() && self.applications() == 0))
             && (self.products.as_ref().is_none_or(|p| p.is_empty())
-                || (work.limit == u64::MAX && work.deadline.is_none()))
+                || (work.unlimited && work.deadline.is_none()))
             && match solver.replay_arithmetic(cx, assumptions, |id| {
                 self.by_symbol
                     .get(&id)

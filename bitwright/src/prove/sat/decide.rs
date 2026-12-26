@@ -137,6 +137,11 @@ impl Order {
         self.scores[v as usize]
     }
 
+    /// Whether the next variable was in one of the last two dozen conflicts.
+    pub(super) fn hot(&mut self, values: &[[Value; 2]]) -> bool {
+        (self.next(values)).is_some_and(|v| self.scores[v as usize] >= 0.3 * self.bump)
+    }
+
     pub(super) fn focused(&self) -> bool {
         self.mode == Mode::Focused
     }
