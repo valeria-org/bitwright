@@ -114,7 +114,8 @@ jobs:
   fuzz:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # The instrumented build alone takes about 14 minutes; at 10 no target ever started.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
