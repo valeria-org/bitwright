@@ -296,7 +296,7 @@ impl Engine<'_, '_> {
             Item::Term(t) => {
                 let made = matches!(
                     symbol_of(self.store, t),
-                    Some(s) if !matches!(s, Symbol::Construct(_))
+                    Some(s) if !matches!(s, Symbol::Construct(_) | Symbol::Times | Symbol::Over)
                 );
                 made && self.store.get(t).args.contains(&x)
             }

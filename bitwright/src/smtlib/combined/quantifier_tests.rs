@@ -67,6 +67,48 @@ fn instances_come_from_the_terms_there_are() {
     ]);
 }
 
+/// What holds at every integer says nothing of a half, although both are arguments of one
+/// function.
+#[test]
+fn an_integer_variable_does_not_stand_for_a_fraction() {
+    let real = "(declare-const a Real) (declare-const c Real) (assert (= a 0.5))";
+    let scripts = [
+        "(declare-fun f (Real) Real) (assert (= (f a) 1.0))
+         (assert (forall ((x Int)) (= (f (to_real x)) 0.0)))",
+        "(declare-fun g (Real Real) Real) (assert (= (g c a) 1.0))
+         (assert (forall ((x Int)) (= (g c (+ (to_real x) 2.0)) 0.0)))",
+        "(declare-const s (Array Real Real)) (assert (= (select s a) 1.0))
+         (assert (forall ((x Int)) (= (select s (to_real x)) 0.0)))",
+        "(declare-datatypes ((P 0)) (((mk (l Real) (r Real))))) (declare-fun p (P) Bool)
+         (assert (p (mk a a))) (assert (forall ((x Int) (y Real)) (not (p (mk (to_real x) y)))))",
+        "(assert (= (* c a) 1.5)) (declare-fun h (Int) Int) (assert (forall ((x Int))
+             (! (=> (< 0.0 (* c (to_real x))) (< 2.5 (* c (to_real x))))
+                :pattern ((* c (to_real x))))))",
+    ];
+    for script in scripts {
+        let all = format!("(set-logic ALL) {real} {script} (check-sat)");
+        assert_eq!(answers(&all), "sat", "{script}");
+    }
+    all(&[
+        // A real term that is an integer is one of its values.
+        (
+            "(declare-fun p (Real) Bool) (declare-const n Int) (declare-const a Real)
+             (assert (forall ((x Int)) (not (p (to_real x))))) (push)
+             (assert (p (+ (to_real n) 1.0))) (check-sat) (pop) (assert (p a)) (check-sat)
+             (assert (is_int a)) (check-sat)",
+            "unsat sat unsat",
+        ),
+        // An integer is a value of a real variable, also as a factor.
+        (
+            "(declare-const v Int) (declare-fun p (Real) Bool) (assert (p (to_real v)))
+             (assert (exists ((q Int) (r Int)) (>= 0 (* r r))))
+             (assert (forall ((q Bool) (r Real)) (distinct (* r (to_real v)) r))) (check-sat)
+             (assert (forall ((r Real)) (not (p r)))) (check-sat)",
+            "unsat unsat",
+        ),
+    ]);
+}
+
 #[test]
 fn an_answer_can_rest_on_all_values() {
     all(&[
@@ -124,6 +166,86 @@ fn an_answer_can_rest_on_all_values() {
              (assert (p a)) (assert (distinct x y)) (check-sat)
              (assert (forall ((u U)) (or (p u) (= (select y u) (select x u))))) (check-sat)",
             "sat unsat",
+        ),
+    ]);
+}
+
+/// Nothing but linear arithmetic between the quantifiers: a game decides it ([`super::game`]).
+#[test]
+fn quantifiers_over_linear_arithmetic_alternate() {
+    all(&[
+        // The greatest number that is no sum of fives and sevens.
+        (
+            "(declare-const n Int) (define-fun sum ((k Int)) Bool
+                 (exists ((a Int) (b Int)) (and (>= a 0) (>= b 0) (= k (+ (* 5 a) (* 7 b))))))
+             (assert (forall ((k Int)) (=> (> k n) (sum k))))
+             (assert (forall ((m Int)) (=> (forall ((k Int)) (=> (> k m) (sum k))) (>= m n))))
+             (check-sat) (get-value (n)) (assert (sum n)) (check-sat)",
+            "sat ((n 23)) unsat",
+        ),
+        (
+            "(assert (forall ((x Real)) (exists ((n Int)) (and (<= (to_real n) x)
+                 (< x (+ (to_real n) 1.0)) (= n (to_int x)))))) (check-sat)
+             (assert (exists ((x Real)) (forall ((n Int)) (ite (< (to_real n) x)
+                 (< (to_real (+ n 1)) x) (> (to_real n) (+ x 0.5)))))) (check-sat)",
+            "sat unsat",
+        ),
+        // Quantifiers on both sides of what is no conjunction or disjunction.
+        (
+            "(declare-const c Real) (assert (xor
+                 (exists ((x Real)) (forall ((y Real)) (or (< y x) (< c y))))
+                 (forall ((z Real)) (exists ((w Real)) (= (+ z w) c))))) (check-sat)",
+            "unsat",
+        ),
+        // What decides a choice between numbers belongs to the reason, also if it is a symbol.
+        (
+            "(declare-const c Bool)
+             (assert (forall ((x Int)) (exists ((y Int)) (= (ite c (* 2 y) (* 3 y)) (- x (mod x 2))))))
+             (check-sat) (get-value (c)) (assert (not c)) (check-sat)",
+            "sat ((c true)) unsat",
+        ),
+        (
+            "(declare-const a Int) (assert (forall ((x Int)) (exists ((y Int) (z Int))
+                 (and (= x (+ (* 6 y) (* a 2) (* 9 z))) (<= 0 z 2))))) (check-sat)",
+            "unsat",
+        ),
+    ]);
+}
+
+#[test]
+fn games_have_assumptions_cores_and_models() {
+    all(&[
+        (
+            "(set-option :produce-unsat-cores true) (declare-const a Real) (declare-const b Real)
+             (declare-const p Bool) (assert (! (forall ((x Real))
+                 (exists ((y Real)) (and (< x y) (< y (+ x a))))) :named wide))
+             (assert (! (or p (forall ((x Real)) (=> (< b x) (< (* 2.0 a) x)))) :named far))
+             (assert (! (< a 1.0) :named small)) (check-sat) (get-value ((< 0.0 a) (< a 1.0)))
+             (push) (assert (! (not p) :named q)) (assert (! (< b a) :named below)) (check-sat)
+             (get-unsat-core) (pop) (check-sat-assuming ((= b 0.0) (not p))) (check-sat)",
+            "sat (((< 0.0 a) true) ((< a 1.0) true)) unsat (wide far q below) unsat sat",
+        ),
+        // No later move may drop an assertion with a name.
+        (
+            "(set-option :produce-unsat-cores true) (assert (! (forall ((x Int)) (exists ((y Int))
+                 (forall ((z Int)) (exists ((w Int)) (and (< (+ x z) (+ y w)) (< w 5)))))) :named n))
+             (assert (! (exists ((x Real)) (< x 0.0)) :named other)) (check-sat)
+             (get-unsat-core)",
+            "unsat (n)",
+        ),
+        (
+            "(set-option :produce-unsat-cores true) (declare-const a Real)
+             (assert (exists ((x Real)) (forall ((y Real)) (< y x))))
+             (assert (! (> a 1.0) :named n)) (check-sat) (get-unsat-core)",
+            "unsat ()",
+        ),
+        // Which of the two formulas holds is part of the model.
+        (
+            "(declare-const a Int) (define-fun even () Bool (exists ((x Int)) (= a (* 2 x))))
+             (define-fun least () Bool (forall ((x Int)) (=> (> (* 3 x) 10) (>= x a))))
+             (assert (not (= even least))) (assert (<= 3 a 5)) (check-sat)
+             (get-value (a even least)) (assert (> a 4)) (check-sat)",
+            "sat ((a 3) (even false) (least true)) unsat",
         ),
     ]);
 }

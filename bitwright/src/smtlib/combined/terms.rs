@@ -26,6 +26,14 @@ pub(in crate::smtlib) enum Sort {
 }
 
 impl Sort {
+    /// What applications are told apart by, for an argument of this sort: an integer can also
+    /// be where a real is.
+    pub(super) fn as_argument(self) -> Self {
+        if self == Self::Int { Self::Real } else { self }
+    }
+}
+
+impl Sort {
     /// Whether the context has expressions of this sort.
     pub(super) fn is_word(self) -> bool {
         matches!(
@@ -709,6 +717,14 @@ impl Store {
 
     /// The first term if `c` holds, or the second, both of one sort.
     pub(super) fn choose(&mut self, cx: &mut Context, c: Expr, a: Id, b: Id) -> Result<Id, Error> {
+        // The condition also decides a choice by it further inside.
+        let arm = |mut t: Id, k: usize| {
+            while self.get(t).op == Op::If(c) {
+                t = self.get(t).args[k];
+            }
+            t
+        };
+        let (a, b) = (arm(a, 0), arm(b, 1));
         if a == b {
             return Ok(a);
         }

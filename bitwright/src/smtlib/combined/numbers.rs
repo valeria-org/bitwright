@@ -132,8 +132,14 @@ impl Engine<'_, '_> {
         })
     }
 
-    /// Adds facts about products whose value is not that of their factors.
-    pub(super) fn products(&mut self, relevant: &Relevant, round: &mut Round) -> Result<(), Stop> {
+    /// Adds facts about products whose value is not that of their factors. Without `tries` no
+    /// values are tried for a factor: there is no end to these.
+    pub(super) fn products(
+        &mut self,
+        relevant: &Relevant,
+        tries: bool,
+        round: &mut Round,
+    ) -> Result<(), Stop> {
         // The value of a product of many factors rests on that of a shorter one.
         let mut wanted = relevant.terms.clone();
         let mut seen = IdSet::default();
@@ -144,6 +150,8 @@ impl Engine<'_, '_> {
             if let Some((x, y)) = self.factors(t)
                 && seen.insert(t)
             {
+                // (Its value is that of all factors together.)
+                self.budget.charge(self.store.get(t).args.len())?;
                 all.push((t, x, y));
                 wanted.push(y);
             }
@@ -160,7 +168,7 @@ impl Engine<'_, '_> {
             if found == PRODUCTS {
                 break;
             }
-            if self.product(t, x, y, &peers, round)? {
+            if self.product(t, x, y, &peers, round)? || tries && self.try_factor(t, x, y, round)? {
                 found += 1;
             }
         }
@@ -321,7 +329,7 @@ impl Engine<'_, '_> {
         }
     }
 
-    /// Facts about `p = x * y` that its value breaks. Whether there are any.
+    /// Facts about `p = x * y` and other products that its value breaks. Whether there are any.
     fn product(
         &mut self,
         p: Id,
@@ -375,11 +383,20 @@ impl Engine<'_, '_> {
         {
             return Ok(true);
         }
-        if self.order(p, x, y, &peers[&x], round)?
+        Ok(self.order(p, x, y, &peers[&x], round)?
             || x != y && self.order(p, y, x, &peers[&y], round)?
-            || self.envelope(p, x, y, round)?
-        {
-            return Ok(true);
+            || self.envelope(p, x, y, round)?)
+    }
+
+    /// Facts about `p = x * y` around the values the factors have now.
+    fn try_factor(&mut self, p: Id, x: Id, y: Id, round: &mut Round) -> Result<bool, Stop> {
+        let (Some(v), Some(a), Some(b)) = (self.guess(p), self.guess(x), self.guess(y)) else {
+            return Ok(false);
+        };
+        let (real, zero) = (a.mul(&b), Rat::ZERO);
+        let constant = |t: Id| self.store.as_number(t).is_some();
+        if v == real || constant(x) || constant(y) {
+            return Ok(false);
         }
         let sort = self.store.sort(p);
         // The product is linear once a factor is known. Trying a value finds models.

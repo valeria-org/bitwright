@@ -339,6 +339,11 @@ and 2000, and `get-model` defines `twice` as `(* 2 x0)`.
 - For `sat` it takes a model of everything else and proves each quantified formula in it, for all
   values of the variables. If that fails, the values that refute the formula lead to the next
   instance.
+- Where nothing but linear arithmetic stands between the quantifiers, as in `LRA` and `LIA`, the
+  check is a game. One player chooses the `exists` variables and wants the formula true, the
+  other chooses the `forall` variables and wants it false. A player that has lost learns which
+  earlier positions lose too. This also decides formulas with many alternations, and it finds
+  values for free constants.
 - `(forall ((x S)) (= (f x) t))` defines `f` if `t` does not depend on `f`. The definition then
   replaces `f`, and a model prints it.
 - Named assertions with quantifiers appear in cores. They can be pushed, popped and assumed like

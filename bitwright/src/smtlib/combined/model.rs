@@ -806,7 +806,8 @@ impl Engine<'_, '_> {
             let (true, Some(n)) = (self.store.sort(t).is_number(), self.node(t)) else {
                 continue;
             };
-            if self.graph.parents(n).is_empty() || !seen.insert(self.graph.root(n)) {
+            let used = |&p: &u32| !matches!(self.graph.symbol(p), Symbol::Times | Symbol::Over);
+            if !self.graph.parents(n).iter().any(used) || !seen.insert(self.graph.root(n)) {
                 continue;
             }
             for (u, _) in self.store.parts(t).0 {
@@ -844,7 +845,13 @@ impl Engine<'_, '_> {
             }
             let symbol = self.graph.symbol(n);
             let args = self.graph.args(n);
-            if args.is_empty() || matches!(symbol, Symbol::Leaf | Symbol::Value) {
+            // (What products are of factors with these values is for others to say.)
+            if args.is_empty()
+                || matches!(
+                    symbol,
+                    Symbol::Leaf | Symbol::Value | Symbol::Times | Symbol::Over
+                )
+            {
                 continue;
             }
             let keys = args.iter().map(|&a| self.key(a)).collect();
@@ -914,6 +921,13 @@ impl Engine<'_, '_> {
             }
             return Ok(Refined::Round(round));
         }
+        if !self.store.quantifiers.is_empty() {
+            // Of instances there may be no end, so what is known of products comes first.
+            self.products(&relevant, false, &mut round)?;
+            if !round.is_empty() {
+                return Ok(Refined::Round(round));
+            }
+        }
         self.quantify(&relevant, &shapes, true, &mut round)?;
         if !round.is_empty() {
             return Ok(Refined::Round(round));
@@ -932,7 +946,7 @@ impl Engine<'_, '_> {
             }
             return Ok(Refined::Round(round));
         }
-        self.products(&relevant, &mut round)?;
+        self.products(&relevant, true, &mut round)?;
         if !round.is_empty() {
             return Ok(Refined::Round(round));
         }
@@ -1054,7 +1068,7 @@ impl Engine<'_, '_> {
             let args: Vec<Value> = (self.graph.args(n).iter())
                 .map(|&a| b.values[&self.graph.root(a)].clone())
                 .collect();
-            if !args.is_empty() {
+            if !args.is_empty() && !matches!(self.graph.symbol(n), Symbol::Times | Symbol::Over) {
                 let first = *(firsts.entry((self.graph.symbol(n), args.clone()))).or_insert(n);
                 if b.values[&self.graph.root(first)] != v {
                     self.distinguish(first, n, round)?;

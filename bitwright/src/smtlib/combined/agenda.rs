@@ -128,13 +128,14 @@ impl Engine<'_, '_> {
 
     /// The value of a formula as far as the assignment fixes it.
     fn known(&self, e: u32, depth: u32) -> Option<bool> {
-        if let Some(v) = self.known_literal(e).and_then(|l| self.value(l)) {
-            return Some(v);
+        // What the parts of a formula with a variable say of it has been propagated.
+        if let Some(l) = self.known_literal(e) {
+            return self.value(l);
         }
         let n = self.cx.node(e);
         if n.op == OpCode::Sym {
             // Without a variable it makes no difference to any clause.
-            return self.known_literal(e).is_none().then_some(false);
+            return Some(false);
         }
         if depth == 0 {
             return None;
@@ -171,18 +172,18 @@ impl Engine<'_, '_> {
         }
     }
 
-    /// The value a formula has if undecided comparisons go by the numbers now.
-    fn likely(&self, e: u32, depth: u32) -> bool {
-        if let Some(l) = self.known_literal(e)
-            && let Some(v) = self.value(l).or_else(|| self.leaning(l))
-        {
+    /// The value a formula has if undecided comparisons go by the numbers now. This is a guess,
+    /// so nothing is looked at but the formula and its parts.
+    fn likely(&self, e: u32) -> bool {
+        let of = |x: u32| {
+            let l = self.known_literal(x)?;
+            self.value(l).or_else(|| self.leaning(l))
+        };
+        if let Some(v) = of(e) {
             return v;
         }
-        if depth == 0 {
-            return false;
-        }
+        let of = |x: u32| of(x).unwrap_or(false);
         let n = self.cx.node(e);
-        let of = |x| self.likely(x, depth - 1);
         match n.op {
             OpCode::Const => self.cx.const_val(e).is_some_and(|v| !v.is_zero()),
             OpCode::Not => !of(n.a),
@@ -267,7 +268,7 @@ impl Engine<'_, '_> {
                         Some(true) if e.is_none() => return None,
                         Some(true) => held = held.or(e),
                         Some(false) => {}
-                        None if e.is_some_and(|e| self.likely(e, LOOK)) => open = Some((l, e)),
+                        None if e.is_some_and(|e| self.likely(e)) => open = Some((l, e)),
                         None => open = open.or(Some((l, e))),
                     }
                 }
@@ -292,11 +293,11 @@ impl Engine<'_, '_> {
     /// known are followed, so nothing followed has to be reconsidered before a conflict.
     fn justify(&mut self, e: u32, want: Option<bool>) -> Option<Step> {
         let Some(v) = self.known(e, LOOK) else {
-            let want = want.unwrap_or_else(|| self.likely(e, LOOK));
+            let want = want.unwrap_or_else(|| self.likely(e));
             return Some(self.towards(e, want));
         };
         if want.is_some_and(|w| w != v) {
-            return Some(self.overdue(e));
+            return Some(Step::Lost);
         }
         if let Some(&leaf) = self.store.leaves.get(&e) {
             match leaf {
@@ -373,7 +374,7 @@ impl Engine<'_, '_> {
             if n.op == OpCode::Sym {
                 let l = self.known_literal(e).expect("a symbol has a variable");
                 if self.value(l).is_some() {
-                    return self.overdue(e);
+                    return Step::Lost;
                 }
                 return Step::Decide(if want { l } else { !l });
             }
@@ -388,7 +389,7 @@ impl Engine<'_, '_> {
                             return true;
                         }
                         // Where one member is enough, one that holds for the numbers now.
-                        let good = want == and || self.likely(x, LOOK) != p;
+                        let good = want == and || self.likely(x) != p;
                         if good || open.is_none() {
                             open = Some((x, p == (want == and)));
                         }
@@ -396,11 +397,11 @@ impl Engine<'_, '_> {
                     });
                     match open {
                         Some(next) => (e, want) = next,
-                        None => return self.overdue(e),
+                        None => return Step::Lost,
                     }
                 }
                 OpCode::Select => match of(n.a) {
-                    None => (e, want) = (n.a, self.likely(n.a, LOOK)),
+                    None => (e, want) = (n.a, self.likely(n.a)),
                     Some(c) => e = if c { n.b } else { n.c },
                 },
                 OpCode::Eq | OpCode::Ne | OpCode::Xor => {
@@ -408,40 +409,13 @@ impl Engine<'_, '_> {
                     (e, want) = match (of(n.a), of(n.b)) {
                         (None, Some(y)) => (n.a, y == same),
                         (Some(x), None) => (n.b, x == same),
-                        (None, None) => (n.a, self.likely(n.a, LOOK)),
-                        _ => return self.overdue(e),
+                        (None, None) => (n.a, self.likely(n.a)),
+                        _ => return Step::Lost,
                     };
                 }
-                _ => return self.overdue(e),
+                _ => return Step::Lost,
             }
         }
-    }
-
-    /// Finds a gate whose parts give it a value that propagation has not: a choice between
-    /// two sides that agree, with the condition open.
-    fn overdue(&self, e: u32) -> Step {
-        let mut seen = IdSet::default();
-        let mut stack = vec![e];
-        while let Some(e) = stack.pop() {
-            if !seen.insert(e) || self.store.leaves.contains_key(&e) {
-                continue;
-            }
-            if let Some(l) = self.known_literal(e)
-                && self.value(l).is_none()
-                && let Some(v) = self.known(e, LOOK)
-            {
-                return Step::Decide(if v { l } else { !l });
-            }
-            let n = self.cx.node(e);
-            match n.op {
-                OpCode::Not => stack.push(n.a),
-                OpCode::And | OpCode::Or => stack.extend([n.b, n.a]),
-                OpCode::Select => stack.extend([n.c, n.b, n.a]),
-                OpCode::Eq | OpCode::Ne | OpCode::Xor => stack.extend([n.b, n.a]),
-                _ => {}
-            }
-        }
-        Step::Lost
     }
 
     /// The terms and atoms the finished agenda went through.

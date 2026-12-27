@@ -293,7 +293,7 @@ impl World {
         &mut self,
         e: &Engine<'_, '_>,
         trigger: &Trigger,
-        vars: usize,
+        vars: &[Id],
         most: usize,
         work: &mut usize,
         out: &mut Vec<Match>,
@@ -307,6 +307,13 @@ impl World {
         let start = out.len();
         let mut good = true;
         loop {
+            // (A real term can be where an integer is looked for, below `to_real`.)
+            let whole = |(&v, b): (&Id, &(u32, Source))| {
+                e.store.sort(v) != Sort::Int || self.number(b.0).is_none_or(Rat::is_int)
+            };
+            if good && at == steps.len() && !vars.iter().zip(&bound).all(whole) {
+                good = false;
+            }
             if good && at == steps.len() {
                 if out.len() - start == most {
                     return false;
@@ -316,8 +323,8 @@ impl World {
                 };
                 out.push(Match {
                     age: choices.iter().map(age).max().unwrap_or(0),
-                    values: bound[..vars].iter().map(|b| b.0).collect(),
-                    terms: bound[..vars].iter().map(|b| b.1.clone()).collect(),
+                    values: bound[..vars.len()].iter().map(|b| b.0).collect(),
+                    terms: (bound[..vars.len()].iter()).map(|b| b.1.clone()).collect(),
                 });
                 good = false;
             }
@@ -575,9 +582,13 @@ impl Engine<'_, '_> {
             if args.is_empty() {
                 continue;
             }
-            let on = self.store.sort(args[0].1);
+            let on = self.store.sort(args[0].1).as_argument();
             let age = self.age(t);
             w.add(symbol, on, &args, value, age);
+            // (The factors of a product have no order that means anything.)
+            if symbol == Symbol::Times {
+                w.add(symbol, on, &[args[1], args[0]], value, age);
+            }
             if symbol == STORE {
                 w.add(SELECT, on, &[(value, t), args[1]], args[2].0, age);
             }

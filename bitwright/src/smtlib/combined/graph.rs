@@ -30,6 +30,10 @@ pub(super) enum Symbol {
     /// Any other function, by a number the caller chose. Functions of several sorts are as
     /// many functions, unless an argument tells them apart.
     Function(u32),
+    /// A product of two unknowns, and a quotient by one. Here they are functions like any
+    /// other: of equal numbers they are equal.
+    Times,
+    Over,
 }
 
 #[derive(Clone, Copy, Debug)]

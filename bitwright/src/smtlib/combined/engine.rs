@@ -31,7 +31,7 @@ const SHORT: usize = 8;
 /// Assignments given up before a check is.
 const PASSES: u32 = 64;
 /// The first declared function.
-const FIRST: u32 = 1 << 16;
+pub(super) const FIRST: u32 = 1 << 16;
 
 /// How the search goes about it.
 #[derive(Clone, Copy, Debug, Default)]
@@ -99,6 +99,14 @@ pub(super) enum Column {
     Row(u32),
 }
 
+/// The literal of an expression, if anybody wanted to know.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    Never,
+    None,
+    Some(Lit),
+}
+
 pub(super) enum Outcome {
     /// Which of the literals asked for contradict the formulas.
     Unsat(Vec<usize>),
@@ -116,7 +124,7 @@ pub(super) struct Engine<'a, 'w> {
     circuit: Circuit,
     cnf: Cnf,
     /// The literals of expressions, as far as they were asked for.
-    lits: Vec<Cell<Option<Lit>>>,
+    lits: Vec<Cell<Asked>>,
     /// Wide products and divisions that are not in the circuit yet.
     records: lazy::Records,
     sat: sat::Solver,
@@ -196,6 +204,8 @@ pub(super) fn symbol_of(store: &Store, t: Id) -> Option<Symbol> {
         Op::Round => Symbol::Round(term.sort),
         Op::Construct(c) => Symbol::Construct(c),
         Op::Field(c, i) => Symbol::Field(c, i),
+        Op::Product if term.args.len() == 2 => Symbol::Times,
+        Op::Quotient | Op::Divide if store.as_number(term.args[1]).is_none() => Symbol::Over,
         _ => return None,
     })
 }
@@ -800,8 +810,13 @@ impl<'a, 'w> Engine<'a, 'w> {
             }
         }
         self.graph.backtrack(0);
-        // What has a literal keeps it.
-        self.lits.resize(self.cx.len(), Cell::new(None));
+        // What has a literal keeps it, and what has none can have got one.
+        for slot in &self.lits {
+            if slot.get() == Asked::None {
+                slot.set(Asked::Never);
+            }
+        }
+        self.lits.resize(self.cx.len(), Cell::new(Asked::Never));
         Ok(())
     }
 
@@ -834,18 +849,20 @@ impl<'a, 'w> Engine<'a, 'w> {
     /// The literal of an expression that has one.
     pub(super) fn known_literal(&self, e: u32) -> Option<Lit> {
         let slot = self.lits.get(e as usize);
-        if let Some(l) = slot.and_then(Cell::get) {
-            return Some(l);
+        match slot.map(Cell::get) {
+            Some(Asked::Some(l)) => return Some(l),
+            Some(Asked::None) => return None,
+            _ => {}
         }
-        let l = match self.circuit.1.get(&e)?[0] {
-            aig::TRUE => self.top,
-            aig::FALSE => !self.top,
-            bit => self.cnf.mapped_lit(bit)?,
-        };
+        let found = (self.circuit.1.get(&e)).and_then(|bits| match bits[0] {
+            aig::TRUE => Some(self.top),
+            aig::FALSE => Some(!self.top),
+            bit => self.cnf.mapped_lit(bit),
+        });
         if let Some(slot) = slot {
-            slot.set(Some(l));
+            slot.set(found.map_or(Asked::None, Asked::Some));
         }
-        Some(l)
+        found
     }
 
     /// The value the search has given an expression.
@@ -871,7 +888,7 @@ impl<'a, 'w> Engine<'a, 'w> {
                     upper,
                     value,
                 } => {
-                    let x = self.simplex.value(*column);
+                    let x = self.simplex.recent(*column);
                     Some(if *upper { x <= value } else { x >= value })
                 }
                 _ => None,

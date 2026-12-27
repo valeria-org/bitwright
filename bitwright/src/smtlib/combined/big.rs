@@ -16,15 +16,103 @@ pub(super) enum Int {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct Large {
     negative: bool,
-    limbs: Vec<u64>,
+    limbs: Limbs,
+}
+
+/// Limbs held in place.
+const FEW: usize = 6;
+
+/// A list of limbs, in place while there are few: numbers of some hundred bits are what the
+/// simplex meets most after small ones.
+#[derive(Clone)]
+enum Limbs {
+    Few(usize, [u64; FEW]),
+    Many(Vec<u64>),
+}
+
+impl Limbs {
+    const NONE: Self = Self::Few(0, [0; FEW]);
+
+    fn zeros(n: usize) -> Self {
+        if n <= FEW {
+            Self::Few(n, [0; FEW])
+        } else {
+            Self::Many(vec![0; n])
+        }
+    }
+
+    fn push(&mut self, x: u64) {
+        match self {
+            Self::Few(n, few) if *n < FEW => {
+                few[*n] = x;
+                *n += 1;
+            }
+            Self::Few(_, few) => {
+                let mut all = Vec::with_capacity(2 * FEW);
+                all.extend_from_slice(few);
+                all.push(x);
+                *self = Self::Many(all);
+            }
+            Self::Many(all) => all.push(x),
+        }
+    }
+
+    /// Keeps the first `n`.
+    fn truncate(&mut self, n: usize) {
+        match self {
+            Self::Few(len, _) => *len = n.min(*len),
+            Self::Many(all) => all.truncate(n),
+        }
+    }
+}
+
+impl From<&[u64]> for Limbs {
+    fn from(all: &[u64]) -> Self {
+        let mut out = Self::zeros(all.len());
+        out.copy_from_slice(all);
+        out
+    }
+}
+
+impl core::ops::Deref for Limbs {
+    type Target = [u64];
+
+    fn deref(&self) -> &[u64] {
+        match self {
+            Self::Few(n, few) => &few[..*n],
+            Self::Many(all) => all,
+        }
+    }
+}
+
+impl core::ops::DerefMut for Limbs {
+    fn deref_mut(&mut self) -> &mut [u64] {
+        match self {
+            Self::Few(n, few) => &mut few[..*n],
+            Self::Many(all) => all,
+        }
+    }
+}
+
+impl PartialEq for Limbs {
+    fn eq(&self, o: &Self) -> bool {
+        **self == **o
+    }
+}
+
+impl Eq for Limbs {}
+
+impl core::hash::Hash for Limbs {
+    fn hash<H: core::hash::Hasher>(&self, h: &mut H) {
+        (**self).hash(h);
+    }
 }
 
 const CHUNK: u64 = 10_000_000_000_000_000_000;
 
-fn trim(limbs: &mut Vec<u64>) {
-    while limbs.last() == Some(&0) {
-        limbs.pop();
-    }
+fn trim(limbs: &mut Limbs) {
+    let zeros = limbs.iter().rev().take_while(|&&x| x == 0).count();
+    limbs.truncate(limbs.len() - zeros);
 }
 
 fn cmp_limbs(a: &[u64], b: &[u64]) -> Ordering {
@@ -33,14 +121,14 @@ fn cmp_limbs(a: &[u64], b: &[u64]) -> Ordering {
         .then_with(|| a.iter().rev().cmp(b.iter().rev()))
 }
 
-fn add_limbs(a: &[u64], b: &[u64]) -> Vec<u64> {
+fn add_limbs(a: &[u64], b: &[u64]) -> Limbs {
     let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-    let mut out = Vec::with_capacity(long.len() + 1);
+    let mut out = Limbs::from(long);
     let mut carry = false;
-    for (i, &x) in long.iter().enumerate() {
+    for (i, x) in out.iter_mut().enumerate() {
         let (s, c) = x.overflowing_add(short.get(i).copied().unwrap_or(0));
         let (s, d) = s.overflowing_add(u64::from(carry));
-        out.push(s);
+        *x = s;
         carry = c | d;
     }
     if carry {
@@ -50,40 +138,39 @@ fn add_limbs(a: &[u64], b: &[u64]) -> Vec<u64> {
 }
 
 /// `a - b` for `a >= b`.
-fn sub_limbs(a: &[u64], b: &[u64]) -> Vec<u64> {
-    let mut out = Vec::with_capacity(a.len());
+fn sub_limbs(a: &[u64], b: &[u64]) -> Limbs {
+    let mut out = Limbs::from(a);
     let mut borrow = false;
-    for (i, &x) in a.iter().enumerate() {
+    for (i, x) in out.iter_mut().enumerate() {
         let (s, c) = x.overflowing_sub(b.get(i).copied().unwrap_or(0));
         let (s, d) = s.overflowing_sub(u64::from(borrow));
-        out.push(s);
+        *x = s;
         borrow = c | d;
     }
     debug_assert!(!borrow);
-    trim(&mut out);
     out
 }
 
 /// Bits a product may have.
 pub(super) const LONGEST: u32 = 1 << 14;
 
-fn mul_limbs(a: &[u64], b: &[u64]) -> Vec<u64> {
-    let mut out = vec![0; a.len() + b.len()];
+fn mul_limbs(a: &[u64], b: &[u64]) -> Limbs {
+    let mut out = Limbs::zeros(a.len() + b.len());
+    let all = &mut *out;
     for (i, &x) in a.iter().enumerate() {
         let mut carry = 0u128;
         for (j, &y) in b.iter().enumerate() {
-            let t = u128::from(x) * u128::from(y) + u128::from(out[i + j]) + carry;
-            out[i + j] = t as u64;
+            let t = u128::from(x) * u128::from(y) + u128::from(all[i + j]) + carry;
+            all[i + j] = t as u64;
             carry = t >> 64;
         }
-        out[i + b.len()] = carry as u64;
+        all[i + b.len()] = carry as u64;
     }
-    trim(&mut out);
     out
 }
 
-fn div_small(a: &[u64], d: u64) -> (Vec<u64>, u64) {
-    let mut out = vec![0; a.len()];
+fn div_small(a: &[u64], d: u64) -> (Limbs, u64) {
+    let mut out = Limbs::zeros(a.len());
     let mut rest = 0u128;
     for i in (0..a.len()).rev() {
         let t = rest << 64 | u128::from(a[i]);
@@ -94,42 +181,57 @@ fn div_small(a: &[u64], d: u64) -> (Vec<u64>, u64) {
     (out, rest as u64)
 }
 
-fn shift_left(a: &[u64], s: u32) -> Vec<u64> {
-    let mut out = Vec::with_capacity(a.len() + 1);
+/// One limb more than `a`.
+fn shift_left(a: &[u64], s: u32) -> Limbs {
+    let mut out = Limbs::zeros(a.len() + 1);
     let mut carry = 0;
-    for &x in a {
-        out.push(if s == 0 { x } else { x << s | carry });
+    for (new, &x) in out.iter_mut().zip(a) {
+        *new = if s == 0 { x } else { x << s | carry };
         carry = if s == 0 { 0 } else { x >> (64 - s) };
     }
-    out.push(carry);
+    out[a.len()] = carry;
     out
 }
 
+fn shift_right(a: &mut [u64], s: u32) {
+    if s != 0 {
+        for i in 0..a.len() {
+            let high = a.get(i + 1).copied().unwrap_or(0);
+            a[i] = a[i] >> s | high << (64 - s);
+        }
+    }
+}
+
 /// Quotient and remainder of magnitudes, by Knuth's algorithm D.
-fn div_limbs(a: &[u64], b: &[u64]) -> (Vec<u64>, Vec<u64>) {
+fn div_limbs(a: &[u64], b: &[u64]) -> (Limbs, Limbs) {
     if cmp_limbs(a, b).is_lt() {
-        return (Vec::new(), a.to_vec());
+        return (Limbs::NONE, a.into());
     }
     if let &[d] = b {
         let (q, r) = div_small(a, d);
-        return (q, if r == 0 { Vec::new() } else { vec![r] });
+        return (q, if r == 0 { Limbs::NONE } else { [r][..].into() });
     }
     let s = b[b.len() - 1].leading_zeros();
-    let mut v = shift_left(b, s);
-    v.pop();
-    let mut u = shift_left(a, s);
-    let n = v.len();
+    let v = shift_left(b, s);
+    let n = b.len();
+    let v = &v[..n];
+    let mut rest = shift_left(a, s);
+    let u = &mut *rest;
     let m = u.len() - n;
-    let mut q = vec![0; m];
+    let mut q = Limbs::zeros(m);
     let (top, next) = (u128::from(v[n - 1]), u128::from(v[n - 2]));
     for j in (0..m).rev() {
         let head = u128::from(u[j + n]) << 64 | u128::from(u[j + n - 1]);
-        let mut guess = head / top;
-        let mut rest = head % top;
-        while guess >> 64 != 0 || guess * next > (rest << 64 | u128::from(u[j + n - 2])) {
+        let (mut guess, mut left) = if head >> 64 == 0 {
+            let head = head as u64;
+            (u128::from(head / top as u64), u128::from(head % top as u64))
+        } else {
+            (head / top, head % top)
+        };
+        while guess >> 64 != 0 || guess * next > (left << 64 | u128::from(u[j + n - 2])) {
             guess -= 1;
-            rest += top;
-            if rest >> 64 != 0 {
+            left += top;
+            if left >> 64 != 0 {
                 break;
             }
         }
@@ -156,30 +258,147 @@ fn div_limbs(a: &[u64], b: &[u64]) -> (Vec<u64>, Vec<u64>) {
         }
         q[j] = guess as u64;
     }
-    u.truncate(n);
-    if s != 0 {
-        for i in 0..n {
-            let high = u.get(i + 1).copied().unwrap_or(0);
-            u[i] = u[i] >> s | high << (64 - s);
-        }
-    }
-    trim(&mut u);
+    rest.truncate(n);
+    shift_right(&mut rest, s);
+    trim(&mut rest);
     trim(&mut q);
-    (q, u)
+    (q, rest)
 }
 
-fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        (a, b) = (b, a % b);
+fn gcd_u64(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        return a | b;
     }
-    a
+    let twos = (a | b).trailing_zeros();
+    let (mut a, mut b) = (a >> a.trailing_zeros(), b >> b.trailing_zeros());
+    while a != b {
+        let d = a.abs_diff(b);
+        (a, b) = (a.min(b), d >> d.trailing_zeros());
+    }
+    a << twos
+}
+
+fn gcd_u128(a: u128, b: u128) -> u128 {
+    if a == 0 || b == 0 {
+        return a | b;
+    }
+    let twos = (a | b).trailing_zeros();
+    let (mut a, mut b) = (a >> a.trailing_zeros(), b >> b.trailing_zeros());
+    while a != b {
+        if a >> 64 == 0 && b >> 64 == 0 {
+            return u128::from(gcd_u64(a as u64, b as u64)) << twos;
+        }
+        let d = a.abs_diff(b);
+        (a, b) = (a.min(b), d >> d.trailing_zeros());
+    }
+    a << twos
+}
+
+/// The greatest common divisor of magnitudes other than zero. A look at the ends of both
+/// numbers is enough for 31 steps of the binary algorithm at a time (Pornin, Optimized Binary
+/// GCD for Modular Inversion, 2020).
+fn gcd_limbs(a: &[u64], b: &[u64]) -> Limbs {
+    const STEPS: u32 = 31;
+    let zeros = |x: &[u64]| {
+        let words = x.iter().take_while(|&&x| x == 0).count();
+        (words, x[words].trailing_zeros())
+    };
+    let odd = |x: &[u64]| {
+        let (words, bits) = zeros(x);
+        let mut out = Limbs::from(&x[words..]);
+        shift_right(&mut out, bits);
+        out
+    };
+    let ((words, bits), (mut x, mut y)) = (zeros(a).min(zeros(b)), (odd(a), odd(b)));
+    let mut n = x.len().max(y.len());
+    while x.len() < n {
+        x.push(0);
+    }
+    while y.len() < n {
+        y.push(0);
+    }
+    let (x, y) = (&mut *x, &mut *y);
+    // The second one stays odd.
+    while n > 2 {
+        if x[n - 1] | y[n - 1] == 0 {
+            n -= 1;
+            continue;
+        }
+        let s = (x[n - 1] | y[n - 1]).leading_zeros();
+        let ends = |x: &[u64]| {
+            let top = if s == 0 {
+                x[n - 1]
+            } else {
+                x[n - 1] << s | x[n - 2] >> (64 - s)
+            };
+            let low = (1 << STEPS) - 1;
+            top & !low | x[0] & low
+        };
+        let (mut p, mut q) = (ends(x), ends(y));
+        // What makes the new numbers of the old ones.
+        let (mut f, mut g) = ((1i64, 0i64), (0i64, 1i64));
+        for _ in 0..STEPS {
+            if p & 1 != 0 {
+                if p < q {
+                    (p, q) = (q, p);
+                    (f, g) = (g, f);
+                }
+                p -= q;
+                f = (f.0 - g.0, f.1 - g.1);
+            }
+            p >>= 1;
+            g = (2 * g.0, 2 * g.1);
+        }
+        let mix = |i: usize, k: (i64, i64), x: &[u64], y: &[u64]| {
+            i128::from(x[i]) * i128::from(k.0) + i128::from(y[i]) * i128::from(k.1)
+        };
+        let (mut u, mut v) = (mix(0, f, x, y), mix(0, g, x, y));
+        for i in 0..n {
+            let (low, high) = (u as u64, v as u64);
+            (u, v) = (u >> 64, v >> 64);
+            if i + 1 < n {
+                u += mix(i + 1, f, x, y);
+                v += mix(i + 1, g, x, y);
+            }
+            x[i] = low >> STEPS | (u as u64) << (64 - STEPS);
+            y[i] = high >> STEPS | (v as u64) << (64 - STEPS);
+        }
+        for (x, negative) in [(&mut x[..n], u < 0), (&mut y[..n], v < 0)] {
+            if negative {
+                let mut carry = true;
+                for l in x {
+                    (*l, carry) = (!*l).overflowing_add(u64::from(carry));
+                }
+            }
+        }
+        if x[..n].iter().all(|&l| l == 0) {
+            break;
+        }
+    }
+    let odd = if n > 2 {
+        let mut y = Limbs::from(&y[..n]);
+        trim(&mut y);
+        y
+    } else {
+        let value = |x: &[u64]| u128::from(x[0]) | u128::from(x.get(1).copied().unwrap_or(0)) << 64;
+        let g = gcd_u128(value(&x[..n]), value(&y[..n]));
+        let mut out = Limbs::from(&[g as u64, (g >> 64) as u64][..]);
+        trim(&mut out);
+        out
+    };
+    let odd = shift_left(&odd, bits);
+    let mut out = Limbs::zeros(words);
+    for &l in &*odd {
+        out.push(l);
+    }
+    out
 }
 
 impl Int {
     pub(super) const ZERO: Self = Self::Small(0);
     pub(super) const ONE: Self = Self::Small(1);
 
-    fn new(negative: bool, mut limbs: Vec<u64>) -> Self {
+    fn new(negative: bool, mut limbs: Limbs) -> Self {
         trim(&mut limbs);
         match *limbs {
             [] => Self::ZERO,
@@ -195,7 +414,7 @@ impl Int {
         i64::try_from(x).map_or_else(
             |_| {
                 let m = x.unsigned_abs();
-                Self::new(x < 0, vec![m as u64, (m >> 64) as u64])
+                Self::new(x < 0, [m as u64, (m >> 64) as u64][..].into())
             },
             Self::Small,
         )
@@ -215,11 +434,11 @@ impl Int {
 
     /// The unsigned value of `limbs`, lowest first.
     pub(super) fn from_limbs(limbs: &[u64]) -> Self {
-        Self::new(false, limbs.to_vec())
+        Self::new(false, limbs.into())
     }
 
     pub(super) fn power_of_two(n: u32) -> Self {
-        let mut limbs = vec![0; n as usize / 64 + 1];
+        let mut limbs = Limbs::zeros(n as usize / 64 + 1);
         limbs[n as usize / 64] = 1 << (n % 64);
         Self::new(false, limbs)
     }
@@ -232,13 +451,13 @@ impl Int {
         if digits.len() <= 18 {
             return digits.parse().ok().map(Self::Small);
         }
-        let mut limbs: Vec<u64> = Vec::new();
+        let mut limbs = Limbs::NONE;
         let head = digits.len() % 19;
         let mut at = 0;
         while at < digits.len() {
             let end = if at == 0 && head != 0 { head } else { at + 19 };
             let mut carry = u128::from(digits[at..end].parse::<u64>().ok()?);
-            for l in &mut limbs {
+            for l in &mut *limbs {
                 let t = u128::from(*l) * u128::from(CHUNK) + carry;
                 *l = t as u64;
                 carry = t >> 64;
@@ -354,7 +573,7 @@ impl Int {
     }
 
     /// `self / o` where `o` divides `self`.
-    fn exact(&self, o: &Self) -> Self {
+    pub(super) fn exact(&self, o: &Self) -> Self {
         if o.is_one() {
             self.clone()
         } else {
@@ -362,18 +581,37 @@ impl Int {
         }
     }
 
+    /// `self / o` if `o` divides `self`.
+    pub(super) fn divided(&self, o: &Self) -> Option<Self> {
+        let (q, r) = self.div_rem(o);
+        r.is_zero().then_some(q)
+    }
+
     pub(super) fn gcd(&self, o: &Self) -> Self {
-        let (mut a, mut b) = (self.clone(), o.clone());
-        loop {
-            if let (Self::Small(x), Self::Small(y)) = (&a, &b) {
-                return Self::wide(i128::from(gcd_u64(x.unsigned_abs(), y.unsigned_abs())));
-            }
-            if b.is_zero() {
-                return a.abs();
-            }
-            let r = a.div_rem(&b).1;
-            (a, b) = (b, r);
+        if let (Self::Small(x), Self::Small(y)) = (self, o) {
+            return Self::wide(i128::from(gcd_u64(x.unsigned_abs(), y.unsigned_abs())));
         }
+        if self.is_zero() {
+            return o.abs();
+        }
+        if o.is_zero() {
+            return self.abs();
+        }
+        if self.is_one() || o.is_one() {
+            return Self::ONE;
+        }
+        let (mut r, mut s) = ([0], [0]);
+        let ((_, a), (_, b)) = (self.parts(&mut r), o.parts(&mut s));
+        // The first step takes a long number down to the size of a short one.
+        if a.len() > b.len() + 1 || b.len() > a.len() + 1 {
+            let (long, short) = if a.len() > b.len() { (a, b) } else { (b, a) };
+            let rest = div_limbs(long, short).1;
+            if rest.is_empty() {
+                return Self::new(false, short.into());
+            }
+            return Self::new(false, gcd_limbs(short, &rest));
+        }
+        Self::new(false, gcd_limbs(a, b))
     }
 
     /// The low `limbs` 64-bit words of the value in two's complement.
@@ -594,10 +832,25 @@ impl Rat {
         if self.den == o.den {
             return Self::new(self.num.add(&o.num), self.den.clone());
         }
-        Self::new(
-            self.num.mul(&o.den).add(&o.num.mul(&self.den)),
-            self.den.mul(&o.den),
-        )
+        // What the sum can have in common with its denominator divides what the two of them
+        // have: smaller numbers than the sum and the product (Knuth, 4.5.1).
+        let common = self.den.gcd(&o.den);
+        if common.is_one() {
+            return Self {
+                num: self.num.mul(&o.den).add(&o.num.mul(&self.den)),
+                den: self.den.mul(&o.den),
+            };
+        }
+        let (a, b) = (self.den.exact(&common), o.den.exact(&common));
+        let num = self.num.mul(&b).add(&o.num.mul(&a));
+        if num.is_zero() {
+            return Self::ZERO;
+        }
+        let rest = num.gcd(&common);
+        Self {
+            num: num.exact(&rest),
+            den: a.mul(&o.den.exact(&rest)),
+        }
     }
 
     pub(super) fn sub(&self, o: &Self) -> Self {
@@ -611,7 +864,15 @@ impl Rat {
         if self.den.is_one() && o.den.is_one() {
             return self.num.mul(&o.num).into();
         }
-        Self::new(self.num.mul(&o.num), self.den.mul(&o.den))
+        if self.is_zero() || o.is_zero() {
+            return Self::ZERO;
+        }
+        // The parts of one of them have nothing in common already.
+        let (a, b) = (self.num.gcd(&o.den), o.num.gcd(&self.den));
+        Self {
+            num: self.num.exact(&a).mul(&o.num.exact(&b)),
+            den: self.den.exact(&b).mul(&o.den.exact(&a)),
+        }
     }
 
     /// The digits of numerator and denominator, in bits.
@@ -703,7 +964,7 @@ mod tests {
     /// Values around every limb boundary, as limbs and a sign.
     fn sample(rng: &mut Rng) -> Int {
         let n = rng.below(5) as usize;
-        let limbs = (0..n)
+        let limbs: Vec<u64> = (0..n)
             .map(|_| match rng.below(5) {
                 0 => 0,
                 1 => u64::MAX,
@@ -712,7 +973,7 @@ mod tests {
                 _ => rng.below(u64::MAX),
             })
             .collect();
-        Int::new(rng.below(2) == 0, limbs)
+        Int::new(rng.below(2) == 0, limbs[..].into())
     }
 
     #[test]
@@ -732,6 +993,7 @@ mod tests {
                 let g = a.gcd(&b);
                 assert!(a.euclid(&g).1.is_zero() && b.euclid(&g).1.is_zero());
                 assert!(a.exact(&g).gcd(&b.exact(&g)).is_one());
+                assert_eq!(a.mul(&c).gcd(&b.mul(&c)), g.mul(&c.abs()));
             }
         }
     }
@@ -783,6 +1045,14 @@ mod tests {
             assert!(!a.den.is_negative() && a.num.gcd(&a.den).is_one());
             assert_eq!(a.add(&b).sub(&b), a);
             assert_eq!(a.cmp(&b), a.sub(&b).sign());
+            let (n, d) = (&a.num, &a.den);
+            let sum = n.mul(&b.den).add(&b.num.mul(d));
+            assert_eq!(a.add(&b), Rat::new(sum, d.mul(&b.den)));
+            let double = Rat::new(b.num.clone(), b.den.mul(d));
+            let sum = n.mul(&double.den).add(&double.num.mul(d));
+            assert_eq!(a.add(&double), Rat::new(sum, d.mul(&double.den)));
+            assert_eq!(a.mul(&b), Rat::new(n.mul(&b.num), d.mul(&b.den)));
+            assert!(a.mul(&b).num.gcd(&a.mul(&b).den).is_one());
             if !b.is_zero() {
                 assert_eq!(a.div(&b).mul(&b), a);
             }

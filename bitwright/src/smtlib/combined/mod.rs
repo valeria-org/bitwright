@@ -13,6 +13,10 @@
 //! ([`world`]), so a contradiction needs no other trust. A model counts only once each formula
 //! it relies on is proven in it ([`counterexample`]). Functions with a definition need neither
 //! ([`define`]).
+//!
+//! Where only linear arithmetic stands between the quantifiers, two players ([`player`])
+//! choose the values of `exists` and `forall` in turn ([`game`]). Who loses learns from the
+//! position, without the other's choices ([`project`]).
 
 mod agenda;
 mod arrays;
@@ -24,11 +28,14 @@ mod data;
 mod define;
 mod engine;
 mod floats;
+mod game;
 mod graph;
 mod instances;
 mod model;
 mod numbers;
+mod player;
 mod print;
+mod project;
 mod quantifier;
 #[cfg(test)]
 mod quantifier_tests;
@@ -64,32 +71,67 @@ const NEEDED: Way = Way {
     defined: false,
 };
 
+/// How to go about a check with quantifiers.
+#[derive(Clone, Copy)]
+enum Plan {
+    /// By instances, with this share of the work.
+    Search(Way, u64),
+    /// As a game about linear arithmetic.
+    Game(u64),
+}
+
+/// The share of whatever is left.
+const REST: u64 = u64::MAX;
+
+const OWN: Way = Way {
+    own: true,
+    ..NEEDED
+};
+
 /// Which instances turn up when is much of what decides how long a check with quantifiers
 /// takes, and no order is best for all. So each gets a try before the last goes on.
-const TRIES: [Way; 6] = [
-    NEEDED,
-    Way {
-        own: true,
-        eager: true,
-        ..NEEDED
-    },
-    Way {
-        defined: true,
-        ..NEEDED
-    },
-    Way {
-        eager: true,
-        ..NEEDED
-    },
-    Way {
-        every: true,
-        eager: true,
-        ..NEEDED
-    },
-    Way {
-        own: true,
-        ..NEEDED
-    },
+const TRIES: [Plan; 6] = [
+    Plan::Search(NEEDED, 1),
+    Plan::Search(Way { eager: true, ..OWN }, 1),
+    Plan::Search(
+        Way {
+            defined: true,
+            ..NEEDED
+        },
+        1,
+    ),
+    Plan::Search(
+        Way {
+            eager: true,
+            ..NEEDED
+        },
+        1,
+    ),
+    Plan::Search(
+        Way {
+            every: true,
+            eager: true,
+            ..NEEDED
+        },
+        1,
+    ),
+    Plan::Search(OWN, REST),
+];
+
+/// Fractions between two numbers need no case for each: the game is best to the end.
+const FRACTIONS: [Plan; 1] = [Plan::Game(REST)];
+
+/// With integers the game may have to tell many remainders apart.
+const INTEGERS: [Plan; 9] = [
+    Plan::Game(1),
+    TRIES[0],
+    TRIES[1],
+    TRIES[3],
+    Plan::Game(4),
+    Plan::Search(OWN, 4),
+    Plan::Game(16),
+    Plan::Search(OWN, 16),
+    Plan::Game(REST),
 ];
 
 /// Why a check ends without an answer.
@@ -276,38 +318,64 @@ impl Theory {
         let mut solved = self.solve_definitions(cx, &mut hard, &mut soft, false)?;
         let cfg = solver.config().prove;
         let work = cfg.max_propagations.min(trial.unwrap_or(u64::MAX));
-        // Without quantifiers there is little to choose.
-        let tries = if self.store.quantifiers.is_empty() {
-            &[NEEDED][..]
-        } else {
-            &TRIES
-        };
         let whole = (hard, soft);
+        let plans: &[Plan] = if self.store.quantifiers.is_empty() {
+            // There is little to choose.
+            &[Plan::Search(NEEDED, REST)]
+        } else {
+            let roots: Vec<Expr> = whole.0.iter().chain(&whole.1).copied().collect();
+            let parts = read::Parts {
+                cx,
+                t: self.terms(),
+            };
+            match game::fits(&parts, &roots) {
+                None => &TRIES,
+                Some(game::Numbers::Fractions) => &FRACTIONS,
+                Some(game::Numbers::Integers) => &INTEGERS,
+            }
+        };
         let (mut used, mut conflicts) = (0, 0);
         let mut outcome = Err(Stop(Unknown::Unsupported("nothing tried".into())));
-        for (i, &way) in tries.iter().enumerate() {
-            let mut more = simplify::Solved::default();
-            let mut defined = None;
-            if way.defined {
-                let (mut hard, mut soft) = whole.clone();
-                more = self.solve_definitions(cx, &mut hard, &mut soft, true)?;
-                if more.is_empty() {
-                    continue;
-                }
-                defined = Some((hard, soft));
-            }
-            let (hard, soft) = defined.as_ref().unwrap_or(&whole);
+        let mut plans = plans.iter();
+        while let Some(&plan) = plans.next() {
             let left = work - used;
-            let last = i + 1 == tries.len();
-            let budget = Budget::new(if last { left } else { left.min(TRY) }, deadline);
-            let limits = (cfg.max_nodes, cfg.max_conflicts.saturating_sub(conflicts));
-            let words = &self.words;
-            let (store, sorts) = (&mut self.store, &mut self.sorts);
-            let mut engine = engine::Engine::new(cx, store, sorts, words, budget, limits);
-            engine.way = way;
-            outcome = engine.solve(hard, soft);
-            used += engine.budget.used;
-            conflicts = cfg.max_conflicts.saturating_sub(engine.limits.1);
+            let (Plan::Search(_, share) | Plan::Game(share)) = plan;
+            let mut budget = Budget::new(left.min(share.saturating_mul(TRY)), deadline);
+            let mut limits = (cfg.max_nodes, cfg.max_conflicts.saturating_sub(conflicts));
+            let mut more = simplify::Solved::default();
+            outcome = match plan {
+                Plan::Game(_) => {
+                    let (hard, soft) = &whole;
+                    self.play(cx, hard, soft, &mut budget, &mut limits.1)
+                }
+                Plan::Search(way, _) => {
+                    let mut defined = None;
+                    if way.defined {
+                        let (mut hard, mut soft) = whole.clone();
+                        more = self.solve_definitions(cx, &mut hard, &mut soft, true)?;
+                        if more.is_empty() {
+                            continue;
+                        }
+                        defined = Some((hard, soft));
+                    }
+                    let (hard, soft) = defined.as_ref().unwrap_or(&whole);
+                    let words = &self.words;
+                    let (store, sorts) = (&mut self.store, &mut self.sorts);
+                    let mut engine = engine::Engine::new(cx, store, sorts, words, budget, limits);
+                    engine.way = way;
+                    let outcome = engine.solve(hard, soft);
+                    (budget, limits) = (engine.budget, engine.limits);
+                    outcome
+                }
+            };
+            if matches!(
+                (plan, &outcome),
+                (Plan::Game(_), Err(Stop(Unknown::Unsupported(_))))
+            ) {
+                plans = TRIES.iter();
+            }
+            used += budget.used;
+            conflicts = cfg.max_conflicts.saturating_sub(limits.1);
             if !matches!(&outcome, Err(Stop(why)) if !matches!(why, Unknown::Deadline)) {
                 solved.append(more);
                 break;
@@ -333,6 +401,27 @@ impl Theory {
             let why = "a combined model that does not replay".into();
             solver.arithmetic_unknown(Unknown::Unsupported(why))
         }))
+    }
+
+    /// Decides formulas with nothing but linear arithmetic between their quantifiers.
+    fn play(
+        &mut self,
+        cx: &mut Context,
+        hard: &[Expr],
+        soft: &[Expr],
+        budget: &mut Budget<'_>,
+        conflicts: &mut u64,
+    ) -> Result<engine::Outcome, Stop> {
+        let mut parts = read::Parts {
+            cx,
+            t: self.terms(),
+        };
+        let mut outcome = game::play(parts.again(), hard, soft, budget, conflicts)?;
+        if let engine::Outcome::Sat(model) = &mut outcome {
+            let roots: Vec<Expr> = hard.iter().chain(soft).copied().collect();
+            game::settle(parts, &roots, model, budget, conflicts)?;
+        }
+        Ok(outcome)
     }
 
     /// Expressions with every symbol of this module replaced by its value in the model.

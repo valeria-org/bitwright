@@ -6,6 +6,7 @@ use super::big::{Int, Rat};
 use super::{Budget, Stop};
 use crate::hash::IdSet;
 use crate::prove::sat::Lit;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// `a + b*epsilon` for a positive infinitesimal, ordered lexicographically: a
@@ -72,6 +73,17 @@ struct Bound {
 }
 
 const NONE: u32 = u32::MAX;
+/// In place of the row of a sum that has none: without a bound it would only make each step
+/// longer.
+const ASLEEP: u32 = u32::MAX - 1;
+/// How often [`Simplex::spread`] looks for values nothing else has.
+const ROUNDS: usize = 8;
+/// Variables it tries to move for one that others depend on.
+const MOVERS: usize = 4;
+/// Numbers it finds to be equal to that one.
+const TIES: usize = 64;
+/// Steps in which a sum without a bound keeps its row.
+const IDLE: u8 = 4;
 
 #[derive(Default)]
 struct Var {
@@ -83,18 +95,56 @@ struct Var {
     /// Rows that may contain it as a nonbasic variable, possibly out of date.
     uses: Vec<u32>,
     int: bool,
+    /// What a sum is the sum of: variables that are none themselves.
+    sum: Box<[(u32, Rat)]>,
+    /// Steps since the sum had a bound.
+    idle: u8,
 }
 
+/// `size` times a basic variable, as a sum of the others. All numbers are whole and have no
+/// common divisor: fractions would each need a gcd of their own.
 struct Row {
     basic: u32,
+    size: Int,
     /// Sorted by variable, without zeros.
-    terms: Vec<(u32, Rat)>,
+    terms: Vec<(u32, Int)>,
 }
 
 impl Row {
-    fn coefficient(&self, v: u32) -> Option<&Rat> {
+    fn factor(&self, v: u32) -> Option<&Int> {
         let i = self.terms.binary_search_by_key(&v, |t| t.0).ok()?;
         Some(&self.terms[i].1)
+    }
+
+    /// How many times as much the basic variable changes as another one.
+    fn rate(&self, k: &Int) -> Rat {
+        Rat::new(k.clone(), self.size.clone())
+    }
+
+    /// Removes what all numbers have in common.
+    fn reduce(&mut self) {
+        let least = self.terms.iter().map(|t| &t.1).min_by_key(|k| k.bits());
+        let Some(least) = least else {
+            self.size = Int::ONE;
+            return;
+        };
+        let mut common = self.size.gcd(least);
+        // Most often that divides all the others too, and these are the quotients.
+        let mut new = Vec::with_capacity(self.terms.len());
+        while !common.is_one() {
+            let Some((v, k)) = self.terms.get(new.len()) else {
+                self.size = self.size.exact(&common);
+                self.terms = new;
+                return;
+            };
+            match k.divided(&common) {
+                Some(q) => new.push((*v, q)),
+                None => {
+                    common = common.gcd(k);
+                    new.clear();
+                }
+            }
+        }
     }
 }
 
@@ -109,6 +159,8 @@ pub(super) struct Cut {
 pub(super) struct Simplex {
     vars: Vec<Var>,
     rows: Vec<Row>,
+    /// Places among the rows that none has.
+    spare: Vec<u32>,
     undo: Vec<(u32, bool, Option<Bound>)>,
     /// Basic variables whose bounds may be violated.
     suspects: BTreeSet<u32>,
@@ -116,38 +168,39 @@ pub(super) struct Simplex {
     pub(super) changed: Vec<u32>,
 }
 
-/// `a + k*b` for sorted rows. Calls `new` for each variable of `b` missing in `a`.
+/// `j*a + k*b` for sorted rows. Calls `new` for each variable of `b` missing in `a`.
 fn combine(
-    a: &[(u32, Rat)],
-    k: &Rat,
-    b: &[(u32, Rat)],
+    a: &[(u32, Int)],
+    j: &Int,
+    b: &[(u32, Int)],
+    k: &Int,
     mut new: impl FnMut(u32),
-) -> Vec<(u32, Rat)> {
+) -> Vec<(u32, Int)> {
     let mut out = Vec::with_capacity(a.len() + b.len());
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() || j < b.len() {
-        let order = match (a.get(i), b.get(j)) {
+    let (mut p, mut q) = (0, 0);
+    while p < a.len() || q < b.len() {
+        let order = match (a.get(p), b.get(q)) {
             (Some(x), Some(y)) => x.0.cmp(&y.0),
             (Some(_), None) => core::cmp::Ordering::Less,
             _ => core::cmp::Ordering::Greater,
         };
         match order {
             core::cmp::Ordering::Less => {
-                out.push(a[i].clone());
-                i += 1;
+                out.push((a[p].0, a[p].1.mul(j)));
+                p += 1;
             }
             core::cmp::Ordering::Greater => {
-                new(b[j].0);
-                out.push((b[j].0, k.mul(&b[j].1)));
-                j += 1;
+                new(b[q].0);
+                out.push((b[q].0, b[q].1.mul(k)));
+                q += 1;
             }
             core::cmp::Ordering::Equal => {
-                let c = a[i].1.add(&k.mul(&b[j].1));
+                let c = a[p].1.mul(j).add(&b[q].1.mul(k));
                 if !c.is_zero() {
-                    out.push((a[i].0, c));
+                    out.push((a[p].0, c));
                 }
-                i += 1;
-                j += 1;
+                p += 1;
+                q += 1;
             }
         }
     }
@@ -170,36 +223,114 @@ impl Simplex {
             .iter()
             .all(|(v, c)| self.vars[*v as usize].int && c.is_int());
         let v = self.add_var(int);
-        let r = self.rows.len() as u32;
-        let mut sum: Vec<(u32, Rat)> = Vec::new();
+        let mut sum: Vec<(u32, Rat)> = Vec::with_capacity(terms.len());
         for (u, c) in terms {
-            let single = [(*u, Rat::ONE)];
-            let row = self.vars[*u as usize].row;
-            let part = if row == NONE {
-                &single[..]
-            } else {
-                &self.rows[row as usize].terms
-            };
-            sum = combine(&sum, c, part, |_| {});
+            match &*self.vars[*u as usize].sum {
+                [] => sum.push((*u, c.clone())),
+                parts => sum.extend(parts.iter().map(|(t, k)| (*t, k.mul(c)))),
+            }
         }
-        let mut value = Delta::default();
-        for (u, c) in &sum {
-            let var = &mut self.vars[*u as usize];
-            var.uses.push(r);
-            value = value.add_scaled(c, &var.value);
-        }
-        self.rows.push(Row {
-            basic: v,
-            terms: sum,
+        sum.sort_by_key(|t| t.0);
+        sum.dedup_by(|new, old| {
+            let same = new.0 == old.0;
+            if same {
+                old.1 = old.1.add(&new.1);
+            }
+            same
         });
+        sum.retain(|t| !t.1.is_zero());
+        let value = self.total(&sum);
         let var = &mut self.vars[v as usize];
-        var.row = r;
+        var.sum = sum.into();
         var.value = value;
+        // (The sum of nothing is a constant, and stays in the tableau.)
+        if var.sum.is_empty() {
+            self.wake(v);
+        } else {
+            var.row = ASLEEP;
+        }
         v
     }
 
-    pub(super) fn value(&self, v: u32) -> &Delta {
+    fn total(&self, sum: &[(u32, Rat)]) -> Delta {
+        (sum.iter()).fold(Delta::default(), |total, (u, c)| {
+            total.add_scaled(c, &self.vars[*u as usize].value)
+        })
+    }
+
+    /// Gives a sum its row.
+    fn wake(&mut self, v: u32) {
+        let mut new = Row {
+            basic: v,
+            size: Int::ONE,
+            terms: Vec::new(),
+        };
+        for (u, c) in &self.vars[v as usize].sum {
+            let single = [(*u, Int::ONE)];
+            let (part, size) = match self.vars[*u as usize].row {
+                NONE => (&single[..], Int::ONE),
+                row => {
+                    let row = &self.rows[row as usize];
+                    (&row.terms[..], row.size.clone())
+                }
+            };
+            // sum / a + c * part / b
+            let by = size.mul(c.den());
+            let k = new.size.mul(c.num());
+            new.terms = combine(&new.terms, &by, part, &k, |_| {});
+            new.size = new.size.mul(&by);
+            new.reduce();
+        }
+        let value = self.total(&self.vars[v as usize].sum);
+        let r = self.spare.pop().unwrap_or(self.rows.len() as u32);
+        for (u, _) in &new.terms {
+            self.vars[*u as usize].uses.push(r);
+        }
+        if r as usize == self.rows.len() {
+            self.rows.push(new);
+        } else {
+            self.rows[r as usize] = new;
+        }
+        let var = &mut self.vars[v as usize];
+        var.row = r;
+        var.value = value;
+        var.idle = 0;
+    }
+
+    /// Takes the row from a sum that has had no bound for a while.
+    fn tire(&mut self, r: u32) -> bool {
+        let row = &mut self.rows[r as usize];
+        let x = &mut self.vars[row.basic as usize];
+        if x.sum.is_empty() || x.bounds.iter().any(Option::is_some) {
+            return false;
+        }
+        x.idle += 1;
+        if x.idle <= IDLE {
+            return false;
+        }
+        x.row = ASLEEP;
+        row.basic = NONE;
+        row.terms = Vec::new();
+        self.spare.push(r);
+        true
+    }
+
+    pub(super) fn value(&self, v: u32) -> Cow<'_, Delta> {
+        let x = &self.vars[v as usize];
+        if x.row == ASLEEP {
+            Cow::Owned(self.total(&x.sum))
+        } else {
+            Cow::Borrowed(&x.value)
+        }
+    }
+
+    /// The value, or that of a while ago for a sum that has no bound.
+    pub(super) fn recent(&self, v: u32) -> &Delta {
         &self.vars[v as usize].value
+    }
+
+    pub(super) fn is_sum(&self, v: u32) -> bool {
+        !self.vars[v as usize].sum.is_empty()
     }
 
     pub(super) fn is_int(&self, v: u32) -> bool {
@@ -246,7 +377,12 @@ impl Simplex {
         why: Why,
         budget: &mut Budget<'_>,
     ) -> Result<Option<Vec<Why>>, Stop> {
+        if self.vars[v as usize].row == ASLEEP {
+            budget.charge(self.vars[v as usize].sum.len())?;
+            self.wake(v);
+        }
         let side = usize::from(upper);
+        self.vars[v as usize].idle = 0;
         let x = &self.vars[v as usize];
         let stronger = |b: &Bound| {
             if upper {
@@ -290,22 +426,23 @@ impl Simplex {
         let mut uses = std::mem::take(&mut self.vars[v as usize].uses);
         uses.sort_unstable();
         uses.dedup();
-        uses.retain(|&r| self.rows[r as usize].coefficient(v).is_some());
+        uses.retain(|&r| self.rows[r as usize].factor(v).is_some());
         uses
     }
 
     /// Moves a nonbasic variable and every basic one that depends on it.
     fn shift(&mut self, v: u32, target: Delta, budget: &mut Budget<'_>) -> Result<(), Stop> {
+        debug_assert_eq!(self.vars[v as usize].row, NONE, "others depend on it");
         let d = target.sub(&self.vars[v as usize].value);
         self.vars[v as usize].value = target;
         let uses = self.take_uses(v);
         let done = budget.charge(uses.len() + 1);
         for &r in &uses {
             let row = &self.rows[r as usize];
-            let c = row.coefficient(v).expect("current use");
+            let c = row.factor(v).expect("current use");
             let b = row.basic;
             let x = &mut self.vars[b as usize];
-            x.value = x.value.add_scaled(c, &d);
+            x.value = x.value.add_scaled(&row.rate(c), &d);
             self.suspects.insert(b);
         }
         self.vars[v as usize].uses = uses;
@@ -314,24 +451,30 @@ impl Simplex {
 
     /// Exchanges the basic variable of row `r` with `v`, one of its terms.
     fn pivot(&mut self, r: u32, v: u32, budget: &mut Budget<'_>) -> Result<(), Stop> {
-        let Row { basic, terms } = &mut self.rows[r as usize];
+        let Row { basic, size, terms } = &mut self.rows[r as usize];
         let old = std::mem::replace(basic, v);
         let at = terms.binary_search_by_key(&v, |t| t.0).expect("a term");
-        let k = terms.remove(at).1.recip();
-        let back = k.neg();
-        for t in terms.iter_mut() {
-            t.1 = t.1.mul(&back);
+        // size * old = k * v + rest becomes k * v = size * old - rest.
+        let k = terms.remove(at).1;
+        let mut k = std::mem::replace(size, k);
+        if size.is_negative() {
+            *size = size.neg();
+            k = k.neg();
+        } else {
+            for t in terms.iter_mut() {
+                t.1 = t.1.neg();
+            }
         }
         let place = terms.partition_point(|t| t.0 < old);
         terms.insert(place, (old, k));
-        let pivot = std::mem::take(terms);
+        let (size, pivot) = (size.clone(), std::mem::take(terms));
         self.vars[old as usize].row = NONE;
         self.vars[old as usize].uses.push(r);
         self.vars[v as usize].row = r;
         let uses = self.take_uses(v);
         let mut done = Ok(());
         for s in uses {
-            if s == r {
+            if s == r || self.tire(s) {
                 continue;
             }
             let row = &mut self.rows[s as usize];
@@ -339,7 +482,13 @@ impl Simplex {
             let c = row.terms.remove(at.expect("current use")).1;
             done = done.and(budget.charge(row.terms.len() + pivot.len()));
             let vars = &mut self.vars;
-            row.terms = combine(&row.terms, &c, &pivot, |u| vars[u as usize].uses.push(s));
+            let common = c.gcd(&size);
+            let (j, k) = (size.exact(&common), c.exact(&common));
+            row.terms = combine(&row.terms, &j, &pivot, &k, |u| {
+                vars[u as usize].uses.push(s);
+            });
+            row.size = row.size.mul(&j);
+            row.reduce();
         }
         self.rows[r as usize].terms = pivot;
         done
@@ -395,7 +544,7 @@ impl Simplex {
                 }
                 return Ok(Some(whys));
             };
-            let c = row.coefficient(v).expect("chosen").recip();
+            let c = Rat::new(row.size.clone(), row.factor(v).expect("chosen").clone());
             let x = &self.vars[b as usize];
             let target = x.bounds[side].as_ref().expect("violated").value.clone();
             let step = target.sub(&x.value).scale(&c);
@@ -420,26 +569,100 @@ impl Simplex {
             return Ok(());
         }
         let among: IdSet<u32> = wanted.iter().copied().collect();
-        for (i, &c) in wanted.iter().enumerate() {
-            if count[&self.value(c).a] == 1 {
-                continue;
+        // One that has moved can leave room for others.
+        for _ in 0..ROUNDS {
+            let mut moved = false;
+            for (i, &c) in wanted.iter().enumerate() {
+                if count[&self.value(c).a] == 1 {
+                    continue;
+                }
+                for m in self.movers(c, budget)? {
+                    budget.charge(self.vars[m as usize].uses.len())?;
+                    if let Some(to) = self.free_step(m, i, &among, &mut count) {
+                        self.shift(m, to, budget)?;
+                        moved = true;
+                        break;
+                    }
+                }
             }
-            let movers: Vec<u32> = match self.vars[c as usize].row {
-                NONE => vec![c],
-                r => {
-                    let terms = self.rows[r as usize].terms.iter();
-                    terms.take(4).map(|t| t.0).collect()
-                }
-            };
-            for m in movers {
-                budget.charge(self.vars[m as usize].uses.len())?;
-                if let Some(to) = self.free_step(m, i, &among, &mut count) {
-                    self.shift(m, to, budget)?;
-                    break;
-                }
+            if !moved {
+                break;
             }
         }
         Ok(())
+    }
+
+    fn is_fixed(&self, v: u32) -> bool {
+        match &self.vars[v as usize].bounds {
+            [Some(l), Some(u)] => l.value == u.value,
+            _ => false,
+        }
+    }
+
+    /// Nonbasic variables whose steps move this one. What has to stay equal moves together:
+    /// a sum with a fixed value leaves the basis for that.
+    fn movers(&mut self, v: u32, budget: &mut Budget<'_>) -> Result<Vec<u32>, Stop> {
+        let mut movers = Vec::new();
+        for _ in 0..TIES {
+            movers.clear();
+            match self.vars[v as usize].row {
+                NONE => movers.push(v),
+                r => {
+                    let terms = self.rows[r as usize].terms.iter().map(|t| t.0);
+                    movers.extend(terms.filter(|&t| !self.is_fixed(t)).take(MOVERS));
+                }
+            }
+            let tied = movers.iter().find_map(|&m| {
+                let rows = &self.vars[m as usize].uses;
+                let tied = |&&r: &&u32| {
+                    let row = &self.rows[r as usize];
+                    row.factor(m).is_some() && self.is_fixed(row.basic)
+                };
+                Some((*rows.iter().find(tied)?, m))
+            });
+            let Some((r, m)) = tied else {
+                return Ok(movers);
+            };
+            self.pivot(r, m, budget)?;
+        }
+        // Too many ties: it stays where it is.
+        Ok(Vec::new())
+    }
+
+    /// How far a nonbasic variable can move down and up within all bounds, in steps of `unit`.
+    /// `users` are the variables that move with it, and how fast.
+    fn room(&self, v: u32, users: &[(Rat, u32)], unit: &Int) -> [Option<Int>; 2] {
+        let one = (Rat::ONE, v);
+        let unit = Rat::from(unit.clone());
+        let mut room: [Option<Int>; 2] = [None, None];
+        for (k, y) in users.iter().chain([&one]) {
+            let y = &self.vars[*y as usize];
+            for (side, bound) in y.bounds.iter().enumerate() {
+                let Some(b) = bound else { continue };
+                let left = b.value.sub(&y.value);
+                let steps = left.a.div(&k.mul(&unit));
+                let up = (side == 1) != k.is_negative();
+                let whole = if up { steps.floor() } else { steps.ceil() };
+                // (At the bound itself an infinitesimal can be in the way.)
+                let blocked = steps.is_int()
+                    && if side == 1 {
+                        left.b.is_negative()
+                    } else {
+                        left.b > Rat::ZERO
+                    };
+                let whole = match (blocked, up) {
+                    (false, _) => whole,
+                    (true, true) => whole.sub(&Int::ONE),
+                    (true, false) => whole.add(&Int::ONE),
+                };
+                let end = &mut room[usize::from(up)];
+                let nearer = |old: &Int| if up { whole < *old } else { whole > *old };
+                if end.as_ref().is_none_or(nearer) {
+                    *end = Some(whole);
+                }
+            }
+        }
+        room
     }
 
     /// Another value for a nonbasic variable that keeps every bound and every integer, and
@@ -452,15 +675,10 @@ impl Simplex {
         count: &mut HashMap<Rat, u32>,
     ) -> Option<Delta> {
         let x = &self.vars[v as usize];
-        let within = |x: &Var, d: &Rat| {
-            let to = x.value.add_scaled(&Rat::ONE, &d.clone().into());
-            x.bounds[0].as_ref().is_none_or(|b| to >= b.value)
-                && x.bounds[1].as_ref().is_none_or(|b| to <= b.value)
-        };
-        let mut users: Vec<(&Rat, u32)> = (x.uses.iter())
+        let mut users: Vec<(Rat, u32)> = (x.uses.iter())
             .filter_map(|&r| {
                 let row = &self.rows[r as usize];
-                Some((row.coefficient(v)?, row.basic))
+                Some((row.rate(row.factor(v)?), row.basic))
             })
             .collect();
         users.sort_unstable_by_key(|u| u.1);
@@ -471,26 +689,47 @@ impl Simplex {
                 unit = unit.mul(&Rat::new(k.den().clone(), unit.gcd(k.den())).floor());
             }
         }
+        let [low, high] = self.room(v, &users, &unit);
+        let zero = Int::ZERO;
+        if low.as_ref().is_some_and(|l| *l >= zero) && high.as_ref().is_some_and(|h| *h <= zero) {
+            return None;
+        }
         let one = Rat::ONE;
         let moved: Vec<(&Rat, &Rat)> = ([(&one, v)].into_iter())
-            .chain(users.iter().copied())
+            .chain(users.iter().map(|(k, y)| (k, *y)))
             .filter(|(_, y)| among.contains(y))
-            .map(|(k, y)| (k, &self.value(y).a))
+            .map(|(k, y)| (k, &self.recent(y).a))
             .collect();
         let shared = moved.iter().filter(|(_, a)| count[*a] > 1).count();
         for (_, a) in &moved {
             *count.get_mut(*a).expect("counted") -= 1;
         }
-        let far = salt as i64 + 1;
-        let wide = far + among.len() as i64;
-        let steps = [far, -far, 1, -1, 2, -2, 3, -3, wide, -wide];
-        let found = steps.into_iter().find_map(|n| {
-            let d = Rat::from(unit.mul(&n.into()));
-            let fits = within(x, &d)
-                && (users.iter()).all(|(k, y)| within(&self.vars[*y as usize], &k.mul(&d)));
-            if !fits {
-                return None;
+        let far = Int::from(salt as i64 + 1);
+        let wide = far.add(&Int::from(among.len() as i64));
+        let mut steps: Vec<Int> = Vec::with_capacity(16);
+        if high.is_none() {
+            steps.extend([far.clone(), wide.clone()]);
+        }
+        if low.is_none() {
+            steps.extend([far.neg(), wide.neg()]);
+        }
+        if let (Some(l), Some(h)) = (&low, &high) {
+            // Places all over the range, not the same for each.
+            const PLACES: i64 = 8;
+            let width = h.sub(l);
+            for k in 0..PLACES {
+                let k = Int::from((k + salt as i64) % PLACES + 1);
+                steps.push(l.add(&width.mul(&k).euclid(&PLACES.into()).0));
             }
+        }
+        steps.extend([1, -1, 2, -2, 3, -3].map(Int::from));
+        let inside = |n: &Int| {
+            !n.is_zero()
+                && low.as_ref().is_none_or(|l| n >= l)
+                && high.as_ref().is_none_or(|h| n <= h)
+        };
+        let found = steps.iter().filter(|n| inside(n)).find_map(|n| {
+            let d = Rat::from(unit.mul(n));
             let new: Vec<Rat> = moved.iter().map(|(k, a)| a.add(&k.mul(&d))).collect();
             let mut taken: HashSet<&Rat> = HashSet::with_capacity(new.len());
             let still = (new.iter())
@@ -514,36 +753,31 @@ impl Simplex {
     /// coefficients of the others. One part may be a fraction. The others then leave it only
     /// evenly spaced values, and its bounds may have none between them.
     pub(super) fn divisibility(&self, budget: &mut Budget<'_>) -> Result<Option<Vec<Why>>, Stop> {
-        'rows: for row in &self.rows {
+        'rows: for row in self.rows.iter().filter(|r| r.basic != NONE) {
             budget.charge(row.terms.len() + 1)?;
-            let own = (row.basic, Rat::MINUS_ONE);
-            let mut whole: Vec<&Rat> = Vec::new();
+            let own = (row.basic, row.size.neg());
+            // What the whole parts with no fixed value have in common.
+            let mut step = Int::ZERO;
             let mut fixed = Rat::ZERO;
-            let mut other: Option<(&Var, &Rat)> = None;
+            let mut other: Option<(&Var, &Int)> = None;
             let mut whys = Vec::new();
             for (v, c) in row.terms.iter().chain([&own]) {
                 let x = &self.vars[*v as usize];
                 match &x.bounds {
                     [Some(l), Some(u)] if l.value == u.value => {
-                        fixed = fixed.add(&c.mul(&l.value.a));
+                        fixed = fixed.add(&l.value.a.mul(&c.clone().into()));
                         whys.extend([l.why, u.why]);
                     }
-                    _ if x.int => whole.push(c),
+                    _ if x.int => step = step.gcd(c),
                     _ if other.is_none() => other = Some((x, c)),
                     _ => continue 'rows,
                 }
             }
-            let mut scale = Int::ONE;
-            for c in &whole {
-                scale = scale.mul(&Rat::new(c.den().clone(), scale.gcd(c.den())).floor());
-            }
-            let gcd =
-                (whole.iter()).fold(Int::ZERO, |g, c| g.gcd(c.mul(&scale.clone().into()).num()));
-            if gcd.is_zero() {
+            if step.is_zero() {
                 continue;
             }
             // The whole parts add up to any multiple of this, and to nothing else.
-            let step = Rat::new(gcd, scale);
+            let step = Rat::from(step);
             let Some((x, c)) = other else {
                 if !fixed.div(&step).is_int() {
                     return Ok(Some(whys));
@@ -553,7 +787,8 @@ impl Simplex {
             let [Some(low), Some(high)] = &x.bounds else {
                 continue;
             };
-            let (step, start) = (step.div(&c.abs()), fixed.neg().div(c));
+            let c = Rat::from(c.clone());
+            let (step, start) = (step.div(&c.abs()), fixed.neg().div(&c));
             let at = low.value.a.sub(&start).div(&step);
             let mut first = Rat::from(at.neg().floor().neg());
             if first == at && !low.value.b.is_zero() {
@@ -572,13 +807,14 @@ impl Simplex {
     /// whose value is a fraction. `None` when a variable that matters is at no bound.
     pub(super) fn cut(&self, v: u32) -> Option<Cut> {
         let x = &self.vars[v as usize];
-        if x.row == NONE {
+        if matches!(x.row, NONE | ASLEEP) {
             return None;
         }
         let row = &self.rows[x.row as usize];
         // Whole multiples of integers change nothing about the fraction, whatever they are.
         let whole = |u: u32, c: &Rat| self.vars[u as usize].int && c.is_int();
-        let rest = (row.terms.iter())
+        let terms: Vec<(u32, Rat)> = row.terms.iter().map(|(u, k)| (*u, row.rate(k))).collect();
+        let rest = (terms.iter())
             .filter(|(u, c)| !whole(*u, c))
             .fold(Delta::ZERO, |sum, (u, c)| {
                 sum.plus(c, &self.vars[*u as usize].value)
@@ -591,7 +827,7 @@ impl Simplex {
         let mut sum = Vec::with_capacity(row.terms.len());
         let mut bound = Rat::ONE;
         let mut whys = Vec::new();
-        for (u, c) in &row.terms {
+        for (u, c) in &terms {
             if whole(*u, c) {
                 continue;
             }
@@ -799,6 +1035,86 @@ mod tests {
             }
         }
         assert!(made > 300, "{made} cuts");
+    }
+
+    /// Values that move apart stay within all bounds, and sums stay sums.
+    #[test]
+    fn spreading_keeps_bounds_sums_and_integers() {
+        let mut rng = Rng(61);
+        let mut apart = 0;
+        for _ in 0..1200 {
+            let mut budget = Budget::unlimited();
+            let mut s = Simplex::default();
+            // Sometimes a chain of numbers that have to stay equal, longer than one look goes.
+            let chain = if rng.below(4) == 0 {
+                TIES as u32 + 9
+            } else {
+                0
+            };
+            let n = 3 + rng.below(6) as u32 + chain;
+            for v in 0..n {
+                s.add_var(v % 3 != 0);
+            }
+            let mut sums = Vec::new();
+            let mut bounds = Vec::new();
+            for v in 1..chain {
+                let terms = vec![(v - 1, Rat::ONE), (v, Rat::MINUS_ONE)];
+                let sum = s.add_row(&terms);
+                for upper in [false, true] {
+                    let clash = s.assert(sum, upper, Delta::ZERO, Why::Lit(Lit(99)), &mut budget);
+                    assert!(clash.unwrap().is_none());
+                    bounds.push((sum, upper, Rat::ZERO));
+                }
+                sums.push((sum, terms));
+            }
+            for _ in 0..rng.below(8) {
+                let (a, b) = (rng.below(n.into()) as u32, rng.below(n.into()) as u32);
+                if a == b {
+                    continue;
+                }
+                let k = Rat::from([-1, -1, -1, 1, 2, -3][rng.below(6) as usize]);
+                let mut terms = vec![(a, Rat::ONE), (b, k)];
+                terms.sort_unstable_by_key(|t| t.0);
+                sums.push((s.add_row(&terms), terms));
+            }
+            for k in 0..rng.below(10) as u32 {
+                let v = rng.below(s.vars.len() as u64) as u32;
+                // Often two that make an equation.
+                let a = Rat::from(rng.below(3) as i64 - 1);
+                for upper in [rng.below(3) > 0, rng.below(2) == 0] {
+                    let why = Why::Lit(Lit(k));
+                    let clash = s.assert(v, upper, a.clone().into(), why, &mut budget);
+                    if clash.unwrap().is_none() {
+                        bounds.push((v, upper, a.clone()));
+                    }
+                }
+            }
+            if s.check(&mut budget).unwrap().is_some() {
+                continue;
+            }
+            let whole = |s: &Simplex| (0..n).all(|v| v % 3 == 0 || s.value(v).a.is_int());
+            if !whole(&s) {
+                continue;
+            }
+            let wanted: Vec<u32> = (0..n).collect();
+            let values = |s: &Simplex| -> HashSet<Rat> {
+                wanted.iter().map(|&v| s.value(v).a.clone()).collect()
+            };
+            let before = values(&s).len();
+            s.spread(&wanted, &mut budget).unwrap();
+            assert!(values(&s).len() >= before);
+            apart += values(&s).len() - before;
+            assert!(whole(&s));
+            for (v, upper, a) in &bounds {
+                let x = &s.value(*v).a;
+                assert!(if *upper { x <= a } else { x >= a }, "{x:?} past {a:?}");
+            }
+            for (v, terms) in &sums {
+                let sum = (terms.iter()).fold(Rat::ZERO, |t, (u, c)| t.add(&s.value(*u).a.mul(c)));
+                assert_eq!(sum, s.value(*v).a);
+            }
+        }
+        assert!(apart > 800, "{apart}");
     }
 
     /// Checks the answers of random systems with backtracking: a feasible

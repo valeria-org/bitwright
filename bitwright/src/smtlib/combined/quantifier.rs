@@ -7,7 +7,7 @@
 //! which values are of interest ([`Trigger`]).
 
 use super::big::Rat;
-use super::engine::{SELECT, symbol_of};
+use super::engine::{FIRST, SELECT, symbol_of};
 use super::graph::Symbol;
 use super::model::Model;
 use super::read::Parts;
@@ -520,7 +520,20 @@ impl Parts<'_> {
             .map(|(t, _)| t)
             .collect();
         if triggers.is_empty() {
-            triggers = self.chosen(&vars, &nodes);
+            // What an operator gives where it is partial is a function too, but one that few
+            // terms are about.
+            let partial: Vec<Symbol> = (0..)
+                .zip(&self.t.store.functions)
+                .filter(|(_, f)| !f.declared)
+                .map(|(i, _)| Symbol::Function(FIRST + i))
+                .collect();
+            triggers = self.chosen(&vars, &nodes, |s| good(s) && !partial.contains(&s));
+        }
+        // Arithmetic is everywhere, and tells less than functions do.
+        if triggers.is_empty() {
+            triggers = self.chosen(&vars, &nodes, |s| {
+                good(s) || matches!(s, Symbol::Times | Symbol::Over)
+            });
         }
         Part {
             vars: vars.into(),
@@ -534,13 +547,18 @@ impl Parts<'_> {
         }
     }
 
-    /// Terms of a clause to look for.
-    fn chosen(&mut self, vars: &[Id], nodes: &[Node]) -> Vec<Trigger> {
+    /// Terms of a clause to look for, among those with a `good` symbol.
+    fn chosen(
+        &mut self,
+        vars: &[Id],
+        nodes: &[Node],
+        good: impl Fn(Symbol) -> bool,
+    ) -> Vec<Trigger> {
         // Terms a quantifier inside has of its own variables are of no use here.
         let mut all: Vec<Id> = Vec::new();
         for n in nodes {
             let Item::Term(t) = n.item else { continue };
-            if good(n.symbol) {
+            if symbol_of(self.t.store, t).is_some_and(&good) {
                 all.push(t);
             }
             if let Op::Forall(q) = self.t.store.get(t).op
@@ -561,7 +579,7 @@ impl Parts<'_> {
                     if parts.iter().any(foreign) || foreign(&i) {
                         outside.insert(code(i));
                     } else if let Item::Term(t) = i
-                        && symbol_of(self.t.store, t).is_some_and(good)
+                        && symbol_of(self.t.store, t).is_some_and(&good)
                         && !all.contains(&t)
                     {
                         all.push(t);
@@ -631,7 +649,7 @@ impl Parts<'_> {
                 let args = &store.get(t).args;
                 let out = registers;
                 registers = registers.checked_add(args.len().try_into().ok()?)?;
-                let on = store.sort(*args.first()?);
+                let on = store.sort(*args.first()?).as_argument();
                 steps.push(match value {
                     None => Look::Any { symbol, on, out },
                     Some(value) => Look::With {

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.61.0
+
+- **Fix false `unsat` answers of 0.60.0.** In scripts with quantifiers, a formula about all integers below `to_real`, such as `(forall ((x Int)) (= (f (to_real x)) 0.0))`, was also applied to real terms that are no integers. This affects mixed `Int` and `Real` scripts with functions, arrays, datatypes or products of variables. Rerun such checks if 0.60.0 answered `unsat`.
+- Decide linear arithmetic with quantifiers as a game between `exists` and `forall`. Formulas in `LRA`, `LIA` and mixtures of both with ten or more alternations take milliseconds where they used to run until the limit. See [Quantifiers](book/src/smtlib.md#quantifiers).
+- Solve more of `UFNIA` and other logics with functions and arithmetic. Products and quotients with equal arguments are equal, a quantified formula can be matched by them, and facts about products come before further instances. A `div` or `mod` inside a condition that rules out a divisor of zero no longer brings in its value at zero.
+- Pick decisions without going through whole formulas. Large verification conditions spent most of their time on that.
+- Compute in the simplex with whole numbers over one denominator for each row, and leave out rows that have no bound. This speeds up every engine with exact linear arithmetic in a mixture of theories.
+- Count the evaluation of long products as work, so that limits hold for them too.
+
 ## 0.60.0
 
 - Decide formulas with quantifiers over any sort, in `ALL` and in logics such as `UFLIA`, `AUFLIRA`, `BV`, `LRA`, `UFNIA` or `UFDT`. For `unsat` the solver finds the terms to put in, guided by `:pattern` where a script has one. For `sat` it proves every quantified formula in the model, for all values of its variables. Such scripts used to be `unknown` unless the rest was contradictory. See [Quantifiers](book/src/smtlib.md#quantifiers).

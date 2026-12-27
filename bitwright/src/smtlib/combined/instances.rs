@@ -228,7 +228,11 @@ impl Engine<'_, '_> {
                 terms.push(match s {
                     Source::Term(t) => *t,
                     Source::Sum(s) => {
-                        let sort = self.store.sort(v);
+                        let int = |t: Id| self.store.sort(t) == Sort::Int;
+                        let whole = int(v)
+                            && s.1.is_int()
+                            && s.0.iter().all(|(t, k)| int(*t) && k.is_int());
+                        let sort = if whole { Sort::Int } else { Sort::Real };
                         self.store.sum(&s.0, s.1.clone(), sort)
                     }
                 });
@@ -333,7 +337,7 @@ impl Engine<'_, '_> {
             let mut out = Vec::new();
             let mut work = 0;
             for trigger in &part.triggers {
-                w.find(self, trigger, part.vars.len(), MATCHES, &mut work, &mut out);
+                w.find(self, trigger, &part.vars, MATCHES, &mut work, &mut out);
             }
             self.budget.charge(work)?;
             let mut seen: HashSet<Box<[u32]>, IdBuild> = HashSet::default();
@@ -465,6 +469,7 @@ impl Engine<'_, '_> {
     }
 
     /// Adds an instance of a formula, unless it was before. `age` is that of what led to it.
+    /// For an integer variable a real term counts as its floor.
     pub(super) fn add_instance(
         &mut self,
         t: Id,
@@ -474,17 +479,23 @@ impl Engine<'_, '_> {
         l: Lit,
         round: &mut Round,
     ) -> Result<bool, Stop> {
-        if !self.instances.done.insert((t, clause, terms.into())) {
-            return Ok(false);
-        }
         let closure = self.closure(t)?;
         let part = &closure.parts[clause as usize];
-        debug_assert!(
-            (part.vars.iter().zip(terms)).all(|(&v, &t)| self.store.sort(v) == self.store.sort(t)),
-            "an instance of other sorts"
-        );
         let before = self.store.terms.len() as Id;
-        let any = self.terms_and_context().instance(part, terms)?;
+        let terms: Box<[Id]> = (part.vars.iter().zip(terms))
+            .map(|(&v, &t)| match (self.store.sort(v), self.store.sort(t)) {
+                (Sort::Int, Sort::Real) => self.terms_and_context().floor(t),
+                (Sort::Real, Sort::Int) => self.store.real(t),
+                (v, t_sort) => {
+                    assert_eq!(v, t_sort, "an instance of another sort");
+                    t
+                }
+            })
+            .collect();
+        if !self.instances.done.insert((t, clause, terms.clone())) {
+            return Ok(false);
+        }
+        let any = self.terms_and_context().instance(part, &terms)?;
         self.set_ages(before, age + 1);
         self.budget.charge(part.nodes.len())?;
         round.lemmas.push(Lemma {
