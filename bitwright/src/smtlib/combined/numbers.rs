@@ -2,7 +2,7 @@
 //! variable of its own, so both need lemmas where its values are off.
 
 use super::Stop;
-use super::big::Rat;
+use super::big::{Int, Rat};
 use super::engine::{Column, Engine, Lemma, Relevant, Round};
 use super::simplex::{Cut, Delta};
 use super::terms::{Id, Op, Sort};
@@ -13,6 +13,8 @@ use crate::{Expr, UnOp};
 const PRODUCTS: usize = 12;
 /// Other products with the same factor each is compared with.
 const PEERS: usize = 48;
+/// How far apart the other factors of such a pair may be.
+const STEPS: i64 = 1;
 /// Values tried for a factor before its range is halved.
 const TRIES: u32 = 2;
 /// Values tried for a fraction: a solution that needs a root is only ever approached.
@@ -165,6 +167,44 @@ impl Engine<'_, '_> {
         Ok(())
     }
 
+    /// Two products with a common factor are as many times that apart as the other factors are.
+    fn apart(
+        &mut self,
+        p: Id,
+        c: Id,
+        a: Id,
+        peers: &[(Id, Id)],
+        round: &mut Round,
+    ) -> Result<bool, Stop> {
+        let (Some(factor), Some(v), Some(x)) = (self.guess(c), self.guess(p), self.guess(a)) else {
+            return Ok(false);
+        };
+        self.budget.charge(peers.len().min(PEERS))?;
+        for &(b, q) in peers.iter().take(PEERS) {
+            let (Some(y), Some(w)) = (self.guess(b), self.guess(q)) else {
+                continue;
+            };
+            let k = x.sub(&y);
+            // Of factors far apart the distance says little about them.
+            if q == p || !k.is_int() || k.num().abs() > Int::from(STEPS) {
+                continue;
+            }
+            if v.sub(&w) == k.mul(&factor) {
+                continue;
+            }
+            let sort = self.store.sort(a);
+            let moved = self.store.sum(&[(b, Rat::ONE)], k.clone(), sort);
+            let is = self.store.same(self.cx, a, moved)?;
+            let not = self.denied(is)?;
+            let sort = self.store.sort(p);
+            let whole = self.store.sum(&[(q, Rat::ONE), (c, k)], Rat::ZERO, sort);
+            let e = self.store.same(self.cx, p, whole)?;
+            round.lemma(vec![not, e]);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Of two products with a common factor, the other factors decide which is greater.
     fn order(
         &mut self,
@@ -174,17 +214,20 @@ impl Engine<'_, '_> {
         peers: &[(Id, Id)],
         round: &mut Round,
     ) -> Result<bool, Stop> {
-        let factor = self.guess(c);
+        let (Some(factor), Some(v), Some(x)) = (self.guess(c), self.guess(p), self.guess(a)) else {
+            return Ok(false);
+        };
         if factor.is_zero() {
             return Ok(false);
         }
-        let (v, x) = (self.guess(p), self.guess(a));
         self.budget.charge(peers.len().min(PEERS))?;
         for &(b, q) in peers.iter().take(PEERS) {
             if q == p {
                 continue;
             }
-            let (w, y) = (self.guess(q), self.guess(b));
+            let (Some(w), Some(y)) = (self.guess(q), self.guess(b)) else {
+                continue;
+            };
             // By size of the products, were the common factor positive.
             let ((p, a, v, x), (q, b, w, y)) = if (&x, a) <= (&y, b) {
                 ((p, a, &v, &x), (q, b, &w, &y))
@@ -230,7 +273,9 @@ impl Engine<'_, '_> {
         let (Some(cx), Some(cy)) = (self.column_of(x), self.column_of(y)) else {
             return Ok(false);
         };
-        let (v, a, b) = (self.guess(p), self.guess(x), self.guess(y));
+        let (Some(v), Some(a), Some(b)) = (self.guess(p), self.guess(x), self.guess(y)) else {
+            return Ok(false);
+        };
         let below = v < a.mul(&b);
         let mut any = false;
         for upper in [false, true] {
@@ -264,14 +309,15 @@ impl Engine<'_, '_> {
         Ok(any)
     }
 
-    /// The value of a term that may be new to the simplex.
-    fn guess(&self, t: Id) -> Rat {
+    /// The value of a term that may be new to the simplex, unless that is too long to use.
+    fn guess(&self, t: Id) -> Option<Rat> {
         match (&self.store.get(t).op, self.column_of(t)) {
             (Op::Product, None) => {
                 let args = self.store.get(t).args.iter();
-                args.fold(Rat::ONE, |p, &a| p.mul(&self.number_value(a)))
+                let values: Vec<Rat> = args.map(|&a| self.number_value(a)).collect();
+                Rat::product(&values)
             }
-            _ => self.number_value(t),
+            _ => Some(self.number_value(t)),
         }
     }
 
@@ -284,7 +330,9 @@ impl Engine<'_, '_> {
         peers: &IdMap<u32, Vec<(Id, Id)>>,
         round: &mut Round,
     ) -> Result<bool, Stop> {
-        let (v, a, b) = (self.guess(p), self.guess(x), self.guess(y));
+        let (Some(v), Some(a), Some(b)) = (self.guess(p), self.guess(x), self.guess(y)) else {
+            return Ok(false);
+        };
         let real = a.mul(&b);
         if v == real {
             return Ok(false);
@@ -320,6 +368,11 @@ impl Engine<'_, '_> {
                 self.at_least(p, &zero, true)?
             });
             round.lemma(any);
+            return Ok(true);
+        }
+        if self.apart(p, x, y, &peers[&x], round)?
+            || x != y && self.apart(p, y, x, &peers[&y], round)?
+        {
             return Ok(true);
         }
         if self.order(p, x, y, &peers[&x], round)?

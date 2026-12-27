@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::fmt::Write;
 
 #[derive(Default)]
-enum Audit {
+pub(super) enum Audit {
     #[default]
     Off,
     /// The next check has to agree with the last model.
@@ -29,6 +29,15 @@ pub(super) fn begin(last: &mut Option<Box<Model>>) {
             *a = Audit::On(last.take().expect("a model"), Vec::new());
         }
     });
+}
+
+/// Nothing is checked until [`resume`].
+pub(super) fn pause() -> Audit {
+    AUDIT.take()
+}
+
+pub(super) fn resume(audit: Audit) {
+    AUDIT.set(audit);
 }
 
 impl Engine<'_, '_> {
@@ -123,7 +132,7 @@ fn term(r: &mut Rng, sort: usize, depth: u32) -> String {
             variable(r)
         };
     }
-    let pick = r.below(8);
+    let pick = r.below(9);
     let mut t = |sort| term(r, sort, depth - 1);
     match (sort, pick) {
         (0, 0) => format!("(+ {} {})", t(0), t(0)),
@@ -131,6 +140,7 @@ fn term(r: &mut Rng, sort: usize, depth: u32) -> String {
         (0, 3) => format!("(div {} {})", t(0), t(0)),
         (0, 4) => format!("(to_int {})", t(1)),
         (0, 5) => format!("(str.len {})", t(6)),
+        (0, 8) => format!("(m {})", t(0)),
         (0, 6) => format!("(count {})", t(5)),
         (0, _) => format!("(bv2nat {})", t(3)),
         (1, 0) => format!("(- {} {})", t(1), t(1)),
@@ -162,12 +172,64 @@ fn term(r: &mut Rng, sort: usize, depth: u32) -> String {
     }
 }
 
+/// A formula with quantifiers, and the same written out: every variable has few values. They
+/// are called like constants, so that the terms in it speak of them.
+fn quantified(r: &mut Rng, depth: u32) -> (String, String) {
+    let (lo, n) = (r.below(4) as i64 - 3, 1 + r.below(3) as i64);
+    let number = |k: i64| {
+        if k < 0 {
+            format!("(- {})", -k)
+        } else {
+            k.to_string()
+        }
+    };
+    let name = format!("v0_{}", r.below(2));
+    let (body, listed) = if depth > 0 && r.below(3) == 0 {
+        quantified(r, depth - 1)
+    } else {
+        let e = term(r, 2, 2);
+        (e.clone(), e)
+    };
+    let all = r.below(3) > 0;
+    let (word, op, joined) = if all {
+        ("forall", "=>", "and")
+    } else {
+        ("exists", "and", "or")
+    };
+    // (One value alone would leave the connective a single operand.)
+    let mut out = format!("({joined} {all}");
+    let bits = r.below(3) == 0;
+    for k in lo..lo + n {
+        for b in 0..if bits { 8 } else { 1 } {
+            let _ = write!(out, " (let (({name} {})", number(k));
+            if bits {
+                let _ = write!(out, " (v3_0 #b{b:03b})");
+            }
+            let _ = write!(out, ") {listed})");
+        }
+    }
+    out.push(')');
+    let more = if bits { " (v3_0 (_ BitVec 3))" } else { "" };
+    let range = format!("(<= {} {name} {})", number(lo), number(lo + n - 1));
+    let whole = format!("({word} (({name} Int){more}) ({op} {range} {body}))");
+    (whole, out)
+}
+
 /// Wrong steps seldom change the answer to a random script, but each one is wrong by itself.
 #[test]
 fn nothing_derived_is_false_in_a_model() {
+    nothing_is_false(0x59_0002, false);
+}
+
+#[test]
+fn no_instance_or_witness_is_false_in_a_model() {
+    nothing_is_false(0x60_0001, true);
+}
+
+fn nothing_is_false(seed: u64, quantifiers: bool) {
     let limited = crate::prove::Config::default().with_max_propagations(200_000);
     let cfg = crate::solve::Config::default().with_prove(limited);
-    let mut r = Rng(0x59_0002);
+    let mut r = Rng(seed);
     let mut decided = 0;
     for round in 0..rounds() {
         let mut cx = Context::new();
@@ -181,7 +243,7 @@ fn nothing_derived_is_false_in_a_model() {
         let mut script = String::from(
             "(set-logic ALL) (declare-sort U 0) (declare-datatypes ((D 0))
              (((none) (some (count Int) (size Real))))) (declare-fun g (Int U) Real)
-             (declare-fun h (Real) U) (declare-const u0 U) (declare-const u1 U)
+             (declare-fun h (Real) U) (declare-fun m (Int) Int) (declare-const u0 U) (declare-const u1 U)
              (declare-const u2 U)",
         );
         let mut given = String::from("(push) (assert (distinct u0 u1 u2))");
@@ -191,23 +253,41 @@ fn nothing_derived_is_false_in_a_model() {
                 let _ = write!(given, "(assert (= v{i}_{k} {}))", value(&mut r, i));
             }
         }
+        if quantifiers {
+            let defined = loop {
+                let t = term(&mut r, 0, 2);
+                if !t.contains("(m ") {
+                    break t;
+                }
+            };
+            let all = format!("(assert (forall ((v0_0 Int)) (= (m v0_0) {defined})))");
+            script += &all;
+        }
         // Numbers alone, half of the time, and few of them: that is where most is derived.
         let numbers = r.below(2) == 0;
-        let formulas: Vec<String> = (0..3 + r.below(10))
+        let formulas: Vec<(String, String)> = (0..3 + r.below(10))
             .map(|_| {
-                if numbers {
+                if quantifiers && r.below(2) == 0 {
+                    return quantified(&mut r, 1);
+                }
+                let e = if numbers {
                     let sort = r.below(2) as usize;
                     let (a, b) = (term(&mut r, sort, 2), term(&mut r, 1, 2));
                     format!("({} {a} {b})", ["<=", "<", "="][r.below(3) as usize])
                 } else {
                     term(&mut r, 2, 3)
-                }
+                };
+                (e.clone(), e)
             })
             .collect();
         feed(&script);
-        assert_eq!(feed(&format!("{given} (check-sat)")).trim(), "sat");
-        for f in &formulas {
-            let holds = feed(&format!("(get-value ({f}))"))
+        let planted = feed(&format!("{given} (check-sat)"));
+        if quantifiers && planted.trim() == "unknown" {
+            continue;
+        }
+        assert_eq!(planted.trim(), "sat");
+        for (f, listed) in &formulas {
+            let holds = feed(&format!("(get-value ({listed}))"))
                 .trim()
                 .ends_with("true))");
             let _ = write!(
@@ -232,6 +312,54 @@ fn nothing_derived_is_false_in_a_model() {
         decided += usize::from(answer.trim() == "sat");
     }
     assert!(decided * 2 > rounds() as usize, "{decided} decided");
+}
+
+/// A model is only an answer if the formulas are proven in it, which nothing above tests.
+#[test]
+fn formulas_agree_with_what_they_say_written_out() {
+    let limited = crate::prove::Config::default().with_max_propagations(400_000);
+    let cfg = crate::solve::Config::default().with_prove(limited);
+    let mut r = Rng(0x60_0002);
+    let mut seen = [0; 2];
+    for round in 0..rounds() {
+        let mut heads = String::from(
+            "(set-logic ALL) (declare-sort U 0) (declare-datatypes ((D 0))
+             (((none) (some (count Int) (size Real))))) (declare-fun g (Int U) Real)
+             (declare-fun h (Real) U) (declare-fun m (Int) Int) (declare-const u0 U)
+             (declare-const u1 U) (declare-const u2 U)",
+        );
+        for (i, sort) in SORTS.iter().enumerate() {
+            for k in 0..2 {
+                let _ = write!(heads, "(declare-const v{i}_{k} {sort})");
+            }
+        }
+        let (mut whole, mut listed) = (heads.clone(), heads);
+        for _ in 0..2 + r.below(4) {
+            let (a, b) = quantified(&mut r, 1);
+            let not = r.below(4) == 0;
+            for (script, e) in [(&mut whole, a), (&mut listed, b)] {
+                let e = if not { format!("(not {e})") } else { e };
+                let _ = write!(script, "(assert {e})");
+            }
+        }
+        let [a, b] = [whole.clone(), listed].map(|script| {
+            let mut out = String::new();
+            crate::smtlib::run(
+                &mut Context::new(),
+                &format!("{script} (check-sat)"),
+                &cfg,
+                &mut out,
+            )
+            .unwrap();
+            out.trim().to_owned()
+        });
+        if a != "unknown" && b != "unknown" {
+            assert_eq!(a, b, "round {round}\n{whole}");
+            seen[usize::from(a == "sat")] += 1;
+        }
+    }
+    let least = rounds() as usize / 10;
+    assert!(seen.iter().all(|&n| n > least), "{seen:?} decided");
 }
 
 fn rounds() -> u32 {

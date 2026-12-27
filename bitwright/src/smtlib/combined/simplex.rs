@@ -4,8 +4,9 @@
 
 use super::big::{Int, Rat};
 use super::{Budget, Stop};
+use crate::hash::IdSet;
 use crate::prove::sat::Lit;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// `a + b*epsilon` for a positive infinitesimal, ordered lexicographically: a
 /// strict bound needs no tolerance.
@@ -411,60 +412,102 @@ impl Simplex {
     /// Moves variables within their bounds so that these take different values where they
     /// can. Unrelated variables all start at zero, which says nothing about them.
     pub(super) fn spread(&mut self, wanted: &[u32], budget: &mut Budget<'_>) -> Result<(), Stop> {
-        let mut seen: HashSet<Rat> = HashSet::with_capacity(wanted.len());
+        let mut count: HashMap<Rat, u32> = HashMap::with_capacity(wanted.len());
+        for &c in wanted {
+            *count.entry(self.value(c).a.clone()).or_default() += 1;
+        }
+        if count.len() == wanted.len() {
+            return Ok(());
+        }
+        let among: IdSet<u32> = wanted.iter().copied().collect();
         for (i, &c) in wanted.iter().enumerate() {
-            if !seen.insert(self.value(c).a.clone()) {
-                let movers: Vec<(u32, Rat)> = match self.vars[c as usize].row {
-                    NONE => vec![(c, Rat::ONE)],
-                    r => self.rows[r as usize]
-                        .terms
-                        .iter()
-                        .take(4)
-                        .cloned()
-                        .collect(),
-                };
-                for (m, k) in movers {
-                    if let Some(to) =
-                        self.free_step(m, i, |d| !seen.contains(&self.value(c).a.add(&d.mul(&k))))
-                    {
-                        budget.charge(self.vars[m as usize].uses.len())?;
-                        self.shift(m, to, budget)?;
-                        break;
-                    }
+            if count[&self.value(c).a] == 1 {
+                continue;
+            }
+            let movers: Vec<u32> = match self.vars[c as usize].row {
+                NONE => vec![c],
+                r => {
+                    let terms = self.rows[r as usize].terms.iter();
+                    terms.take(4).map(|t| t.0).collect()
                 }
-                seen.insert(self.value(c).a.clone());
+            };
+            for m in movers {
+                budget.charge(self.vars[m as usize].uses.len())?;
+                if let Some(to) = self.free_step(m, i, &among, &mut count) {
+                    self.shift(m, to, budget)?;
+                    break;
+                }
             }
         }
         Ok(())
     }
 
-    /// Another value for a nonbasic variable that keeps every bound and every integer.
-    fn free_step(&self, v: u32, salt: usize, good: impl Fn(&Rat) -> bool) -> Option<Delta> {
+    /// Another value for a nonbasic variable that keeps every bound and every integer, and
+    /// leaves fewer of `among` with a value that others have. `count` says how many have it.
+    fn free_step(
+        &self,
+        v: u32,
+        salt: usize,
+        among: &IdSet<u32>,
+        count: &mut HashMap<Rat, u32>,
+    ) -> Option<Delta> {
         let x = &self.vars[v as usize];
         let within = |x: &Var, d: &Rat| {
             let to = x.value.add_scaled(&Rat::ONE, &d.clone().into());
             x.bounds[0].as_ref().is_none_or(|b| to >= b.value)
                 && x.bounds[1].as_ref().is_none_or(|b| to <= b.value)
         };
-        let users: Vec<(&Rat, &Var)> = (x.uses.iter())
+        let mut users: Vec<(&Rat, u32)> = (x.uses.iter())
             .filter_map(|&r| {
                 let row = &self.rows[r as usize];
-                Some((row.coefficient(v)?, &self.vars[row.basic as usize]))
+                Some((row.coefficient(v)?, row.basic))
             })
             .collect();
+        users.sort_unstable_by_key(|u| u.1);
+        users.dedup_by_key(|u| u.1);
         let mut unit = Int::ONE;
         for (k, y) in &users {
-            if y.int {
+            if self.vars[*y as usize].int {
                 unit = unit.mul(&Rat::new(k.den().clone(), unit.gcd(k.den())).floor());
             }
         }
+        let one = Rat::ONE;
+        let moved: Vec<(&Rat, &Rat)> = ([(&one, v)].into_iter())
+            .chain(users.iter().copied())
+            .filter(|(_, y)| among.contains(y))
+            .map(|(k, y)| (k, &self.value(y).a))
+            .collect();
+        let shared = moved.iter().filter(|(_, a)| count[*a] > 1).count();
+        for (_, a) in &moved {
+            *count.get_mut(*a).expect("counted") -= 1;
+        }
         let far = salt as i64 + 1;
-        [far, -far, 1, -1, 2, -2, 3, -3].into_iter().find_map(|n| {
+        let wide = far + among.len() as i64;
+        let steps = [far, -far, 1, -1, 2, -2, 3, -3, wide, -wide];
+        let found = steps.into_iter().find_map(|n| {
             let d = Rat::from(unit.mul(&n.into()));
-            let fits =
-                within(x, &d) && good(&d) && users.iter().all(|(k, y)| within(y, &k.mul(&d)));
-            fits.then(|| x.value.add_scaled(&Rat::ONE, &d.into()))
-        })
+            let fits = within(x, &d)
+                && (users.iter()).all(|(k, y)| within(&self.vars[*y as usize], &k.mul(&d)));
+            if !fits {
+                return None;
+            }
+            let new: Vec<Rat> = moved.iter().map(|(k, a)| a.add(&k.mul(&d))).collect();
+            let mut taken: HashSet<&Rat> = HashSet::with_capacity(new.len());
+            let still = (new.iter())
+                .filter(|a| count.get(a).is_some_and(|&n| n > 0) || !taken.insert(a))
+                .count();
+            (still < shared).then(|| (x.value.add_scaled(&Rat::ONE, &d.into()), new))
+        });
+        let Some((to, new)) = found else {
+            for (_, a) in moved {
+                *count.get_mut(a).expect("counted") += 1;
+            }
+            return None;
+        };
+        for a in new {
+            *count.entry(a).or_default() += 1;
+        }
+        Some(to)
     }
 
     /// A row that whole numbers cannot satisfy: what is fixed in it is no multiple of the

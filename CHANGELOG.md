@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.60.0
+
+- Decide formulas with quantifiers over any sort, in `ALL` and in logics such as `UFLIA`, `AUFLIRA`, `BV`, `LRA`, `UFNIA` or `UFDT`. For `unsat` the solver finds the terms to put in, guided by `:pattern` where a script has one. For `sat` it proves every quantified formula in the model, for all values of its variables. Such scripts used to be `unknown` unless the rest was contradictory. See [Quantifiers](book/src/smtlib.md#quantifiers).
+- **Behavior change.** A check with quantifiers can run without end, where it used to give up at once. Set a limit with `--timeout`, `Session::with_time_limit` or `prove::Config::with_max_propagations`.
+- Replace functions that a formula defines for all arguments by their definition. `get-model` prints it.
+- State that many terms are different in as many equations instead of one for each pair. A `distinct` over 1,600 constants used to make 1.3 million atoms.
+- Keep numbers below a fixed length. A few nested squares could use up all memory. Such a check is now `unknown`.
+- Fix a crash on an asserted `exists` over an uninterpreted sort in a script with integers or reals.
+
 ## 0.59.0
 
 - Solve scripts that mix theories. `(set-logic ALL)` and the names of mixed logics accept integers and reals of any size, uninterpreted functions and sorts, arrays, datatypes, strings, bit-vectors and floating point in one script, nested in any way. One search decides them together. A `sat` answer counts only after the original assertions evaluate to true in the model. See [Any mixture of theories](book/src/smtlib.md#any-mixture-of-theories).

@@ -2,7 +2,7 @@
 //! and floats stay expressions of the context. A private symbol there stands
 //! for each atom about these terms, and for each word they yield.
 
-use super::big::{Int, Rat};
+use super::big::{Int, LONGEST, Rat};
 use crate::hash::IdMap;
 use crate::{BinOp, Context, Error, Expr, FpFormat, SymbolKey, UnOp, Width};
 use std::collections::HashMap;
@@ -127,8 +127,11 @@ pub(super) enum Op {
     Part(u32),
     /// A value of an uninterpreted sort, as a model names it.
     Abstract(u32),
-    /// Nothing is known about it.
-    Vague(u32),
+    /// A variable a quantifier binds.
+    Bound(u32),
+    /// Whether an entry of [`Store::quantifiers`] holds for all values of its variables, with
+    /// these arguments for what else it mentions.
+    Forall(u32),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -154,6 +157,20 @@ pub(super) enum Atom {
 pub(super) struct Row {
     pub(super) terms: Box<[(Id, Rat)]>,
     pub(super) int: bool,
+}
+
+/// A formula about all values of its variables.
+pub(super) struct Quantifier {
+    pub(super) vars: Box<[Id]>,
+    pub(super) body: Expr,
+    /// Constants and variables of other quantifiers in the body, as the arguments that stand
+    /// for them give their values.
+    pub(super) mentions: Box<[Id]>,
+    /// Terms the script says to look for, those of a list together.
+    pub(super) patterns: Vec<Box<[Id]>>,
+    /// The functions in it, and how deep quantifiers are nested.
+    pub(super) functions: Box<[u32]>,
+    pub(super) depth: u32,
 }
 
 pub(super) struct Function {
@@ -185,6 +202,12 @@ pub(super) struct Store {
     /// Equalities of numbers and words, whose atoms alone do not name the two terms.
     pub(super) equalities: Vec<(Id, Id, Expr)>,
     equal_index: HashMap<(Id, Id), Expr>,
+    /// The two terms of each of these equalities, by its node.
+    pub(super) sides: IdMap<u32, (Id, Id)>,
+    /// The equalities a term is in.
+    pub(super) equalities_of: IdMap<Id, Vec<u32>>,
+    pub(super) quantifiers: Vec<Quantifier>,
+    variables: u32,
     pub(super) names: Vec<String>,
     pub(super) functions: Vec<Function>,
     /// The terms of true and false.
@@ -247,6 +270,12 @@ impl Store {
         self.add(Op::Witness(self.witnesses - 1), &[], sort)
     }
 
+    /// A new variable for a quantifier.
+    pub(super) fn bound(&mut self, sort: Sort) -> Id {
+        self.variables += 1;
+        self.add(Op::Bound(self.variables - 1), &[], sort)
+    }
+
     pub(super) fn function(&mut self, f: Function) -> u32 {
         self.functions.push(f);
         self.functions.len() as u32 - 1
@@ -272,8 +301,16 @@ impl Store {
 
     /// The term of a word: the one its expression stands for, if it is such a symbol.
     pub(super) fn word(&mut self, e: Expr, sort: Sort) -> Id {
-        match self.leaves.get(&e.index()) {
-            Some(&Leaf::Term(t)) if self.sort(t) == sort => t,
+        let known = match self.leaves.get(&e.index()) {
+            Some(&Leaf::Term(t)) => Some(t),
+            Some(&Leaf::Atom(a)) => match self.atoms[a as usize].0 {
+                Atom::Truth(t) => Some(t),
+                _ => None,
+            },
+            None => None,
+        };
+        match known {
+            Some(t) if self.sort(t) == sort => t,
             _ => {
                 let t = self.add(Op::Word(e), &[], sort);
                 let known = self.word_index.entry(e).or_default();
@@ -412,6 +449,13 @@ impl Store {
     pub(super) fn product(&mut self, a: Id, b: Id, sort: Sort) -> Id {
         const SPREAD: usize = 64;
         let ((p, c), (q, d)) = (self.parts(a), self.parts(b));
+        let longest = |p: &[(Id, Rat)], c: &Rat| {
+            (p.iter().map(|t| t.1.bits())).fold(c.bits(), |a, b| a.max(b))
+        };
+        if longest(&p, &c).saturating_add(longest(&q, &d)) > LONGEST {
+            let t = self.monomial(&[a, b], sort);
+            return self.sum(&[(t, Rat::ONE)], Rat::ZERO, sort);
+        }
         if p.is_empty() {
             return self.sum(&[(b, c)], Rat::ZERO, sort);
         }
@@ -434,9 +478,12 @@ impl Store {
     }
 
     fn monomial(&mut self, factors: &[Id], sort: Sort) -> Id {
+        // (The degree doubles with every square of a square.)
+        const DEGREE: usize = 256;
         let mut args = Vec::new();
         for &f in factors {
-            if self.get(f).op == Op::Product {
+            let inner = &self.get(f).args;
+            if self.get(f).op == Op::Product && args.len() + inner.len() < DEGREE {
                 args.extend_from_slice(&self.get(f).args);
             } else {
                 args.push(f);
@@ -611,7 +658,7 @@ impl Store {
         Ok(if sort.is_word() {
             let (x, y) = (self.expr(cx, a)?, self.expr(cx, b)?);
             let e = cx.cmp(crate::CmpOpExt::Eq, x, y)?;
-            self.equalities.push((a, b, e));
+            self.equal(a, b, e);
             e
         } else if sort.is_number() {
             // An integer and a real are equal as reals: a class has terms of one sort.
@@ -634,7 +681,7 @@ impl Store {
                     let less = self.below(cx, row, &bound, true)?;
                     let least = cx.un(UnOp::Not, less)?;
                     let e = cx.bin(BinOp::And, most, least)?;
-                    self.equalities.push((a, b, e));
+                    self.equal(a, b, e);
                     e
                 }
             }
@@ -649,6 +696,15 @@ impl Store {
         } else {
             self.atom(cx, Atom::Same(a, b))?
         })
+    }
+
+    fn equal(&mut self, a: Id, b: Id, e: Expr) {
+        let i = self.equalities.len() as u32;
+        self.equalities.push((a, b, e));
+        self.sides.insert(e.index(), (a, b));
+        for t in [a, b] {
+            self.equalities_of.entry(t).or_default().push(i);
+        }
     }
 
     /// The first term if `c` holds, or the second, both of one sort.

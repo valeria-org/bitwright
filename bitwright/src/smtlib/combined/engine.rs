@@ -10,7 +10,7 @@ use super::big::{Int, Rat};
 use super::graph::{FALSE, Graph, Implied, NONE, Reason, Symbol, TRUE};
 use super::simplex::{Delta, Simplex, Why};
 use super::sorts::Sorts;
-use super::terms::{Atom, Id, Leaf, Op, Sort, Store};
+use super::terms::{Atom, Id, Leaf, Op, Sort, Store, Term};
 use super::{Budget, Stop};
 use crate::expr::OpCode;
 use crate::hash::{IdMap, IdSet};
@@ -32,6 +32,22 @@ const SHORT: usize = 8;
 const PASSES: u32 = 64;
 /// The first declared function.
 const FIRST: u32 = 1 << 16;
+
+/// How the search goes about it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Way {
+    /// The SAT solver decides everything in its own order, rather than what the assertions
+    /// still need.
+    pub(super) own: bool,
+    /// Matches every term there is, not only those the assignment rests on.
+    pub(super) every: bool,
+    /// Adds all instances of an age, not only those that are false now, and before it is
+    /// settled which numbers are equal.
+    pub(super) eager: bool,
+    /// Every function with a definition is replaced by it, also where other quantifiers
+    /// speak of it.
+    pub(super) defined: bool,
+}
 
 /// What happens in the theories when a literal becomes true.
 #[derive(Clone)]
@@ -86,7 +102,7 @@ pub(super) enum Column {
 pub(super) enum Outcome {
     /// Which of the literals asked for contradict the formulas.
     Unsat(Vec<usize>),
-    Sat(super::model::Model),
+    Sat(Box<super::model::Model>),
 }
 
 type Circuit = (Aig, IdMap<u32, Bits>, Vec<(u32, Bits)>);
@@ -96,7 +112,7 @@ pub(super) struct Engine<'a, 'w> {
     pub(super) store: &'a mut Store,
     pub(super) sorts: &'a mut Sorts,
     pub(super) budget: Budget<'w>,
-    limits: (usize, u64),
+    pub(super) limits: (usize, u64),
     circuit: Circuit,
     cnf: Cnf,
     /// The literals of expressions, as far as they were asked for.
@@ -129,9 +145,12 @@ pub(super) struct Engine<'a, 'w> {
     laddered: IdMap<u32, u32>,
     /// Literals that follow from bounds, with those bounds.
     forced: Vec<(Lit, Vec<Why>)>,
-    /// Equalities whose sides are not both nodes yet.
+    /// Equalities of words the script compares whose sides are not both nodes yet.
     loose: Vec<(Id, Id, Expr)>,
+    /// How many equalities of the store have been looked at since they were made.
     taken: usize,
+    /// Those whose literal the graph knows.
+    tied: IdSet<u32>,
     watches: Vec<Vec<Event>>,
     assigned: Vec<u8>,
     trail: Vec<Lit>,
@@ -157,7 +176,28 @@ pub(super) struct Engine<'a, 'w> {
     /// Assignments given up without a proof that they are wrong.
     passed: u32,
     text_operators: Vec<super::terms::TextOp>,
+    pub(super) instances: super::instances::Instances,
+    pub(super) way: Way,
+    /// Elements of uninterpreted sorts that formulas may name, so that every model has them.
+    pub(super) elements: std::collections::HashMap<Sort, u32>,
     epsilon: Rat,
+}
+
+/// What the equality graph knows a term's operator as, if the term is of interest for more
+/// than being equal to others there.
+pub(super) fn symbol_of(store: &Store, t: Id) -> Option<Symbol> {
+    let term = store.get(t);
+    Some(match term.op {
+        Op::Apply(f) => Symbol::Function(FIRST + f),
+        Op::Select => SELECT,
+        Op::Store => STORE,
+        Op::Fill => Symbol::Fill(term.sort),
+        Op::FloatValue => Symbol::FloatValue(store.sort(term.args[0])),
+        Op::Round => Symbol::Round(term.sort),
+        Op::Construct(c) => Symbol::Construct(c),
+        Op::Field(c, i) => Symbol::Field(c, i),
+        _ => return None,
+    })
 }
 
 impl<'a, 'w> Engine<'a, 'w> {
@@ -180,6 +220,8 @@ impl<'a, 'w> Engine<'a, 'w> {
         let mut nodes = vec![NONE; store.terms.len()];
         nodes[truths[0] as usize] = TRUE;
         nodes[truths[1] as usize] = FALSE;
+        let store_equalities = store.equalities.len();
+        let elements = sorts.elements.clone();
         // Words compared in the script are terms only where something else needs them.
         let mut loose = Vec::new();
         for &(a, b, e) in words {
@@ -217,7 +259,9 @@ impl<'a, 'w> Engine<'a, 'w> {
             laddered: IdMap::default(),
             forced: Vec::new(),
             loose,
-            taken: 0,
+            // (Those there are already are found by their terms.)
+            taken: store_equalities,
+            tied: IdSet::default(),
             watches: Vec::new(),
             assigned: Vec::new(),
             trail: Vec::new(),
@@ -235,6 +279,9 @@ impl<'a, 'w> Engine<'a, 'w> {
             rounds: 0,
             passed: 0,
             text_operators: Vec::new(),
+            instances: super::instances::Instances::default(),
+            way: Way::default(),
+            elements,
             epsilon: Rat::ONE,
         }
     }
@@ -349,7 +396,11 @@ impl<'a, 'w> Engine<'a, 'w> {
                 continue;
             }
             stack.push((t, true));
-            let args = &self.store.get(t).args;
+            let Term { op, args, .. } = self.store.get(t);
+            // What a quantified formula mentions concerns only its instances.
+            if matches!(op, Op::Forall(_)) {
+                continue;
+            }
             let nodes = &self.nodes;
             stack
                 .extend((args.iter().filter(|&&a| nodes[a as usize] == NONE)).map(|&a| (a, false)));
@@ -359,8 +410,10 @@ impl<'a, 'w> Engine<'a, 'w> {
 
     fn enter(&mut self, t: Id) -> Result<(), Stop> {
         self.budget.charge(4)?;
+        self.inherit_age(t);
         let term = self.store.get(t).clone();
         let sort = term.sort;
+        debug_assert!(!matches!(term.op, Op::Bound(_)), "a variable by itself");
         let symbol = match term.op {
             Op::Word(e) => match self.cx.as_const(e)? {
                 Some(_) => Symbol::Value,
@@ -370,14 +423,6 @@ impl<'a, 'w> Engine<'a, 'w> {
                 }
             },
             Op::Number(_) | Op::Letters(_) | Op::Abstract(_) => Symbol::Value,
-            Op::Apply(f) => Symbol::Function(FIRST + f),
-            Op::Select => SELECT,
-            Op::Store => STORE,
-            Op::Fill => Symbol::Fill(sort),
-            Op::FloatValue => Symbol::FloatValue(self.store.sort(term.args[0])),
-            Op::Round => Symbol::Round(sort),
-            Op::Construct(c) => Symbol::Construct(c),
-            Op::Field(c, i) => Symbol::Field(c, i),
             Op::Text(op) if sort != Sort::Language => {
                 let known = self.text_operators.iter().position(|&o| o == op);
                 Symbol::Function(
@@ -387,7 +432,7 @@ impl<'a, 'w> Engine<'a, 'w> {
                     }) as u32,
                 )
             }
-            _ => Symbol::Leaf,
+            _ => symbol_of(self.store, t).unwrap_or(Symbol::Leaf),
         };
         let args: Vec<_> = match symbol {
             Symbol::Leaf | Symbol::Value => Vec::new(),
@@ -731,29 +776,25 @@ impl<'a, 'w> Engine<'a, 'w> {
                 }
             } else if let Some(t) = self.fresh.pop() {
                 self.explain_term(t)?;
+                let count = self.store.equalities_of.get(&t).map_or(0, Vec::len);
+                self.budget.charge(count)?;
+                for k in 0..count {
+                    self.equate(self.store.equalities_of[&t][k])?;
+                }
+            } else if self.taken < self.store.equalities.len() {
+                self.taken += 1;
+                self.equate(self.taken as u32 - 1)?;
             } else {
-                self.loose
-                    .extend_from_slice(&self.store.equalities[self.taken..]);
-                self.taken = self.store.equalities.len();
                 let mut rest = Vec::new();
                 for (a, b, e) in std::mem::take(&mut self.loose) {
-                    // A number is worth a node where something equals it.
-                    let known = |s: &Self, t| s.node(t).is_some();
-                    let value = |s: &Self, t| matches!(s.store.get(t).op, Op::Number(_));
-                    if known(self, a) && value(self, b) {
-                        self.need(b)?;
-                    } else if known(self, b) && value(self, a) {
-                        self.need(a)?;
-                    }
-                    if known(self, a) && known(self, b) {
+                    if self.node(a).is_some() && self.node(b).is_some() {
                         self.tie(a, b, e)?;
                     } else {
                         rest.push((a, b, e));
                     }
                 }
                 self.loose = rest;
-                let all = self.taken == self.store.equalities.len();
-                if all && self.exprs.is_empty() && self.fresh.is_empty() {
+                if self.exprs.is_empty() && self.fresh.is_empty() {
                     break;
                 }
             }
@@ -761,6 +802,22 @@ impl<'a, 'w> Engine<'a, 'w> {
         self.graph.backtrack(0);
         // What has a literal keeps it.
         self.lits.resize(self.cx.len(), Cell::new(None));
+        Ok(())
+    }
+
+    /// Ties an equality of the store to the graph if both its terms matter.
+    fn equate(&mut self, i: u32) -> Result<(), Stop> {
+        let (a, b, e) = self.store.equalities[i as usize];
+        let known = [a, b].map(|t| self.node(t).is_some());
+        // A number is worth a node where something equals it, which leads here again.
+        for (known, other) in [(known[0], b), (known[1], a)] {
+            if known && matches!(self.store.get(other).op, Op::Number(_)) {
+                self.need(other)?;
+            }
+        }
+        if known == [true; 2] && self.tied.insert(i) {
+            self.tie(a, b, e)?;
+        }
         Ok(())
     }
 
@@ -789,6 +846,18 @@ impl<'a, 'w> Engine<'a, 'w> {
             slot.set(Some(l));
         }
         Some(l)
+    }
+
+    /// The value the search has given an expression.
+    pub(super) fn value_in_search(&self, e: u32) -> Option<BitVec> {
+        if let Some(v) = self.cx.const_val(e) {
+            return Some(v);
+        }
+        if self.cx.wid(e) == 1 {
+            let l = self.known_literal(e)?;
+            return self.value(l).map(BitVec::from_bool);
+        }
+        (self.circuit.1.contains_key(&e)).then(|| self.word_value(self.cx.handle(e)))
     }
 
     /// Whether a comparison holds for the numbers the simplex has now.
@@ -1153,7 +1222,7 @@ impl<'a, 'w> Engine<'a, 'w> {
                     self.complete(&bits, &mut truth);
                     self.truth = truth;
                     match self.refine()? {
-                        super::model::Refined::Model(m) => return Ok(Outcome::Sat(*m)),
+                        super::model::Refined::Model(m) => return Ok(Outcome::Sat(m)),
                         super::model::Refined::Round(round) => {
                             if !self.learn(round)? {
                                 return Ok(Outcome::Unsat(Vec::new()));
@@ -1301,6 +1370,7 @@ impl<'a, 'w> Engine<'a, 'w> {
                         let first = self.holds(c.index()) != Some(false);
                         wanted.push(term.args[usize::from(!first)]);
                     }
+                    Op::Forall(_) => {}
                     _ => wanted.extend_from_slice(&term.args),
                 }
             }
@@ -1396,7 +1466,7 @@ impl Follow<Stop> for Follower<'_, '_, '_> {
     }
 
     fn style(&self) -> Style {
-        if self.engine.logical {
+        if self.engine.logical && !self.engine.way.own {
             Style::Atoms
         } else {
             Style::Circuits
@@ -1404,7 +1474,7 @@ impl Follow<Stop> for Follower<'_, '_, '_> {
     }
 
     fn next(&mut self) -> Next {
-        if !self.engine.logical {
+        if !self.engine.logical || self.engine.way.own {
             return Next::Own;
         }
         match self.engine.next_duty() {

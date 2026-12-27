@@ -668,7 +668,7 @@ impl Val {
 }
 
 #[derive(Copy, Clone)]
-enum BoundSort {
+pub(super) enum BoundSort {
     Free(u32),
     Bool,
     Bv(Width),

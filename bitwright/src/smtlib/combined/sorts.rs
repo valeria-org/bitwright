@@ -69,6 +69,10 @@ pub(super) struct Sorts {
     array_index: HashMap<(Sort, Sort), u32>,
     templates: Vec<Template>,
     symbols: Vec<String>,
+    /// How many elements of an uninterpreted sort the script can mean by their numbers.
+    pub(super) elements: HashMap<Sort, u32>,
+    /// The sort [`Self::numbering`] gives.
+    numbers: Option<u32>,
     definitions: HashMap<String, Definition>,
     members: HashMap<String, Member>,
     /// Names in the order they were bound, and whether they name a sort.
@@ -493,6 +497,41 @@ impl Sorts {
         let Sort::Data(i) = sort else { return None };
         let d = &self.data[i as usize];
         (d.template == template).then_some(d.constructors.start + constructor)
+    }
+
+    /// A sort no script can name, with at least this many elements that have a number.
+    pub(super) fn numbering(&mut self, count: usize) -> Sort {
+        let at = *self.numbers.get_or_insert_with(|| {
+            self.frees.push("|a number|".into());
+            self.frees.len() as u32 - 1
+        });
+        let sort = Sort::Free(at);
+        let known = self.elements.entry(sort).or_default();
+        *known = (*known).max(count as u32);
+        sort
+    }
+
+    /// Whether values of the sort have elements of an uninterpreted one in them.
+    pub(super) fn has_free(&self, sort: Sort) -> bool {
+        let mut seen = Vec::new();
+        let mut stack = vec![sort];
+        while let Some(s) = stack.pop() {
+            match s {
+                Sort::Free(_) => return true,
+                Sort::Array(i) => {
+                    let (index, element) = self.arrays[i as usize];
+                    stack.extend([index, element]);
+                }
+                Sort::Data(d) if !seen.contains(&d) => {
+                    seen.push(d);
+                    let all = self.data[d as usize].constructors.clone();
+                    let fields = all.flat_map(|c| &self.constructors[c as usize].fields);
+                    stack.extend(fields.map(|f| f.1));
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// How many values the sort has, `None` for infinitely many. Large counts saturate. A

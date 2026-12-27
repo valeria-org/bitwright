@@ -147,6 +147,13 @@ pub(super) struct Call {
     args: Box<[Val]>,
 }
 
+/// Terms that are different are told so in pairs up to this many.
+#[cfg(feature = "prove")]
+const PAIRED: usize = 16;
+
+/// Points of quantifiers, with those around them, that the combined solver reads one by one.
+const LISTED: u64 = 1 << 6;
+
 /// What a term is read as.
 #[derive(Copy, Clone)]
 enum Goal {
@@ -175,6 +182,12 @@ enum Task<'s> {
     Indexed(u32, usize),
     ConstantArray(u32, Sort),
     Quantifier(Box<Enumeration<'s>>),
+    /// Closes a quantifier over the body read.
+    #[cfg(feature = "prove")]
+    Close(Box<Closing>),
+    /// Says that so many terms are all different.
+    #[cfg(feature = "prove")]
+    Distinct(u32, usize),
     /// Reads this case of a `match`, or chooses between them all.
     #[cfg(feature = "prove")]
     Match(u32, u32, Vec<Expr>),
@@ -200,6 +213,18 @@ struct Enumeration<'s> {
     outer: usize,
     readings: u64,
     replaying: bool,
+}
+
+/// A quantifier whose body is read once, for variables that stand for any value.
+#[cfg(feature = "prove")]
+struct Closing {
+    at: u32,
+    forall: bool,
+    vars: Vec<u32>,
+    /// How many terms each pattern has.
+    patterns: Vec<usize>,
+    /// How many bindings there were outside.
+    outer: usize,
 }
 
 /// An asserted conjunction, or a denied disjunction, combined operand by operand.
@@ -313,6 +338,18 @@ impl<'a, 's> State<'a, 's> {
                 Task::Quantifier(q) => {
                     self.enumerate(sx, q, &mut tasks, &mut values)?;
                     continue;
+                }
+                #[cfg(feature = "prove")]
+                Task::Close(q) => (q.at, self.close(sx, *q, &mut values)?),
+                #[cfg(feature = "prove")]
+                Task::Distinct(at, n) => {
+                    let base = values.len() - n;
+                    let v = match self.all_different(&values[base..])? {
+                        Some(v) => v,
+                        None => self.apply(sx, at, "distinct", &values[base..])?,
+                    };
+                    values.truncate(base);
+                    (at, v)
                 }
                 #[cfg(feature = "prove")]
                 Task::Match(at, k, conditions) => {
@@ -464,6 +501,14 @@ impl<'a, 's> State<'a, 's> {
                     tasks.push(Task::Let(at, 0, goal));
                     return Ok(true);
                 }
+                #[cfg(feature = "prove")]
+                (Some("distinct"), args)
+                    if positive && args.len() > PAIRED && self.env.combines() =>
+                {
+                    tasks.push(Task::Distinct(at, args.len()));
+                    tasks.extend(args.iter().rev().map(|&a| Task::Read(a, Goal::Term)));
+                    return Ok(true);
+                }
                 (Some(q @ ("exists" | "forall")), &[bindings, body])
                     if (q == "exists") == positive =>
                 {
@@ -578,8 +623,11 @@ impl<'a, 's> State<'a, 's> {
                             tasks.push(Task::Quantifier(Box::new(q)));
                             Ok(None)
                         }
-                        // Too many values to list. The rest may be contradictory without it.
-                        Err(Error::Unsupported(_)) => self.vague_formula().map(Some),
+                        // Too many values to list.
+                        Err(Error::Unsupported(_)) => {
+                            self.open(sx, at, op == "forall", args, tasks)?;
+                            Ok(None)
+                        }
                         Err(e) => Err(e),
                     };
                 }
@@ -778,6 +826,13 @@ impl<'a, 's> State<'a, 's> {
     /// A new symbol for a variable of a quantifier that asks for a witness.
     fn witness(&mut self, sort: BoundSort) -> Result<Val, Error> {
         Ok(match sort {
+            // (Arithmetic has elements of such a sort as terms of its own.)
+            #[cfg(feature = "prove")]
+            BoundSort::Free(_) if self.env.arithmetic.is_some() => {
+                return Err(Error::Unsupported(
+                    "a witness of an uninterpreted sort next to arithmetic".into(),
+                ));
+            }
             BoundSort::Free(id) => Val::Free(self.private_symbol(Width::W64)?, id),
             BoundSort::Bool => Val::Bool(self.private_symbol(Width::W1)?),
             BoundSort::Bv(w) => Val::Bv(self.private_symbol(w)?),
@@ -830,13 +885,20 @@ impl<'a, 's> State<'a, 's> {
             total = total.saturating_mul(card);
         }
         let readings = self.readings;
-        self.readings = readings.saturating_mul(total);
-        if total > 1 << QUANTIFIED_BITS || self.readings > 1 << (2 * QUANTIFIED_BITS) {
+        let all = readings.saturating_mul(total);
+        // Where a formula with variables can be kept, only a few points are worth writing out.
+        let (most, nested) = if self.env.combines() {
+            (LISTED, LISTED)
+        } else {
+            (1 << QUANTIFIED_BITS, 1 << (2 * QUANTIFIED_BITS))
+        };
+        if total > most || all > nested {
             return Err(Error::Unsupported(format!(
                 "a quantifier over more than {QUANTIFIED_BITS} bits, other than an asserted \
                  exists or a denied forall"
             )));
         }
+        self.readings = all;
         Ok(Enumeration {
             at: id,
             forall,
@@ -849,6 +911,76 @@ impl<'a, 's> State<'a, 's> {
             readings,
             replaying: self.replaying,
         })
+    }
+
+    /// Binds the variables of a quantifier, and reads its body and patterns.
+    #[cfg(feature = "prove")]
+    fn open(
+        &mut self,
+        sx: &Sx<'s>,
+        at: u32,
+        forall: bool,
+        args: &[u32],
+        tasks: &mut Vec<Task<'s>>,
+    ) -> Result<(), Error> {
+        let &[bindings, mut body] = args else {
+            return Err(sx.err(at, "expected the bound variables and a term"));
+        };
+        let outer = self.scope.len();
+        let mut vars = Vec::new();
+        for (name, sort) in self.bound(sx, bindings)? {
+            let (v, t) = self.combined_variable(sort)?;
+            self.scope.push(name, Some(v));
+            vars.push(t);
+        }
+        let (mut patterns, mut terms) = (Vec::new(), Vec::new());
+        while let Some(&[head, t, ref attributes @ ..]) = sx.list(body)
+            && sx.sym(head) == Some("!")
+            && !attributes.iter().any(|&a| sx.sym(a) == Some(":named"))
+        {
+            for pair in attributes.windows(2) {
+                if sx.sym(pair[0]) == Some(":pattern")
+                    && let Some(list) = sx.list(pair[1])
+                {
+                    patterns.push(list.len());
+                    terms.extend_from_slice(list);
+                }
+            }
+            body = t;
+        }
+        tasks.push(Task::Close(Box::new(Closing {
+            at,
+            forall,
+            vars,
+            patterns,
+            outer,
+        })));
+        tasks.extend(terms.iter().rev().map(|&t| Task::Read(t, Goal::Term)));
+        tasks.push(Task::Read(body, Goal::Term));
+        Ok(())
+    }
+
+    #[cfg(feature = "prove")]
+    fn close(
+        &mut self,
+        sx: &Sx<'s>,
+        q: Closing,
+        values: &mut Vec<(u32, Val)>,
+    ) -> Result<Val, Error> {
+        self.scope.truncate(q.outer);
+        let count: usize = q.patterns.iter().sum();
+        let mut terms = values.split_off(values.len() - count).into_iter();
+        let Some((_, Val::Bool(body))) = values.pop() else {
+            return Err(sx.err(q.at, "a quantified term must be Boolean"));
+        };
+        let mut patterns = Vec::with_capacity(q.patterns.len());
+        for n in q.patterns {
+            let list: Result<Vec<_>, _> = (terms.by_ref().take(n))
+                .map(|(_, v)| self.term_of(v))
+                .collect();
+            patterns.push(list?.into());
+        }
+        self.quantified(q.forall, &q.vars, body, patterns)
     }
 
     /// Takes the body's value at the last point and reads it at the next, or gives the

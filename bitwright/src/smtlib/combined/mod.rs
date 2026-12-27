@@ -7,18 +7,31 @@
 //! exact linear arithmetic ([`simplex`]) following each step, and the other theories
 //! judging complete assignments. A model counts only after the assertions evaluate to
 //! true in it ([`model`]).
+//!
+//! A quantified formula ([`quantifier`]) is one more atom. Its instances and witnesses are
+//! lemmas ([`instances`]), chosen by what an assignment says of the terms there are
+//! ([`world`]), so a contradiction needs no other trust. A model counts only once each formula
+//! it relies on is proven in it ([`counterexample`]). Functions with a definition need neither
+//! ([`define`]).
 
 mod agenda;
 mod arrays;
 #[cfg(test)]
 mod audit;
 mod big;
+mod counterexample;
 mod data;
+mod define;
 mod engine;
 mod floats;
 mod graph;
+mod instances;
 mod model;
 mod numbers;
+mod print;
+mod quantifier;
+#[cfg(test)]
+mod quantifier_tests;
 mod read;
 mod simplex;
 mod simplify;
@@ -28,16 +41,56 @@ mod terms;
 #[cfg(test)]
 mod tests;
 mod text;
+mod world;
 
 use super::Val;
 use crate::engine::Deadline;
 use crate::prove::Unknown;
 use crate::solve::{DecidedBy, Solver, Status};
 use crate::{BitVec, Context, Error, Expr};
+use engine::Way;
 use std::collections::HashMap;
 use std::fmt::Write;
 pub(super) use terms::Sort;
-use terms::{Id, Op, Store};
+use terms::{Op, Store};
+
+/// Work of a try, about half a second's.
+const TRY: u64 = 1 << 23;
+
+const NEEDED: Way = Way {
+    own: false,
+    every: false,
+    eager: false,
+    defined: false,
+};
+
+/// Which instances turn up when is much of what decides how long a check with quantifiers
+/// takes, and no order is best for all. So each gets a try before the last goes on.
+const TRIES: [Way; 6] = [
+    NEEDED,
+    Way {
+        own: true,
+        eager: true,
+        ..NEEDED
+    },
+    Way {
+        defined: true,
+        ..NEEDED
+    },
+    Way {
+        eager: true,
+        ..NEEDED
+    },
+    Way {
+        every: true,
+        eager: true,
+        ..NEEDED
+    },
+    Way {
+        own: true,
+        ..NEEDED
+    },
+];
 
 /// Why a check ends without an answer.
 #[derive(Debug)]
@@ -118,7 +171,6 @@ pub(in crate::smtlib) struct Theory {
     function_journal: Vec<String>,
     /// Words the script compares, with the comparison.
     words: Vec<(Expr, Expr, Expr)>,
-    vague: u32,
     model: Option<Box<model::Model>>,
 }
 
@@ -134,9 +186,15 @@ impl Theory {
             functions: HashMap::new(),
             function_journal: Vec::new(),
             words: Vec::new(),
-            vague: 0,
             model: None,
         })
+    }
+
+    fn terms(&mut self) -> read::Terms<'_> {
+        read::Terms {
+            store: &mut self.store,
+            sorts: &mut self.sorts,
+        }
     }
 
     pub(super) fn mark(&self) -> Mark {
@@ -166,10 +224,22 @@ impl Theory {
         }
     }
 
-    /// A term no theory here has a meaning for. A check can only refute without it.
-    fn vague(&mut self, sort: Sort) -> Id {
-        self.vague += 1;
-        self.store.add(Op::Vague(self.vague), &[], sort)
+    /// Replaces what the assertions define in them and in the assumptions.
+    fn solve_definitions(
+        &mut self,
+        cx: &mut Context,
+        hard: &mut Vec<Expr>,
+        soft: &mut [Expr],
+        all: bool,
+    ) -> Result<simplify::Solved, Error> {
+        let mut words = std::mem::take(&mut self.words);
+        let mut parts = read::Parts {
+            cx,
+            t: self.terms(),
+        };
+        let solved = parts.solve_definitions(&mut words, hard, soft, all);
+        self.words = words;
+        solved
     }
 
     /// Decides the assertions under assumptions. `named` tells which assertions a core
@@ -203,23 +273,46 @@ impl Theory {
         places.extend(assertions.len()..assertions.len() + assumptions.len());
         let mut ps = assertions;
         ps.extend_from_slice(assumptions);
-        let solved = {
-            let mut parts = read::Parts { cx, t: self };
-            parts.solve_definitions(&mut hard, &mut soft)?
-        };
+        let mut solved = self.solve_definitions(cx, &mut hard, &mut soft, false)?;
         let cfg = solver.config().prove;
         let work = cfg.max_propagations.min(trial.unwrap_or(u64::MAX));
-        let budget = Budget::new(work, deadline);
-        let limits = (cfg.max_nodes, cfg.max_conflicts);
-        let mut engine = engine::Engine::new(
-            cx,
-            &mut self.store,
-            &mut self.sorts,
-            &self.words,
-            budget,
-            limits,
-        );
-        let outcome = engine.solve(&hard, &soft);
+        // Without quantifiers there is little to choose.
+        let tries = if self.store.quantifiers.is_empty() {
+            &[NEEDED][..]
+        } else {
+            &TRIES
+        };
+        let whole = (hard, soft);
+        let (mut used, mut conflicts) = (0, 0);
+        let mut outcome = Err(Stop(Unknown::Unsupported("nothing tried".into())));
+        for (i, &way) in tries.iter().enumerate() {
+            let mut more = simplify::Solved::default();
+            let mut defined = None;
+            if way.defined {
+                let (mut hard, mut soft) = whole.clone();
+                more = self.solve_definitions(cx, &mut hard, &mut soft, true)?;
+                if more.is_empty() {
+                    continue;
+                }
+                defined = Some((hard, soft));
+            }
+            let (hard, soft) = defined.as_ref().unwrap_or(&whole);
+            let left = work - used;
+            let last = i + 1 == tries.len();
+            let budget = Budget::new(if last { left } else { left.min(TRY) }, deadline);
+            let limits = (cfg.max_nodes, cfg.max_conflicts.saturating_sub(conflicts));
+            let words = &self.words;
+            let (store, sorts) = (&mut self.store, &mut self.sorts);
+            let mut engine = engine::Engine::new(cx, store, sorts, words, budget, limits);
+            engine.way = way;
+            outcome = engine.solve(hard, soft);
+            used += engine.budget.used;
+            conflicts = cfg.max_conflicts.saturating_sub(engine.limits.1);
+            if !matches!(&outcome, Err(Stop(why)) if !matches!(why, Unknown::Deadline)) {
+                solved.append(more);
+                break;
+            }
+        }
         let decision = match outcome {
             Err(Stop(why)) => return Ok(solver.arithmetic_unknown(why)),
             Ok(engine::Outcome::Unsat(failed)) => {
@@ -228,9 +321,9 @@ impl Theory {
                 Err(core)
             }
             Ok(engine::Outcome::Sat(mut m)) => {
-                solved.complete(cx, self, &mut m)?;
+                solved.complete(cx, &self.store, &self.sorts, &mut m)?;
                 let symbols = m.symbols(cx, &self.store, &self.sorts, &ps)?;
-                self.model = Some(Box::new(m));
+                self.model = Some(m);
                 Ok(symbols)
             }
         };
@@ -285,17 +378,48 @@ impl Theory {
     }
 
     /// The declared functions of the model.
-    pub(in crate::smtlib) fn functions(&self, out: &mut String) -> Result<(), Error> {
-        let model = self.model.as_ref().ok_or_else(no_model)?;
-        for name in &self.function_journal {
-            let f = self.functions[name];
-            let declared = &self.store.functions[f as usize];
-            let _ = write!(out, "\n  (define-fun {} (", quoted(name));
-            for (i, &p) in declared.params.iter().enumerate() {
+    pub(in crate::smtlib) fn functions(
+        &mut self,
+        cx: &mut Context,
+        out: &mut String,
+    ) -> Result<(), Error> {
+        let model = self.model.take().ok_or_else(no_model)?;
+        let done = self.write_functions(cx, &model, out);
+        self.model = Some(model);
+        done
+    }
+
+    fn write_functions(
+        &mut self,
+        cx: &mut Context,
+        model: &model::Model,
+        out: &mut String,
+    ) -> Result<(), Error> {
+        for name in self.function_journal.clone() {
+            let f = self.functions[&name];
+            let (params, result) = {
+                let declared = &self.store.functions[f as usize];
+                (declared.params.clone(), declared.result)
+            };
+            let _ = write!(out, "\n  (define-fun {} (", quoted(&name));
+            for (i, &p) in params.iter().enumerate() {
                 let space = if i == 0 { "" } else { " " };
                 let _ = write!(out, "{space}(x{i} {})", self.sorts.text(p));
             }
-            let _ = write!(out, ") {} ", self.sorts.text(declared.result));
+            let _ = write!(out, ") {} ", self.sorts.text(result));
+            if let Some(body) = model.definition(f) {
+                let mut parts = read::Parts {
+                    cx,
+                    t: self.terms(),
+                };
+                let value = parts.in_model(body.value, model)?;
+                let names = (body.vars.iter().enumerate())
+                    .map(|(i, &v)| (v, format!("x{i}")))
+                    .collect();
+                out.push_str(&parts.print(value, &names, 0)?);
+                out.push(')');
+                continue;
+            }
             let mut rows: Vec<_> = model.function(f).collect();
             rows.sort_unstable();
             for (args, v) in &rows {
@@ -303,7 +427,7 @@ impl Theory {
                 if args.len() > 1 {
                     out.push_str("(and ");
                 }
-                for (i, (a, &p)) in args.iter().zip(&declared.params).enumerate() {
+                for (i, (a, &p)) in args.iter().zip(&params).enumerate() {
                     let space = if i == 0 { "" } else { " " };
                     let _ = write!(out, "{space}(= x{i} ");
                     model::write(&self.sorts, p, a, out);
@@ -313,11 +437,11 @@ impl Theory {
                     out.push(')');
                 }
                 out.push(' ');
-                model::write(&self.sorts, declared.result, v, out);
+                model::write(&self.sorts, result, v, out);
                 out.push(' ');
             }
-            let rest = model::default(&self.sorts, declared.result)?;
-            model::write(&self.sorts, declared.result, &rest, out);
+            let rest = model.otherwise(&self.sorts, f, result)?;
+            model::write(&self.sorts, result, &rest, out);
             out.push_str(&")".repeat(rows.len() + 1));
         }
         Ok(())

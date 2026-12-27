@@ -64,6 +64,9 @@ fn sub_limbs(a: &[u64], b: &[u64]) -> Vec<u64> {
     out
 }
 
+/// Bits a product may have.
+pub(super) const LONGEST: u32 = 1 << 14;
+
 fn mul_limbs(a: &[u64], b: &[u64]) -> Vec<u64> {
     let mut out = vec![0; a.len() + b.len()];
     for (i, &x) in a.iter().enumerate() {
@@ -609,6 +612,24 @@ impl Rat {
             return self.num.mul(&o.num).into();
         }
         Self::new(self.num.mul(&o.num), self.den.mul(&o.den))
+    }
+
+    /// The digits of numerator and denominator, in bits.
+    pub(super) fn bits(&self) -> u32 {
+        self.num.bits().saturating_add(self.den.bits())
+    }
+
+    /// A product, unless it gets too long to be of use: a few squares of squares are enough to
+    /// fill any memory.
+    pub(super) fn product<'a>(factors: impl IntoIterator<Item = &'a Self>) -> Option<Self> {
+        let mut p = Self::ONE;
+        for x in factors {
+            if p.bits().saturating_add(x.bits()) > LONGEST {
+                return None;
+            }
+            p = p.mul(x);
+        }
+        Some(p)
     }
 
     /// `1 / self` for a value other than zero.

@@ -237,7 +237,7 @@ impl Engine<'_, '_> {
                     self.agenda.add(Duty::Formula(e.index(), None));
                 }
                 match term.op {
-                    Op::Word(_) => {}
+                    Op::Word(_) | Op::Forall(_) => {}
                     Op::If(c) => {
                         self.agenda.add(Duty::Formula(c.index(), None));
                         self.agenda.add(Duty::Arm(t));

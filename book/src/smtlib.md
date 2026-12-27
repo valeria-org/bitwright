@@ -204,10 +204,10 @@ variable bound outside the annotation.
 - **Optimization objectives**: `(minimize <term>)` and `(maximize <term>)` register unsigned
   bit-vector objectives solved by `Solver::minimize` / `Solver::maximize` on `check-sat`, with
   optimal values reported by `(get-objectives)` (and pushed/popped with the assertion stack).
-- **Quantifiers** where they can be decided by what is already there: an asserted `exists`
-  and a denied `forall` take new symbols for their variables, at any width, and a quantifier
-  anywhere else is read once for each value of its variables, up to 12 bits of them. A wider
-  one is refused.
+- **Quantifiers.** In `ALL` and the logics without `QF_` in their name they can range over any
+  sort ([below](#quantifiers)). In a quantifier-free logic an asserted `exists` and a denied
+  `forall` take new symbols for their variables, at any width. A quantifier anywhere else is
+  read once for each value of its variables, up to 12 bits of them, and a wider one is refused.
 
 - **Bit-vectors above 512 bits**, up to 65,536: read as limbs of 256 bits, for the operators
   that are limb by limb (the bitwise ones, `ite`, `=`, `distinct`), a chain of carries
@@ -294,9 +294,8 @@ gets too large for it. A time or work limit covers all engines a check goes thro
 What to expect of mixtures:
 
 - `sat` always means that the assertions evaluated to true in the model.
-- A quantifier over `Bool`, `RoundingMode`, short words or a finite datatype is expanded. An
-  asserted `exists` and a denied `forall` get a witness. A script with any other quantifier
-  can be `unsat`, and is `unknown` otherwise.
+- [Quantifiers](#quantifiers) may appear anywhere in a formula. A check with them can run
+  without end, so give it a limit.
 - Products of variables are handled by lemmas. A system whose only solutions are irrational is
   `unknown`.
 - An uninterpreted sort has at least one element. Nothing assumes that there are more.
@@ -306,6 +305,53 @@ What to expect of mixtures:
 - If an assertion cannot be read, the session reports an error, and `unknown` in place of a later
   `sat` as long as the scope of that assertion is open.
 - Numeric optimization and `get-proof` are unsupported.
+
+### Quantifiers
+
+`forall` and `exists` work over every sort, nested and mixed with the other connectives, in
+`ALL`, in logics such as `UFLIA`, `AUFLIRA`, `BV` or `UFDT`, and without `set-logic`.
+
+```smt2
+(set-logic ALL)
+(declare-const a (Array Int Int))
+(declare-const n Int)
+(declare-fun twice (Int) Int)
+(assert (forall ((i Int) (j Int))
+  (=> (<= 0 i j n) (<= (select a i) (select a j)))))
+(assert (= (select a n) 100))
+(push)
+(assert (exists ((i Int)) (and (<= 0 i n) (> (select a i) 100))))
+(check-sat)
+(pop)
+(assert (forall ((x Int)) (= (twice x) (+ x x))))
+(assert (> n 1))
+(assert (= (select a 1) (twice 17)))
+(check-sat)
+(get-value ((select a 1) (twice 1000)))
+```
+
+The array is sorted up to `n`, so the first check is `unsat`. The second one is `sat` with 34
+and 2000, and `get-model` defines `twice` as `(* 2 x0)`.
+
+- For `unsat` the solver puts terms of the script in for the variables. It looks for terms that
+  match parts of the formula. A `:pattern` tells it which parts. Without one it chooses them
+  itself.
+- For `sat` it takes a model of everything else and proves each quantified formula in it, for all
+  values of the variables. If that fails, the values that refute the formula lead to the next
+  instance.
+- `(forall ((x S)) (= (f x) t))` defines `f` if `t` does not depend on `f`. The definition then
+  replaces `f`, and a model prints it.
+- Named assertions with quantifiers appear in cores. They can be pushed, popped and assumed like
+  others.
+- Quantified logic is undecidable. A check may go on until its limit and then answer `unknown`,
+  for example where every model has a function that no finite table describes. Set `--timeout`
+  on the command line. In Rust use `Session::with_time_limit`, or
+  `prove::Config::with_max_propagations` for a limit that gives the same answer on every
+  machine.
+- Satisfiable scripts that quantify over arrays or datatypes with values of an uninterpreted
+  sort in them are often `unknown` whatever the limit.
+- `get-model` reports an error if a function is defined through floating-point operations.
+  `get-value` still works.
 
 ### Real values in floating-point scripts
 

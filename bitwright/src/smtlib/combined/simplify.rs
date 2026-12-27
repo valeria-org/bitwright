@@ -2,11 +2,12 @@
 //! everything is built again by the constructors that simplify. A model gives the
 //! constants back.
 
-use super::Theory;
 use super::big::{Int, Rat};
+use super::define::{Body, Functions};
 use super::model::{Evaluator, Model};
 use super::read::{Parts, number_of};
-use super::terms::{Atom, Id, Leaf, Op, Sort};
+use super::sorts::Sorts;
+use super::terms::{Atom, Id, Leaf, Op, Sort, Store};
 use crate::expr::OpCode;
 use crate::fp::exact::Rational;
 use crate::hash::{IdMap, IdSet};
@@ -16,9 +17,13 @@ use crate::{Context, Error, Expr, UnOp};
 const PASSES: usize = 24;
 /// Steps that looking for cyclic definitions may take in one pass.
 const STEPS: usize = 1 << 24;
+/// Terms that replacing functions may add in any case.
+const ROOM: usize = 1 << 16;
+/// Quantifiers inside one another that a model is put into.
+const DEEP: u32 = 64;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Item {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Item {
     Term(Id),
     Expr(u32),
 }
@@ -29,20 +34,40 @@ pub(super) struct Solved {
     passes: Vec<Pass>,
 }
 
-/// Constants and the values that replaced them.
+/// Constants and the values that replaced them, or functions.
+#[derive(Default)]
 struct Pass {
     terms: Vec<(Id, Id)>,
     words: Vec<(Expr, Expr)>,
+    functions: IdMap<u32, Body>,
+    /// Quantified terms that mention such functions, with what they became.
+    quantified: Vec<(Id, Id)>,
 }
 
 impl Solved {
+    pub(super) fn is_empty(&self) -> bool {
+        self.passes.is_empty()
+    }
+
+    /// Adds what was replaced after this.
+    pub(super) fn append(&mut self, more: Self) {
+        self.passes.extend(more.passes);
+    }
+
     /// Adds the replaced constants to a model of the rest.
-    pub(super) fn complete(&self, cx: &Context, t: &Theory, m: &mut Model) -> Result<(), Error> {
-        for Pass { terms, words } in self.passes.iter().rev() {
+    pub(super) fn complete(
+        &self,
+        cx: &Context,
+        store: &Store,
+        sorts: &Sorts,
+        m: &mut Model,
+    ) -> Result<(), Error> {
+        for pass in self.passes.iter().rev() {
+            let Pass { terms, words, .. } = pass;
             let mut constants = Vec::with_capacity(terms.len());
             let mut symbols = Vec::with_capacity(words.len());
             {
-                let mut eval = Evaluator::new(cx, &t.store, &t.sorts, m);
+                let mut eval = Evaluator::new(cx, store, sorts, m);
                 for &(x, value) in terms {
                     constants.push((x, eval.term(value)?));
                 }
@@ -52,6 +77,17 @@ impl Solved {
             }
             constants.into_iter().for_each(|(x, v)| m.set(x, v));
             symbols.into_iter().for_each(|(x, v)| m.set_word(x, v));
+            m.define(&pass.functions);
+            let mut known = Vec::with_capacity(pass.quantified.len());
+            let mut eval = Evaluator::new(cx, store, sorts, m);
+            for &(old, new) in &pass.quantified {
+                match eval.formula(old, new) {
+                    // (Of formulas that made no difference a model does not say everything.)
+                    Err(Error::Unsupported(_)) => {}
+                    truth => known.push(truth?),
+                }
+            }
+            m.set_formulas(known);
         }
         Ok(())
     }
@@ -59,43 +95,47 @@ impl Solved {
 
 /// Definitions found in one pass.
 #[derive(Default)]
-struct Definitions {
+pub(super) struct Definitions {
     terms: IdMap<Id, Id>,
     words: IdMap<u32, Expr>,
     /// Atoms with one truth value throughout.
     facts: IdMap<u32, bool>,
+    functions: IdMap<u32, Body>,
+    /// Terms there may be once all applications of functions are replaced.
+    room: usize,
     /// Everything the accepted definitions mention.
     used: IdSet<u64>,
     steps: usize,
 }
 
-fn code(i: Item) -> u64 {
+pub(super) fn code(i: Item) -> u64 {
     match i {
         Item::Term(t) => u64::from(t) << 1,
         Item::Expr(e) => u64::from(e) << 1 | 1,
     }
 }
 
-fn parts_of(p: &Parts<'_>, i: Item, out: &mut Vec<Item>) {
+/// What a term or expression is made of directly.
+pub(super) fn parts_of(cx: &Context, store: &Store, i: Item, out: &mut Vec<Item>) {
     match i {
         Item::Term(t) => {
-            let term = p.t.store.get(t);
+            let term = store.get(t);
             out.extend(term.args.iter().map(|&a| Item::Term(a)));
             if let Op::Word(e) | Op::If(e) = term.op {
                 out.push(Item::Expr(e.index()));
             }
         }
-        Item::Expr(e) => match p.t.store.leaves.get(&e) {
+        Item::Expr(e) => match store.leaves.get(&e) {
             Some(&Leaf::Term(t)) => out.push(Item::Term(t)),
-            Some(&Leaf::Atom(a)) => match &p.t.store.atoms[a as usize].0 {
+            Some(&Leaf::Atom(a)) => match &store.atoms[a as usize].0 {
                 Atom::Below { row, .. } => {
-                    let row = &p.t.store.rows[*row as usize];
+                    let row = &store.rows[*row as usize];
                     out.extend(row.terms.iter().map(|t| Item::Term(t.0)));
                 }
                 Atom::Same(x, y) => out.extend([Item::Term(*x), Item::Term(*y)]),
                 Atom::Test(_, x) | Atom::Truth(x) => out.push(Item::Term(*x)),
             },
-            None => out.extend(p.cx.node(e).children().map(Item::Expr)),
+            None => out.extend(cx.node(e).children().map(Item::Expr)),
         },
     }
 }
@@ -107,7 +147,9 @@ impl Definitions {
         let mut seen: IdSet<u64> = IdSet::default();
         let mut stack = vec![value];
         while let Some(i) = stack.pop() {
-            if i == x {
+            // (What a quantifier says is known of assertions only, not of a definition.)
+            if i == x || matches!(i, Item::Term(t) if matches!(p.t.store.get(t).op, Op::Forall(_)))
+            {
                 return false;
             }
             // What accepted definitions mention cannot lead to `x` if none mentions it.
@@ -125,7 +167,7 @@ impl Definitions {
                 Item::Expr(e) if known && self.words.contains_key(&e) => {
                     stack.push(Item::Expr(self.words[&e].index()));
                 }
-                _ => parts_of(p, i, &mut stack),
+                _ => parts_of(p.cx, p.t.store, i, &mut stack),
             }
         }
         self.used.extend(seen);
@@ -142,30 +184,29 @@ impl Definitions {
 
 impl Parts<'_> {
     /// Replaces defined constants in the assertions and assumptions. Only assertions no
-    /// core has to name may define any.
+    /// core has to name may define any. Functions that other quantifiers speak of are replaced
+    /// if `all` are.
     pub(super) fn solve_definitions(
         &mut self,
+        compared: &mut Vec<(Expr, Expr, Expr)>,
         hard: &mut Vec<Expr>,
         soft: &mut [Expr],
+        all: bool,
     ) -> Result<Solved, Error> {
         let mut solved = Solved::default();
         let mut facts = 0;
         for _ in 0..PASSES {
             *hard = self.conjuncts(hard)?;
-            let d = self.definitions(hard)?;
+            let d = self.definitions(compared, hard)?;
             if d.terms.is_empty() && d.words.is_empty() && d.facts.len() <= facts {
-                break;
+                match self.replace_functions(compared, hard, soft, all)? {
+                    Some(pass) => solved.passes.push(pass),
+                    None => break,
+                }
+                continue;
             }
             facts = d.facts.len();
-            let mut r = Rewriter {
-                p: Parts {
-                    cx: self.cx,
-                    t: self.t,
-                },
-                d: &d,
-                terms: IdMap::default(),
-                exprs: IdMap::default(),
-            };
+            let mut r = Rewriter::new(self.again(), &d);
             for e in hard.iter_mut() {
                 // A fact stays asserted, and is known everywhere else.
                 let (atom, positive) = r.p.literal(*e);
@@ -191,22 +232,81 @@ impl Parts<'_> {
             for (&x, &value) in &d.words {
                 words.push((r.p.cx.handle(x), r.expr(value)?));
             }
-            // The terms of a comparison stay known under its new form.
-            for (a, b, e) in r.p.t.words.clone() {
-                if r.done(Item::Expr(e.index())) {
-                    let (x, y, new) = (r.expr(a)?, r.expr(b)?, r.expr(e)?);
-                    if new != e && r.p.cx.as_const(new)?.is_none() {
-                        r.p.t.words.push((x, y, new));
-                    }
-                }
-            }
-            solved.passes.push(Pass { terms, words });
+            r.comparisons(compared)?;
+            solved.passes.push(Pass {
+                terms,
+                words,
+                ..Pass::default()
+            });
         }
         Ok(solved)
     }
 
+    /// Replaces the functions the assertions define, if any.
+    fn replace_functions(
+        &mut self,
+        compared: &mut Vec<(Expr, Expr, Expr)>,
+        hard: &mut [Expr],
+        soft: &mut [Expr],
+        all: bool,
+    ) -> Result<Option<Pass>, Error> {
+        let Functions { bodies, by } = self.functions(hard, soft, all)?;
+        if bodies.is_empty() {
+            return Ok(None);
+        }
+        let yes = self.t.store.truths[0];
+        let holds = self.t.store.expr(self.cx, yes)?;
+        let d = Definitions {
+            functions: bodies,
+            room: 4 * self.t.store.terms.len() + ROOM,
+            ..Definitions::default()
+        };
+        let mut r = Rewriter::new(self.again(), &d);
+        let mut new = Vec::with_capacity(hard.len() + soft.len());
+        for &e in hard.iter().chain(&*soft) {
+            let t = r.p.t.store.word(e, Sort::Bool);
+            new.push(if by.contains(&t) {
+                Ok(holds)
+            } else {
+                r.expr(e)
+            });
+        }
+        let new: Vec<Expr> = match new.into_iter().collect() {
+            // The definitions multiply.
+            Err(Error::Unsupported(_)) => return Ok(None),
+            new => new?,
+        };
+        hard.copy_from_slice(&new[..hard.len()]);
+        soft.copy_from_slice(&new[hard.len()..]);
+        r.comparisons(compared)?;
+        let mut quantified = r.quantified;
+        quantified.extend(by.iter().map(|&t| (t, yes)));
+        Ok(Some(Pass {
+            functions: d.functions,
+            quantified,
+            ..Pass::default()
+        }))
+    }
+
+    /// A term with every constant and function replaced by what it is in a model.
+    pub(super) fn in_model(&mut self, t: Id, model: &Model) -> Result<Id, Error> {
+        let d = Definitions {
+            functions: model.definitions().clone(),
+            room: 4 * self.t.store.terms.len() + ROOM,
+            ..Definitions::default()
+        };
+        let t = Rewriter::new(self.again(), &d).term(t)?;
+        let none = Definitions::default();
+        let reading = Reading {
+            model,
+            keep: &[],
+            depth: DEEP,
+        };
+        Rewriter::reading(self.again(), &none, reading).term(t)
+    }
+
     /// The expression without a negation around it, and whether there was none.
-    fn literal(&self, e: Expr) -> (Expr, bool) {
+    pub(super) fn literal(&self, e: Expr) -> (Expr, bool) {
         let n = self.cx.node(e.index());
         if n.op == OpCode::Not {
             (self.cx.handle(n.a), false)
@@ -218,10 +318,6 @@ impl Parts<'_> {
     /// The assertions split at every conjunction, without repetition and without those that
     /// always hold.
     fn conjuncts(&mut self, hard: &[Expr]) -> Result<Vec<Expr>, Error> {
-        // An equality of numbers is two comparisons, and worth more in one piece.
-        let whole: IdSet<u32> = (self.t.store.equalities.iter())
-            .map(|(_, _, e)| e.index())
-            .collect();
         let mut out = Vec::with_capacity(hard.len());
         let mut seen: IdSet<u64> = IdSet::default();
         let mut stack: Vec<(u32, bool)> = hard.iter().rev().map(|e| (e.index(), true)).collect();
@@ -232,7 +328,8 @@ impl Parts<'_> {
             let n = self.cx.node(e);
             match n.op {
                 OpCode::Not => stack.push((n.a, !positive)),
-                OpCode::And if positive && !whole.contains(&e) => {
+                // (An equality of numbers is two comparisons, and worth more in one piece.)
+                OpCode::And if positive && !self.t.store.sides.contains_key(&e) => {
                     stack.extend([(n.b, true), (n.a, true)]);
                 }
                 OpCode::Or if !positive => stack.extend([(n.b, false), (n.a, false)]),
@@ -250,19 +347,19 @@ impl Parts<'_> {
         Ok(out)
     }
 
-    fn definitions(&mut self, hard: &[Expr]) -> Result<Definitions, Error> {
-        let mut sides: IdMap<u32, (Id, Id)> = IdMap::default();
-        for &(a, b, e) in &self.t.store.equalities {
-            sides.insert(e.index(), (a, b));
-        }
-        let words: IdMap<u32, (Expr, Expr)> = (self.t.words.iter())
+    fn definitions(
+        &mut self,
+        compared: &[(Expr, Expr, Expr)],
+        hard: &[Expr],
+    ) -> Result<Definitions, Error> {
+        let words: IdMap<u32, (Expr, Expr)> = (compared.iter())
             .map(|&(a, b, e)| (e.index(), (a, b)))
             .collect();
         let mut d = Definitions::default();
         for &e in hard {
             let (atom, positive) = self.literal(e);
             let i = atom.index();
-            if positive && let Some(&(a, b)) = sides.get(&i) {
+            if positive && let Some(&(a, b)) = self.t.store.sides.get(&i) {
                 self.define_number(&mut d, a, b);
                 continue;
             }
@@ -342,12 +439,30 @@ impl Parts<'_> {
         if !self.t.store.sort(a).is_number() {
             return self.define_term(d, a, b);
         }
+        let open = |p: &Self, x| p.is_constant(x) && !d.defined(Item::Term(x));
+        for (x, value) in self.solutions(a, b, open) {
+            if d.accept(self, Item::Term(x), Item::Term(value)) {
+                d.terms.insert(x, value);
+                return;
+            }
+        }
+    }
+
+    /// The equation `a = b` of numbers solved for each term `wanted` says yes to, where the
+    /// value has the sort of that term.
+    pub(super) fn solutions(
+        &mut self,
+        a: Id,
+        b: Id,
+        wanted: impl Fn(&Self, Id) -> bool,
+    ) -> Vec<(Id, Id)> {
+        let mut out = Vec::new();
         let items = [(a, Rat::ONE), (b, Rat::MINUS_ONE)];
         let sum = self.t.store.sum(&items, Rat::ZERO, Sort::Real);
         let (terms, c) = self.t.store.parts(sum);
         for (i, (x, k)) in terms.iter().enumerate() {
             let sort = self.t.store.sort(*x);
-            if !self.is_constant(*x) || d.defined(Item::Term(*x)) {
+            if !wanted(self, *x) {
                 continue;
             }
             let factor = k.neg().recip();
@@ -362,28 +477,154 @@ impl Parts<'_> {
                 continue;
             }
             let value = self.t.store.sum(&rest, constant, sort);
-            if d.accept(self, Item::Term(*x), Item::Term(value)) {
-                d.terms.insert(*x, value);
-                return;
-            }
+            out.push((*x, value));
         }
+        out
     }
 }
 
-struct Rewriter<'a, 'd> {
-    p: Parts<'a>,
-    d: &'d Definitions,
-    terms: IdMap<Id, Id>,
-    exprs: IdMap<u32, u32>,
+/// Puts in for constants and functions what they are in a model.
+#[derive(Clone, Copy)]
+pub(super) struct Reading<'d> {
+    pub(super) model: &'d Model,
+    /// Constants that stay.
+    pub(super) keep: &'d [Id],
+    /// How many quantifiers inside one another are read.
+    pub(super) depth: u32,
 }
 
-impl Rewriter<'_, '_> {
-    fn term(&mut self, t: Id) -> Result<Id, Error> {
+/// Builds terms and expressions again with some constants or variables replaced.
+pub(super) struct Rewriter<'a, 'd> {
+    pub(super) p: Parts<'a>,
+    d: &'d Definitions,
+    /// What the others contain needs no look.
+    open: Option<&'d IdSet<u64>>,
+    reading: Option<Reading<'d>>,
+    terms: IdMap<Id, Id>,
+    exprs: IdMap<u32, u32>,
+    /// Quantified terms built again from inside, with what they became.
+    quantified: Vec<(Id, Id)>,
+}
+
+impl<'a, 'd> Rewriter<'a, 'd> {
+    fn new(p: Parts<'a>, d: &'d Definitions) -> Self {
+        Self {
+            p,
+            d,
+            open: None,
+            reading: None,
+            terms: IdMap::default(),
+            exprs: IdMap::default(),
+            quantified: Vec::new(),
+        }
+    }
+
+    /// The terms of a comparison stay known under its new form.
+    fn comparisons(&mut self, compared: &mut Vec<(Expr, Expr, Expr)>) -> Result<(), Error> {
+        for (a, b, e) in compared.clone() {
+            if self.done(Item::Expr(e.index())) {
+                let (x, y, new) = (self.expr(a)?, self.expr(b)?, self.expr(e)?);
+                if new != e && self.p.cx.as_const(new)?.is_none() {
+                    compared.push((x, y, new));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces the first of each pair by the second, which stays as it is. `none` is empty.
+    pub(super) fn substitution(
+        p: Parts<'a>,
+        none: &'d Definitions,
+        open: Option<&'d IdSet<u64>>,
+        pairs: &[(Id, Id)],
+    ) -> Result<Self, Error> {
+        let mut r = Self {
+            open,
+            ..Self::new(p, none)
+        };
+        for &(x, new) in pairs {
+            r.terms.insert(x, new);
+            // The symbol of a word the script declares has no term of its own.
+            if let Op::Word(e) = r.p.t.store.get(x).op {
+                let new = r.p.t.store.expr(r.p.cx, new)?;
+                r.exprs.insert(e.index(), new.index());
+            }
+        }
+        Ok(r)
+    }
+
+    pub(super) fn reading(p: Parts<'a>, none: &'d Definitions, reading: Reading<'d>) -> Self {
+        Self {
+            reading: Some(reading),
+            ..Self::new(p, none)
+        }
+    }
+
+    /// The term for what a constant, a function at these arguments or a quantified formula is
+    /// in the model.
+    fn read(&mut self, t: Id, args: &[Id], r: Reading<'d>) -> Result<Option<Id>, Error> {
+        let term = self.p.t.store.get(t);
+        let sort = term.sort;
+        let element = &mut |s: &mut Store, sort, k| Ok(s.add(Op::Abstract(k), &[], sort));
+        match term.op {
+            Op::Variable(_) | Op::Witness(_) | Op::Part(_) if !r.keep.contains(&t) => {
+                let v = r.model.constant(self.p.t.sorts, t, sort)?;
+                self.p.written(&v, sort, element).map(Some)
+            }
+            Op::Apply(f) => {
+                let params = self.p.t.store.functions[f as usize].params.clone();
+                let rest = r.model.otherwise(self.p.t.sorts, f, sort)?;
+                let mut out = self.p.written(&rest, sort, element)?;
+                let mut rows: Vec<_> = r.model.function(f).filter(|(_, v)| **v != rest).collect();
+                rows.sort_unstable();
+                for (key, v) in rows {
+                    let mut here = self.p.cx.bool(true)?;
+                    for ((k, &s), &a) in key.iter().zip(&params).zip(args) {
+                        let k = self.p.written(k, s, element)?;
+                        let e = self.p.t.store.same(self.p.cx, a, k)?;
+                        here = self.p.cx.bin(crate::BinOp::And, here, e)?;
+                        if self.p.cx.as_const(here)?.is_some_and(|v| v.is_zero()) {
+                            break;
+                        }
+                    }
+                    if self.p.cx.as_const(here)?.is_some_and(|v| v.is_zero()) {
+                        continue;
+                    }
+                    let v = self.p.written(v, sort, element)?;
+                    out = self.p.t.store.choose(self.p.cx, here, v, out)?;
+                }
+                Ok(Some(out))
+            }
+            ref op @ Op::Forall(_) => {
+                if r.depth == 0 {
+                    return Err(Error::Unsupported("quantifiers nested this deeply".into()));
+                }
+                let op = op.clone();
+                let whole = self.p.t.store.add(op, args, sort);
+                let (vars, body) = self.p.body_of(whole)?;
+                let depth = r.depth - 1;
+                let inner = Reading { depth, ..r };
+                let mut body = Rewriter::reading(self.p.again(), self.d, inner).expr(body)?;
+                for &v in &vars {
+                    if let Some(e) = self.p.among(v, r.model)? {
+                        let not = self.p.cx.un(UnOp::Not, e)?;
+                        body = self.p.cx.bin(crate::BinOp::Or, not, body)?;
+                    }
+                }
+                let e = self.p.forall(&vars, body, Vec::new())?;
+                Ok(Some(self.p.t.store.word(e, Sort::Bool)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(super) fn term(&mut self, t: Id) -> Result<Id, Error> {
         self.run(Item::Term(t))?;
         Ok(self.terms[&t])
     }
 
-    fn expr(&mut self, e: Expr) -> Result<Expr, Error> {
+    pub(super) fn expr(&mut self, e: Expr) -> Result<Expr, Error> {
         self.run(Item::Expr(e.index()))?;
         Ok(self.p.cx.handle(self.exprs[&e.index()]))
     }
@@ -391,7 +632,7 @@ impl Rewriter<'_, '_> {
     /// An atom rebuilt, whatever is known of its truth.
     fn atom(&mut self, e: Expr) -> Result<Expr, Error> {
         let mut parts = Vec::new();
-        parts_of(&self.p, Item::Expr(e.index()), &mut parts);
+        parts_of(self.p.cx, self.p.t.store, Item::Expr(e.index()), &mut parts);
         for i in parts {
             self.run(i)?;
         }
@@ -420,6 +661,13 @@ impl Rewriter<'_, '_> {
                 self.exprs.insert(e, v.index());
                 continue;
             }
+            if self.open.is_some_and(|open| !open.contains(&code(i))) {
+                match i {
+                    Item::Term(t) => self.terms.insert(t, t),
+                    Item::Expr(e) => self.exprs.insert(e, e),
+                };
+                continue;
+            }
             if !ready {
                 stack.push((i, true));
                 parts.clear();
@@ -430,7 +678,15 @@ impl Rewriter<'_, '_> {
                     Item::Expr(e) if self.d.words.contains_key(&e) => {
                         parts.push(Item::Expr(self.d.words[&e].index()));
                     }
-                    _ => parts_of(&self.p, i, &mut parts),
+                    _ => {
+                        if let Item::Term(t) = i
+                            && let Op::Apply(f) = self.p.t.store.get(t).op
+                            && let Some(body) = self.d.functions.get(&f)
+                        {
+                            parts.push(Item::Term(body.value));
+                        }
+                        parts_of(self.p.cx, self.p.t.store, i, &mut parts);
+                    }
                 }
                 stack.extend(parts.iter().map(|&i| (i, false)));
                 continue;
@@ -455,10 +711,24 @@ impl Rewriter<'_, '_> {
         Ok(())
     }
 
+    /// A number of the same terms as they are now, if all have been built again.
+    fn sum_again(&mut self, a: Id) -> Option<Id> {
+        let (terms, constant) = self.p.t.store.parts(a);
+        let items: Option<Vec<_>> = (terms.into_iter())
+            .map(|(t, k)| Some((*self.terms.get(&t)?, k)))
+            .collect();
+        let sort = self.p.t.store.sort(a);
+        Some(self.p.t.store.sum(&items?, constant, sort))
+    }
+
     fn reform(&mut self, e: u32) -> Result<u32, Error> {
         let p = &mut self.p;
         let Some(&leaf) = p.t.store.leaves.get(&e) else {
             let n = p.cx.node(e);
+            if let (OpCode::Sym, Some(r)) = (n.op, self.reading) {
+                let w = p.cx.width(p.cx.handle(e))?;
+                return Ok(p.cx.constant(&r.model.symbol(e, w))?.index());
+            }
             let mut kids = [n.a, n.b, n.c];
             let mut changed = false;
             for (k, c) in n.children().enumerate() {
@@ -466,11 +736,20 @@ impl Rewriter<'_, '_> {
                 changed |= new != c;
                 kids[k] = new;
             }
-            return if changed {
-                p.cx.rebuild(e, kids)
-            } else {
-                Ok(e)
-            };
+            if !changed {
+                return Ok(e);
+            }
+            // An equality of numbers stays one, unless something is known of its halves.
+            let whole = kids[..2].iter().all(|&k| p.cx.const_val(k).is_none());
+            if let Some(&(a, b)) = p.t.store.sides.get(&e)
+                && whole
+                && p.t.store.sort(a).is_number()
+                && let (Some(a), Some(b)) = (self.sum_again(a), self.sum_again(b))
+            {
+                let p = &mut self.p;
+                return Ok(p.t.store.same(p.cx, a, b)?.index());
+            }
+            return self.p.cx.rebuild(e, kids);
         };
         let new = |t: Id| self.terms[&t];
         let e = match leaf {
@@ -498,10 +777,61 @@ impl Rewriter<'_, '_> {
         Ok(e.index())
     }
 
+    /// A defined function at arguments that are built again already.
+    fn applied(&mut self, f: u32, args: &[Id]) -> Result<Id, Error> {
+        if self.p.t.store.terms.len() > self.d.room {
+            return Err(Error::Unsupported("definitions that multiply".into()));
+        }
+        let body = &self.d.functions[&f];
+        let value = self.terms[&body.value];
+        let pairs: Vec<(Id, Id)> = (body.vars.iter().copied())
+            .zip(args.iter().copied())
+            .collect();
+        let none = Definitions::default();
+        Rewriter::substitution(self.p.again(), &none, None, &pairs)?.term(value)
+    }
+
+    /// A quantified formula whose body mentions defined functions. (How deep these are nested
+    /// is limited.)
+    fn inside(&mut self, q: u32, args: &[Id]) -> Result<Id, Error> {
+        let whole = self.p.t.store.add(Op::Forall(q), args, Sort::Bool);
+        let draft = self.p.opened(whole, &[])?;
+        let mut r = Rewriter::new(self.p.again(), self.d);
+        let body = r.expr(draft.body)?;
+        // A pattern whose function is gone says nothing.
+        let mut patterns = Vec::with_capacity(draft.patterns.len());
+        for old in draft.patterns {
+            let new: Result<Box<[Id]>, _> = old.iter().map(|&t| r.term(t)).collect();
+            let new = new?;
+            if new == old {
+                patterns.push(new);
+            }
+        }
+        let e = self.p.forall(&draft.vars, body, patterns)?;
+        Ok(self.p.t.store.word(e, Sort::Bool))
+    }
+
     fn remake(&mut self, t: Id) -> Result<Id, Error> {
         let term = self.p.t.store.get(t).clone();
         let args: Vec<Id> = term.args.iter().map(|a| self.terms[a]).collect();
         let sort = term.sort;
+        if let Some(r) = self.reading
+            && let Some(new) = self.read(t, &args, r)?
+        {
+            return Ok(new);
+        }
+        match term.op {
+            Op::Apply(f) if self.d.functions.contains_key(&f) => return self.applied(f, &args),
+            Op::Forall(q) => {
+                let speaks = &self.p.t.store.quantifiers[q as usize].functions;
+                if speaks.iter().any(|f| self.d.functions.contains_key(f)) {
+                    let new = self.inside(q, &args)?;
+                    self.quantified.push((t, new));
+                    return Ok(new);
+                }
+            }
+            _ => {}
+        }
         let p = &mut self.p;
         let old = args[..] == *term.args;
         Ok(match term.op {

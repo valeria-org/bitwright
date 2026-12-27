@@ -3,14 +3,14 @@ use crate::solve::Config;
 use crate::testutil::Rng;
 use std::fmt::Write;
 
-fn answers(script: &str) -> String {
+pub(super) fn answers(script: &str) -> String {
     let mut out = String::new();
     crate::smtlib::run(&mut Context::new(), script, &Config::default(), &mut out).unwrap();
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Runs scripts under `ALL`, which end in their checks.
-fn all(cases: &[(&str, &str)]) {
+pub(super) fn all(cases: &[(&str, &str)]) {
     for (script, want) in cases {
         let out = answers(&format!("(set-logic ALL) {script}"));
         assert_eq!(out, *want, "{script}");
@@ -322,12 +322,26 @@ fn quantifiers_answer_only_what_follows() {
              (assert (forall ((y Int)) (> (f y) y))) (assert (= (* 2 x) 7)) (check-sat)",
             "unsat",
         ),
-        (
-            "(declare-const x Int) (declare-fun f (Int) Int)
-             (assert (forall ((y Int)) (> (f y) y))) (assert (> x 7)) (check-sat)",
-            "unknown",
-        ),
     ]);
+}
+
+#[test]
+fn numbers_do_not_grow_without_limit() {
+    // The last of these squares has 2^40 digits, or that degree.
+    for x in ["(assert (= x 3))", "(assert (< 2 x 5))"] {
+        let mut script = format!("(declare-const x Int) (declare-fun f (Int) Int) {x}");
+        script += "(assert (> (f x) (let ((a0 (* x x)))";
+        for i in 1..40 {
+            let _ = write!(script, "(let ((a{i} (* a{0} a{0})))", i - 1);
+        }
+        let _ = write!(script, "a39{}", ")".repeat(42));
+        let mut out = String::new();
+        let limited = crate::prove::Config::default().with_max_propagations(50_000);
+        let cfg = Config::default().with_prove(limited);
+        let script = format!("(set-logic ALL) {script} (check-sat)");
+        crate::smtlib::run(&mut Context::new(), &script, &cfg, &mut out).unwrap();
+        assert_eq!(out.trim(), "unknown", "{x}");
+    }
 }
 
 #[test]

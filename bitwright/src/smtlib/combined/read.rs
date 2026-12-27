@@ -1,11 +1,11 @@
 //! Reads the operators of the combined theories. Whatever only concerns
 //! formulas, words and floats is left to the reader around this one.
 
-use super::super::{CellSort, Env, FpTest, State, Sx, Val};
+use super::super::{BoundSort, CellSort, Env, FpTest, State, Sx, Val};
 use super::big::{Int, Rat};
 use super::model::Value;
-use super::sorts::Member;
-use super::terms::{Atom, Function, Id, Leaf, Op, Sort, TextOp};
+use super::sorts::{Member, Sorts};
+use super::terms::{Atom, Function, Id, Leaf, Op, Sort, Store, TextOp};
 use super::{Error, Theory};
 use crate::expr::OpCode;
 use crate::fp::exact::Rational;
@@ -14,10 +14,16 @@ use crate::{BinOp, BitVec, Context, Expr, FpFormat, RoundingMode, UnOp, Width};
 /// A function of the script, as reading its applications needs it.
 pub(super) type Signature = (Vec<Sort>, Sort);
 
-/// The theories and the context, borrowed from different places.
+/// Terms and their sorts.
+pub(super) struct Terms<'a> {
+    pub(super) store: &'a mut Store,
+    pub(super) sorts: &'a mut Sorts,
+}
+
+/// The terms and the context, borrowed from different places.
 pub(in crate::smtlib) struct Parts<'a> {
     pub(super) cx: &'a mut Context,
-    pub(super) t: &'a mut Theory,
+    pub(super) t: Terms<'a>,
 }
 
 /// What a pattern binds.
@@ -73,26 +79,59 @@ impl Parts<'_> {
         self.t.store.add(Op::Apply(f), &[x], result)
     }
 
-    /// A value as a term.
-    fn written(&mut self, v: &Value, sort: Sort) -> Result<Id, Error> {
-        match v {
-            Value::Data(c, args) => {
-                let fields: Vec<Sort> = (self.t.sorts.constructors[*c as usize].fields.iter())
-                    .map(|f| f.1)
-                    .collect();
-                let args = (args.iter().zip(fields))
-                    .map(|(v, s)| self.written(v, s))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(self.t.store.add(Op::Construct(*c), &args, sort))
-            }
-            v => {
-                let bits = v
-                    .bits()
-                    .ok_or_else(|| Error::Unsupported("a value of a quantified sort".into()))?;
-                let e = self.cx.constant(&bits)?;
-                Ok(self.t.store.word(e, sort))
-            }
+    /// A value as a term. `element` gives those of uninterpreted sorts.
+    pub(super) fn written(
+        &mut self,
+        v: &Value,
+        sort: Sort,
+        element: &mut dyn FnMut(&mut Store, Sort, u32) -> Result<Id, Error>,
+    ) -> Result<Id, Error> {
+        enum Step<'v> {
+            Write(&'v Value, Sort),
+            /// Applies an operator to the last terms.
+            Make(Op, usize, Sort),
         }
+        let mut steps = vec![Step::Write(v, sort)];
+        let mut out: Vec<Id> = Vec::new();
+        while let Some(step) = steps.pop() {
+            let (v, sort) = match step {
+                Step::Make(op, n, sort) => {
+                    let args = out.split_off(out.len() - n);
+                    out.push(self.t.store.add(op, &args, sort));
+                    continue;
+                }
+                Step::Write(v, sort) => (v, sort),
+            };
+            let store = &mut *self.t.store;
+            out.push(match v {
+                Value::Data(c, args) => {
+                    let fields = &self.t.sorts.constructors[*c as usize].fields;
+                    steps.push(Step::Make(Op::Construct(*c), args.len(), sort));
+                    let parts = args.iter().zip(fields).rev();
+                    steps.extend(parts.map(|(v, f)| Step::Write(v, f.1)));
+                    continue;
+                }
+                Value::Array(a) => {
+                    let (index, value) = self.t.sorts.cells(sort).expect("an array sort");
+                    for (i, v) in a.cells.iter().rev() {
+                        steps.push(Step::Make(Op::Store, 3, sort));
+                        steps.push(Step::Write(v, value));
+                        steps.push(Step::Write(i, index));
+                    }
+                    steps.push(Step::Make(Op::Fill, 1, sort));
+                    steps.push(Step::Write(&a.rest, value));
+                    continue;
+                }
+                Value::Number(x) => store.number(x.clone(), sort),
+                Value::Text(x) => store.add(Op::Letters(x.to_vec().into()), &[], sort),
+                Value::Element(k) => element(store, sort, *k)?,
+                Value::Word(..) => {
+                    let e = self.cx.constant(&v.bits().expect("a word"))?;
+                    store.word(e, sort)
+                }
+            });
+        }
+        Ok(out.pop().expect("one term"))
     }
 
     /// The term of a word. A float of the theories here has one NaN anyway: what puts that in
@@ -319,10 +358,15 @@ fn text_operator(op: &str) -> Option<(TextOp, &'static [Sort], Sort)> {
 
 impl<'s> State<'_, 's> {
     pub(in crate::smtlib) fn parts(&mut self) -> Parts<'_> {
+        let t = self.env.combined.as_mut().expect("combined theories");
         Parts {
             cx: self.cx,
-            t: self.env.combined.as_mut().expect("combined theories"),
+            t: t.terms(),
         }
+    }
+
+    fn theory(&mut self) -> &mut Theory {
+        self.env.combined.as_mut().expect("combined theories")
     }
 
     /// The shared term of a value.
@@ -459,7 +503,7 @@ impl<'s> State<'_, 's> {
             return self.expand(sx, id, op, args).map(Some);
         }
         let n = args.len();
-        let t = self.parts().t;
+        let t = self.theory();
         if let Some(&f) = t.functions.get(op) {
             let (params, result): Signature = {
                 let f = &t.store.functions[f as usize];
@@ -599,7 +643,7 @@ impl<'s> State<'_, 's> {
                     && self.cx.width(a)? == self.cx.width(b)?
                 {
                     let e = self.cx.cmp(crate::CmpOpExt::Eq, a, b)?;
-                    self.parts().t.words.push((a, b, e));
+                    self.theory().words.push((a, b, e));
                     return Ok(Some(Val::Bool(e)));
                 }
                 return Ok(None);
@@ -796,8 +840,8 @@ impl<'s> State<'_, 's> {
         id: u32,
         name: &str,
     ) -> Result<Option<Val>, Error> {
-        let store = &mut self.parts().t;
-        if let Some(m @ Member::Constructor(..)) = store.sorts.member(name) {
+        let terms = self.parts().t;
+        if let Some(m @ Member::Constructor(..)) = terms.sorts.member(name) {
             return self.member(sx, id, m, &[], None).map(Some);
         }
         let op = match name {
@@ -806,7 +850,7 @@ impl<'s> State<'_, 's> {
             "re.allchar" => TextOp::ReAny,
             _ => return Ok(None),
         };
-        let t = store.store.add(Op::Text(op), &[], Sort::Language);
+        let t = terms.store.add(Op::Text(op), &[], Sort::Language);
         Ok(Some(Val::Term(t)))
     }
 
@@ -837,8 +881,10 @@ impl<'s> State<'_, 's> {
         }
         // How a model writes the elements of an uninterpreted sort.
         if let (Sort::Free(_), Some(k)) = (sort, name.strip_prefix("@v"))
-            && let Ok(k) = k.parse()
+            && let Ok(k) = k.parse::<u32>()
         {
+            let count = p.t.sorts.elements.entry(sort).or_default();
+            *count = (*count).max(k.saturating_add(1));
             return Ok(Val::Term(p.t.store.add(Op::Abstract(k), &[], sort)));
         }
         Err(sx.err(id, "nothing of this name and sort"))
@@ -1109,7 +1155,7 @@ impl<'s> State<'_, 's> {
                 if self.taken(text) {
                     return Err(sx.err(name, "already declared"));
                 }
-                let t = self.parts().t;
+                let t = self.theory();
                 let sorts = sx.list(params).unwrap_or_default();
                 let params = (sorts.iter())
                     .map(|&p| t.sorts.read(sx, p))
@@ -1173,15 +1219,90 @@ impl<'s> State<'_, 's> {
     /// The `k`-th of them.
     pub(in crate::smtlib) fn combined_value(&mut self, sort: Sort, k: u64) -> Result<Val, Error> {
         let mut p = self.parts();
-        let v = super::model::nth(&p.t.sorts, sort, k)
+        let v = super::model::nth(p.t.sorts, sort, k)
             .ok_or_else(|| Error::Unsupported("a value of a quantified sort".into()))?;
-        Ok(Val::Term(p.written(&v, sort)?))
+        let none = &mut |_: &mut Store, _, _| {
+            Err(Error::Unsupported("a value of a quantified sort".into()))
+        };
+        Ok(Val::Term(p.written(&v, sort, none)?))
     }
 
-    /// A formula nothing here can decide. Only a refutation that does not depend on it counts.
-    pub(in crate::smtlib) fn vague_formula(&mut self) -> Result<Val, Error> {
-        let t = self.parts().t.vague(Sort::Bool);
-        self.value_of(t)
+    /// That terms are all different, as an assertion: each has a number of its own. `None` where
+    /// that has no advantage over pairs.
+    pub(in crate::smtlib) fn all_different(
+        &mut self,
+        args: &[(u32, Val)],
+    ) -> Result<Option<Val>, Error> {
+        let mut xs = Vec::with_capacity(args.len());
+        for &(_, v) in args {
+            xs.push(self.term_of(v)?);
+        }
+        let mut p = self.parts();
+        let real = xs.iter().any(|&x| p.t.store.sort(x) == Sort::Real);
+        let sort = if real {
+            Sort::Real
+        } else {
+            p.t.store.sort(xs[0])
+        };
+        if sort.is_word() {
+            return Ok(None);
+        }
+        for x in &mut xs {
+            match p.coerce(*x, sort) {
+                Ok(new) => *x = new,
+                Err(_) => return Ok(None),
+            }
+        }
+        let numbers = p.t.sorts.numbering(xs.len());
+        let f = p.t.store.function(Function {
+            name: "distinct".into(),
+            params: vec![sort],
+            result: numbers,
+            declared: false,
+        });
+        let mut all = p.cx.bool(true)?;
+        for (i, &x) in xs.iter().enumerate() {
+            let own = p.t.store.add(Op::Apply(f), &[x], numbers);
+            let i = p.t.store.add(Op::Abstract(i as u32), &[], numbers);
+            let e = p.t.store.same(p.cx, own, i)?;
+            all = p.cx.bin(BinOp::And, all, e)?;
+        }
+        Ok(Some(Val::Bool(all)))
+    }
+
+    /// A new variable for a quantifier, and its term.
+    pub(in crate::smtlib) fn combined_variable(
+        &mut self,
+        sort: BoundSort,
+    ) -> Result<(Val, Id), Error> {
+        let sort = match sort {
+            BoundSort::Term(sort) => sort,
+            BoundSort::Bool => Sort::Bool,
+            BoundSort::Bv(w) => Sort::Word(w),
+            BoundSort::Fp(f) => Sort::Float(f),
+            BoundSort::Rm => Sort::Rounding,
+            BoundSort::Free(_) => unreachable!("a sort of the reader around this one"),
+        };
+        let t = self.parts().t.store.bound(sort);
+        Ok((self.value_of(t)?, t))
+    }
+
+    /// That `body` holds for all values of the variables, or for some.
+    pub(in crate::smtlib) fn quantified(
+        &mut self,
+        forall: bool,
+        vars: &[Id],
+        body: Expr,
+        patterns: Vec<Box<[Id]>>,
+    ) -> Result<Val, Error> {
+        let mut p = self.parts();
+        Ok(Val::Bool(if forall {
+            p.forall(vars, body, patterns)?
+        } else {
+            let not = p.cx.un(UnOp::Not, body)?;
+            let e = p.forall(vars, not, patterns)?;
+            p.cx.un(UnOp::Not, e)?
+        }))
     }
 
     /// A new constant of the sort, for a variable a quantifier asks a witness of.

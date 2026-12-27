@@ -2,9 +2,11 @@
 //! assertions from scratch. Only a model that passes is an answer.
 
 use super::big::{Int, Rat};
+use super::define::Body;
 use super::engine::{Engine, Relevant, Round};
 use super::graph::Symbol;
 use super::read::{integer, number_of, residue};
+use super::simplify::{Item, code, parts_of};
 use super::sorts::Sorts;
 use super::terms::{Atom, Id, Leaf, Op, Sort, Store};
 use super::{Stop, text};
@@ -73,6 +75,9 @@ impl Value {
     }
 }
 
+/// A quantified formula with the values of what it mentions, and whether it is true.
+pub(super) type Formula = ((u32, Vec<Value>), bool);
+
 /// What tells two nodes apart in a candidate model: their value where the search has
 /// one, or their class.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -87,10 +92,18 @@ pub(super) struct Model {
     /// Declared constants and witnesses.
     constants: IdMap<Id, Value>,
     functions: HashMap<u32, HashMap<Vec<Value>, Value>>,
+    /// What functions give elsewhere, if not the least value of the sort.
+    others: HashMap<u32, Value>,
+    /// How many elements each uninterpreted sort has, if quantifiers ask. They are numbered.
+    universe: HashMap<Sort, u32>,
     /// Fields read from another constructor than theirs.
     fields: HashMap<(u32, u32, Value), Value>,
     /// Symbols of the context that stand for themselves.
     words: IdMap<u32, BitVec>,
+    /// Which quantified formulas are true, for the values of what else they mention.
+    quantifiers: HashMap<(u32, Vec<Value>), bool>,
+    /// Functions given by a term.
+    definitions: IdMap<u32, Body>,
 }
 
 pub(super) enum Refined {
@@ -234,15 +247,13 @@ pub(super) struct Evaluator<'a> {
     pub(super) model: &'a Model,
     terms: IdMap<Id, Value>,
     exprs: IdMap<u32, BitVec>,
+    /// Values of the variables of a definition.
+    locals: IdMap<Id, Value>,
+    /// What the model does not say the value of. It may still know that of what has them in it.
+    open: IdSet<u64>,
     /// What stands for a value that has to exist has none here.
     #[cfg(test)]
     pub(super) declared_only: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Item {
-    Term(Id),
-    Expr(u32),
 }
 
 fn unknown() -> Error {
@@ -263,6 +274,8 @@ impl<'a> Evaluator<'a> {
             model,
             terms: IdMap::default(),
             exprs: IdMap::default(),
+            locals: IdMap::default(),
+            open: IdSet::default(),
             #[cfg(test)]
             declared_only: false,
         }
@@ -270,68 +283,152 @@ impl<'a> Evaluator<'a> {
 
     pub(super) fn term(&mut self, t: Id) -> Result<Value, Error> {
         self.run(Item::Term(t))?;
-        Ok(self.terms[&t].clone())
+        self.terms.get(&t).cloned().ok_or_else(unknown)
     }
 
     pub(super) fn expr(&mut self, e: Expr) -> Result<BitVec, Error> {
         self.run(Item::Expr(e.index()))?;
-        Ok(self.exprs[&e.index()])
+        self.exprs.get(&e.index()).copied().ok_or_else(unknown)
     }
 
-    fn known(&self, i: Item) -> bool {
-        match i {
+    /// The value of a function given by a term. (That one mentions no function before it, so
+    /// this ends.)
+    fn defined(&self, body: &Body, args: &[&Value]) -> Result<Value, Error> {
+        let mut inner = Evaluator::new(self.cx, self.store, self.sorts, self.model);
+        let args = args.iter().map(|&v| v.clone());
+        inner.locals = body.vars.iter().copied().zip(args).collect();
+        inner.term(body.value)
+    }
+
+    /// Whether a formula holds for all values that the variables have in a test: integers this
+    /// close to zero, and words that are few.
+    #[cfg(test)]
+    fn tried(&self, q: u32, args: &[&Value]) -> Result<Value, Error> {
+        const NEAR: i64 = 4;
+        let q = &self.store.quantifiers[q as usize];
+        let mut pools: Vec<Vec<Value>> = Vec::new();
+        for &v in &q.vars {
+            let sort = self.store.sort(v);
+            pools.push(match (sort, self.sorts.count(sort)) {
+                (Sort::Int, _) => (-NEAR..=NEAR).map(|k| Value::Number(k.into())).collect(),
+                (Sort::Bool | Sort::Word(_), Some(n @ ..=8)) => {
+                    (0..n).filter_map(|k| nth(self.sorts, sort, k)).collect()
+                }
+                _ => return Err(unknown()),
+            });
+        }
+        let mut sure = true;
+        for k in 0..pools.iter().map(Vec::len).product() {
+            let mut inner = Evaluator::new(self.cx, self.store, self.sorts, self.model);
+            inner.declared_only = true;
+            for (&t, &v) in q.mentions.iter().zip(args) {
+                if let Op::Word(e) = self.store.get(t).op {
+                    inner.exprs.insert(e.index(), v.bits().expect("a word"));
+                }
+                inner.locals.insert(t, v.clone());
+            }
+            let mut k = k;
+            for (&t, pool) in q.vars.iter().zip(&pools) {
+                inner.locals.insert(t, pool[k % pool.len()].clone());
+                k /= pool.len();
+            }
+            match inner.expr(q.body) {
+                Ok(v) if v.is_zero() => return Ok(Value::truth(false)),
+                Ok(_) => {}
+                Err(Error::Unsupported(_)) => sure = false,
+                Err(e) => return Err(e),
+            }
+        }
+        sure.then(|| Value::truth(true)).ok_or_else(unknown)
+    }
+
+    /// What a quantified term says of the model, given one that is as true.
+    pub(super) fn formula(&mut self, old: Id, new: Id) -> Result<Formula, Error> {
+        let term = self.store.get(old);
+        let Op::Forall(q) = term.op else {
+            unreachable!("a quantified formula")
+        };
+        let args: Result<Vec<_>, _> = term.args.iter().map(|&a| self.term(a)).collect();
+        Ok(((q, args?), self.term(new)? == Value::truth(true)))
+    }
+
+    fn done(&self, i: Item) -> bool {
+        let known = match i {
             Item::Term(t) => self.terms.contains_key(&t),
             Item::Expr(e) => self.exprs.contains_key(&e),
-        }
+        };
+        known || self.open.contains(&code(i))
     }
 
     fn run(&mut self, goal: Item) -> Result<(), Error> {
         let mut stack = vec![(goal, false)];
+        let mut parts = Vec::new();
         while let Some((item, ready)) = stack.pop() {
-            if self.known(item) {
+            if self.done(item) {
                 continue;
             }
-            if ready {
-                match item {
-                    Item::Term(t) => {
-                        let v = self.apply(t)?;
-                        self.terms.insert(t, v);
-                    }
-                    Item::Expr(e) => {
-                        let v = self.node(e)?;
-                        self.exprs.insert(e, v);
-                    }
-                }
+            parts.clear();
+            parts_of(self.cx, self.store, item, &mut parts);
+            if !ready {
+                stack.push((item, true));
+                stack.extend(parts.iter().map(|&p| (p, false)));
                 continue;
             }
-            stack.push((item, true));
-            let term = |t: Id| (Item::Term(t), false);
-            match item {
+            let whole = !parts.iter().any(|&p| self.open.contains(&code(p)));
+            let found = match item {
                 Item::Term(t) => {
-                    let term_ = self.store.get(t);
-                    stack.extend(term_.args.iter().map(|&a| term(a)));
-                    if let Op::Word(e) | Op::If(e) = term_.op {
-                        stack.push((Item::Expr(e.index()), false));
-                    }
+                    let v = if whole { self.apply(t) } else { self.arm(t) };
+                    v.map(|v| {
+                        self.terms.insert(t, v);
+                    })
                 }
-                Item::Expr(e) => match self.store.leaves.get(&e) {
-                    Some(&Leaf::Term(t)) => stack.push(term(t)),
-                    Some(&Leaf::Atom(a)) => match &self.store.atoms[a as usize].0 {
-                        Atom::Below { row, .. } => {
-                            let row = &self.store.rows[*row as usize];
-                            stack.extend(row.terms.iter().map(|t| term(t.0)));
-                        }
-                        Atom::Same(x, y) => stack.extend([term(*x), term(*y)]),
-                        Atom::Test(_, x) | Atom::Truth(x) => stack.push(term(*x)),
-                    },
-                    None => {
-                        let children = self.cx.node(e).children();
-                        stack.extend(children.map(|c| (Item::Expr(c), false)));
-                    }
-                },
+                Item::Expr(e) => {
+                    let v = if whole { self.node(e) } else { self.decided(e) };
+                    v.map(|v| {
+                        self.exprs.insert(e, v);
+                    })
+                }
+            };
+            match found {
+                Err(Error::Unsupported(_)) => {
+                    self.open.insert(code(item));
+                }
+                found => found?,
             }
         }
         Ok(())
+    }
+
+    /// The arm of a conditional term that counts, if only the other one is unknown.
+    fn arm(&self, t: Id) -> Result<Value, Error> {
+        let term = self.store.get(t);
+        let Op::If(c) = term.op else {
+            return Err(unknown());
+        };
+        let c = self.exprs.get(&c.index()).ok_or_else(unknown)?;
+        let arm = term.args[usize::from(c.is_zero())];
+        self.terms.get(&arm).cloned().ok_or_else(unknown)
+    }
+
+    /// The value of an operation that one part decides, whatever the others are.
+    fn decided(&self, e: u32) -> Result<BitVec, Error> {
+        if self.store.leaves.contains_key(&e) {
+            return Err(unknown());
+        }
+        let n = self.cx.node(e);
+        let of = |x: u32| self.exprs.get(&x);
+        match n.op {
+            OpCode::And | OpCode::Or if self.cx.wid(e) == 1 => {
+                let end = BitVec::from_bool(n.op == OpCode::Or);
+                let decides = |x| of(x) == Some(&end);
+                (decides(n.a) || decides(n.b)).then_some(end)
+            }
+            OpCode::Select => {
+                of(n.a).and_then(|c| of(if c.is_zero() { n.c } else { n.b }).copied())
+            }
+            _ => None,
+        }
+        .ok_or_else(unknown)
     }
 
     fn node(&self, e: u32) -> Result<BitVec, Error> {
@@ -360,12 +457,20 @@ impl<'a> Evaluator<'a> {
         }
         if self.cx.node(e).op == OpCode::Sym {
             let w = crate::Width::new(self.cx.wid(e))?;
+            #[cfg(test)]
+            if self.declared_only && !self.model.words.contains_key(&e) {
+                return Err(unknown());
+            }
             return Ok(self.model.words.get(&e).copied().unwrap_or(BitVec::zero(w)));
         }
         self.cx.eval_node(e, |c| self.exprs[&c], |_, _| None)
     }
 
     fn apply(&self, t: Id) -> Result<Value, Error> {
+        #[cfg(test)]
+        if let Some(v) = self.locals.get(&t) {
+            return Ok(v.clone());
+        }
         let term = self.store.get(t);
         let args: Vec<&Value> = term.args.iter().map(|a| &self.terms[a]).collect();
         let number = |i: usize| args[i].number().ok_or_else(unknown);
@@ -380,9 +485,12 @@ impl<'a> Evaluator<'a> {
                 None => default()?,
             },
             Op::Apply(f) => {
+                if let Some(body) = self.model.definitions.get(f) {
+                    return self.defined(body, &args);
+                }
                 let known = self.model.functions.get(f);
                 let key: Vec<Value> = args.iter().map(|&v| v.clone()).collect();
-                match known.and_then(|m| m.get(&key)) {
+                match known.and_then(|m| m.get(&key)).or(self.model.others.get(f)) {
                     Some(v) => v.clone(),
                     None => default()?,
                 }
@@ -397,11 +505,8 @@ impl<'a> Evaluator<'a> {
                 Value::Number(sum)
             }
             Op::Product => {
-                let mut p = Rat::ONE;
-                for i in 0..args.len() {
-                    p = p.mul(number(i)?);
-                }
-                Value::Number(p)
+                let factors: Result<Vec<&Rat>, _> = (0..args.len()).map(number).collect();
+                Value::Number(Rat::product(factors?).ok_or_else(unknown)?)
             }
             Op::Quotient => {
                 let (x, y) = (int(0)?, int(1)?);
@@ -481,7 +586,19 @@ impl<'a> Evaluator<'a> {
             Op::Text(op) => {
                 text::evaluate(self.store, *op, &term.args, &args).ok_or_else(unknown)?
             }
-            Op::Vague(_) => return Err(unknown()),
+            #[cfg(test)]
+            Op::Forall(q) if self.declared_only => self.tried(*q, &args)?,
+            Op::Forall(q) => {
+                if self.model.quantifiers.is_empty() {
+                    return Err(unknown());
+                }
+                let key = (*q, args.iter().map(|&v| v.clone()).collect());
+                Value::truth(*self.model.quantifiers.get(&key).ok_or_else(unknown)?)
+            }
+            Op::Bound(_) => (self.locals.get(&t))
+                .or_else(|| self.model.constants.get(&t))
+                .ok_or_else(unknown)?
+                .clone(),
         })
     }
 }
@@ -501,9 +618,14 @@ impl Model {
         let expr = |&s: &SymbolId| cx.symbol_key(s).and_then(|k| cx.find_symbol(k));
         let exprs: Vec<_> = all.iter().filter_map(expr).collect();
         let mut eval = Evaluator::new(cx, store, sorts, self);
-        let values: Vec<_> = (exprs.iter())
-            .map(|&e| eval.expr(e))
-            .collect::<Result<_, _>>()?;
+        let mut values = Vec::with_capacity(exprs.len());
+        for &e in &exprs {
+            values.push(match eval.expr(e) {
+                // Whether an undecided formula holds makes no difference.
+                Err(Error::Unsupported(_)) => BitVec::zero(cx.width(e)?),
+                v => v?,
+            });
+        }
         for (e, v) in exprs.into_iter().zip(values) {
             // The others may occur only inside terms, and are added below.
             if store.leaves.contains_key(&e.index()) {
@@ -520,6 +642,67 @@ impl Model {
 
     pub(super) fn set(&mut self, constant: Id, v: Value) {
         self.constants.insert(constant, v);
+    }
+
+    pub(super) fn define(&mut self, bodies: &IdMap<u32, Body>) {
+        let bodies = bodies.iter().map(|(&f, body)| (f, body.clone()));
+        self.definitions.extend(bodies);
+    }
+
+    /// The term that gives a function its values, if there is one.
+    pub(super) fn definition(&self, f: u32) -> Option<&Body> {
+        self.definitions.get(&f)
+    }
+
+    pub(super) fn definitions(&self) -> &IdMap<u32, Body> {
+        &self.definitions
+    }
+
+    pub(super) fn set_formulas(&mut self, known: Vec<Formula>) {
+        self.quantifiers.extend(known);
+    }
+
+    pub(super) fn constant(&self, sorts: &Sorts, t: Id, sort: Sort) -> Result<Value, Error> {
+        match self.constants.get(&t) {
+            Some(v) => Ok(v.clone()),
+            None => default(sorts, sort),
+        }
+    }
+
+    /// The value of a symbol the script itself declared.
+    pub(super) fn symbol(&self, e: u32, w: crate::Width) -> BitVec {
+        self.words.get(&e).copied().unwrap_or(BitVec::zero(w))
+    }
+
+    /// What a function gives where nothing else is said.
+    pub(super) fn otherwise(&self, sorts: &Sorts, f: u32, result: Sort) -> Result<Value, Error> {
+        match self.others.get(&f) {
+            Some(v) => Ok(v.clone()),
+            None => default(sorts, result),
+        }
+    }
+
+    pub(super) fn universe(&self) -> &HashMap<Sort, u32> {
+        &self.universe
+    }
+
+    /// The number of elements of an uninterpreted sort.
+    pub(super) fn elements(&self, sort: Sort) -> u32 {
+        self.universe.get(&sort).copied().unwrap_or(0).max(1)
+    }
+
+    /// The most common value of each function is what it gives elsewhere.
+    fn generalize(&mut self) {
+        for (&f, rows) in &self.functions {
+            let mut count: HashMap<&Value, usize> = HashMap::new();
+            for v in rows.values() {
+                *count.entry(v).or_default() += 1;
+            }
+            let best = (count.into_iter()).max_by(|(v, n), (w, m)| n.cmp(m).then(w.cmp(v)));
+            if let Some((v, _)) = best {
+                self.others.insert(f, v.clone());
+            }
+        }
     }
 
     pub(super) fn set_word(&mut self, symbol: Expr, v: BitVec) {
@@ -724,18 +907,30 @@ impl Engine<'_, '_> {
         self.data(&relevant, &mut round)?;
         let shapes = self.arrays(&relevant, &mut round)?;
         if !round.is_empty() {
+            if self.way.eager && round.lemmas.is_empty() {
+                let mut more = Round::default();
+                self.quantify(&relevant, &shapes, false, &mut more)?;
+                round.lemmas = more.lemmas;
+            }
+            return Ok(Refined::Round(round));
+        }
+        self.quantify(&relevant, &shapes, true, &mut round)?;
+        if !round.is_empty() {
             return Ok(Refined::Round(round));
         }
         let texts = self.texts(&relevant, &mut round)?;
         if !round.is_empty() {
             return Ok(Refined::Round(round));
         }
-        let model = self.build(&relevant, &shapes, &texts, &mut round)?;
+        let mut model = self.build(&relevant, &shapes, &texts, &mut round)?;
         if !round.is_empty() {
             return Ok(Refined::Round(round));
         }
         if self.satisfies(&model)? {
-            return Ok(Refined::Model(Box::new(model)));
+            if self.confirm(&relevant, &shapes, &mut model, &mut round)? {
+                return Ok(Refined::Model(Box::new(model)));
+            }
+            return Ok(Refined::Round(round));
         }
         self.products(&relevant, &mut round)?;
         if !round.is_empty() {
@@ -763,6 +958,22 @@ impl Engine<'_, '_> {
                 Err(e) => return Err(e.into()),
             }
         }
+        // An instance can fail through a product, which the search only takes for a number.
+        if !self.instances.is_empty() {
+            for lemma in &self.lemmas {
+                let premise = |l: &&(Lit, Option<u32>)| l.1.is_none();
+                if (lemma.iter().filter(premise)).any(|l| self.value(l.0) != Some(false)) {
+                    continue;
+                }
+                let mut fails = true;
+                for e in lemma.iter().filter_map(|l| l.1) {
+                    fails &= (eval.expr(self.cx.handle(e))).is_ok_and(|v| v.is_zero());
+                }
+                if fails {
+                    return Ok(false);
+                }
+            }
+        }
         self.budget.charge(eval.exprs.len() + eval.terms.len())?;
         Ok(true)
     }
@@ -780,6 +991,9 @@ impl Engine<'_, '_> {
             next: HashMap::new(),
             rests: IdMap::default(),
         };
+        // Elements that have a name keep it.
+        b.next
+            .extend(self.elements.iter().map(|(&s, &n)| (s, n.into())));
         // Values the search or a theory has settled come first, so new ones avoid them.
         let mut late = Vec::new();
         let mut order: Vec<u32> = Vec::new();
@@ -796,7 +1010,11 @@ impl Engine<'_, '_> {
                 let truth = self.graph.root(n) == self.graph.root(super::graph::TRUE);
                 Some(Value::truth(truth))
             } else if let Sort::Free(_) = sort {
-                Some(Value::Element(b.count(sort)))
+                let named = (self.graph.value(n)).map(|v| &self.store.get(self.term(v)).op);
+                Some(Value::Element(match named {
+                    Some(&Op::Abstract(k)) => k,
+                    _ => b.count(sort),
+                }))
             } else if sort == Sort::Language {
                 // Only its term is ever read.
                 Some(Value::Element(root))
@@ -828,6 +1046,7 @@ impl Engine<'_, '_> {
         for (e, bits) in &self.circuit_symbols() {
             model.words.insert(*e, *bits);
         }
+        let mut quantified: Vec<(Id, bool)> = Vec::new();
         let mut firsts: HashMap<(Symbol, Vec<Value>), u32> = HashMap::new();
         for &t in &relevant.terms {
             let Some(n) = self.node(t) else { continue };
@@ -849,6 +1068,7 @@ impl Engine<'_, '_> {
                 Op::Apply(f) => {
                     model.functions.entry(f).or_default().insert(args, v);
                 }
+                Op::Forall(_) => quantified.push((t, v == Value::truth(true))),
                 Op::Field(c, i) if !matches!(&args[0], Value::Data(d, _) if *d == c) => {
                     let [x] = <[Value; 1]>::try_from(args).expect("one argument");
                     model.fields.insert((c, i, x), v);
@@ -856,6 +1076,34 @@ impl Engine<'_, '_> {
                 _ => {}
             }
         }
+        if quantified.is_empty() {
+            return Ok(model);
+        }
+        model.generalize();
+        let free = |(s, &n): (&Sort, &u64)| {
+            matches!(s, Sort::Free(_)).then_some((*s, n.try_into().unwrap_or(u32::MAX)))
+        };
+        model.universe = b.next.iter().filter_map(free).collect();
+        let mut found = HashMap::new();
+        {
+            let mut eval = Evaluator::new(self.cx, self.store, self.sorts, &model);
+            for (t, truth) in quantified {
+                let term = self.store.get(t);
+                let Op::Forall(q) = term.op else {
+                    unreachable!("a quantified formula")
+                };
+                let args: Result<Vec<_>, _> = term.args.iter().map(|&a| eval.term(a)).collect();
+                // Two that mention the same values and differ in truth are not of one model.
+                if let Ok(args) = args
+                    && found
+                        .insert((q, args), truth)
+                        .is_some_and(|old| old != truth)
+                {
+                    return Err(super::counterexample::unsure());
+                }
+            }
+        }
+        model.quantifiers = found;
         Ok(model)
     }
 

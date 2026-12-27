@@ -98,9 +98,11 @@ pub struct Summary {
 /// sorts, bit-vectors and floating point. The session looks at what a script uses: one theory
 /// alone goes to the engine of its own logic below, a mixture to one search over all of them.
 /// It changes the engine when a later command needs it or a check stays open, and keeps its
-/// scopes and names. Quantifiers are expanded over finite sorts and replaced by witnesses
-/// where that is enough; with others a check answers `unsat` or `unknown`. Where an assertion
-/// could not be read, `sat` becomes `unknown`.
+/// scopes and names. Quantifiers may range over any sort there. Instances refute them, and
+/// `sat` means that each was proven in the model for all values of its variables. A check with
+/// them may not end by itself: limit its [work](crate::prove::Config::max_propagations) or
+/// [time](Session::with_time_limit). Where an assertion could not be read, `sat` becomes
+/// `unknown`.
 ///
 /// Select `QF_DT` for monomorphic free datatypes and `QF_UFDT` to combine
 /// them with uninterpreted functions and nullary uninterpreted sorts.
@@ -700,7 +702,7 @@ impl<'a> Session<'a> {
                         }
                     }
                 }
-                if let Some(theory) = &self.env.combined {
+                if let Some(theory) = &mut self.env.combined {
                     for name in &self.env.journal {
                         let Some(&(v, _)) = self.env.globals.get(name) else {
                             continue;
@@ -712,7 +714,7 @@ impl<'a> Session<'a> {
                                 write!(text, "\n  (define-fun {} () {sort} {value})", Symbol(name));
                         }
                     }
-                    theory.functions(&mut text)?;
+                    theory.functions(self.cx, &mut text)?;
                 }
                 for (name, at) in self.env.wide_symbols.clone() {
                     let wide = self.env.wides[at as usize].clone();
