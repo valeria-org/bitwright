@@ -179,11 +179,7 @@ pub(in super::super) fn refutes(
     work: &mut Work<'_>,
 ) -> Result<bool, Unknown> {
     const CAP: usize = 16384;
-    if facts.len() > 24
-        || bounds.len() > 48
-        || rows.len() < 2
-        || work.limit.saturating_sub(work.propagations) < CAP as u64
-    {
+    if facts.len() > 24 || bounds.len() > 48 || rows.len() < 2 || work.room() < CAP as u64 {
         return Ok(false);
     }
     work.charge(rows.len())?;

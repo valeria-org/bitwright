@@ -631,6 +631,17 @@ impl Int {
         out
     }
 
+    /// The remainder modulo a number below 2^63, not negative.
+    pub(super) fn residue(&self, modulus: u64) -> u64 {
+        let mut room = [0];
+        let (negative, m) = self.parts(&mut room);
+        let step = |r: u64, &x: &u64| {
+            (((u128::from(r) << 64) | u128::from(x)) % u128::from(modulus)) as u64
+        };
+        let r = m.iter().rev().fold(0, step);
+        if negative && r != 0 { modulus - r } else { r }
+    }
+
     pub(super) fn sign(&self) -> Ordering {
         if self.is_zero() {
             Ordering::Equal

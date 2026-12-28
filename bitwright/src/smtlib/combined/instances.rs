@@ -159,7 +159,8 @@ impl Engine<'_, '_> {
         let held: Vec<(Id, Lit)> = (all.into_iter())
             .filter_map(|(t, holds, l)| holds.then_some((t, l)))
             .collect();
-        if !round.is_empty() || held.is_empty() {
+        // (Where functions are given by rules, instances come from models only.)
+        if !round.is_empty() || held.is_empty() || self.way.ruled {
             return Ok(());
         }
         let every = self.way.every.then(|| self.everything(relevant));

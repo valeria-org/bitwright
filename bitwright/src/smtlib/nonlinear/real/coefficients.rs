@@ -219,7 +219,7 @@ pub(in super::super) fn refutes(
     if bounds.len() > 64
         || !(2..=32).contains(&facts.len())
         || products.rows.len() < 2
-        || work.limit.saturating_sub(work.propagations) < CAP as u64
+        || work.room() < CAP as u64
     {
         return Ok(false);
     }

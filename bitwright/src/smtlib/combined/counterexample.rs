@@ -55,6 +55,10 @@ impl Engine<'_, '_> {
                 return Err(unsure());
             }
         }
+        let held: Vec<Id> = (all.iter())
+            .filter_map(|&(t, holds, _)| holds.then_some(t))
+            .collect();
+        let induced = self.induced(&held, model)?;
         let mut open = None;
         let mut by_value = None;
         for (t, holds, l) in all {
@@ -63,44 +67,54 @@ impl Engine<'_, '_> {
             }
             let c = self.closure(t)?;
             for (k, part) in c.parts.iter().enumerate() {
-                let values = match self.counterexample(part, model) {
-                    Ok(None) => continue,
-                    Ok(Some(values)) => values,
-                    Err(stop) => {
-                        if self.budget.left() == 0 {
-                            return Err(stop);
-                        }
-                        open = Some(stop);
-                        continue;
-                    }
-                };
-                let known = match &by_value {
-                    Some(known) => known,
-                    None => by_value.insert(self.by_value(relevant, model)?),
-                };
-                let terms = self.generalized(part, model, &values, known)?;
-                let mut new = match terms {
-                    Some(terms) => {
-                        let age = terms.iter().map(|&t| self.age(t)).max().unwrap_or(0);
-                        self.add_instance(t, k as u32, &terms, age, l, round)?
-                    }
-                    None => false,
-                };
-                // The values themselves say less, but simpler things.
-                let plain: Option<Vec<Id>> = (part.vars.iter().zip(&values))
-                    .map(|(&x, v)| match v {
-                        Value::Number(_) | Value::Word(..) => {
-                            let sort = self.store.sort(x);
-                            self.value_term(v, sort, &ByValue::new()).ok().flatten()
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                if let Some(plain) = plain {
-                    new |= self.add_instance(t, k as u32, &plain, 0, l, round)?;
+                self.budget.charge(model.steps())?;
+                let at = (t, k as u32);
+                if model.rules().any(|r| r.by == at) || induced.contains(&at) {
+                    continue;
                 }
-                if !new {
-                    open = Some(unsure());
+                let few = self.each(part, model, REFUTED)?;
+                let all = match few {
+                    Some(all) => all,
+                    None => match self.counterexample(part, model) {
+                        Ok(found) => found.into_iter().collect(),
+                        Err(stop) => {
+                            if self.budget.left() == 0 {
+                                return Err(stop);
+                            }
+                            open = Some(stop);
+                            continue;
+                        }
+                    },
+                };
+                for values in all {
+                    let known = match &by_value {
+                        Some(known) => known,
+                        None => by_value.insert(self.by_value(relevant, model)?),
+                    };
+                    let terms = self.generalized(part, model, &values, known)?;
+                    let mut new = match terms {
+                        Some(terms) => {
+                            let age = terms.iter().map(|&t| self.age(t)).max().unwrap_or(0);
+                            self.add_instance(t, k as u32, &terms, age, l, round)?
+                        }
+                        None => false,
+                    };
+                    // The values themselves say less, but simpler things.
+                    let plain: Option<Vec<Id>> = (part.vars.iter().zip(&values))
+                        .map(|(&x, v)| match v {
+                            Value::Number(_) | Value::Word(..) => {
+                                let sort = self.store.sort(x);
+                                self.value_term(v, sort, &ByValue::new()).ok().flatten()
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if let Some(plain) = plain {
+                        new |= self.add_instance(t, k as u32, &plain, 0, l, round)?;
+                    }
+                    if !new {
+                        open = Some(unsure());
+                    }
                 }
                 if round.lemmas.len() >= REFUTED {
                     return Ok(false);
@@ -155,6 +169,29 @@ impl Engine<'_, '_> {
                 hard.extend(r.p.among(t, model)?);
             }
         }
+        // Functions with a rule are left in where their arguments are open.
+        let left = {
+            let p = self.terms_and_context();
+            let all = reach(&p, hard.iter().map(|e| Item::Expr(e.index())));
+            all.iter().any(|i| {
+                let Item::Term(t) = i else { return false };
+                matches!(p.t.store.get(*t).op, Op::Apply(f) if model.rule(f).is_some())
+            })
+        };
+        if left {
+            let known = self.known_of_rules(model)?;
+            let mut r = {
+                let reading = Reading {
+                    model,
+                    keep: &[],
+                    depth: DEPTH,
+                };
+                Rewriter::reading(self.terms_and_context(), &none, reading)
+            };
+            for e in known {
+                hard.push(r.expr(e)?);
+            }
+        }
         let solved = (self.terms_and_context()).solve_definitions(
             &mut Vec::new(),
             &mut hard,
@@ -165,6 +202,7 @@ impl Engine<'_, '_> {
         let budget = Budget::new(work, self.budget.deadline);
         let mut inner = Engine::new(self.cx, self.store, self.sorts, &[], budget, self.limits);
         inner.elements.clone_from(model.universe());
+        inner.inner = true;
         // (What it is told holds in no model but the one it looks for.)
         #[cfg(test)]
         let audit = super::audit::pause();
@@ -181,7 +219,22 @@ impl Engine<'_, '_> {
         solved.complete(self.cx, self.store, self.sorts, &mut found)?;
         let mut eval = Evaluator::new(self.cx, self.store, self.sorts, &found);
         let values: Result<Vec<_>, Error> = names.iter().map(|&t| eval.term(t)).collect();
-        Ok(Some(values?))
+        let values = values?;
+        if left {
+            // (The other search may have the functions differ where no rule applies.)
+            let mut wrong = false;
+            {
+                let mut eval = Evaluator::new(self.cx, self.store, self.sorts, model);
+                eval.assume(&part.vars, &values);
+                for &e in &part.any {
+                    wrong |= !eval.expr(e).is_ok_and(|v| v.is_zero());
+                }
+            }
+            if wrong {
+                return Err(unsure());
+            }
+        }
+        Ok(Some(values))
     }
 
     /// Whether all disjuncts are false in the model. `None` if that cannot be said.

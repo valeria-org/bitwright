@@ -321,7 +321,7 @@ impl Relaxation<true> {
         if n > 128
             || facts.equations.is_empty()
             || !(2..=64).contains(&rows.len())
-            || work.limit.saturating_sub(work.propagations) < 131_072
+            || work.room() < 131_072
         {
             return Ok(false);
         }
@@ -415,7 +415,7 @@ pub(super) fn refutes(
         || facts.len() > 64
         || facts.is_empty()
         || rows.len() < 2
-        || work.limit.saturating_sub(work.propagations) < CAP as u64
+        || work.room() < CAP as u64
     {
         return Ok(false);
     }

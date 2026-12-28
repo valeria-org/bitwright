@@ -3,19 +3,21 @@
 
 use super::big::{Int, Rat};
 use super::define::Body;
-use super::engine::{Engine, Relevant, Round};
+use super::engine::{Engine, Relevant, Round, incomplete};
 use super::graph::Symbol;
 use super::read::{integer, number_of, residue};
+use super::rules::Rule;
 use super::simplify::{Item, code, parts_of};
 use super::sorts::Sorts;
 use super::terms::{Atom, Id, Leaf, Op, Sort, Store};
-use super::{Stop, text};
+use super::{Stop, reals, text};
 use crate::expr::OpCode;
 use crate::fp::exact::Rational;
 use crate::hash::{IdMap, IdSet};
 use crate::prove::Unknown;
 use crate::prove::sat::Lit;
 use crate::{BitVec, Context, Error, Expr, RoundingMode, SymbolId, UnOp};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -23,6 +25,8 @@ use std::rc::Rc;
 pub(super) enum Value {
     Word(Vec<u64>, u16),
     Number(Rat),
+    /// A number that may be no fraction. Only operations on numbers know it.
+    Real(reals::Real),
     Text(Rc<[u32]>),
     /// An element of an uninterpreted sort.
     Element(u32),
@@ -104,7 +108,29 @@ pub(super) struct Model {
     quantifiers: HashMap<(u32, Vec<Value>), bool>,
     /// Functions given by a term.
     definitions: IdMap<u32, Body>,
+    /// Functions given by a rule where that applies. The table has them elsewhere.
+    rules: IdMap<u32, Rc<Rule>>,
+    /// Values by rules, with what each rests on, and where there is none.
+    unrolled: RefCell<HashMap<Use, Unrolled>>,
+    /// Steps made for these.
+    steps: Cell<usize>,
 }
+
+/// A function with its arguments.
+pub(super) type Use = (u32, Vec<Value>);
+
+/// A value with what it rests on, unless there is none.
+type Unrolled = Option<(Value, Vec<Use>)>;
+
+/// Arguments and the value for them.
+pub(super) type Row = (Vec<Value>, Value);
+
+/// How many rounds with integers alone go by until curves come first in one.
+const CURVES: u32 = 4;
+/// The work of a step to the value a rule gives.
+const STEP: usize = 64;
+/// How many rules one after the other a value may rest on.
+const DEEP: usize = 1 << 12;
 
 pub(super) enum Refined {
     Model(Box<Model>),
@@ -251,6 +277,8 @@ pub(super) struct Evaluator<'a> {
     locals: IdMap<Id, Value>,
     /// What the model does not say the value of. It may still know that of what has them in it.
     open: IdSet<u64>,
+    /// If this finds a value by a rule, the values of functions with one that it used or lacks.
+    used: Option<RefCell<Vec<Use>>>,
     /// What stands for a value that has to exist has none here.
     #[cfg(test)]
     pub(super) declared_only: bool,
@@ -276,6 +304,7 @@ impl<'a> Evaluator<'a> {
             exprs: IdMap::default(),
             locals: IdMap::default(),
             open: IdSet::default(),
+            used: None,
             #[cfg(test)]
             declared_only: false,
         }
@@ -298,6 +327,81 @@ impl<'a> Evaluator<'a> {
         let args = args.iter().map(|&v| v.clone());
         inner.locals = body.vars.iter().copied().zip(args).collect();
         inner.term(body.value)
+    }
+
+    /// The value of a function with a rule.
+    fn by_rule(&self, f: u32, args: Vec<Value>) -> Result<Value, Error> {
+        let goal = (f, args);
+        let known = |u: &Use| {
+            let all = self.model.unrolled.borrow();
+            all.get(u).map(|v| v.as_ref().map(|v| v.0.clone()))
+        };
+        if let Some(used) = &self.used {
+            used.borrow_mut().push(goal.clone());
+            return known(&goal).flatten().ok_or_else(unknown);
+        }
+        // (No rule leads back to where it began.)
+        let mut stack = vec![goal.clone()];
+        while let Some(last) = stack.pop() {
+            if known(&last).is_some() {
+                continue;
+            }
+            let steps = self.model.steps.get() + 1;
+            self.model.steps.set(steps);
+            let (f, args) = &last;
+            let rule = &self.model.rules[f];
+            let mut inner = Evaluator::new(self.cx, self.store, self.sorts, self.model);
+            inner.used = Some(RefCell::default());
+            inner.assume(&rule.vars, args);
+            let found = match inner.applies(rule) {
+                Ok(true) => inner.term(rule.value),
+                Ok(false) => self.listed(*f, args),
+                Err(e) => Err(e),
+            };
+            let used = inner.used.take().expect("a list").into_inner();
+            let open = used.iter().find(|&u| known(u).is_none()).cloned();
+            match (found, open) {
+                (Err(_), Some(u)) if stack.len() < DEEP => stack.extend([last, u]),
+                (found, _) => {
+                    let value = found.ok().map(|v| (v, used));
+                    if value.is_none() {
+                        // Nothing that rests on this has a value either.
+                        for u in stack.drain(..) {
+                            self.model.unrolled.borrow_mut().insert(u, None);
+                        }
+                    }
+                    self.model.unrolled.borrow_mut().insert(last, value);
+                }
+            }
+        }
+        known(&goal).flatten().ok_or_else(unknown)
+    }
+
+    /// Gives variables a value.
+    pub(super) fn assume(&mut self, vars: &[Id], values: &[Value]) {
+        let pairs = vars.iter().copied().zip(values.iter().cloned());
+        self.locals.extend(pairs);
+    }
+
+    fn applies(&mut self, rule: &Rule) -> Result<bool, Error> {
+        for &e in &rule.when {
+            if self.expr(e)?.is_zero() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The value of a function by the table of the model.
+    fn listed(&self, f: u32, args: &Vec<Value>) -> Result<Value, Error> {
+        let known = self.model.functions.get(&f);
+        match known
+            .and_then(|m| m.get(args))
+            .or(self.model.others.get(&f))
+        {
+            Some(v) => Ok(v.clone()),
+            None => default(self.sorts, self.store.functions[f as usize].result),
+        }
     }
 
     /// Whether a formula holds for all values that the variables have in a test: integers this
@@ -350,6 +454,15 @@ impl<'a> Evaluator<'a> {
         };
         let args: Result<Vec<_>, _> = term.args.iter().map(|&a| self.term(a)).collect();
         Ok(((q, args?), self.term(new)? == Value::truth(true)))
+    }
+
+    /// The truth of a quantified formula, if the model tells it.
+    fn said(&self, q: u32, args: &[&Value]) -> Option<Value> {
+        if self.model.quantifiers.is_empty() {
+            return None;
+        }
+        let key = (q, args.iter().map(|&v| v.clone()).collect());
+        self.model.quantifiers.get(&key).copied().map(Value::truth)
     }
 
     fn done(&self, i: Item) -> bool {
@@ -439,11 +552,12 @@ impl<'a> Evaluator<'a> {
                 return match &self.store.atoms[a as usize].0 {
                     Atom::Below { row, bound, strict } => {
                         let row = &self.store.rows[*row as usize];
-                        let mut sum = Rat::ZERO;
-                        for (t, k) in &row.terms {
-                            sum = sum.add(&self.terms[t].number().ok_or_else(unknown)?.mul(k));
-                        }
-                        truth(if *strict { sum < *bound } else { sum <= *bound })
+                        let items = row.terms.iter().map(|(t, k)| (&self.terms[t], k));
+                        let o = match self.total(items, &bound.neg())? {
+                            Value::Number(x) => x.sign(),
+                            x => reals::sign(&x).ok_or_else(unknown)?,
+                        };
+                        truth(o.is_lt() || !strict && o.is_eq())
                     }
                     Atom::Same(x, y) => truth(self.terms[x] == self.terms[y]),
                     Atom::Test(c, x) => match &self.terms[x] {
@@ -466,6 +580,23 @@ impl<'a> Evaluator<'a> {
         self.cx.eval_node(e, |c| self.exprs[&c], |_, _| None)
     }
 
+    /// The sum of multiples of numbers and a constant.
+    fn total<'v>(
+        &self,
+        items: impl Iterator<Item = (&'v Value, &'v Rat)> + Clone,
+        constant: &Rat,
+    ) -> Result<Value, Error> {
+        let mut sum = constant.clone();
+        for (v, k) in items.clone() {
+            match v {
+                Value::Number(x) => sum = sum.add(&x.mul(k)),
+                Value::Real(_) => return reals::sum(items, constant).ok_or_else(unknown),
+                _ => return Err(unknown()),
+            }
+        }
+        Ok(Value::Number(sum))
+    }
+
     fn apply(&self, t: Id) -> Result<Value, Error> {
         #[cfg(test)]
         if let Some(v) = self.locals.get(&t) {
@@ -476,6 +607,21 @@ impl<'a> Evaluator<'a> {
         let number = |i: usize| args[i].number().ok_or_else(unknown);
         let int = |i: usize| args[i].int().ok_or_else(unknown);
         let default = || default(self.sorts, term.sort);
+        let real = args.iter().any(|v| matches!(v, Value::Real(_)));
+        if real {
+            // Two of these can be equal and not look so: they are no arguments of functions.
+            let v = match &term.op {
+                Op::Sum(factors, constant) => reals::sum(args.into_iter().zip(factors), constant),
+                Op::Product => reals::product(&args),
+                Op::Divide => reals::quotient(args[0], args[1]),
+                Op::Floor => reals::floor(args[0]).map(|k| Value::Number(k.into())),
+                Op::If(c) => Some(args[usize::from(self.exprs[&c.index()].is_zero())].clone()),
+                // (What is not found is not known.)
+                Op::Forall(q) => self.said(*q, &args),
+                _ => None,
+            };
+            return v.ok_or_else(unknown);
+        }
         Ok(match &term.op {
             Op::Word(e) => Value::word(&self.exprs[&e.index()]),
             #[cfg(test)]
@@ -488,22 +634,15 @@ impl<'a> Evaluator<'a> {
                 if let Some(body) = self.model.definitions.get(f) {
                     return self.defined(body, &args);
                 }
-                let known = self.model.functions.get(f);
                 let key: Vec<Value> = args.iter().map(|&v| v.clone()).collect();
-                match known.and_then(|m| m.get(&key)).or(self.model.others.get(f)) {
-                    Some(v) => v.clone(),
-                    None => default()?,
+                if self.model.rules.contains_key(f) {
+                    return self.by_rule(*f, key);
                 }
+                self.listed(*f, &key)?
             }
             Op::If(c) => args[usize::from(self.exprs[&c.index()].is_zero())].clone(),
             Op::Number(x) => Value::Number(x.clone()),
-            Op::Sum(factors, constant) => {
-                let mut sum = constant.clone();
-                for (i, k) in factors.iter().enumerate() {
-                    sum = sum.add(&number(i)?.mul(k));
-                }
-                Value::Number(sum)
-            }
+            Op::Sum(factors, constant) => self.total(args.into_iter().zip(factors), constant)?,
             Op::Product => {
                 let factors: Result<Vec<&Rat>, _> = (0..args.len()).map(number).collect();
                 Value::Number(Rat::product(factors?).ok_or_else(unknown)?)
@@ -588,13 +727,7 @@ impl<'a> Evaluator<'a> {
             }
             #[cfg(test)]
             Op::Forall(q) if self.declared_only => self.tried(*q, &args)?,
-            Op::Forall(q) => {
-                if self.model.quantifiers.is_empty() {
-                    return Err(unknown());
-                }
-                let key = (*q, args.iter().map(|&v| v.clone()).collect());
-                Value::truth(*self.model.quantifiers.get(&key).ok_or_else(unknown)?)
-            }
+            Op::Forall(q) => self.said(*q, &args).ok_or_else(unknown)?,
             Op::Bound(_) => (self.locals.get(&t))
                 .or_else(|| self.model.constants.get(&t))
                 .ok_or_else(unknown)?
@@ -642,6 +775,65 @@ impl Model {
 
     pub(super) fn set(&mut self, constant: Id, v: Value) {
         self.constants.insert(constant, v);
+        self.unrolled.get_mut().clear();
+    }
+
+    pub(super) fn set_rules(&mut self, rules: Vec<Rc<Rule>>) {
+        self.rules = rules.into_iter().map(|r| (r.function, r)).collect();
+        self.unrolled.get_mut().clear();
+    }
+
+    /// The work done for values by rules since this was asked last.
+    pub(super) fn steps(&self) -> usize {
+        self.steps.take() * STEP
+    }
+
+    pub(super) fn rule(&self, f: u32) -> Option<&Rc<Rule>> {
+        self.rules.get(&f)
+    }
+
+    /// In the order of their formulas.
+    pub(super) fn rules(&self) -> impl Iterator<Item = &Rc<Rule>> {
+        let mut all: Vec<&Rc<Rule>> = self.rules.values().collect();
+        all.sort_unstable_by_key(|r| r.by);
+        all.into_iter()
+    }
+
+    /// The arguments whose values that of a function with a rule rests on, itself first.
+    pub(super) fn unrolled(&self, f: u32, args: &[Value], most: usize) -> Vec<Use> {
+        let known = self.unrolled.borrow();
+        let mut out = vec![(f, args.to_vec())];
+        let mut i = 0;
+        while let Some(u) = out.get(i) {
+            i += 1;
+            let rests = known.get(u).and_then(Option::as_ref);
+            for next in rests.map_or(&[][..], |v| &v.1) {
+                if out.len() < most && !out.contains(next) {
+                    out.push(next.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// The table of a function where its rule does not apply.
+    pub(super) fn beside(&self, f: u32, cx: &Context, store: &Store, sorts: &Sorts) -> Vec<Row> {
+        let rule = &self.rules[&f];
+        let mut out: Vec<Row> = Vec::new();
+        for (args, v) in self.function(f) {
+            let mut eval = Evaluator::new(cx, store, sorts, self);
+            eval.assume(&rule.vars, args);
+            if matches!(eval.applies(rule), Ok(false)) {
+                out.push((args.clone(), v.clone()));
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    pub(super) fn set_function(&mut self, f: u32, args: Vec<Value>, v: Value) {
+        self.functions.entry(f).or_default().insert(args, v);
+        self.unrolled.get_mut().clear();
     }
 
     pub(super) fn define(&mut self, bodies: &IdMap<u32, Body>) {
@@ -737,6 +929,7 @@ pub(super) fn write(sorts: &Sorts, sort: Sort, v: &Value, out: &mut String) {
                 out.push_str(&super::word_text(sort, &v));
             }
             Value::Number(x) => out.push_str(&x.text(sort == Sort::Real)),
+            Value::Real(x) => out.push_str(&x.text()),
             Value::Text(x) => out.push_str(&text::quote(x)),
             Value::Element(k) => {
                 let _ = write!(out, "(as @v{k} {})", sorts.text(sort));
@@ -901,6 +1094,9 @@ impl Engine<'_, '_> {
         let mut round = Round::default();
         self.settle_numbers();
         let relevant = self.relevant()?;
+        if self.way.ruled && self.rules(&relevant)?.iter().all(|r| r.falls.is_none()) {
+            return Err(incomplete());
+        }
         self.integers(&relevant, &mut round)?;
         if !round.is_empty() {
             return Ok(Refined::Round(round));
@@ -940,13 +1136,47 @@ impl Engine<'_, '_> {
         if !round.is_empty() {
             return Ok(Refined::Round(round));
         }
-        if self.satisfies(&model)? {
+        if self.way.ruled {
+            let rules = self.rules(&relevant)?;
+            if !rules.is_empty() {
+                model.set_rules(rules);
+                self.unroll(&relevant, &model, &mut round)?;
+                self.budget.charge(model.steps())?;
+                if !round.is_empty() {
+                    return Ok(Refined::Round(round));
+                }
+            }
+        }
+        // Integers alone are found sooner by trying factors, so curves are asked now and then
+        // before that. But instances rest on what is known by now, and that should be as much
+        // as there is.
+        let late = self.store.quantifiers.is_empty()
+            && !self.rounds.is_multiple_of(CURVES)
+            && (relevant.terms.iter()).all(|&t| self.store.sort(t) != Sort::Real);
+        if self.satisfies(&model)?
+            || !late && self.curves(&relevant, Some(&mut model), &mut round)?
+        {
+            debug_assert!(
+                model.constants.iter().all(|(&t, v)| {
+                    self.store.sort(t) != Sort::Int || v.number().is_some_and(Rat::is_int)
+                }),
+                "an integer in parts"
+            );
             if self.confirm(&relevant, &shapes, &mut model, &mut round)? {
                 return Ok(Refined::Model(Box::new(model)));
             }
             return Ok(Refined::Round(round));
         }
+        if !round.is_empty() {
+            return Ok(Refined::Round(round));
+        }
         self.products(&relevant, true, &mut round)?;
+        if !round.is_empty() {
+            return Ok(Refined::Round(round));
+        }
+        if late && self.curves(&relevant, Some(&mut model), &mut round)? {
+            return Ok(Refined::Model(Box::new(model)));
+        }
         if !round.is_empty() {
             return Ok(Refined::Round(round));
         }
@@ -963,7 +1193,7 @@ impl Engine<'_, '_> {
         Ok(Refined::Stuck(wrong))
     }
 
-    fn satisfies(&mut self, model: &Model) -> Result<bool, Stop> {
+    pub(super) fn satisfies(&mut self, model: &Model) -> Result<bool, Stop> {
         let mut eval = Evaluator::new(self.cx, self.store, self.sorts, model);
         for &e in &self.roots {
             match eval.expr(e) {
@@ -988,7 +1218,8 @@ impl Engine<'_, '_> {
                 }
             }
         }
-        self.budget.charge(eval.exprs.len() + eval.terms.len())?;
+        self.budget
+            .charge(eval.exprs.len() + eval.terms.len() + model.steps())?;
         Ok(true)
     }
 

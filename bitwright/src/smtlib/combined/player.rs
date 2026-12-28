@@ -3,8 +3,10 @@
 //! other assumptions, and keeps everything it learns.
 
 use super::big::{Int, Rat};
+use super::model::Value;
+use super::reals::{self, Answer, Fact};
 use super::simplex::{Cut, Delta, Simplex, Why};
-use super::terms::{Atom, Id, Leaf, Sort, Store};
+use super::terms::{Atom, Id, Leaf, Op, Sort, Store};
 use super::{Budget, Stop};
 use crate::Context;
 use crate::expr::OpCode;
@@ -50,6 +52,21 @@ pub(super) struct Player {
     epsilon: Rat,
     /// Fractions met where integers belong.
     fractions: u32,
+    /// What each column is a multiple of: a term, or a row of the store.
+    origins: Vec<Origin>,
+    /// Whether there are products or quotients of terms. The simplex takes each for a number
+    /// of its own, so it cannot tell which comparisons with them hold.
+    multiplied: bool,
+    /// Values of the last solution for what is multiplied.
+    values: IdMap<Id, Value>,
+}
+
+#[derive(Clone, Copy)]
+enum Origin {
+    Term(Id),
+    Row(u32),
+    /// A sum that only the simplex uses.
+    Own,
 }
 
 impl Player {
@@ -74,6 +91,9 @@ impl Player {
             truth: Vec::new(),
             epsilon: Rat::ONE,
             fractions: 0,
+            origins: Vec::new(),
+            multiplied: false,
+            values: IdMap::default(),
         }
     }
 
@@ -125,6 +145,8 @@ impl Player {
     fn column(&mut self, store: &Store, t: Id) -> u32 {
         *self.columns.entry(t).or_insert_with(|| {
             self.ladders.push(Vec::new());
+            self.origins.push(Origin::Term(t));
+            self.multiplied |= matches!(store.get(t).op, Op::Product | Op::Divide);
             self.simplex.add_var(store.sort(t) == Sort::Int)
         })
     }
@@ -138,16 +160,17 @@ impl Player {
             .map(|(t, k)| (self.column(store, *t), k.clone()))
             .collect();
         sum.sort_unstable_by_key(|t| t.0);
-        let c = self.sum(&sum);
+        let c = self.sum(&sum, Origin::Row(row));
         self.rows.insert(row, c);
         c
     }
 
-    fn sum(&mut self, sum: &[(u32, Rat)]) -> u32 {
+    fn sum(&mut self, sum: &[(u32, Rat)], origin: Origin) -> u32 {
         match sum {
             [(c, k)] if k.is_one() => *c,
             _ => {
                 self.ladders.push(Vec::new());
+                self.origins.push(origin);
                 self.simplex.add_row(sum)
             }
         }
@@ -330,6 +353,7 @@ impl Player {
     /// Looks for numbers that satisfy everything under these assumptions.
     pub(super) fn check(
         &mut self,
+        store: &Store,
         assumed: &[Lit],
         conflicts: &mut u64,
         budget: &mut Budget<'_>,
@@ -372,7 +396,7 @@ impl Player {
                 sat::Answer::Sat(truth) => {
                     if let Some(whys) = self.simplex.check(budget)? {
                         self.add(&denied(whys));
-                    } else if self.whole(budget)? {
+                    } else if self.whole(budget)? && self.curves(store, budget)? {
                         self.truth = truth;
                         self.epsilon = self.simplex.epsilon();
                         return Ok(true);
@@ -412,7 +436,7 @@ impl Player {
             if !sum.is_empty() {
                 let mut sum = sum;
                 sum.sort_unstable_by_key(|t| t.0);
-                let row = self.sum(&sum);
+                let row = self.sum(&sum, Origin::Own);
                 let l = !self.below(row, &bound, true);
                 self.help(l);
                 clause.push(l);
@@ -429,6 +453,55 @@ impl Player {
         Ok(false)
     }
 
+    /// Whether there are numbers for which the products are what they stand for. If not, there
+    /// is a clause more.
+    fn curves(&mut self, store: &Store, budget: &mut Budget<'_>) -> Result<bool, Stop> {
+        self.values.clear();
+        if !self.multiplied {
+            return Ok(true);
+        }
+        let mut facts = Vec::new();
+        for (i, &l) in (0..).zip(&self.trail) {
+            let Some(Some(b)) = self.bounds.get(l.var() as usize) else {
+                continue;
+            };
+            if !self.heard(l) {
+                continue;
+            }
+            let bound = if l.is_neg() { &b.lower } else { &b.upper };
+            let even = bound.b.is_zero();
+            facts.push(Fact {
+                items: match self.origins[b.column as usize] {
+                    Origin::Term(t) => vec![(t, Rat::ONE)],
+                    Origin::Row(r) => store.rows[r as usize].terms.to_vec(),
+                    Origin::Own => continue,
+                },
+                bound: bound.a.clone(),
+                signs: [!l.is_neg(), even, l.is_neg()],
+                name: i,
+            });
+        }
+        let epsilon = self.simplex.epsilon();
+        let near = |t: Id| match self.columns.get(&t) {
+            Some(&c) => {
+                let v = self.simplex.value(c);
+                v.a.add(&v.b.mul(&epsilon))
+            }
+            None => Rat::ZERO,
+        };
+        match reals::solve(store, &facts, &near, budget)? {
+            Answer::Values(values) => {
+                self.values.extend(values);
+                Ok(true)
+            }
+            Answer::Conflict(names) => {
+                let clause: Vec<Lit> = names.iter().map(|&i| !self.trail[i as usize]).collect();
+                self.add(&clause);
+                Ok(false)
+            }
+        }
+    }
+
     /// Those of the assumptions that the last contradiction needs.
     pub(super) fn failed(&self) -> &[Lit] {
         self.sat.failed()
@@ -438,6 +511,9 @@ impl Player {
     pub(super) fn holds(&self, e: u32) -> Option<bool> {
         let l = self.known(e)?;
         let v = if let Some(Some(b)) = self.bounds.get(l.var() as usize) {
+            if self.multiplied {
+                return None;
+            }
             // (That the search has it otherwise can be of no interest.)
             let x = self.simplex.value(b.column);
             let v = x.a.add(&x.b.mul(&self.epsilon));
@@ -453,11 +529,19 @@ impl Player {
     }
 
     /// The numbers of the last solution.
-    pub(super) fn numbers(&self) -> impl Iterator<Item = (Id, Rat)> {
-        self.columns.iter().map(|(&t, &c)| {
+    pub(super) fn numbers(&self) -> impl Iterator<Item = (Id, Value)> {
+        let of = |(&t, &c): (&Id, &u32)| {
             let v = self.simplex.value(c);
-            (t, v.a.add(&v.b.mul(&self.epsilon)))
-        })
+            (t, Value::Number(v.a.add(&v.b.mul(&self.epsilon))))
+        };
+        let others = self.values.iter().map(|(&t, v)| (t, v.clone()));
+        self.columns.iter().map(of).chain(others)
+    }
+
+    /// Whether the simplex is told of a literal.
+    fn heard(&self, l: Lit) -> bool {
+        let at = l.0 as usize;
+        self.helpful.get(at) == Some(&true) || self.assumed.get(at) == Some(&true)
     }
 
     fn step(
@@ -479,8 +563,7 @@ impl Player {
             let Some(Some(b)) = self.bounds.get(l.var() as usize) else {
                 continue;
             };
-            let at = l.0 as usize;
-            if self.helpful.get(at) != Some(&true) && self.assumed.get(at) != Some(&true) {
+            if !self.heard(l) {
                 continue;
             }
             let upper = !l.is_neg();

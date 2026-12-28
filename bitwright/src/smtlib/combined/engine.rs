@@ -47,6 +47,12 @@ pub(super) struct Way {
     /// Every function with a definition is replaced by it, also where other quantifiers
     /// speak of it.
     pub(super) defined: bool,
+    /// Formulas that give a function by recursion are what it is in a model, and instances of
+    /// all formulas come from models only. Else each would call for the next, and there would
+    /// be no model.
+    pub(super) ruled: bool,
+    /// Rules are supposed that values of functions suggest.
+    pub(super) guessed: bool,
 }
 
 /// What happens in the theories when a literal becomes true.
@@ -77,11 +83,17 @@ pub(super) struct Round {
     /// Values to try before anything else is decided: the lemmas could settle them the other
     /// way by the numbers of now.
     pub(super) attempts: Vec<Expr>,
+    /// Lists of formulas, one of each to be assumed from now on: the first as long as nothing
+    /// speaks against it, then the next.
+    pub(super) wishes: Vec<Vec<Expr>>,
 }
 
 impl Round {
     pub(super) fn is_empty(&self) -> bool {
-        self.lemmas.is_empty() && self.prefer.is_empty() && self.attempts.is_empty()
+        self.lemmas.is_empty()
+            && self.prefer.is_empty()
+            && self.attempts.is_empty()
+            && self.wishes.is_empty()
     }
 
     pub(super) fn lemma(&mut self, any: Vec<Expr>) {
@@ -167,9 +179,12 @@ pub(super) struct Engine<'a, 'w> {
     preferred: Vec<(Lit, u32)>,
     /// How many of them, at the end, are the attempts of the last round.
     attempts: usize,
+    /// What is assumed only as long as nothing speaks against it.
+    wishes: Vec<std::vec::IntoIter<Lit>>,
     pub(super) agenda: Agenda,
     /// How often each factor of a product had a value tried.
     pub(super) tries: IdMap<Id, u32>,
+    pub(super) patience: super::reals::Patience,
     /// The literals of each lemma, with the formulas of those that have one.
     pub(super) lemmas: Vec<Vec<(Lit, Option<u32>)>>,
     /// Every formula is about atoms of the theories, none about bits.
@@ -186,6 +201,9 @@ pub(super) struct Engine<'a, 'w> {
     text_operators: Vec<super::terms::TextOp>,
     pub(super) instances: super::instances::Instances,
     pub(super) way: Way,
+    pub(super) recursion: super::rules::Recursion,
+    /// Asked by another search, about one of its models.
+    pub(super) inner: bool,
     /// Elements of uninterpreted sorts that formulas may name, so that every model has them.
     pub(super) elements: std::collections::HashMap<Sort, u32>,
     epsilon: Rat,
@@ -278,8 +296,10 @@ impl<'a, 'w> Engine<'a, 'w> {
             marks: Vec::new(),
             preferred: Vec::new(),
             attempts: 0,
+            wishes: Vec::new(),
             agenda: Agenda::default(),
             tries: IdMap::default(),
+            patience: super::reals::Patience::default(),
             lemmas: Vec::new(),
             logical: true,
             unions: IdMap::default(),
@@ -291,6 +311,8 @@ impl<'a, 'w> Engine<'a, 'w> {
             text_operators: Vec::new(),
             instances: super::instances::Instances::default(),
             way: Way::default(),
+            recursion: super::rules::Recursion::default(),
+            inner: false,
             elements,
             epsilon: Rat::ONE,
         }
@@ -928,7 +950,9 @@ impl<'a, 'w> Engine<'a, 'w> {
     /// Performs merges and hands new equalities of numbers to the simplex.
     fn close(&mut self) -> Result<Option<Vec<Lit>>, Stop> {
         let conflict = self.graph.propagate();
-        self.budget.charge(1 + 4 * self.graph.merged.len())?;
+        let explained = std::mem::take(&mut self.graph.work);
+        self.budget
+            .charge(1 + 4 * self.graph.merged.len() + explained)?;
         if conflict.is_some() {
             return Ok(conflict);
         }
@@ -1208,6 +1232,8 @@ impl<'a, 'w> Engine<'a, 'w> {
             self.agenda
                 .restart(first.chain(attempts).chain(lemmas).chain(others));
             self.rounds += 1;
+            let wished = self.wishes.iter().filter_map(|w| w.as_slice().first());
+            let all: Vec<Lit> = assumed.iter().chain(wished).copied().collect();
             let mut sat = std::mem::take(&mut self.sat);
             let c0 = sat.conflicts;
             let limits = Limits {
@@ -1218,13 +1244,21 @@ impl<'a, 'w> Engine<'a, 'w> {
                 engine: self,
                 propagations: 0,
             };
-            let answer = sat.solve_guided_under(&assumed, limits, follower);
+            let answer = sat.solve_guided_under(&all, limits, follower);
             self.limits.1 = self.limits.1.saturating_sub(sat.conflicts - c0);
             let failed = sat.failed().to_vec();
             self.sat = sat;
             match answer? {
                 sat::Answer::Unsat => {
                     let named = |l: &Lit| failed.contains(l);
+                    // The one that has come least far has most left.
+                    let refuted = (self.wishes.iter_mut())
+                        .filter(|w| w.as_slice().first().is_some_and(named))
+                        .max_by_key(|w| w.len());
+                    if let Some(w) = refuted {
+                        w.next();
+                        continue;
+                    }
                     let core = (assumed.iter().enumerate())
                         .filter_map(|(i, l)| named(l).then_some(i))
                         .collect();
@@ -1279,6 +1313,10 @@ impl<'a, 'w> Engine<'a, 'w> {
                 return Ok(false);
             }
             self.lemmas.push(lemma);
+        }
+        for all in round.wishes {
+            let all: Result<Vec<Lit>, Stop> = all.into_iter().map(|e| self.literal(e)).collect();
+            self.wishes.push(all?.into_iter());
         }
         self.attempts = round.attempts.len();
         for e in round.prefer.into_iter().chain(round.attempts) {
@@ -1447,7 +1485,7 @@ impl<'a, 'w> Engine<'a, 'w> {
     }
 }
 
-fn incomplete() -> Stop {
+pub(super) fn incomplete() -> Stop {
     Stop(Unknown::Unsupported("incomplete combined reasoning".into()))
 }
 

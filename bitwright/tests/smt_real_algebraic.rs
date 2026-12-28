@@ -133,13 +133,25 @@ fn failed_reads_and_new_sat_epochs_do_not_reuse_names() -> Result<(), Error> {
 }
 
 #[test]
-fn unsupported_combinations_and_disabled_search_stay_open() -> Result<(), Error> {
+fn independent_cube_roots_are_found_together() -> Result<(), Error> {
+    let out = run(
+        "(set-logic QF_NRA) (declare-const x Real) (declare-const y Real)
+         (declare-const z Real) (assert (= (* x x x) 2)) (assert (= (* y y y) 3))
+         (push) (assert (= (* z z z) 5)) (check-sat)
+         (get-value ((< 1.25 x 1.26) (< 1.44 y 1.45) (< 1.70 z 1.71))) (pop)
+         (assert (= (* z z z) (* x y y y 67))) (check-sat) (get-value ((< 6.326 z 6.327)))",
+    )?;
+    assert_eq!(
+        out,
+        "sat\n(((< 1.25 x 1.26) true) ((< 1.44 y 1.45) true) ((< 1.70 z 1.71) true))\n\
+         sat\n(((< 6.326 z 6.327) true))\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn functions_of_irrational_numbers_stay_open() -> Result<(), Error> {
     for s in [
-        "(set-logic QF_NRA) (declare-const x Real) (declare-const y Real)
-         (declare-const z Real)
-         (assert (= (* x x x) 2)) (assert (= (* y y y) 3)) (assert (= (* z z z) 5))",
-        "(set-logic QF_NRA) (declare-const x Real) (declare-const y Real)
-         (assert (= (* x x x) 2)) (assert (= (* y y y) 67))",
         "(set-logic QF_UFNRA) (declare-const x Real) (declare-fun f (Real) Real)
          (assert (= (* x x x) 2)) (assert (= (f x) 1))",
         "(set-logic QF_NRA) (declare-const x Real)
@@ -148,16 +160,6 @@ fn unsupported_combinations_and_disabled_search_stay_open() -> Result<(), Error>
         let out = run(&format!("{s}(check-sat)(get-model)"))?;
         assert!(out.starts_with("unknown\n(error "), "{out}");
     }
-    let mut cfg = Config::default();
-    cfg.probes = 0;
-    let mut out = String::new();
-    smtlib::run(
-        &mut Context::new(),
-        &format!("{CUBE}(check-sat)"),
-        &cfg,
-        &mut out,
-    )?;
-    assert_eq!(out, "unknown\n");
     Ok(())
 }
 

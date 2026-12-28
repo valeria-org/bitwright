@@ -12,17 +12,28 @@
 //! lemmas ([`instances`]), chosen by what an assignment says of the terms there are
 //! ([`world`]), so a contradiction needs no other trust. A model counts only once each formula
 //! it relies on is proven in it ([`counterexample`]). Functions with a definition need neither
-//! ([`define`]).
+//! ([`define`]). One given by recursion is in a model what the formula says, and other claims
+//! about it follow by induction ([`rules`]).
 //!
-//! Where only linear arithmetic stands between the quantifiers, two players ([`player`])
-//! choose the values of `exists` and `forall` in turn ([`game`]). Who loses learns from the
-//! position, without the other's choices ([`project`]).
+//! Where only arithmetic stands between the quantifiers, two players ([`player`]) choose the
+//! values of `exists` and `forall` in turn ([`game`]). Who loses learns from the position,
+//! without the other's choices ([`project`]).
+//!
+//! Products get lemmas from the values they have ([`numbers`]). If all variables are real, that
+//! is no more than a shortcut: whether comparisons of polynomials ([`poly`]) can hold together
+//! is decided by covering one coordinate after the other with intervals ([`cells`]), at points
+//! whose coordinates are exact, roots of polynomials included ([`place`], [`reals`]).
+
+// (Values are keys, and an irrational one refers to a point that is worked out further when
+// needed. That changes neither its hash nor what it is equal to.)
+#![allow(clippy::mutable_key_type)]
 
 mod agenda;
 mod arrays;
 #[cfg(test)]
 mod audit;
 mod big;
+mod cells;
 mod counterexample;
 mod data;
 mod define;
@@ -33,13 +44,17 @@ mod graph;
 mod instances;
 mod model;
 mod numbers;
+mod place;
 mod player;
+mod poly;
 mod print;
 mod project;
 mod quantifier;
 #[cfg(test)]
 mod quantifier_tests;
 mod read;
+mod reals;
+mod rules;
 mod simplex;
 mod simplify;
 mod sorts;
@@ -52,6 +67,7 @@ mod world;
 
 use super::Val;
 use crate::engine::Deadline;
+use crate::hash::IdMap;
 use crate::prove::Unknown;
 use crate::solve::{DecidedBy, Solver, Status};
 use crate::{BitVec, Context, Error, Expr};
@@ -69,6 +85,8 @@ const NEEDED: Way = Way {
     every: false,
     eager: false,
     defined: false,
+    ruled: false,
+    guessed: false,
 };
 
 /// How to go about a check with quantifiers.
@@ -118,8 +136,27 @@ const TRIES: [Plan; 6] = [
     Plan::Search(OWN, REST),
 ];
 
+/// Where functions are given by recursion, models of these come next, and once more before the
+/// last if there was any success with proofs by induction.
+const RULED: [Plan; 2] = ruled(false);
+
+/// The same with rules that are only a guess.
+const GUESSED: [Plan; 2] = ruled(true);
+
+const fn ruled(guessed: bool) -> [Plan; 2] {
+    let way = Way {
+        ruled: true,
+        guessed,
+        ..NEEDED
+    };
+    [Plan::Search(way, 2), Plan::Search(way, 16)]
+}
+
 /// Fractions between two numbers need no case for each: the game is best to the end.
 const FRACTIONS: [Plan; 1] = [Plan::Game(REST)];
+
+/// Roots can take the game long.
+const ROOTS: [Plan; 3] = [Plan::Game(4), TRIES[0], Plan::Game(REST)];
 
 /// With integers the game may have to tell many remainders apart.
 const INTEGERS: [Plan; 9] = [
@@ -319,7 +356,7 @@ impl Theory {
         let cfg = solver.config().prove;
         let work = cfg.max_propagations.min(trial.unwrap_or(u64::MAX));
         let whole = (hard, soft);
-        let plans: &[Plan] = if self.store.quantifiers.is_empty() {
+        let plans: &'static [Plan] = if self.store.quantifiers.is_empty() {
             // There is little to choose.
             &[Plan::Search(NEEDED, REST)]
         } else {
@@ -332,11 +369,38 @@ impl Theory {
                 None => &TRIES,
                 Some(game::Numbers::Fractions) => &FRACTIONS,
                 Some(game::Numbers::Integers) => &INTEGERS,
+                Some(game::Numbers::Roots) => &ROOTS,
             }
         };
         let (mut used, mut conflicts) = (0, 0);
         let mut outcome = Err(Stop(Unknown::Unsupported("nothing tried".into())));
-        let mut plans = plans.iter();
+        let mut guessed = Vec::new();
+        // Many a contradiction needs no model of recursive functions, and little time.
+        let ruled: &'static [Plan] = if self.store.quantifiers.is_empty() {
+            &[]
+        } else {
+            let mut parts = read::Parts {
+                cx,
+                t: self.terms(),
+            };
+            let roots: Vec<Expr> = whole.0.iter().chain(&whole.1).copied().collect();
+            if parts.recursive(&roots) {
+                &RULED
+            } else {
+                guessed = parts.guessed(&whole.0)?;
+                if guessed.is_empty() { &[] } else { &GUESSED }
+            }
+        };
+        let ordered = |plans: &'static [Plan]| {
+            let (short, long) = ruled.split_at(ruled.len() / 2);
+            let (first, rest) = plans.split_at(1);
+            let (rest, last) = rest.split_at(rest.len().saturating_sub(1));
+            let begin = first.iter().chain(short).chain(rest);
+            begin.chain(long).chain(last)
+        };
+        let mut plans = ordered(plans);
+        // Whether another turn for recursion is worth its time.
+        let mut more_ruled = true;
         while let Some(&plan) = plans.next() {
             let left = work - used;
             let (Plan::Search(_, share) | Plan::Game(share)) = plan;
@@ -348,6 +412,7 @@ impl Theory {
                     let (hard, soft) = &whole;
                     self.play(cx, hard, soft, &mut budget, &mut limits.1)
                 }
+                Plan::Search(way, _) if way.ruled && !more_ruled => continue,
                 Plan::Search(way, _) => {
                     let mut defined = None;
                     if way.defined {
@@ -358,21 +423,29 @@ impl Theory {
                         }
                         defined = Some((hard, soft));
                     }
+                    if way.guessed {
+                        let hard = whole.0.iter().chain(&guessed).copied().collect();
+                        defined = Some((hard, whole.1.clone()));
+                    }
                     let (hard, soft) = defined.as_ref().unwrap_or(&whole);
                     let words = &self.words;
                     let (store, sorts) = (&mut self.store, &mut self.sorts);
                     let mut engine = engine::Engine::new(cx, store, sorts, words, budget, limits);
                     engine.way = way;
                     let outcome = engine.solve(hard, soft);
+                    more_ruled &= !way.ruled || engine.recursion.helped();
                     (budget, limits) = (engine.budget, engine.limits);
-                    outcome
+                    match outcome {
+                        Ok(engine::Outcome::Unsat(_)) if way.guessed => Err(engine::incomplete()),
+                        outcome => outcome,
+                    }
                 }
             };
             if matches!(
                 (plan, &outcome),
                 (Plan::Game(_), Err(Stop(Unknown::Unsupported(_))))
             ) {
-                plans = TRIES.iter();
+                plans = ordered(&TRIES);
             }
             used += budget.used;
             conflicts = cfg.max_conflicts.saturating_sub(limits.1);
@@ -484,56 +557,115 @@ impl Theory {
         model: &model::Model,
         out: &mut String,
     ) -> Result<(), Error> {
+        let mut all: Vec<(String, Vec<u32>)> = Vec::new();
+        let mut places: IdMap<u32, usize> = IdMap::default();
         for name in self.function_journal.clone() {
-            let f = self.functions[&name];
-            let (params, result) = {
-                let declared = &self.store.functions[f as usize];
-                (declared.params.clone(), declared.result)
-            };
-            let _ = write!(out, "\n  (define-fun {} (", quoted(&name));
-            for (i, &p) in params.iter().enumerate() {
-                let space = if i == 0 { "" } else { " " };
-                let _ = write!(out, "{space}(x{i} {})", self.sorts.text(p));
-            }
-            let _ = write!(out, ") {} ", self.sorts.text(result));
-            if let Some(body) = model.definition(f) {
-                let mut parts = read::Parts {
-                    cx,
-                    t: self.terms(),
-                };
-                let value = parts.in_model(body.value, model)?;
-                let names = (body.vars.iter().enumerate())
-                    .map(|(i, &v)| (v, format!("x{i}")))
-                    .collect();
-                out.push_str(&parts.print(value, &names, 0)?);
-                out.push(')');
-                continue;
-            }
-            let mut rows: Vec<_> = model.function(f).collect();
-            rows.sort_unstable();
-            for (args, v) in &rows {
-                out.push_str("(ite ");
-                if args.len() > 1 {
-                    out.push_str("(and ");
+            places.insert(self.functions[&name], all.len());
+            all.push(self.write_function(cx, model, &name)?);
+        }
+        // What a function rests on comes before it. (Rules do not lead back to it.)
+        let mut done = vec![false; all.len()];
+        let mut stack: Vec<usize> = (0..all.len()).rev().collect();
+        while let Some(&i) = stack.last() {
+            let (text, uses) = &all[i];
+            let mut others = uses.iter().filter_map(|f| places.get(f)).copied();
+            match others.find(|&k| k != i && !done[k] && !done[i]) {
+                Some(k) => stack.push(k),
+                None => {
+                    if !std::mem::replace(&mut done[i], true) {
+                        out.push_str(text);
+                    }
+                    stack.pop();
                 }
-                for (i, (a, &p)) in args.iter().zip(&params).enumerate() {
-                    let space = if i == 0 { "" } else { " " };
-                    let _ = write!(out, "{space}(= x{i} ");
-                    model::write(&self.sorts, p, a, out);
-                    out.push(')');
-                }
-                if args.len() > 1 {
-                    out.push(')');
-                }
-                out.push(' ');
-                model::write(&self.sorts, result, v, out);
-                out.push(' ');
             }
-            let rest = model.otherwise(&self.sorts, f, result)?;
-            model::write(&self.sorts, result, &rest, out);
-            out.push_str(&")".repeat(rows.len() + 1));
         }
         Ok(())
+    }
+
+    /// The definition of a function in a model, and the functions in that.
+    fn write_function(
+        &mut self,
+        cx: &mut Context,
+        model: &model::Model,
+        name: &str,
+    ) -> Result<(String, Vec<u32>), Error> {
+        let f = self.functions[name];
+        let (params, result) = {
+            let declared = &self.store.functions[f as usize];
+            (declared.params.clone(), declared.result)
+        };
+        let rule = model.rule(f).cloned();
+        let recursive = rule.as_ref().is_some_and(|r| r.falls.is_some());
+        let define = if recursive {
+            "define-fun-rec"
+        } else {
+            "define-fun"
+        };
+        let mut out = format!("\n  ({define} {} (", quoted(name));
+        for (i, &p) in params.iter().enumerate() {
+            let space = if i == 0 { "" } else { " " };
+            let _ = write!(out, "{space}(x{i} {})", self.sorts.text(p));
+        }
+        let _ = write!(out, ") {} ", self.sorts.text(result));
+        let mut uses = Vec::new();
+        let mut written = |s: &mut Self, cx: &mut Context, vars: &[terms::Id], t| {
+            let mut parts = read::Parts { cx, t: s.terms() };
+            let t = parts.in_model(t, model)?;
+            for i in quantifier::reach(&parts, [simplify::Item::Term(t)]) {
+                if let simplify::Item::Term(t) = i
+                    && let Op::Apply(f) = parts.t.store.get(t).op
+                {
+                    uses.push(f);
+                }
+            }
+            let names = (vars.iter().enumerate())
+                .map(|(i, &v)| (v, format!("x{i}")))
+                .collect();
+            parts.print(t, &names, 0)
+        };
+        let mut rows: Vec<(Vec<model::Value>, model::Value)> = Vec::new();
+        if let Some(body) = model.definition(f) {
+            out.push_str(&written(self, cx, &body.vars, body.value)?);
+            out.push(')');
+            return Ok((out, uses));
+        } else if let Some(rule) = &rule {
+            let mut when = cx.bool(true)?;
+            for &e in &rule.when {
+                when = cx.bin(crate::BinOp::And, when, e)?;
+            }
+            let when = self.store.word(when, Sort::Bool);
+            for t in [when, rule.value] {
+                let text = written(self, cx, &rule.vars, t)?;
+                let _ = write!(out, "{}{text} ", if t == when { "(ite " } else { "" });
+            }
+            rows.extend(model.beside(f, cx, &self.store, &self.sorts));
+        } else {
+            rows.extend(model.function(f).map(|(k, v)| (k.clone(), v.clone())));
+        }
+        rows.sort_unstable();
+        for (args, v) in &rows {
+            out.push_str("(ite ");
+            if args.len() > 1 {
+                out.push_str("(and ");
+            }
+            for (i, (a, &p)) in args.iter().zip(&params).enumerate() {
+                let space = if i == 0 { "" } else { " " };
+                let _ = write!(out, "{space}(= x{i} ");
+                model::write(&self.sorts, p, a, &mut out);
+                out.push(')');
+            }
+            if args.len() > 1 {
+                out.push(')');
+            }
+            out.push(' ');
+            model::write(&self.sorts, result, v, &mut out);
+            out.push(' ');
+        }
+        let rest = model.otherwise(&self.sorts, f, result)?;
+        model::write(&self.sorts, result, &rest, &mut out);
+        let open = rows.len() + usize::from(rule.is_some());
+        out.push_str(&")".repeat(open + 1));
+        Ok((out, uses))
     }
 }
 

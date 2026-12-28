@@ -207,6 +207,11 @@ fn combine(
     out
 }
 
+/// How many words numbers take of so many bits.
+fn words(bits: u32) -> usize {
+    1 + bits as usize / 64
+}
+
 impl Simplex {
     pub(super) fn add_var(&mut self, int: bool) -> u32 {
         self.vars.push(Var {
@@ -436,7 +441,7 @@ impl Simplex {
         let d = target.sub(&self.vars[v as usize].value);
         self.vars[v as usize].value = target;
         let uses = self.take_uses(v);
-        let done = budget.charge(uses.len() + 1);
+        let done = budget.charge((uses.len() + 1) * words(d.a.bits()));
         for &r in &uses {
             let row = &self.rows[r as usize];
             let c = row.factor(v).expect("current use");
@@ -480,10 +485,11 @@ impl Simplex {
             let row = &mut self.rows[s as usize];
             let at = row.terms.binary_search_by_key(&v, |t| t.0);
             let c = row.terms.remove(at.expect("current use")).1;
-            done = done.and(budget.charge(row.terms.len() + pivot.len()));
             let vars = &mut self.vars;
             let common = c.gcd(&size);
             let (j, k) = (size.exact(&common), c.exact(&common));
+            let long = words(j.bits().max(k.bits()).max(row.size.bits()));
+            done = done.and(budget.charge((row.terms.len() + pivot.len()) * long));
             row.terms = combine(&row.terms, &j, &pivot, &k, |u| {
                 vars[u as usize].uses.push(s);
             });
@@ -492,6 +498,29 @@ impl Simplex {
         }
         self.rows[r as usize].terms = pivot;
         done
+    }
+
+    /// Whether the bounds leave no other values for `u` and `v` than some with `u = k * v`, which
+    /// is so for those they have.
+    pub(super) fn is_multiple(&self, u: u32, k: &Rat, v: u32) -> bool {
+        let mut rest: Vec<(u32, Rat)> = Vec::new();
+        for (x, c) in [(u, Rat::ONE), (v, k.neg())] {
+            match self.vars[x as usize].row {
+                NONE | ASLEEP => rest.push((x, c)),
+                r => {
+                    let row = &self.rows[r as usize];
+                    let terms = row.terms.iter();
+                    rest.extend(terms.map(|(t, k)| (*t, row.rate(k).mul(&c))));
+                }
+            }
+        }
+        rest.sort_unstable_by_key(|t| t.0);
+        (rest.chunk_by(|a, b| a.0 == b.0)).all(|same| {
+            self.is_fixed(same[0].0)
+                || (same.iter())
+                    .fold(Rat::ZERO, |sum, t| sum.add(&t.1))
+                    .is_zero()
+        })
     }
 
     /// Finds values within all bounds, or the bounds that rule them out.

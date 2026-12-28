@@ -111,6 +111,12 @@ impl Parts<'_> {
         Ok(out)
     }
 
+    /// Functions of just these variables that a formula gives a value, with that.
+    pub(super) fn heads(&mut self, e: Expr, vars: &[Id]) -> Result<Vec<(u32, Body)>, Error> {
+        let all = self.equations(e, vars)?;
+        Ok(all.into_iter().map(|e| (e.function, e.body)).collect())
+    }
+
     /// The functions a term mentions, in quantifiers as well.
     fn functions_in(&self, t: Id) -> IdSet<u32> {
         let mut out: IdSet<u32> = IdSet::default();

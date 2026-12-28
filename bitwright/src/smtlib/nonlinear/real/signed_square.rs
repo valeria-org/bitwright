@@ -153,13 +153,10 @@ impl Relaxation<true> {
         work: &mut Work<'_>,
         cap: usize,
     ) -> std::result::Result<(), Unknown> {
-        if !(2..=64).contains(&rows.len())
-            || self.atoms.len() > 256
-            || work.limit.saturating_sub(work.propagations) < 8192
-        {
+        if !(2..=64).contains(&rows.len()) || self.atoms.len() > 256 || work.room() < 8192 {
             return Ok(());
         }
-        let extended = work.limit.saturating_sub(work.propagations) >= 16_384;
+        let extended = work.room() >= 16_384;
         let mut known = IdMap::default();
         let mut record = |j, c: Coordinate| {
             // A second representation with an ambiguous sign must not

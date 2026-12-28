@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.62.0
+
+- Decide products of real variables, in quantified and in quantifier-free formulas and in mixtures with other theories. `NRA` is decided as a game, like `LRA`. Solutions can be irrational. `get-value` and `get-model` print them as roots of polynomials, such as `(root-obj (+ (^ x 2) (- 2)) 2)` for the square root of two. See [Irrational values](book/src/smtlib.md#irrational-values).
+- Find models of functions given by recursion. A formula such as `(forall ((i Int)) (=> (> i 0) (= (f i) (* 2 (f (- i 1))))))` becomes the definition of `f`, other claims about `f` are proven by induction, and `get-model` prints a `define-fun-rec`. If a script only lists values of a function, the solver tries a rule that fits them. Such scripts used to run until the limit. See [Recursive functions](book/src/smtlib.md#recursive-functions).
+- Use both engines for `QF_NRA` and `QF_UFNRA` by turns. Each solves scripts that the other does not. An answer `unknown` can take a few seconds longer.
+- Go through the values of the variables of a quantified formula one by one if the formula itself says that there are few.
+- Count long numbers and explanations of equalities as work, so that limits hold for them too.
+
 ## 0.61.0
 
 - **Fix false `unsat` answers of 0.60.0.** In scripts with quantifiers, a formula about all integers below `to_real`, such as `(forall ((x Int)) (= (f (to_real x)) 0.0))`, was also applied to real terms that are no integers. This affects mixed `Int` and `Real` scripts with functions, arrays, datatypes or products of variables. Rerun such checks if 0.60.0 answered `unsat`.

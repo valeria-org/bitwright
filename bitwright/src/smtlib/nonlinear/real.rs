@@ -148,7 +148,7 @@ impl Range {
                     || waiting.is_empty()
                     || waiting.len() > 128
                     || waiting.capacity() > 256
-                    || work.limit.saturating_sub(work.propagations) < 4096
+                    || work.room() < 4096
                 {
                     break;
                 }
@@ -310,7 +310,7 @@ impl Range {
             && !facts.bounds.is_empty()
             && (!pending.is_empty() || !domains.is_empty())
             && domains.len() < 8
-            && work.limit.saturating_sub(work.propagations) >= 65_536
+            && work.room() >= 65_536
         {
             // Project unconditional enclosures through the product DAG.
             // Ignore missing endpoints and retain every boundary value,

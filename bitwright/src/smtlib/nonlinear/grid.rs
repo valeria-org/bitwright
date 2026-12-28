@@ -237,7 +237,7 @@ pub(super) fn witness(
 ) -> Option<Vec<Number>> {
     let cfg = solver.config().clone();
     if cfg.probes == 0
-        || work.limit != u64::MAX
+        || !work.unlimited
         || work.expired()
         || live.len() > 640
         || active.len() > 512

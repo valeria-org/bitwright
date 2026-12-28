@@ -147,9 +147,7 @@ fn cubic_witnesses_survive_a_cancelling_factor() -> Result<(), Error> {
 }
 
 #[test]
-fn sampling_cancellation_and_arithmetic_overflow_are_not_proofs() -> Result<(), Error> {
-    // All of these have real solutions. The seventh root is outside
-    // the supported cubic and quintic pairings with a square root.
+fn seventh_roots_and_large_numbers_have_solutions() -> Result<(), Error> {
     for body in [
         "(assert (= (* y y y y y y y) 3))",
         "(assert (= (* (- (* x x) 2) y) 0)) (assert (= (* y y y y y y y) 3))",
@@ -159,13 +157,13 @@ fn sampling_cancellation_and_arithmetic_overflow_are_not_proofs() -> Result<(), 
          (declare-const b3 Bool)(declare-const b4 Bool)(assert (or b1 b2 b3 b4))",
     ] {
         let out = run(&format!("{ROOT} {body} (check-sat)"), &Config::default())?;
-        assert_eq!(out, "unknown\n", "{body}");
+        assert_eq!(out, "sat\n", "{body}");
     }
     Ok(())
 }
 
 #[test]
-fn no_refutation_after_budgeted_root_prefixes() -> Result<(), Error> {
+fn the_last_of_many_choices_of_a_root_is_found() -> Result<(), Error> {
     // Only the very last sign vector satisfies the strict bound.
     let mut input = String::from("(set-logic QF_NRA)");
     for x in ["a", "b", "c", "d", "e", "f"] {
@@ -177,7 +175,7 @@ fn no_refutation_after_budgeted_root_prefixes() -> Result<(), Error> {
     for probes in [0, 1] {
         let mut cfg = Config::default();
         cfg.probes = probes;
-        assert_eq!(run(&input, &cfg)?, "unknown\n");
+        assert_eq!(run(&input, &cfg)?, "sat\n");
     }
     assert_eq!(run(&input, &Config::default())?, "sat\n");
     Ok(())
@@ -301,7 +299,7 @@ fn forced_refutations_retain_the_original_core_and_hide_the_model() -> Result<()
 }
 
 #[test]
-fn search_size_limits_do_not_exclude_a_real_solution() -> Result<(), Error> {
+fn many_variables_and_comparisons_do_not_exclude_a_real_solution() -> Result<(), Error> {
     let names: Vec<_> = (0..16).map(|i| format!("a{i}")).collect();
     let mut axes = names
         .iter()
@@ -317,7 +315,7 @@ fn search_size_limits_do_not_exclude_a_real_solution() -> Result<(), Error> {
         .collect::<String>();
     for extra in [axes, variables, roots, atoms] {
         let out = run(&format!("{ROOT} {extra} (check-sat)"), &Config::default())?;
-        assert_eq!(out, "unknown\n");
+        assert_eq!(out, "sat\n");
     }
     Ok(())
 }
@@ -346,7 +344,7 @@ fn one_failed_evaluation_or_zero_coefficient_does_not_close_the_other_sign() -> 
         assert_eq!(
             out,
             format!(
-                "unknown\nsat\nunknown\nsat\n\
+                "sat\nsat\nsat\nsat\n\
                  (((= ({op} x 1) 0) true) ((= (* z z) 2) true) ((= (* y y y) 3) true))\nsat\n"
             ),
             "{op}"

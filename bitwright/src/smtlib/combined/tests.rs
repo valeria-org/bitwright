@@ -224,7 +224,7 @@ fn sorts_that_look_alike_are_told_apart() {
     let factor = format!(
         "{LIST} {x} (assert (= (* x y) (+ 1.0 3.0))) (assert (< (div k 5) (+ m n))) (check-sat)"
     );
-    // No fraction is whole when squared, and no value of `y` suits the first side.
+    // No fraction is whole when squared, and only a root will do for `y` in the last.
     let whole = format!(
         "{LIST} {x} (assert (is_int (* x x))) (assert (> x 0.0)) (assert (not (= x 3.0)))
          (check-sat)"
@@ -237,7 +237,7 @@ fn sorts_that_look_alike_are_told_apart() {
         (&left, "sat"),
         (&factor, "sat"),
         (&whole, "sat"),
-        (&side, "sat unknown"),
+        (&side, "sat sat"),
     ]);
     // The index has a part of another theory inside, and nothing else mentions it.
     all(&[(
@@ -321,6 +321,25 @@ fn quantifiers_answer_only_what_follows() {
             "(declare-const x Int) (declare-fun f (Int) Int)
              (assert (forall ((y Int)) (> (f y) y))) (assert (= (* 2 x) 7)) (check-sat)",
             "unsat",
+        ),
+    ]);
+}
+
+#[test]
+fn integers_on_curves_are_whole() {
+    all(&[
+        // Real numbers would do.
+        (
+            "(declare-const x Int) (assert (< 2401 (* x x x x))) (assert (<= (* x x) (* 7 x)))
+             (check-sat)",
+            "unsat",
+        ),
+        (
+            "(declare-const x Int) (declare-const y Int) (declare-const u Real)
+             (assert (= (* x x) (+ (* 2 y y) 1))) (assert (< 3 x)) (assert (< x 18))
+             (assert (= (* u u) (to_real x))) (assert (> u 0.0)) (check-sat)
+             (get-value (x (* y y) (< 4.12 u 4.13)))",
+            "sat ((x 17) ((* y y) 144) ((< 4.12 u 4.13) true))",
         ),
     ]);
 }

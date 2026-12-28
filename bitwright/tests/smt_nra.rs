@@ -981,3 +981,27 @@ fn nonnegative_grids_find_coupled_real_products() -> Result<(), Error> {
     );
     Ok(())
 }
+
+#[test]
+fn a_turn_with_a_limit_goes_through_the_same_stages_as_a_check_without_one() -> Result<(), Error> {
+    // The first engine finds these at once. If a stage took the limit of its turn for one of the
+    // check, the other engine would have to find them.
+    for body in [
+        "(assert (>= (+ d a) (+ b b c))) (assert (> d a))
+         (assert (= (+ b (* b b)) (+ (* d c c) (* c a) (* a b a) 1)))",
+        "(assert (> (+ (* a d) a a 1) a)) (assert (>= b (+ (* d d) d (* d c) 1)))
+         (assert (= (+ (* a c) (* a b) a 3) (+ (* d d c) (* a a c) b 4)))",
+        "(assert (= (+ b (* c d) 3) (* a d))) (assert (> (+ b (* a c) 2) (+ (* b c) d)))
+         (assert (>= d (+ (* c a c) 2)))
+         (assert (>= (+ (* a a c) (* d a a) a 4) (+ c (* a b a))))",
+    ] {
+        let out = run(&format!(
+            "(set-logic QF_NRA) (declare-const a Real) (declare-const b Real)
+             (declare-const c Real) (declare-const d Real)
+             (assert (and (>= a 0) (>= b 0) (>= c 0) (>= d 0))) {body}
+             (check-sat) (get-info :decided-by)"
+        ))?;
+        assert_eq!(out, "sat\n(:decided-by \"RealProducts\")\n", "{body}");
+    }
+    Ok(())
+}

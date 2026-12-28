@@ -18,7 +18,7 @@ impl Search<'_, '_> {
             return Ok(false);
         }
         let probes = self.question.solver.config().probes.min(4) as usize;
-        let budget = (work.limit.saturating_sub(work.propagations) / 16).min(240_000) as usize;
+        let budget = (work.room() / 16).min(240_000) as usize;
         let mut fuel = (budget / (2 * self.cost)).min(256 * probes);
         // Try small integers and their reciprocals first. These sets
         // are subsets of the ordinary seeds for each coordinate.

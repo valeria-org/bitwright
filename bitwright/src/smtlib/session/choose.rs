@@ -295,6 +295,8 @@ pub(super) struct Choice {
     detours: u32,
     /// The work this engine may spend on a check.
     pub(super) trial: Option<u64>,
+    /// The combined engine has a turn for products of reals.
+    curves: bool,
 }
 
 impl Session<'_> {
@@ -421,11 +423,13 @@ impl Session<'_> {
                 *ticks = ticks.saturating_sub(clock.now_ticks().saturating_sub(started));
             }
             let failed = std::mem::replace(&mut self.summary, before);
+            self.choice.curves = self.returns();
             let again = match self.change(Engine::Combined) {
                 Ok(()) => self.execute(sx, id),
                 Err(e) => Err(e),
             };
             self.limit = full;
+            self.choice.curves = false;
             if again.is_ok() && !unknown(&again) {
                 said = again;
                 self.choice.detours += 1;
@@ -438,6 +442,17 @@ impl Session<'_> {
                 self.summary = failed;
                 self.change(from)?;
                 self.choice.why = why.map(|why| why.to_string().replace('"', "\"\""));
+                if self.choice.trial.is_some() && self.returns() {
+                    self.choice.trial = None;
+                    self.choice.why = None;
+                    let full = self.limit;
+                    if let (Some((clock, ticks)), Some(started)) = (&mut self.limit, started) {
+                        *ticks = ticks.saturating_sub(clock.now_ticks().saturating_sub(started));
+                    }
+                    self.summary = before;
+                    said = self.execute(sx, id);
+                    self.limit = full;
+                }
             }
         }
         // What is not known to the engine could rule the model out.
@@ -483,6 +498,9 @@ impl Session<'_> {
                 let size: usize = self.choice.log.iter().map(String::len).sum();
                 Some((TRIAL / 16 + 256 * size as u64).min(4 * TRIAL))
             }
+            // Good at guesses and at identities. The other engine knows roots.
+            (_, Engine::Of("QF_NRA" | "QF_UFNRA")) => Some(TRIAL / 2),
+            (_, Engine::Combined) if self.choice.curves => Some(8 * TRIAL),
             // A script that names its logic had its answer, if not the one it wanted.
             (Mode::Named, Engine::Combined) => Some(TRIAL),
             _ => None,
@@ -509,6 +527,7 @@ impl Session<'_> {
         };
         match (self.choice.mode, self.reason()) {
             (Mode::Open, Some(Unknown::Unsupported(_))) => true,
+            (_, Some(Unknown::Budget { .. } | Unknown::Unsupported(_))) if self.returns() => true,
             (Mode::Open, Some(Unknown::Budget { .. })) => {
                 let most = self.solver.config().prove.max_propagations;
                 self.choice.trial.is_some_and(|trial| trial < most)
@@ -516,6 +535,11 @@ impl Session<'_> {
             (Mode::Named, Some(Unknown::Unsupported(why))) => arithmetic::says_too_large(&why),
             _ => false,
         }
+    }
+
+    /// Whether the engine goes on after the combined one had its turn.
+    fn returns(&self) -> bool {
+        matches!(self.choice.engine, Engine::Of("QF_NRA" | "QF_UFNRA"))
     }
 
     /// Whether another engine may do better with a command that failed.

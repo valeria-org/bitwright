@@ -2,6 +2,8 @@
 //! they live in sessions. The steps are tested one by one in [`super::audit`].
 
 use super::tests::{all, answers};
+use crate::Context;
+use crate::solve::Config;
 
 #[test]
 fn instances_come_from_the_terms_there_are() {
@@ -384,4 +386,147 @@ fn what_is_not_decided_is_unknown() {
         out.split_whitespace().collect::<Vec<_>>(),
         ["unknown", "unsat"]
     );
+}
+
+#[test]
+fn games_over_products_are_decided() {
+    all(&[
+        (
+            "(declare-const m Real) (declare-const b Real) (declare-const e Real)
+             (assert (forall ((t Real)) (exists ((s Real))
+               (or (< t 0.0) (and (<= s t) (> s e)) (<= (* t t) (* b m))))))
+             (assert (and (> e 0.0) (> b 0.0))) (check-sat)
+             (assert (< m 0.0)) (check-sat)",
+            "sat unsat",
+        ),
+        // Every cubic has a root, but not every square is one of a real number.
+        (
+            "(assert (forall ((a Real) (b Real)) (exists ((x Real))
+               (= (+ (* x x x) (* a x) b) 0.0)))) (check-sat)
+             (assert (forall ((a Real)) (exists ((x Real)) (= (* x x) a)))) (check-sat)",
+            "sat unsat",
+        ),
+        // Where the numbers next to a point matter: a discriminant of zero.
+        (
+            "(declare-const b Real) (declare-const c Real)
+             (assert (forall ((x Real)) (>= (+ (* x x) (* b x) c) 0.0)))
+             (assert (exists ((x Real)) (= (+ (* x x) (* b x) c) 0.0)))
+             (check-sat) (push) (assert (not (= (* b b) (* 4.0 c)))) (check-sat) (pop)
+             (assert (= b 6.0)) (check-sat) (get-value (c))",
+            "sat unsat sat ((c 9.0))",
+        ),
+        // Dividing by zero is a function of what is divided.
+        (
+            "(declare-const a Real) (declare-const b Real)
+             (assert (forall ((x Real)) (=> (> (* x x) a) (< (/ x b) (* x x)))))
+             (assert (= b 0.0)) (assert (> a 1.0)) (check-sat)
+             (assert (> (/ 2.0 b) 4.0)) (assert (< a 4.0)) (check-sat)",
+            "sat unsat",
+        ),
+    ]);
+}
+
+#[test]
+fn a_constant_can_have_to_be_a_root() {
+    assert_eq!(
+        answers(
+            "(set-logic NRA) (declare-const x Real) (assert (>= x 0.0))
+             (assert (forall ((y Real)) (=> (> y x) (> (* y y) 2.0))))
+             (assert (forall ((y Real)) (=> (and (<= 0.0 y) (< y x)) (< (* y y) 2.0))))
+             (check-sat) (get-value (x (* x x) (< 1.414 x 1.415)))
+             (assert (< (* x x x) 2.8)) (check-sat)"
+        ),
+        "sat ((x (root-obj (+ (^ x 2) (- 2)) 2)) ((* x x) 2.0) ((< 1.414 x 1.415) true)) unsat"
+    );
+}
+
+/// With as much work as a few of the plans take.
+fn limited(script: &str) -> String {
+    let limit = crate::prove::Config::default().with_max_propagations(1 << 25);
+    let cfg = Config::default().with_prove(limit);
+    let mut out = String::new();
+    crate::smtlib::run(&mut Context::new(), script, &cfg, &mut out).unwrap();
+    out
+}
+
+/// Powers of two, and what is known of them.
+const POWERS: &str = "(set-logic UFNIA) (declare-fun f (Int) Int) (assert (= (f 0) 1))
+    (assert (forall ((i Int)) (=> (> i 0) (= (f i) (* 2 (f (- i 1)))))))";
+
+#[test]
+fn functions_given_by_recursion_have_models() {
+    assert_eq!(
+        answers(&format!(
+            "{POWERS} (declare-fun g (Int Int) Int)
+             (assert (forall ((i Int) (a Int)) (=> (> i 0)
+               (= (g i a) (+ (g (- i 1) (div a 2)) (* (f (- i 1)) (mod a 2)))))))
+             (declare-const k Int) (assert (> k 2)) (assert (> (f k) 20)) (assert (= (g 0 0) 0))
+             (check-sat) (get-value ((f 3) (g 3 2) (= (f k) (* 2 (f (- k 1))))))"
+        )),
+        "sat (((f 3) 8) ((g 3 2) 2) ((= (f k) (* 2 (f (- k 1)))) true))"
+    );
+    let model = answers(&format!("{POWERS} (check-sat) (get-model)"));
+    assert!(
+        model.contains(
+            "(define-fun-rec f ((x0 Int)) Int (ite (not (<= x0 0)) (* 2 (f (+ x0 (- 1))))"
+        ),
+        "{model}"
+    );
+    // What a function rests on comes first, whichever was declared first.
+    let model = answers(
+        "(set-logic UFNIA) (declare-fun sum (Int) Int) (declare-fun one (Int) Int) (assert (= (sum 0) 0))
+         (assert (forall ((i Int)) (=> (> i 0) (= (one i) (one (- i 1))))))
+         (assert (forall ((i Int)) (=> (> i 0) (= (sum i) (+ (sum (- i 1)) (one i))))))
+         (assert (= (sum 3) 6)) (check-sat) (get-model)",
+    );
+    let place = |f| model.find(&format!("define-fun-rec {f}"));
+    assert!(
+        place("one").is_some() && place("one") < place("sum"),
+        "{model}"
+    );
+}
+
+#[test]
+fn claims_about_recursive_functions_follow_by_induction() {
+    // No instances ever show these, but no model has to go through all numbers either.
+    let claims = [
+        "(forall ((k Int)) (=> (>= k 0) (>= (f k) 1)))",
+        "(forall ((i Int) (j Int)) (=> (and (>= i 0) (< i j)) (< (f i) (f j))))",
+        "(forall ((k Int)) (=> (>= k 0) (= (div k (f k)) 0)))",
+        "(forall ((k Int) (x Int)) (=> (>= k 1) (distinct (- (f k) 1) (* 2 x))))",
+        "(forall ((i Int) (j Int) (x Int))
+           (=> (and (>= i 0) (>= j 0) (>= x 0) (distinct (mod (* x (f i)) (f j)) 0)) (< i j)))",
+    ];
+    let all: String = claims.iter().map(|c| format!("(assert {c})")).collect();
+    assert_eq!(answers(&format!("{POWERS} {all} (check-sat)")), "sat");
+    // Some that hold for a while.
+    for no in [
+        "(<= (f k) 100)",
+        "(distinct (mod (f k) 7) 4)",
+        "(distinct (f k) 1267650600228229401496703205376)",
+    ] {
+        let out = limited(&format!(
+            "{POWERS} (assert (forall ((k Int)) (=> (>= k 0) {no}))) (check-sat)"
+        ));
+        assert!(!out.starts_with("sat"), "{no}: {out}");
+    }
+}
+
+#[test]
+fn values_can_suggest_a_rule() {
+    let values = |last: i32| {
+        format!(
+            "(set-logic UFNIA) (declare-fun f (Int) Int)
+             (assert (and (= (f 0) 1) (= (f 1) 2) (= (f 2) 4) (= (f 3) {last})))
+             (assert (forall ((i Int) (j Int)) (=> (and (<= 0 i) (< i j)) (< (f i) (f j)))))
+             (assert (forall ((i Int)) (=> (>= i 1) (= (mod (f i) 2) 0)))) (check-sat)"
+        )
+    };
+    let more = "(get-value ((f 10)))";
+    assert_eq!(answers(&(values(8) + more)), "sat (((f 10) 1024))");
+    // A guess is none that has to hold.
+    for other in [values(10), values(8) + "(assert (= (f 5) 40)) (check-sat)"] {
+        let out = limited(&other);
+        assert!(!out.contains("unsat"), "{other}: {out}");
+    }
 }

@@ -329,7 +329,7 @@ pub(super) fn refutes(
     {
         return Ok(false);
     }
-    let cap = ((work.limit.saturating_sub(work.propagations) / 16).min(CAP as u64)) as usize;
+    let cap = ((work.room() / 16).min(CAP as u64)) as usize;
     if cap < 4096 {
         return Ok(false);
     }

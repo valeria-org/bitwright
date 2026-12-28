@@ -428,7 +428,7 @@ pub(super) fn refutes(
     cap: usize,
     remaining: &mut usize,
 ) -> Result<bool, Unknown> {
-    if work.limit.saturating_sub(work.propagations) < *remaining as u64 {
+    if work.room() < *remaining as u64 {
         *remaining = 0;
         return Ok(false);
     }

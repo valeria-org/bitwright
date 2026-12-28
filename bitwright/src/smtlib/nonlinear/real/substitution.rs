@@ -706,7 +706,7 @@ pub(super) fn refutes(
     }
     // Share one cap among all branches. Even a failed proof leaves
     // at least fifteen sixteenths of the caller's remaining allowance.
-    let cap = (work.limit.saturating_sub(work.propagations) / 16).min(CAP as u64) as usize;
+    let cap = (work.room() / 16).min(CAP as u64) as usize;
     if cap < 4096 {
         return Ok(false);
     }
@@ -747,7 +747,7 @@ pub(super) fn lifted_refutation(
     {
         return Ok(false);
     }
-    let cap = work.limit.saturating_sub(work.propagations).min(4_000_000) as usize;
+    let cap = work.room().min(4_000_000) as usize;
     if cap < 4096 {
         return Ok(false);
     }

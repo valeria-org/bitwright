@@ -53,6 +53,14 @@ pub(super) struct Game<'a, 'b, 'w> {
     last: u32,
     /// Values for everything, as the last player to move would have them.
     pub(super) position: Model,
+    /// Applications of functions, with the constant that stands for each.
+    applied: Vec<Applied>,
+}
+
+struct Applied {
+    function: u32,
+    args: Box<[Id]>,
+    name: Id,
 }
 
 /// The moves of `exists` have odd numbers, those of `forall` even ones.
@@ -65,6 +73,8 @@ fn mover(level: u32) -> usize {
 pub(super) enum Numbers {
     Fractions,
     Integers,
+    /// With products of variables.
+    Roots,
 }
 
 /// Decides formulas over linear arithmetic with quantifiers, as [`fits`] says they are.
@@ -95,6 +105,7 @@ pub(super) fn play(
             "quantifiers that cannot be put in front".into(),
         )));
     };
+    let whole = game.name_applications(whole)?;
     game.run(whole, &switches)
 }
 
@@ -102,7 +113,7 @@ pub(super) fn play(
 /// not know, and what its numbers are.
 pub(super) fn fits(p: &Parts<'_>, roots: &[Expr]) -> Option<Numbers> {
     let store = &*p.t.store;
-    let mut numbers = Numbers::Fractions;
+    let (mut integers, mut products) = (false, false);
     let mut roots: Vec<Item> = roots.iter().map(|e| Item::Expr(e.index())).collect();
     let mut seen: IdSet<u64> = IdSet::default();
     let mut inside: IdSet<u32> = IdSet::default();
@@ -114,9 +125,8 @@ pub(super) fn fits(p: &Parts<'_>, roots: &[Expr]) -> Option<Numbers> {
         let fine = match i {
             Item::Term(t) => {
                 let term = store.get(t);
-                if term.sort == Sort::Int {
-                    numbers = Numbers::Integers;
-                }
+                integers |= term.sort == Sort::Int;
+                products |= matches!(term.op, Op::Product | Op::Divide);
                 match term.op {
                     Op::Forall(q) => {
                         let q = &store.quantifiers[q as usize];
@@ -134,8 +144,13 @@ pub(super) fn fits(p: &Parts<'_>, roots: &[Expr]) -> Option<Numbers> {
                     Op::If(_) => term.sort.is_number(),
                     Op::Quotient => (store.as_number(term.args[1]))
                         .is_some_and(|k| k.is_int() && !k.is_zero() && !k.is_negative()),
-                    Op::Floor => true,
+                    Op::Floor | Op::Product | Op::Divide => true,
                     Op::Word(_) => term.sort == Sort::Bool,
+                    // (Only where the first move settles the arguments, which is not known yet.)
+                    Op::Apply(_) => {
+                        let mut args = term.args.iter().map(|&a| store.sort(a));
+                        term.sort.is_number() && args.all(Sort::is_number)
+                    }
                     _ => false,
                 }
             }
@@ -169,7 +184,12 @@ pub(super) fn fits(p: &Parts<'_>, roots: &[Expr]) -> Option<Numbers> {
         parts_of(p.cx, store, i, &mut parts);
         roots.extend(&parts);
     }
-    Some(numbers)
+    match (integers, products) {
+        (false, false) => Some(Numbers::Fractions),
+        (true, false) => Some(Numbers::Integers),
+        (false, true) => Some(Numbers::Roots),
+        (true, true) => None,
+    }
 }
 
 impl<'a, 'b, 'w> Game<'a, 'b, 'w> {
@@ -186,6 +206,7 @@ impl<'a, 'b, 'w> Game<'a, 'b, 'w> {
             levels: IdMap::default(),
             last: 1,
             position: Model::default(),
+            applied: Vec::new(),
         }
     }
 
@@ -322,6 +343,60 @@ impl<'a, 'b, 'w> Game<'a, 'b, 'w> {
         Ok((!left.iter().any(quantified)).then_some(new))
     }
 
+    /// Takes a constant for each application of a function to what the first move settles.
+    /// Where the arguments are the same, so are the constants.
+    fn name_applications(&mut self, whole: Expr) -> Result<Expr, Stop> {
+        let mut whole = whole;
+        loop {
+            // (Arguments come before what they are in.)
+            let all = reach(&self.p, [Item::Expr(whole.index())]);
+            let store = &*self.p.t.store;
+            let next = all.into_iter().find_map(|i| match i {
+                Item::Term(t) => match store.get(t).op {
+                    Op::Apply(f) => Some((t, f)),
+                    _ => None,
+                },
+                Item::Expr(_) => None,
+            });
+            let Some((t, function)) = next else { break };
+            let args = store.get(t).args.clone();
+            for &a in &args {
+                if self.level(Item::Term(a))? > 1 {
+                    return Err(Stop(Unknown::Unsupported(
+                        "a function of a quantified variable in a game".into(),
+                    )));
+                }
+            }
+            let name = self.p.t.store.witness(self.p.t.store.sort(t));
+            self.set_level(name, 1)?;
+            let none = Definitions::default();
+            whole =
+                Rewriter::substitution(self.p.again(), &none, None, &[(t, name)])?.expr(whole)?;
+            self.applied.push(Applied {
+                function,
+                args,
+                name,
+            });
+        }
+        for (i, x) in self.applied.iter().enumerate() {
+            for y in self.applied[..i]
+                .iter()
+                .filter(|y| y.function == x.function)
+            {
+                self.budget.charge(x.args.len() + 1)?;
+                let (cx, store) = (&mut *self.p.cx, &mut *self.p.t.store);
+                let mut any = store.plainly_same(cx, x.name, y.name)?;
+                for (&a, &b) in x.args.iter().zip(&y.args) {
+                    let same = store.plainly_same(cx, a, b)?;
+                    let apart = cx.un(UnOp::Not, same)?;
+                    any = cx.bin(BinOp::Or, any, apart)?;
+                }
+                whole = cx.bin(BinOp::And, whole, any)?;
+            }
+        }
+        Ok(whole)
+    }
+
     fn has_quantifier(&self, e: u32, has: &mut IdMap<u32, bool>) -> bool {
         let mut stack = vec![e];
         while let Some(&e) = stack.last() {
@@ -405,7 +480,7 @@ impl<'a, 'b, 'w> Game<'a, 'b, 'w> {
                         // (Terms and formulas have different numbers here.)
                         let new = matches!(
                             self.p.t.store.get(t).op,
-                            Op::If(_) | Op::Quotient | Op::Floor
+                            Op::If(_) | Op::Quotient | Op::Floor | Op::Divide
                         );
                         if new && self.known.insert(!t) {
                             let meaning = self.meaning(t)?;
@@ -429,6 +504,13 @@ impl<'a, 'b, 'w> Game<'a, 'b, 'w> {
             let x = store.plainly_same(cx, t, term.args[0])?;
             let y = store.plainly_same(cx, t, term.args[1])?;
             return Ok(cx.select(c, x, y)?);
+        }
+        if term.op == Op::Divide {
+            let (x, y) = (term.args[0], term.args[1]);
+            let zero = store.number(Rat::ZERO, Sort::Real);
+            let p = store.product(y, t, Sort::Real);
+            let (open, e) = (store.same(cx, y, zero)?, store.same(cx, p, x)?);
+            return Ok(cx.bin(BinOp::Or, open, e)?);
         }
         // 0 <= x - size * t < size
         let size = match term.op {
@@ -465,6 +547,13 @@ impl<'a, 'b, 'w> Game<'a, 'b, 'w> {
         Ok(!eval.expr(e)?.is_zero())
     }
 
+    /// The value of a term in the position.
+    pub(super) fn value(&self, t: Id) -> Result<Value, Stop> {
+        let store = &*self.p.t.store;
+        let mut eval = Evaluator::new(self.p.cx, store, self.p.t.sorts, &self.position);
+        Ok(eval.term(t)?)
+    }
+
     /// The number a term is in the position.
     pub(super) fn number(&self, t: Id) -> Result<Rat, Stop> {
         let store = &*self.p.t.store;
@@ -477,7 +566,7 @@ impl<'a, 'b, 'w> Game<'a, 'b, 'w> {
     fn moved(&mut self, player: usize) -> Result<(), Stop> {
         for (t, v) in self.players[player].numbers() {
             if matches!(self.p.t.store.get(t).op, Op::Variable(_) | Op::Witness(_)) {
-                self.position.set(t, Value::Number(v));
+                self.position.set(t, v);
             }
         }
         for level in 0..self.facts.len() {
@@ -534,7 +623,8 @@ impl<'a, 'b, 'w> Game<'a, 'b, 'w> {
                     if truth { l } else { !l }
                 })
                 .collect();
-            let sat = self.players[player].check(&assumed, self.conflicts, self.budget)?;
+            let store = &*self.p.t.store;
+            let sat = self.players[player].check(store, &assumed, self.conflicts, self.budget)?;
             if sat {
                 if level > self.last {
                     // With everything settled only one of them can be right.
@@ -601,7 +691,7 @@ impl<'a, 'b, 'w> Game<'a, 'b, 'w> {
             let fewer: Vec<Lit> = (assumed.iter().copied())
                 .filter(|l| core.contains(&l.0))
                 .collect();
-            if player.check(&fewer, self.conflicts, self.budget)? {
+            if player.check(self.p.t.store, &fewer, self.conflicts, self.budget)? {
                 return Err(super::counterexample::unsure());
             }
             let new: IdSet<u32> = failed(player);
@@ -693,8 +783,36 @@ impl<'a, 'b, 'w> Game<'a, 'b, 'w> {
         if loser == 0 {
             return Ok(Outcome::Unsat(core));
         }
+        for x in &self.applied {
+            let args: Result<Vec<Value>, Stop> = x.args.iter().map(|&a| self.value(a)).collect();
+            let v = self.value(x.name)?;
+            self.position.set_function(x.function, args?, v);
+        }
         Ok(Outcome::Sat(Box::new(std::mem::take(&mut self.position))))
     }
+}
+
+/// Whether a function is applied in a formula, also inside of its quantifiers.
+fn has_function(p: &Parts<'_>, e: Expr) -> bool {
+    let store = &*p.t.store;
+    let mut bodies: IdSet<u32> = IdSet::default();
+    let mut todo = vec![e];
+    while let Some(e) = todo.pop() {
+        for i in reach(p, [Item::Expr(e.index())]) {
+            let Item::Term(t) = i else { continue };
+            match store.get(t).op {
+                Op::Apply(_) => return true,
+                Op::Forall(q) => {
+                    let body = store.quantifiers[q as usize].body;
+                    if bodies.insert(body.index()) {
+                        todo.push(body);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Gives the quantified formulas that the truth of `roots` can depend on theirs in a model.
@@ -757,6 +875,10 @@ pub(super) fn settle(
                     Err(Error::Unsupported("an element among numbers".into()))
                 };
                 pairs.push((a, p.written(v, sort, none)?));
+            }
+            // (A game would choose its own values for functions.)
+            if has_function(&p, e) {
+                return Err(super::counterexample::unsure());
             }
             let none = Definitions::default();
             let closed = Rewriter::substitution(p.again(), &none, None, &pairs)?.expr(e)?;

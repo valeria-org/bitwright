@@ -251,7 +251,7 @@ impl Facts {
         {
             return Ok(None);
         }
-        let cap = (work.limit.saturating_sub(work.propagations) / 64).min(8192);
+        let cap = (work.room() / 64).min(8192);
         if cap <= (cost * 2) as u64 {
             return Ok(None);
         }
@@ -308,7 +308,7 @@ impl Facts {
         }
         // This is optional search. Reserve most of the remaining
         // propagation budget for the linear decision procedure.
-        let budget = (work.limit.saturating_sub(work.propagations) / 8).min(150_000) as usize;
+        let budget = (work.room() / 8).min(150_000) as usize;
         if cost > 4096 || budget / cost < 2 {
             return Ok(None);
         }
@@ -441,7 +441,7 @@ impl Search<'_, '_> {
             || self.values.len() > 128
             || self.question.rows.len() < 2
             || remaining <= self.axes.len()
-            || work.limit.saturating_sub(work.propagations) < 131_072
+            || work.room() < 131_072
         {
             return Ok(false);
         }

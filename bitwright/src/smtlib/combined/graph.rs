@@ -107,6 +107,8 @@ pub(super) struct Graph {
     /// Pairs merged since the caller last looked.
     pub(super) merged: Vec<(u32, u32)>,
     stamp: u32,
+    /// Work not yet charged.
+    pub(super) work: usize,
     seen: Vec<u32>,
     used: Vec<u32>,
 }
@@ -533,12 +535,14 @@ impl Graph {
             while self.seen[meet as usize] != done {
                 meet = self.nodes[meet as usize].edge.expect("one proof tree").0;
             }
+            self.work += climb.len();
             for &c in &climb {
                 self.seen[c as usize] = 0;
             }
             for start in [x, y] {
                 let mut at = start;
                 while at != meet {
+                    self.work += 1;
                     let (to, reason) = self.nodes[at as usize].edge.expect("below the meeting");
                     if self.used[at as usize] != done {
                         self.used[at as usize] = done;

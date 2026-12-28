@@ -123,6 +123,9 @@ impl Parts<'_> {
                     continue;
                 }
                 Value::Number(x) => store.number(x.clone(), sort),
+                Value::Real(_) => {
+                    return Err(Error::Unsupported("a root as a term".into()));
+                }
                 Value::Text(x) => store.add(Op::Letters(x.to_vec().into()), &[], sort),
                 Value::Element(k) => element(store, sort, *k)?,
                 Value::Word(..) => {

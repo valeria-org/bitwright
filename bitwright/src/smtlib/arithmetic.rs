@@ -540,6 +540,8 @@ pub(in crate::smtlib) struct Work<'a> {
     conflicts: u64,
     propagations: u64,
     limit: u64,
+    /// That of the check itself, of which this may be a shorter try.
+    whole: u64,
     /// The check has no limit of its own, though this try of it may.
     pub(in crate::smtlib) unlimited: bool,
     deadline: Option<Deadline<'a>>,
@@ -559,6 +561,7 @@ impl<'a> Work<'a> {
             conflicts: 0,
             propagations: 0,
             limit,
+            whole: limit,
             unlimited: limit == u64::MAX,
             deadline,
             incremental: false,
@@ -584,6 +587,12 @@ impl<'a> Work<'a> {
 
     pub(in crate::smtlib) fn expired(&self) -> bool {
         self.deadline.is_some_and(|d| d.clock.now_ticks() >= d.at)
+    }
+
+    /// What a stage can plan its share of. A try is to do the same as the check would, up to
+    /// where it gives up.
+    fn room(&self) -> u64 {
+        self.whole.saturating_sub(self.propagations)
     }
 
     fn budget(&self) -> Unknown {

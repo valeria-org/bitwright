@@ -5,14 +5,19 @@
 
 use super::Stop;
 use super::big::{Int, Rat};
+use super::cells::Cells;
 use super::game::Game;
 use super::model::Value;
+use super::place::Place;
+use super::poly::Poly;
 use super::quantifier::reach;
+use super::reals::{self, Reader, degree_in};
 use super::simplify::{Definitions, Item, Rewriter};
 use super::terms::{Atom, Id, Leaf, Op, Sort};
 use crate::expr::OpCode;
-use crate::hash::IdMap;
+use crate::hash::{IdMap, IdSet};
 use crate::{Expr, UnOp};
+use std::cmp::Ordering;
 
 /// A bound of a variable, with its value in the position.
 #[derive(Clone)]
@@ -48,6 +53,9 @@ impl Game<'_, '_, '_> {
         while let Some(t) = self.floor_of_variable(&s)? {
             self.name_floor(t, &mut s)?;
         }
+        if self.curved(&s)? {
+            self.surround(&mut s)?;
+        }
         for sort in [Sort::Real, Sort::Int] {
             while let Some(x) = self.next_variable(&s, sort)? {
                 if sort == Sort::Real {
@@ -68,6 +76,143 @@ impl Game<'_, '_, '_> {
         let mut out = s.open;
         out.extend(s.done);
         Ok(out)
+    }
+
+    /// Whether a comparison with a variable of the move has a product or quotient of terms, or
+    /// a term whose value is no fraction.
+    fn curved(&self, s: &Split) -> Result<bool, Stop> {
+        for i in reach(&self.p, s.open.iter().map(|e| Item::Expr(e.index()))) {
+            let Item::Term(t) = i else { continue };
+            let term = self.p.t.store.get(t);
+            if matches!(term.op, Op::Product | Op::Divide)
+                || term.sort == Sort::Real && matches!(self.value(t)?, Value::Real(_))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Takes the signs of polynomials around the position for all comparisons with a variable
+    /// of the move.
+    fn surround(&mut self, s: &mut Split) -> Result<(), Stop> {
+        while let Some(t) = self.term_inside(s, |op| *op == Op::Divide)? {
+            self.name_quotient(t, s)?;
+        }
+        let mut sums = Vec::with_capacity(s.open.len());
+        let mut known: IdSet<Id> = IdSet::default();
+        for &e in &s.open {
+            let (items, constant, _) = self.inequality(e);
+            known.extend(reals::unknowns(self.p.t.store, &items).0);
+            sums.push((items, constant));
+        }
+        // The variables of the move come last, and those with high powers first.
+        let mut known: Vec<Id> = known.into_iter().collect();
+        known.sort_unstable();
+        let mut reader = Reader::new(self.p.t.store, &known);
+        let mut degrees = vec![0; known.len()];
+        for (items, constant) in &sums {
+            let p = reader.sum(items, constant, self.budget)?.0;
+            for (v, d) in (0..).zip(&mut degrees) {
+                *d = degree_in(&p, v).max(*d);
+            }
+        }
+        let mut order = Vec::with_capacity(known.len());
+        for (&t, d) in known.iter().zip(degrees) {
+            let level = self.level(Item::Term(t))?;
+            let free = matches!(self.p.t.store.get(t).op, Op::Variable(_) | Op::Witness(_));
+            assert!(
+                level < s.level || free,
+                "a term of the move that others settle"
+            );
+            order.push((level, std::cmp::Reverse(d), t));
+        }
+        order.sort_unstable();
+        let keep = order.iter().filter(|o| o.0 < s.level).count();
+        let known: Vec<Id> = order.into_iter().map(|o| o.2).collect();
+        let mut place = Place::default();
+        for &t in &known {
+            let v = self.value(t)?;
+            let point = reals::point_of(&v, self.budget)?;
+            place.points.push(point.expect("a number"));
+        }
+        let mut reader = Reader::new(self.p.t.store, &known);
+        let mut polys = Vec::with_capacity(sums.len());
+        for (items, constant) in &sums {
+            polys.push(reader.sum(items, constant, self.budget)?.0.primitive());
+        }
+        let around = Cells::new(self.budget).surround(&mut place, &polys, keep)?;
+        s.open.clear();
+        for (p, sign) in around {
+            let sum = self.written(&p, &known);
+            let store = &mut *self.p.t.store;
+            let less = store.negative(self.p.cx, sum, true)?;
+            let most = store.negative(self.p.cx, sum, false)?;
+            let all = match sign {
+                Ordering::Less => [Some(less), None],
+                Ordering::Greater => [Some(self.p.cx.un(UnOp::Not, most)?), None],
+                Ordering::Equal => [Some(most), Some(self.p.cx.un(UnOp::Not, less)?)],
+            };
+            for e in all.into_iter().flatten() {
+                self.sort_out(e, s)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A polynomial as a term, with these for its variables.
+    fn written(&mut self, p: &Poly, variables: &[Id]) -> Id {
+        let store = &mut *self.p.t.store;
+        let one = store.number(Rat::ONE, Sort::Real);
+        let mut items = Vec::new();
+        let mut stack = vec![(p, one)];
+        while let Some((p, factor)) = stack.pop() {
+            match p {
+                Poly::Constant(k) => items.push((factor, Rat::from(k.clone()))),
+                Poly::Powers(v, all) => {
+                    let mut factor = factor;
+                    for (i, p) in all.iter().enumerate() {
+                        if i > 0 {
+                            factor = store.product(factor, variables[*v as usize], Sort::Real);
+                        }
+                        if !p.is_zero() {
+                            stack.push((p, factor));
+                        }
+                    }
+                }
+            }
+        }
+        store.sum(&items, Rat::ZERO, Sort::Real)
+    }
+
+    /// Takes a new variable for a quotient: that times the divisor is what was divided.
+    fn name_quotient(&mut self, t: Id, s: &mut Split) -> Result<(), Stop> {
+        let value = self.value(t)?;
+        let z = self.p.t.store.witness(Sort::Real);
+        self.set_level(z, s.level)?;
+        self.position.set(z, value);
+        let (x, y) = {
+            let args = &self.p.t.store.get(t).args;
+            (args[0], args[1])
+        };
+        self.replace(t, z, s)?;
+        let (cx, store) = (&mut *self.p.cx, &mut *self.p.t.store);
+        let p = store.product(y, z, Sort::Real);
+        let rest = store.sum(&[(p, Rat::ONE), (x, Rat::MINUS_ONE)], Rat::ZERO, Sort::Real);
+        let most = store.negative(cx, rest, false)?;
+        let less = store.negative(cx, rest, true)?;
+        let least = cx.un(UnOp::Not, less)?;
+        let below = store.negative(cx, y, true)?;
+        let upto = store.negative(cx, y, false)?;
+        let above = cx.un(UnOp::Not, upto)?;
+        let side = if self.truth(below)? { below } else { above };
+        if !self.truth(side)? {
+            return Err(super::counterexample::unsure());
+        }
+        for e in [most, least, side] {
+            self.sort_out(e, s)?;
+        }
+        Ok(())
     }
 
     /// A whole quotient of a sum with a constant.

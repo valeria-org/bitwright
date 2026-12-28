@@ -410,7 +410,7 @@ impl Search<'_> {
         {
             return Ok(Open);
         }
-        let cap = ((work.limit.saturating_sub(work.propagations) / 8).min(1_000_000)) as usize;
+        let cap = ((work.room() / 8).min(1_000_000)) as usize;
         if cap < 4096 {
             return Ok(Open);
         }

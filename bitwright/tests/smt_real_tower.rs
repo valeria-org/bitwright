@@ -152,21 +152,23 @@ fn failure_and_scope_changes_preserve_issued_name_semantics() -> Result<(), Erro
 }
 
 #[test]
-fn unsupported_third_generator_is_never_an_exclusion() -> Result<(), Error> {
-    for rhs in ["5", "y", "(+ x y)"] {
+fn a_third_root_can_rest_on_the_others() -> Result<(), Error> {
+    for (rhs, low) in [("5", "2.236"), ("y", "1.316"), ("(+ x y)", "1.773")] {
         let out = run(&format!(
             "{ROOTS}
-            (declare-const z Real)
+            (declare-const z Real) (assert (> z 0))
             (check-sat-assuming ((= (* z z) {rhs})))
-            (get-model)
+            (get-value ((= (* z z) {rhs}) (< {low} z (+ {low} 0.001))))
             (check-sat)
             (get-value ((* x x) (* y y)))"
         ))?;
-        let lines: Vec<_> = out.lines().collect();
-        assert_eq!(lines.len(), 4, "{out}");
-        assert_eq!(lines[0], "unknown", "{out}");
-        assert!(lines[1].starts_with("(error "), "{out}");
-        assert_eq!(&lines[2..], ["sat", "(((* x x) 2.0) ((* y y) 3.0))"]);
+        assert_eq!(
+            out,
+            format!(
+                "sat\n(((= (* z z) {rhs}) true) ((< {low} z (+ {low} 0.001)) true))\n\
+                 sat\n(((* x x) 2.0) ((* y y) 3.0))\n"
+            )
+        );
     }
     Ok(())
 }
@@ -210,7 +212,7 @@ fn exact_order_when_both_nested_differences_nearly_cancel() -> Result<(), Error>
 }
 
 #[test]
-fn projection_limits_leave_unexamined_real_choices_open() -> Result<(), Error> {
+fn many_roots_of_two_numbers_are_found() -> Result<(), Error> {
     let mut input = String::from("(set-logic QF_NRA)");
     for i in 0..32 {
         input.push_str(&format!(
@@ -226,7 +228,7 @@ fn projection_limits_leave_unexamined_real_choices_open() -> Result<(), Error> {
     );
     assert_eq!(
         run(&input)?,
-        "sat\n(((= x0 x30) true) ((= x1 x31) true) ((< x0 x31) true) ((= (* x0 x1) (* x30 x31)) true))\nunknown\n"
+        "sat\n(((= x0 x30) true) ((= x1 x31) true) ((< x0 x31) true) ((= (* x0 x1) (* x30 x31)) true))\nsat\n"
     );
 
     let mut cfg = Config::default();
@@ -238,6 +240,6 @@ fn projection_limits_leave_unexamined_real_choices_open() -> Result<(), Error> {
         &cfg,
         &mut out,
     )?;
-    assert_eq!(out, "unknown\n");
+    assert_eq!(out, "sat\n");
     Ok(())
 }

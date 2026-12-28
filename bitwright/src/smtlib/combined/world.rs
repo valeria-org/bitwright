@@ -558,6 +558,25 @@ impl World {
 }
 
 impl Engine<'_, '_> {
+    /// A multiple of a product is one of the multiple of either factor.
+    fn scaled(&mut self, p: Id, k: &Rat, value: u32, w: &mut World) {
+        let Op::Product = self.store.get(p).op else {
+            return;
+        };
+        let &[x, y] = &*self.store.get(p).args else {
+            return;
+        };
+        let age = self.age(p);
+        let on = self.store.sort(x).as_argument();
+        for (a, b) in [(x, y), (y, x)] {
+            let more = self.number_value(a).mul(k);
+            let more = (w.intern(V::Number(more)), self.store.scale(a, k.clone()));
+            let same = (w.known(self, Item::Term(b)), b);
+            w.add(Symbol::Times, on, &[more, same], value, age);
+            w.add(Symbol::Times, on, &[same, more], value, age);
+        }
+    }
+
     /// The partial model of the assignment now.
     pub(super) fn world(&mut self, relevant: &Relevant, shapes: &Shapes) -> World {
         let mut w = World::default();
@@ -573,6 +592,13 @@ impl Engine<'_, '_> {
                 w.by_sort.entry(sort).or_default().push((value, t));
             }
             let symbol = self.graph.symbol(n);
+            if let Op::Sum(factors, constant) = &self.store.get(t).op
+                && let ([k], true) = (&**factors, constant.is_zero())
+                && k.is_int()
+            {
+                let (k, p) = (k.clone(), self.store.get(t).args[0]);
+                self.scaled(p, &k, value, &mut w);
+            }
             if matches!(symbol, Symbol::Leaf | Symbol::Value) {
                 continue;
             }

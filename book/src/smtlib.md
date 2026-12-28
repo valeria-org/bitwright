@@ -296,8 +296,10 @@ What to expect of mixtures:
 - `sat` always means that the assertions evaluated to true in the model.
 - [Quantifiers](#quantifiers) may appear anywhere in a formula. A check with them can run
   without end, so give it a limit.
-- Products of variables are handled by lemmas. A system whose only solutions are irrational is
-  `unknown`.
+- Products of real variables are decided, though many of them together can take long, and
+  [irrational](#irrational-values) solutions are found. Such a number can only take part in arithmetic. A model that needs one as an element of
+  an array, or as an argument of a function or constructor, is `unknown`.
+- Products of integer variables are handled by lemmas. No procedure decides all of them.
 - An uninterpreted sort has at least one element. Nothing assumes that there are more.
 - Words have at most 512 bits.
 - Division by zero, `hd` of an empty list and `fp.to_real` of a NaN have some value, the same
@@ -339,17 +341,20 @@ and 2000, and `get-model` defines `twice` as `(* 2 x0)`.
 - For `sat` it takes a model of everything else and proves each quantified formula in it, for all
   values of the variables. If that fails, the values that refute the formula lead to the next
   instance.
-- Where nothing but linear arithmetic stands between the quantifiers, as in `LRA` and `LIA`, the
-  check is a game. One player chooses the `exists` variables and wants the formula true, the
-  other chooses the `forall` variables and wants it false. A player that has lost learns which
-  earlier positions lose too. This also decides formulas with many alternations, and it finds
-  values for free constants.
+- Where nothing but linear arithmetic or products of reals stand between the quantifiers, as in
+  `LRA`, `LIA` and `NRA`, the check is a game. One player chooses the `exists` variables and wants
+  the formula true, the other chooses the `forall` variables and wants it false. A player that has
+  lost learns which earlier positions lose too. This also decides formulas with many
+  alternations, and it finds values for free constants, irrational ones included.
 - `(forall ((x S)) (= (f x) t))` defines `f` if `t` does not depend on `f`. The definition then
   replaces `f`, and a model prints it.
+- `(forall ((i Int)) (=> (> i n) (= (f i) t)))` gives `f` by [recursion](#recursive-functions) if
+  `t` depends on `f` only at `i` minus a number.
 - Named assertions with quantifiers appear in cores. They can be pushed, popped and assumed like
   others.
 - Quantified logic is undecidable. A check may go on until its limit and then answer `unknown`,
-  for example where every model has a function that no finite table describes. Set `--timeout`
+  for example where every model has a function that neither a table nor a formula of the script
+  describes. Set `--timeout`
   on the command line. In Rust use `Session::with_time_limit`, or
   `prove::Config::with_max_propagations` for a limit that gives the same answer on every
   machine.
@@ -357,6 +362,57 @@ and 2000, and `get-model` defines `twice` as `(* 2 x0)`.
   sort in them are often `unknown` whatever the limit.
 - `get-model` reports an error if a function is defined through floating-point operations.
   `get-value` still works.
+
+### Recursive functions
+
+A formula can give the value of a function by values of the same function for smaller integers.
+
+```smt2
+(set-logic UFNIA)
+(declare-fun pow2 (Int) Int)
+(assert (= (pow2 0) 1))
+(assert (forall ((i Int)) (=> (> i 0) (= (pow2 i) (* 2 (pow2 (- i 1)))))))
+(assert (forall ((i Int) (j Int)) (=> (and (<= 0 i) (< i j)) (< (pow2 i) (pow2 j)))))
+(declare-const k Int)
+(assert (> k 3))
+(assert (= (mod (pow2 k) 7) 4))
+(check-sat)
+(get-value (k (pow2 k) (pow2 40)))
+(get-model)
+```
+
+The answer is `sat` with `k` equal to 5, and `get-model` prints `pow2` with `define-fun-rec`.
+
+- In a model the formula is the definition of the function wherever its condition holds.
+  Elsewhere the function has a table as usual.
+- Other formulas about the function, such as the third assertion, are proven by induction. If a
+  proof fails, the solver looks for values that refute the formula. If it finds none, the answer
+  is `unknown`.
+- It looks for models with small arguments first.
+- If a script has only values, at least four next to each other as in `(= (pow2 0) 1)` to
+  `(= (pow2 3) 8)`, the solver tries `f(i) = a * f(i - 1) + b` with the numbers that fit. A
+  model has to satisfy all assertions as always, and a contradiction with this guess proves
+  nothing.
+- The commands `define-fun-rec` and `define-funs-rec` are not supported as input.
+
+### Irrational values
+
+Values that are no fractions are printed as roots of polynomials.
+
+```smt2
+(set-logic NRA)
+(declare-const x Real)
+(assert (>= x 0.0))
+(assert (forall ((y Real)) (=> (> y x) (> (* y y) 2.0))))
+(assert (forall ((y Real)) (=> (and (<= 0.0 y) (< y x)) (< (* y y) 2.0))))
+(check-sat)
+(get-value (x (* x x) (< 1.414 x 1.415)))
+```
+
+The value of `x` is `(root-obj (+ (^ x 2) (- 2)) 2)`, the second smallest root of `x² - 2`. SMT-LIB
+has no notation for such numbers, and this one is that of Z3. The solver computes with them
+exactly, so the other two values are `2.0` and `true`. The engine for `QF_NRA` can name a number
+instead, as [described there](#real-products-and-symbolic-division).
 
 ### Real values in floating-point scripts
 
@@ -974,7 +1030,8 @@ inspect its value, use the identifier that the solver returned in a
 subsequent `get-value` command on that model. For example, with this
 output, `(get-value ((< 0.707 @bw_real_1_0 0.708)))` returns true. The
 identifier belongs to this model only. It cannot be used in assertions
-or carried across solver checks. Its spelling can change.
+or carried across solver checks. Its spelling can change. The value can also be
+printed as [a root of a polynomial](#irrational-values).
 
 A model can use two successive square roots. For example, the following
 query needs both `√2` and `√3`. The second check asks whether their

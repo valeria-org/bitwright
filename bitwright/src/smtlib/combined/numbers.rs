@@ -13,6 +13,8 @@ use crate::{Expr, UnOp};
 const PRODUCTS: usize = 12;
 /// Other products with the same factor each is compared with.
 const PEERS: usize = 48;
+/// How many times as large as another factor one may be to be taken for a multiple of it.
+const TIMES: i64 = 4;
 /// How far apart the other factors of such a pair may be.
 const STEPS: i64 = 1;
 /// Values tried for a factor before its range is halved.
@@ -213,6 +215,54 @@ impl Engine<'_, '_> {
         Ok(false)
     }
 
+    /// A product with a multiple of `b` is as many times that with `b`, for some factor `b` of
+    /// other products. (That is a new product. There would be no end to these if factors that
+    /// only happen to have such values counted.)
+    fn multiple(
+        &mut self,
+        p: Id,
+        c: Id,
+        a: Id,
+        peers: &IdMap<u32, Vec<(Id, Id)>>,
+        round: &mut Round,
+    ) -> Result<bool, Stop> {
+        let (Some(v), Some(x)) = (self.guess(p), self.guess(a)) else {
+            return Ok(false);
+        };
+        let sort = self.store.sort(a);
+        let mut others: Vec<Id> = peers.keys().copied().collect();
+        others.sort_unstable();
+        self.budget.charge(others.len())?;
+        for b in others {
+            if b == a || self.store.sort(b) != sort || self.store.as_number(b).is_some() {
+                continue;
+            }
+            let Some(y) = self.guess(b).filter(|y| !y.is_zero()) else {
+                continue;
+            };
+            let k = x.div(&y);
+            if !k.is_int() || k.is_one() || k.num().abs() > Int::from(TIMES) || k.is_zero() {
+                continue;
+            }
+            let columns = self.column_of(a).zip(self.column_of(b));
+            if !columns.is_some_and(|(a, b)| self.simplex.is_multiple(a, &k, b)) {
+                continue;
+            }
+            let q = self.store.product(c, b, self.store.sort(p));
+            if self.guess(q).is_none_or(|w| v == w.mul(&k)) {
+                continue;
+            }
+            let as_many = self.store.scale(b, k.clone());
+            let is = self.store.same(self.cx, a, as_many)?;
+            let not = self.denied(is)?;
+            let whole = self.store.scale(q, k);
+            let e = self.store.same(self.cx, p, whole)?;
+            round.lemma(vec![not, e]);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Of two products with a common factor, the other factors decide which is greater.
     fn order(
         &mut self,
@@ -385,6 +435,8 @@ impl Engine<'_, '_> {
         }
         Ok(self.order(p, x, y, &peers[&x], round)?
             || x != y && self.order(p, y, x, &peers[&y], round)?
+            || self.multiple(p, x, y, peers, round)?
+            || x != y && self.multiple(p, y, x, peers, round)?
             || self.envelope(p, x, y, round)?)
     }
 

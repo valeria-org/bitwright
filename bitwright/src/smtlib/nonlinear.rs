@@ -578,7 +578,7 @@ impl Query<'_> {
         if open == 0 {
             return self.words(Search::Integer, cx, 0, cfg, work);
         }
-        let explore = cfg.prove.max_conflicts >= 1024 && work.limit == u64::MAX;
+        let explore = cfg.prove.max_conflicts >= 1024 && work.unlimited;
         let mut widths: &[u32] = if !explore {
             &[5]
         } else if open <= 8 {
@@ -619,10 +619,11 @@ impl Query<'_> {
             // The relaxation is optional. Restrict its propagation work
             // and pass the remaining conflict budget to the word search.
             let prior = work.conflicts;
-            let limit = work.limit;
+            let before = (work.limit, work.whole);
             work.limit = work.propagations.saturating_add(15_000_000);
+            work.whole = work.limit;
             let result = relax::attempt(cx, self, work, &cfg.prove);
-            work.limit = limit;
+            (work.limit, work.whole) = before;
             if let Some(t) = result {
                 return Ok(t);
             }
@@ -670,7 +671,7 @@ impl Theory {
         let eligible = self.only_zero_divisors(|i| !live[i]);
         if eligible
             && self.applications() == 0
-            && work.limit == u64::MAX
+            && work.unlimited
             && work.deadline.is_none()
             && solver.config().prove.max_nodes >= 4096
             && live.len() <= 256
@@ -792,7 +793,7 @@ impl Theory {
         if cfg.probes > 0
             && cfg.prove.simplify
             && cfg.prove.max_conflicts >= 1024
-            && work.limit == u64::MAX
+            && work.unlimited
             && query.symbols.is_empty()
             && query.plan.len() <= 8192
             && query.unbounded() > 0

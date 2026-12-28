@@ -253,6 +253,16 @@ impl Printer<'_, '_> {
                 let body = self.p.print_item(body, &names, self.depth + 1)?;
                 format!("(forall ({bound}) {body})")
             }
+            // (Only a function given by recursion is still there, in its own definition.)
+            Op::Apply(f) if self.p.t.store.functions[*f as usize].declared => {
+                let f = &self.p.t.store.functions[*f as usize];
+                let mut out = format!("({}", quoted(&f.name));
+                for (&a, &s) in args.iter().zip(&f.params) {
+                    let _ = write!(out, " {}", self.number(a, s));
+                }
+                out.push(')');
+                out
+            }
             // The model gives these a value first.
             Op::Variable(_) | Op::Witness(_) | Op::Part(_) | Op::Apply(_) => {
                 return Err(unprintable());

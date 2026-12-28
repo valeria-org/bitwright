@@ -113,7 +113,7 @@ impl Facts {
         // scans and scalar seed filtering before building the masks.
         let setup =
             cost * (2 + self.equations.len() + vars.len()) + vars.len() * 9 * self.bounds.len();
-        let budget = work.limit.saturating_sub(work.propagations) / 16;
+        let budget = work.room() / 16;
         if setup as u64 >= budget || work.expired() {
             return Ok(None);
         }

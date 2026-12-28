@@ -509,9 +509,7 @@ impl Search<'_> {
         let &[axis] = &self.axes[..] else {
             return Ok(Open);
         };
-        if self.facts.exclusions.is_empty()
-            || work.limit.saturating_sub(work.propagations) < 131_072
-        {
+        if self.facts.exclusions.is_empty() || work.room() < 131_072 {
             return Ok(Open);
         }
         let mut hints = Vec::new();

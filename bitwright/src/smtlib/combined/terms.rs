@@ -433,6 +433,10 @@ impl Store {
     }
 
     fn collected(&mut self, all: Vec<(Id, Rat)>, constant: Rat, sort: Sort) -> Id {
+        debug_assert!(
+            sort != Sort::Int || constant.is_int() && all.iter().all(|(_, k)| k.is_int()),
+            "an integer in parts"
+        );
         match &*all {
             [] => self.number(constant, sort),
             [(t, f)] if f.is_one() && constant.is_zero() && self.sort(*t) == sort => *t,

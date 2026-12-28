@@ -107,7 +107,7 @@ pub(super) fn refutes(
     if rows.len() < 2
         || bounds.len() > COLUMNS
         || facts.len() > 24
-        || work.limit.saturating_sub(work.propagations) < (CAP + 128) as u64
+        || work.room() < (CAP + 128) as u64
     {
         return Ok(false);
     }

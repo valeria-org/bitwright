@@ -317,7 +317,7 @@ impl Parts<'_> {
 
     /// The assertions split at every conjunction, without repetition and without those that
     /// always hold.
-    fn conjuncts(&mut self, hard: &[Expr]) -> Result<Vec<Expr>, Error> {
+    pub(super) fn conjuncts(&mut self, hard: &[Expr]) -> Result<Vec<Expr>, Error> {
         let mut out = Vec::with_capacity(hard.len());
         let mut seen: IdSet<u64> = IdSet::default();
         let mut stack: Vec<(u32, bool)> = hard.iter().rev().map(|e| (e.index(), true)).collect();
@@ -570,6 +570,20 @@ impl<'a, 'd> Rewriter<'a, 'd> {
         match term.op {
             Op::Variable(_) | Op::Witness(_) | Op::Part(_) if !r.keep.contains(&t) => {
                 let v = r.model.constant(self.p.t.sorts, t, sort)?;
+                self.p.written(&v, sort, element).map(Some)
+            }
+            Op::Apply(f) if r.model.rule(f).is_some() => {
+                // At values it has a value. Elsewhere the rule itself is what is known.
+                let new = self.p.t.store.add(Op::Apply(f), args, sort);
+                let p = &self.p;
+                let plain = args.iter().all(|&a| {
+                    let word = |e: Expr| p.cx.const_val(e.index()).is_some();
+                    p.t.store.as_number(a).is_some() || p.t.store.known_expr(a).is_some_and(word)
+                });
+                if !plain {
+                    return Ok(Some(new));
+                }
+                let v = Evaluator::new(p.cx, p.t.store, p.t.sorts, r.model).term(new)?;
                 self.p.written(&v, sort, element).map(Some)
             }
             Op::Apply(f) => {
