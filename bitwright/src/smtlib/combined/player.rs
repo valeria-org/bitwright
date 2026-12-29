@@ -567,7 +567,7 @@ impl Player {
                 continue;
             }
             let upper = !l.is_neg();
-            let value = if upper { &b.upper } else { &b.lower }.clone();
+            let value = if upper { &b.upper } else { &b.lower };
             let clash = self
                 .simplex
                 .assert(b.column, upper, value, Why::Lit(l), budget)?;

@@ -4,7 +4,7 @@
 use super::Stop;
 use super::big::{Int, Rat};
 use super::engine::{Column, Engine, Lemma, Relevant, Round};
-use super::simplex::{Cut, Delta};
+use super::simplex::{Cut, Delta, Simplex};
 use super::terms::{Id, Op, Sort};
 use crate::hash::{IdMap, IdSet};
 use crate::{Expr, UnOp};
@@ -28,6 +28,13 @@ const LONG: [u32; 2] = [256, 4096];
 const SPLITS: usize = 8;
 /// Cuts with larger numbers than this slow the simplex more than they help.
 const CUT_BITS: u32 = 192;
+
+/// A product by how large it would be with the values its factors have.
+struct Sized {
+    size: Rat,
+    product: Id,
+    factors: [(Id, Rat); 2],
+}
 
 impl Engine<'_, '_> {
     /// Asks for whole values of integer terms.
@@ -165,16 +172,58 @@ impl Engine<'_, '_> {
                 peers.entry(y).or_default().push((x, t));
             }
         }
+        let mut sizes = Vec::with_capacity(all.len());
+        for &(t, x, y) in &all {
+            if self.store.sort(t) == Sort::Int
+                && let (Some(a), Some(b)) = (self.guess(x), self.guess(y))
+            {
+                let size = a.mul(&b).abs();
+                sizes.push(Sized {
+                    size,
+                    product: t,
+                    factors: [(x, a), (y, b)],
+                });
+            }
+        }
+        sizes.sort_unstable_by(|p, q| (&p.size, p.product).cmp(&(&q.size, q.product)));
         let mut found = 0;
         for (t, x, y) in all {
             if found == PRODUCTS {
                 break;
             }
-            if self.product(t, x, y, &peers, round)? || tries && self.try_factor(t, x, y, round)? {
+            // Of reals all is decided in the end, so that is not worth as much to know.
+            let int = self.store.sort(t) == Sort::Int;
+            if self.product(t, x, y, &peers, round)?
+                || int && self.dominated(t, &sizes, !tries, round)?
+                || int && tries && self.related(t, [x, y], &peers, true, round)?
+                || int && tries && x != y && self.related(t, [y, x], &peers, true, round)?
+                || tries && self.try_factor(t, x, y, round)?
+            {
                 found += 1;
             }
         }
         Ok(())
+    }
+
+    /// A product is linear where a factor cannot be but one number.
+    fn fixed(&mut self, p: Id, x: Id, y: Id, value: &Rat, round: &mut Round) -> Result<bool, Stop> {
+        let Some(c) = self.column_of(x) else {
+            return Ok(false);
+        };
+        let ends = [false, true].map(|upper| self.simplex.bound(c, upper).map(|b| b.0.clone()));
+        let end = Delta::from(value.clone());
+        if ends != [Some(end.clone()), Some(end)] {
+            return Ok(false);
+        }
+        let number = self.store.number(value.clone(), self.store.sort(x));
+        let is = self.store.same(self.cx, x, number)?;
+        let not = self.denied(is)?;
+        let line = self
+            .store
+            .sum(&[(y, value.clone())], Rat::ZERO, self.store.sort(p));
+        let e = self.store.same(self.cx, p, line)?;
+        round.lemma(vec![not, e]);
+        Ok(true)
     }
 
     /// Two products with a common factor are as many times that apart as the other factors are.
@@ -215,47 +264,62 @@ impl Engine<'_, '_> {
         Ok(false)
     }
 
-    /// A product with a multiple of `b` is as many times that with `b`, for some factor `b` of
-    /// other products. (That is a new product. There would be no end to these if factors that
-    /// only happen to have such values counted.)
-    fn multiple(
+    /// A product with `k * b + m` is `k` times that with `b` and `m` times the other factor, for
+    /// some factor `b` of other products. (That may be a new product. There would be no end to
+    /// these if factors that only happen to have such values counted.) Without `all` only
+    /// multiples count, where the simplex has it that they are.
+    fn related(
         &mut self,
         p: Id,
-        c: Id,
-        a: Id,
+        [c, a]: [Id; 2],
         peers: &IdMap<u32, Vec<(Id, Id)>>,
+        all: bool,
         round: &mut Round,
     ) -> Result<bool, Stop> {
-        let (Some(v), Some(x)) = (self.guess(p), self.guess(a)) else {
+        let (Some(v), Some(x), Some(z)) = (self.guess(p), self.guess(a), self.guess(c)) else {
+            return Ok(false);
+        };
+        let Some(column) = self.column_of(a) else {
             return Ok(false);
         };
         let sort = self.store.sort(a);
         let mut others: Vec<Id> = peers.keys().copied().collect();
         others.sort_unstable();
-        self.budget.charge(others.len())?;
+        self.budget.charge(others.len() * if all { 8 } else { 1 })?;
+        let own = self.simplex.ways(column, all);
         for b in others {
             if b == a || self.store.sort(b) != sort || self.store.as_number(b).is_some() {
                 continue;
             }
-            let Some(y) = self.guess(b).filter(|y| !y.is_zero()) else {
+            let (Some(y), Some(other)) = (self.guess(b), self.column_of(b)) else {
                 continue;
             };
-            let k = x.div(&y);
-            if !k.is_int() || k.is_one() || k.num().abs() > Int::from(TIMES) || k.is_zero() {
+            let others = self.simplex.ways(other, all);
+            let k = if own[0].is_empty() && others[0].is_empty() && !y.is_zero() {
+                // Both are what they are.
+                x.div(&y)
+            } else if let Some(k) = Simplex::relation(&own, &others) {
+                k
+            } else {
+                continue;
+            };
+            if !k.is_int() || k.is_zero() || k.num().abs() > Int::from(TIMES) {
                 continue;
             }
-            let columns = self.column_of(a).zip(self.column_of(b));
-            if !columns.is_some_and(|(a, b)| self.simplex.is_multiple(a, &k, b)) {
+            let more = x.sub(&y.mul(&k));
+            if !all && (k.is_one() || y.is_zero() || !more.is_zero()) {
                 continue;
             }
+            debug_assert!(sort != Sort::Int || more.is_int(), "integers in between");
             let q = self.store.product(c, b, self.store.sort(p));
-            if self.guess(q).is_none_or(|w| v == w.mul(&k)) {
+            if (self.guess(q)).is_none_or(|w| v == w.mul(&k).add(&more.mul(&z))) {
                 continue;
             }
-            let as_many = self.store.scale(b, k.clone());
+            let as_many = self.store.sum(&[(b, k.clone())], more.clone(), sort);
             let is = self.store.same(self.cx, a, as_many)?;
             let not = self.denied(is)?;
-            let whole = self.store.scale(q, k);
+            let items = [(q, k), (c, more)];
+            let whole = self.store.sum(&items, Rat::ZERO, self.store.sort(p));
             let e = self.store.same(self.cx, p, whole)?;
             round.lemma(vec![not, e]);
             return Ok(true);
@@ -321,6 +385,72 @@ impl Engine<'_, '_> {
                 round.lemma(vec![not, e]);
             }
             return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Of two products the one whose factors are both as large as those of the other, or larger,
+    /// is as large as that, or larger. With `equal` only factors of the same value count.
+    fn dominated(
+        &mut self,
+        p: Id,
+        sizes: &[Sized],
+        equal: bool,
+        round: &mut Round,
+    ) -> Result<bool, Stop> {
+        let Some(at) = sizes.iter().position(|s| s.product == p) else {
+            return Ok(false);
+        };
+        let Some(v) = self.guess(p) else {
+            return Ok(false);
+        };
+        let own = &sizes[at];
+        if v.abs() == own.size {
+            return Ok(false);
+        }
+        let apart = |x: &Rat, y: &Rat| if equal { x != y } else { x.abs() > y.abs() };
+        let from = at.saturating_sub(PEERS / 2);
+        let near = &sizes[from..sizes.len().min(at + PEERS / 2)];
+        self.budget.charge(near.len())?;
+        for other in near {
+            let Some(w) = self.guess(other.product).filter(|_| other.product != p) else {
+                continue;
+            };
+            // Which of them has the lesser factors.
+            for (less, u, more, w) in [(own, &v, other, &w), (other, &w, own, &v)] {
+                let [a, b] = &less.factors;
+                for (c, d) in [
+                    (&more.factors[0], &more.factors[1]),
+                    (&more.factors[1], &more.factors[0]),
+                ] {
+                    if apart(&a.1, &c.1) || apart(&b.1, &d.1) || u.abs() <= w.abs() {
+                        continue;
+                    }
+                    // By their signs of now, 0 <= a <= c and 0 <= b <= d.
+                    let mut any = Vec::with_capacity(5);
+                    let sign = |x: &Rat| {
+                        if x.is_negative() {
+                            Rat::MINUS_ONE
+                        } else {
+                            Rat::ONE
+                        }
+                    };
+                    for (x, y) in [(a, c), (b, d)] {
+                        let (s, t) = (sign(&x.1), sign(&y.1));
+                        let x = self.store.sum(&[(x.0, s)], Rat::ZERO, Sort::Real);
+                        let y = self.store.sum(&[(y.0, t)], Rat::ZERO, Sort::Real);
+                        any.push(self.at_most(x, &Rat::ZERO, true)?);
+                        any.push(self.store.compare(self.cx, y, x, true)?);
+                    }
+                    let s = sign(&a.1).mul(&sign(&b.1));
+                    let t = sign(&c.1).mul(&sign(&d.1));
+                    let items = [(less.product, s), (more.product, t.neg())];
+                    let apart = self.store.sum(&items, Rat::ZERO, Sort::Real);
+                    any.push(self.at_most(apart, &Rat::ZERO, false)?);
+                    round.lemma(any);
+                    return Ok(true);
+                }
+            }
         }
         Ok(false)
     }
@@ -428,6 +558,9 @@ impl Engine<'_, '_> {
             round.lemma(any);
             return Ok(true);
         }
+        if self.fixed(p, x, y, &a, round)? || self.fixed(p, y, x, &b, round)? {
+            return Ok(true);
+        }
         if self.apart(p, x, y, &peers[&x], round)?
             || x != y && self.apart(p, y, x, &peers[&y], round)?
         {
@@ -435,8 +568,8 @@ impl Engine<'_, '_> {
         }
         Ok(self.order(p, x, y, &peers[&x], round)?
             || x != y && self.order(p, y, x, &peers[&y], round)?
-            || self.multiple(p, x, y, peers, round)?
-            || x != y && self.multiple(p, y, x, peers, round)?
+            || self.related(p, [x, y], peers, false, round)?
+            || x != y && self.related(p, [y, x], peers, false, round)?
             || self.envelope(p, x, y, round)?)
     }
 

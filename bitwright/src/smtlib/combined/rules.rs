@@ -10,12 +10,12 @@ use super::model::{Evaluator, Model, Value};
 use super::quantifier::{Part, reach};
 use super::read::Parts;
 use super::simplify::{Definitions, Item, Rewriter, code};
-use super::terms::{Atom, Id, Leaf, Op, Quantifier, Sort};
+use super::terms::{Atom, Id, Leaf, Op, Sort};
 use super::{Budget, Stop};
 use crate::hash::{IdMap, IdSet};
 use crate::prove::sat::Lit;
 use crate::{BinOp, BitVec, Error, Expr, UnOp};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 
 /// Values of a function that a search is told of at once.
@@ -30,41 +30,57 @@ const WORK: [u64; 4] = [1 << 14, 1 << 17, 1 << 20, 1 << 22];
 const TRIED: usize = 3;
 
 /// What a function is where some conditions hold.
+#[derive(Clone)]
 pub(super) struct Rule {
     pub(super) function: u32,
     /// In the order of its arguments.
     pub(super) vars: Box<[Id]>,
+    /// How many of these are one value where the rule holds.
+    fixed: usize,
     /// All of these hold where the rule does.
     pub(super) when: Box<[Expr]>,
     pub(super) value: Id,
     /// The formula and clause that say so.
-    pub(super) by: (Id, u32),
-    /// Which argument is less for each value it rests on, and what it is above.
+    pub(super) by: Place,
+    /// The functions in its conditions and value.
+    pub(super) uses: Box<[u32]>,
+    /// A value may rest on others of the function, by way of others or at once.
+    pub(super) returns: bool,
+    /// The integer argument that is less in each application this rests on, if it is one, and
+    /// what it is above.
     pub(super) falls: Option<(usize, Rat)>,
+    /// Where recursion has an end, if not everywhere, and what the function is elsewhere.
+    pub(super) beyond: Option<(Expr, Id)>,
+}
+
+impl Rule {
+    /// Whether it is about one value of some argument.
+    pub(super) fn is_partial(&self) -> bool {
+        self.fixed > 0
+    }
 }
 
 impl Parts<'_> {
-    /// Reads a clause as a rule for a function of just its variables.
-    fn rule(&mut self, t: Id, k: u32, part: &Part) -> Result<Option<Rule>, Error> {
+    /// Ways to read a clause as a rule for a function of its variables. Whether there is a
+    /// function like that is not said.
+    pub(super) fn rule(&mut self, t: Id, k: u32, part: &Part) -> Result<Vec<Rc<Rule>>, Error> {
+        let mut out = Vec::new();
         for (i, &e) in part.any.iter().enumerate() {
             for (function, body) in self.heads(e, &part.vars)? {
-                let mut when = Vec::with_capacity(part.any.len() - 1);
+                let mut when = Vec::with_capacity(part.any.len());
+                let mut vars = body.vars;
+                let mut fixed = 0;
+                for x in &mut vars {
+                    if !part.vars.contains(x) {
+                        let sort = self.t.store.sort(*x);
+                        let is = std::mem::replace(x, self.t.store.bound(sort));
+                        when.push(self.t.store.same(self.cx, *x, is)?);
+                        fixed += 1;
+                    }
+                }
                 for (j, &other) in part.any.iter().enumerate() {
                     if j != i {
                         when.push(self.cx.un(UnOp::Not, other)?);
-                    }
-                }
-                let items =
-                    (when.iter().map(|e| Item::Expr(e.index()))).chain([Item::Term(body.value)]);
-                let mut again: Vec<Box<[Id]>> = Vec::new();
-                let mut fine = true;
-                for i in reach(self, items) {
-                    let Item::Term(t) = i else { continue };
-                    let term = self.t.store.get(t);
-                    match term.op {
-                        Op::Forall(_) => fine = false,
-                        Op::Apply(f) if f == function => again.push(term.args.clone()),
-                        _ => {}
                     }
                 }
                 let ruled = |e: &Expr| {
@@ -72,38 +88,49 @@ impl Parts<'_> {
                         matches!(i, Item::Term(t) if self.t.store.get(*t).op == Op::Apply(function))
                     })
                 };
-                if !fine || !when.iter().all(ruled) {
+                if !when.iter().all(ruled) {
                     continue;
                 }
-                let falls = if again.is_empty() {
-                    None
-                } else {
-                    let found = (0..body.vars.len()).find_map(|p| {
-                        let v = body.vars[p];
-                        let less = again.iter().all(|args| self.is_less(args[p], v));
-                        let above = when.iter().filter_map(|&e| self.above(e, v)).max();
-                        above.filter(|_| less).map(|least| (p, least))
-                    });
-                    if found.is_none() {
-                        continue;
+                let items =
+                    (when.iter().map(|e| Item::Expr(e.index()))).chain([Item::Term(body.value)]);
+                let mut uses: Vec<u32> = Vec::new();
+                let mut fine = true;
+                // (`f(x) = 2 * (f(x) div 2)` says something of `f`, but not what it is.)
+                let given = self.t.store.functions[function as usize].given;
+                for i in reach(self, items) {
+                    let Item::Term(t) = i else { continue };
+                    let term = self.t.store.get(t);
+                    match term.op {
+                        Op::Forall(_) => fine = false,
+                        Op::Apply(f) if f == function && term.args == vars && !given => {
+                            fine = false;
+                        }
+                        Op::Apply(f) if !uses.contains(&f) => uses.push(f),
+                        _ => {}
                     }
-                    found
-                };
-                return Ok(Some(Rule {
-                    function,
-                    vars: body.vars,
-                    when: when.into(),
-                    value: body.value,
-                    by: (t, k),
-                    falls,
-                }));
+                }
+                // (What is said of one place says little of the function, unless that is by others.)
+                if fine && (fixed == 0 || uses.contains(&function)) {
+                    out.push(Rc::new(Rule {
+                        function,
+                        vars,
+                        fixed,
+                        when: when.into(),
+                        value: body.value,
+                        by: (t, k),
+                        uses: uses.into(),
+                        returns: false,
+                        falls: None,
+                        beyond: None,
+                    }));
+                }
             }
         }
-        Ok(None)
+        Ok(out)
     }
 
     /// Whether a term is an integer variable minus a positive number.
-    fn is_less(&self, t: Id, v: Id) -> bool {
+    pub(super) fn is_less(&self, t: Id, v: Id) -> bool {
         let (sum, constant) = self.t.store.parts(t);
         self.t.store.sort(v) == Sort::Int
             && matches!(&sum[..], [(x, k)] if *x == v && k.is_one())
@@ -111,7 +138,7 @@ impl Parts<'_> {
     }
 
     /// The number a variable is greater than where a comparison holds.
-    fn above(&self, e: Expr, v: Id) -> Option<Rat> {
+    pub(super) fn above(&self, e: Expr, v: Id) -> Option<Rat> {
         let (atom, holds) = self.literal(e);
         let Some(&Leaf::Atom(a)) = self.t.store.leaves.get(&atom.index()) else {
             return None;
@@ -138,44 +165,6 @@ impl Parts<'_> {
 }
 
 impl Parts<'_> {
-    /// Whether some quantified formula in these speaks of a function of its variables and of the
-    /// same function of less.
-    pub(super) fn recursive(&self, roots: &[Expr]) -> bool {
-        let mut seen: IdSet<u32> = IdSet::default();
-        let mut stack: Vec<Expr> = roots.to_vec();
-        while let Some(e) = stack.pop() {
-            for i in reach(self, [Item::Expr(e.index())]) {
-                let Item::Term(t) = i else { continue };
-                if let Op::Forall(q) = self.t.store.get(t).op
-                    && seen.insert(q)
-                {
-                    let q = &self.t.store.quantifiers[q as usize];
-                    if self.goes_down(q) {
-                        return true;
-                    }
-                    stack.push(q.body);
-                }
-            }
-        }
-        false
-    }
-
-    fn goes_down(&self, q: &Quantifier) -> bool {
-        let mut plain: Vec<u32> = Vec::new();
-        let mut less: Vec<u32> = Vec::new();
-        for i in reach(self, [Item::Expr(q.body.index())]) {
-            let Item::Term(t) = i else { continue };
-            let term = self.t.store.get(t);
-            let Op::Apply(f) = term.op else { continue };
-            if term.args.iter().all(|a| q.vars.contains(a)) {
-                plain.push(f);
-            } else if (term.args.iter()).any(|&a| q.vars.iter().any(|&v| self.is_less(a, v))) {
-                less.push(f);
-            }
-        }
-        plain.iter().any(|f| less.contains(f))
-    }
-
     /// Rules that values of functions at places next to each other suggest. Nothing says that
     /// they hold, but a model in which they do is one.
     pub(super) fn guessed(&mut self, hard: &[Expr]) -> Result<Vec<Expr>, Error> {
@@ -237,11 +226,62 @@ impl Parts<'_> {
 /// Variables with the numbers at which recursion over them ends.
 type Ends = Vec<(Id, Rat)>;
 
+/// A formula and one of its clauses.
+type Place = (Id, u32);
+
+/// Rules for some functions, one for each.
+type Rules = Rc<[Rc<Rule>]>;
+
+/// Rules that rest on each other.
+type Group = Vec<Rc<Rule>>;
+
+/// A clause to prove, with where an induction may start.
+type Open = (Place, Ends);
+
+/// Those rules that rest on each other once `rule` is one of them, itself first, with the
+/// places of the rest. There are none if it leads nowhere it is reached from.
+pub(super) fn cycle(
+    rule: &Rc<Rule>,
+    others: &[Rc<Rule>],
+    places: &IdMap<u32, usize>,
+) -> (Vec<Rc<Rule>>, Vec<usize>) {
+    let from = |start: &Rule| -> IdSet<u32> {
+        let mut seen: IdSet<u32> = IdSet::default();
+        let mut stack = start.uses.to_vec();
+        while let Some(f) = stack.pop() {
+            if seen.insert(f) {
+                if f == rule.function {
+                    stack.extend(&*rule.uses);
+                } else if let Some(&at) = places.get(&f) {
+                    stack.extend(&*others[at].uses);
+                }
+            }
+        }
+        seen
+    };
+    let reached = from(rule);
+    if !reached.contains(&rule.function) {
+        return (Vec::new(), Vec::new());
+    }
+    let mut at: Vec<usize> = (reached.iter())
+        .filter_map(|f| places.get(f).copied())
+        .filter(|&i| from(&others[i]).contains(&rule.function))
+        .collect();
+    at.sort_unstable();
+    let all = at.iter().map(|&i| Rc::clone(&others[i]));
+    (std::iter::once(Rc::clone(rule)).chain(all).collect(), at)
+}
+
 /// What has been found out about recursive functions.
 #[derive(Default)]
 pub(super) struct Recursion {
-    /// By formula and clause, if that is a rule.
-    rules: IdMap<Id, Rc<[Option<Rc<Rule>>]>>,
+    /// Ways to read formulas as rules.
+    rules: IdMap<Id, Rules>,
+    /// The formulas last held for true, and the rules among them.
+    last: Option<(Vec<Id>, Rules)>,
+    /// What is known of rules that rest on each other.
+    groups: HashMap<Vec<(u32, Place)>, Option<Group>>,
+    pub(super) sizes: super::founded::Sizes,
     /// Clauses as formulas.
     formulas: IdMap<Id, Vec<(u32, Expr)>>,
     proven: Vec<Proven>,
@@ -251,14 +291,28 @@ pub(super) struct Recursion {
 
 /// Clauses that follow from rules, and from values of their functions where these say nothing.
 struct Proven {
-    rules: Vec<(Id, u32)>,
+    rules: Vec<Place>,
     values: Vec<Expr>,
-    clauses: Vec<(Id, u32)>,
+    clauses: Vec<Place>,
     /// What an attempt on each clause was made with: the clauses proven by then, and work.
-    tried: Vec<((Id, u32), usize, usize)>,
+    tried: Vec<(Place, usize, usize)>,
 }
 
 impl Recursion {
+    /// What another search about the same assertions may go on with.
+    pub(super) fn kept(mut self) -> Self {
+        self.near.clear();
+        for p in &mut self.proven {
+            p.tried.clear();
+        }
+        self
+    }
+
+    /// Whether any function was given by recursion.
+    pub(super) fn found(&self) -> bool {
+        self.groups.values().any(Option::is_some)
+    }
+
     /// Whether induction proved anything.
     pub(super) fn helped(&self) -> bool {
         self.proven.iter().any(|p| !p.clauses.is_empty())
@@ -267,66 +321,95 @@ impl Recursion {
 
 impl Engine<'_, '_> {
     /// Rules for functions among the formulas an assignment holds for true, one for each
-    /// function. None leads back to its function through another one.
-    pub(super) fn rules(&mut self, relevant: &Relevant) -> Result<Vec<Rc<Rule>>, Stop> {
-        let mut out: Vec<Rc<Rule>> = Vec::new();
-        for (t, holds, _) in self.quantified(relevant) {
-            if !holds {
-                continue;
-            }
-            let found = match self.recursion.rules.get(&t) {
-                Some(found) => Rc::clone(found),
-                None => {
-                    let c = self.closure(t)?;
-                    let mut found = Vec::with_capacity(c.parts.len());
-                    for (k, part) in (0..).zip(&c.parts) {
-                        self.budget.charge(part.nodes.len())?;
-                        found.push(self.terms_and_context().rule(t, k, part)?.map(Rc::new));
-                    }
-                    let found: Rc<[Option<Rc<Rule>>]> = found.into();
-                    self.recursion.rules.insert(t, Rc::clone(&found));
-                    found
-                }
-            };
-            for rule in found.iter().flatten() {
-                let known = out.iter().any(|r| r.function == rule.function);
-                if !known && !self.leads_back(rule, &out) {
-                    out.push(Rc::clone(rule));
-                }
-            }
-        }
-        Ok(out)
+    /// function. There are functions like these.
+    pub(super) fn rules(&mut self, relevant: &Relevant) -> Result<Rules, Stop> {
+        let held: Vec<Id> = (self.quantified(relevant).into_iter())
+            .filter_map(|(t, holds, _)| holds.then_some(t))
+            .collect();
+        self.rules_among(held)
     }
 
-    /// Whether the value of a rule rests on a function that rests on its own.
-    fn leads_back(&mut self, rule: &Rule, others: &[Rc<Rule>]) -> bool {
+    /// The quantified formulas the assertions are made of, and whether rules among them give a
+    /// function by recursion.
+    pub(super) fn recursive(&mut self, roots: &[Expr]) -> Result<bool, Stop> {
         let p = self.terms_and_context();
-        let mentions = |r: &Rule| -> Vec<u32> {
-            let items = (r.when.iter().map(|e| Item::Expr(e.index()))).chain([Item::Term(r.value)]);
-            (reach(&p, items).into_iter())
-                .filter_map(|i| match i {
-                    Item::Term(t) => match p.t.store.get(t).op {
-                        Op::Apply(f) if f != r.function => Some(f),
-                        _ => None,
-                    },
-                    Item::Expr(_) => None,
-                })
-                .collect()
+        let all = reach(&p, roots.iter().map(|e| Item::Expr(e.index())));
+        let formula = |i: Item| match i {
+            Item::Term(t) if matches!(p.t.store.get(t).op, Op::Forall(_)) => Some(t),
+            _ => None,
         };
-        let mut stack = mentions(rule);
-        let mut seen: Vec<u32> = Vec::new();
-        while let Some(f) = stack.pop() {
-            if f == rule.function {
-                return true;
-            }
-            if !seen.contains(&f) {
-                seen.push(f);
-                if let Some(r) = others.iter().find(|r| r.function == f) {
-                    stack.extend(mentions(r));
+        let held: Vec<Id> = all.into_iter().filter_map(formula).collect();
+        Ok(self.rules_among(held)?.iter().any(|r| r.returns))
+    }
+
+    fn rules_among(&mut self, held: Vec<Id>) -> Result<Rules, Stop> {
+        if let Some((of, rules)) = &self.recursion.last
+            && *of == held
+        {
+            return Ok(Rc::clone(rules));
+        }
+        let mut all: Vec<Rc<Rule>> = Vec::new();
+        for &t in &held {
+            match self.recursion.rules.get(&t) {
+                Some(found) => all.extend(found.iter().cloned()),
+                None => {
+                    let c = self.closure(t)?;
+                    let mut found = Vec::new();
+                    for (k, part) in (0..).zip(&c.parts) {
+                        self.budget.charge(part.nodes.len())?;
+                        found.extend(self.terms_and_context().rule(t, k, part)?);
+                    }
+                    all.extend(found.iter().cloned());
+                    self.recursion.rules.insert(t, found.into());
                 }
             }
         }
-        false
+        // Those that say the most of a function come first.
+        all.sort_by_key(|r| r.fixed);
+        let mut out: Vec<Rc<Rule>> = Vec::new();
+        let mut places: IdMap<u32, usize> = IdMap::default();
+        for rule in &all {
+            if places.contains_key(&rule.function) {
+                continue;
+            }
+            let (mut group, places_of) = cycle(rule, &out, &places);
+            if !group.is_empty() {
+                let Some(all) = self.existing(&group)? else {
+                    continue;
+                };
+                group = all;
+            }
+            for (r, at) in group.iter().skip(1).zip(places_of) {
+                out[at] = Rc::clone(r);
+            }
+            places.insert(rule.function, out.len());
+            out.push(group.first().map_or_else(|| Rc::clone(rule), Rc::clone));
+        }
+        let rules: Rules = out.into();
+        self.recursion.last = Some((held, Rc::clone(&rules)));
+        Ok(rules)
+    }
+
+    /// Rules that rest on each other, with how they do, if there are functions like that.
+    fn existing(&mut self, group: &[Rc<Rule>]) -> Result<Option<Group>, Stop> {
+        let key: Vec<(u32, Place)> = group.iter().map(|r| (r.function, r.by)).collect();
+        if let Some(known) = self.recursion.groups.get(&key) {
+            return Ok(known.clone());
+        }
+        let found = self.founded(group)?.map(|ends| {
+            (group.iter().zip(ends))
+                .map(|(r, end)| {
+                    Rc::new(Rule {
+                        returns: end.returns,
+                        falls: end.falls,
+                        beyond: end.beyond,
+                        ..Rule::clone(r)
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        self.recursion.groups.insert(key, found.clone());
+        Ok(found)
     }
 
     /// Compares the values the search has for applications of functions with those of their
@@ -343,7 +426,7 @@ impl Engine<'_, '_> {
         for &t in &relevant.terms {
             let term = self.store.get(t);
             let Op::Apply(f) = term.op else { continue };
-            let (Some(rule), sort) = (model.rule(f).cloned(), term.sort) else {
+            let Some(rule) = model.rule(f).cloned() else {
                 continue;
             };
             let args = term.args.clone();
@@ -357,6 +440,7 @@ impl Engine<'_, '_> {
                     all.push(self.at_most(args[*p], &least.add(&Rat::from(k)), false)?);
                 }
                 round.wishes.push(all);
+                continue;
             }
             let (value, values, used) = {
                 let mut eval = Evaluator::new(self.cx, self.store, self.sorts, model);
@@ -368,19 +452,26 @@ impl Engine<'_, '_> {
                 (value, values, used)
             };
             self.budget.charge(used.len() + 1)?;
-            let same = match &value {
-                Value::Number(x) => *x == self.number_value(t),
-                _ if sort.width().is_some() => {
-                    let e = self.store.expr(self.cx, t)?;
-                    value.bits() == Some(self.word_value(e))
-                }
-                _ => true,
-            };
-            if same {
+            // (The table has what the search takes the function for.)
+            if model.tabled(f, &values).is_none_or(|v| *v == value) {
                 continue;
+            }
+            // Values say the most where there are plain ones for all arguments.
+            let plain = |v: &Value| matches!(v, Value::Number(_) | Value::Word(..));
+            if rule.when.is_empty() || !values.iter().all(plain) {
+                self.unfold(t, model, &literals, round)?;
+            }
+            if let Some((_, beyond)) = rule.beyond {
+                let e = self.store.same(self.cx, t, beyond)?;
+                if self.cx.as_const(e)?.is_none() && self.assigned_already(e).is_none() {
+                    round.prefer.push(e);
+                }
             }
             for (f, values) in used {
                 let rule = model.rule(f).expect("a rule").clone();
+                if !model.applies(f, &values, self.cx, self.store, self.sorts) {
+                    continue;
+                }
                 let Some(terms) = self.plain_terms(&rule, &values)? else {
                     continue;
                 };
@@ -393,10 +484,55 @@ impl Engine<'_, '_> {
                     && v != a
                 {
                     let e = self.store.same(self.cx, a, v)?;
-                    if self.cx.as_const(e)?.is_none() && !self.denied_already(e) {
+                    if self.cx.as_const(e)?.is_none() && self.assigned_already(e).is_none() {
                         round.prefer.push(e);
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds what rules say of an application, and of those its value rests on in the model.
+    fn unfold(
+        &mut self,
+        t: Id,
+        model: &Model,
+        literals: &IdMap<Id, Lit>,
+        round: &mut Round,
+    ) -> Result<(), Stop> {
+        let mut seen: IdSet<Id> = IdSet::default();
+        let mut todo = VecDeque::from([t]);
+        while let Some(t) = todo.pop_front() {
+            if seen.len() == TOLD || !seen.insert(t) {
+                continue;
+            }
+            let term = self.store.get(t);
+            let Op::Apply(f) = term.op else { continue };
+            let args = term.args.clone();
+            let Some(rule) = model.rule(f).cloned() else {
+                continue;
+            };
+            if !rule.when.is_empty() {
+                let mut eval = Evaluator::new(self.cx, self.store, self.sorts, model);
+                let values: Result<Vec<Value>, Error> =
+                    args.iter().map(|&a| eval.term(a)).collect();
+                if !values.is_ok_and(|v| model.applies(f, &v, self.cx, self.store, self.sorts)) {
+                    continue;
+                }
+            }
+            let c = self.closure(rule.by.0)?;
+            let vars = &c.parts[rule.by.1 as usize].vars;
+            let place = |v: &Id| rule.vars.iter().position(|x| x == v).expect("an argument");
+            let terms: Vec<Id> = vars.iter().map(|v| args[place(v)]).collect();
+            self.add_instance(rule.by.0, rule.by.1, &terms, 0, literals[&rule.by.0], round)?;
+            let none = Definitions::default();
+            let pairs: Vec<(Id, Id)> = rule.vars.iter().copied().zip(args).collect();
+            let mut r = Rewriter::substitution(self.terms_and_context(), &none, None, &pairs)?;
+            let value = r.term(rule.value)?;
+            let mut eval = Evaluator::new(self.cx, self.store, self.sorts, model);
+            if eval.term(value).is_ok() {
+                todo.extend(eval.by_rules());
             }
         }
         Ok(())
@@ -430,19 +566,38 @@ impl Engine<'_, '_> {
 
     /// The formulas of rules, and what the model has for their functions elsewhere. Whatever
     /// follows from these holds in the model.
-    pub(super) fn known_of_rules(&mut self, model: &Model) -> Result<Vec<Expr>, Stop> {
+    pub(super) fn known_of_rules(
+        &mut self,
+        model: &Model,
+        about: impl Fn(&Rule) -> bool,
+    ) -> Result<Vec<Expr>, Stop> {
         let mut out = Vec::new();
-        let rules: Vec<Rc<Rule>> = model.rules().cloned().collect();
+        let rules: Vec<Rc<Rule>> = model.rules().filter(|r| about(r)).cloned().collect();
         for rule in rules {
             out.push(self.clause(rule.by.0, rule.by.1)?);
+            if let Some((inside, value)) = rule.beyond {
+                let sort = self.store.functions[rule.function as usize].result;
+                let t = self.store.add(Op::Apply(rule.function), &rule.vars, sort);
+                let same = self.store.same(self.cx, t, value)?;
+                let all = self
+                    .terms_and_context()
+                    .all_of(&rule.vars, &[inside, same])?;
+                out.push(all);
+            }
         }
-        out.extend(self.values_beside(model)?);
+        out.extend(self.values_beside(model, about)?);
         Ok(out)
     }
 
-    fn values_beside(&mut self, model: &Model) -> Result<Vec<Expr>, Stop> {
+    fn values_beside(
+        &mut self,
+        model: &Model,
+        about: impl Fn(&Rule) -> bool,
+    ) -> Result<Vec<Expr>, Stop> {
         let mut out = Vec::new();
-        let functions: Vec<u32> = model.rules().map(|r| r.function).collect();
+        let functions: Vec<u32> = (model.rules().filter(|r| about(r)))
+            .map(|r| r.function)
+            .collect();
         for f in functions {
             for (args, v) in model.beside(f, self.cx, self.store, self.sorts) {
                 let params = self.store.functions[f as usize].params.clone();
@@ -478,73 +633,125 @@ impl Engine<'_, '_> {
 
     /// Those of the clauses the assignment holds for true that are about functions with rules
     /// and follow from these by induction.
-    pub(super) fn induced(&mut self, held: &[Id], model: &Model) -> Result<Vec<(Id, u32)>, Stop> {
-        let rules: Vec<(Id, u32)> = model.rules().map(|r| r.by).collect();
+    pub(super) fn induced(&mut self, held: &[Id], model: &Model) -> Result<Vec<Place>, Stop> {
+        let rules: Vec<Place> = model.rules().map(|r| r.by).collect();
         if self.inner || rules.is_empty() {
             return Ok(Vec::new());
         }
-        let mut open: Vec<(Id, u32, Ends)> = Vec::new();
+        // Nothing but the functions that a clause rests on matters for it, and what others are
+        // may change all the time.
+        let mut open: BTreeMap<(usize, Vec<u32>), Vec<Open>> = BTreeMap::new();
         for &t in held {
             let c = self.closure(t)?;
             for (k, part) in (0..).zip(&c.parts) {
                 let from = self.falling(part, model);
                 if !rules.contains(&(t, k)) && !from.is_empty() {
-                    open.push((t, k, from));
+                    let on = self.rests_on(part, model);
+                    let clause = ((t, k), from);
+                    open.entry((on.len(), on)).or_default().push(clause);
                 }
             }
         }
-        if open.is_empty() {
-            return Ok(Vec::new());
+        let mut found: Vec<(Vec<u32>, Vec<Place>)> = Vec::new();
+        for ((_, on), open) in open {
+            let about = |r: &Rule| on.contains(&r.function);
+            let rules: Vec<Place> = (model.rules().filter(|r| about(r))).map(|r| r.by).collect();
+            let values = self.values_beside(model, about)?;
+            let all = &mut self.recursion.proven;
+            let same = |p: &Proven| p.rules == rules && p.values == values;
+            let place = match all.iter().position(same) {
+                Some(i) => i,
+                None => {
+                    all.push(Proven {
+                        rules,
+                        values,
+                        clauses: Vec::new(),
+                        tried: Vec::new(),
+                    });
+                    all.len() - 1
+                }
+            };
+            // (What rests on others may hold only as long as those stay what they are.)
+            let part = |of: &[u32]| of.iter().all(|f| on.contains(f));
+            let before: Vec<Place> = (found.iter().filter(|(of, _)| part(of)))
+                .flat_map(|(_, clauses)| clauses.iter().copied())
+                .collect();
+            self.induce(place, &open, &before, model, about)?;
+            let new = self.recursion.proven[place].clauses.clone();
+            found.push((on, new));
         }
-        let values = self.values_beside(model)?;
-        let all = &mut self.recursion.proven;
-        let place = match all
-            .iter()
-            .position(|p| p.rules == rules && p.values == values)
-        {
-            Some(i) => i,
-            None => {
-                all.push(Proven {
-                    rules,
-                    values,
-                    clauses: Vec::new(),
-                    tried: Vec::new(),
-                });
-                all.len() - 1
-            }
-        };
+        Ok(found.into_iter().flat_map(|(_, clauses)| clauses).collect())
+    }
+
+    /// Looks for proofs of clauses about some functions, by the rules of these and `before`.
+    fn induce(
+        &mut self,
+        place: usize,
+        open: &[Open],
+        before: &[Place],
+        model: &Model,
+        about: impl Fn(&Rule) -> bool,
+    ) -> Result<(), Stop> {
         let mut turn = 0;
         while turn < WORK.len() {
             let mut more = false;
-            for (t, k, from) in &open {
+            for (at, from) in open {
                 let p = &self.recursion.proven[place];
-                let (at, known) = ((*t, *k), p.clauses.len());
-                if p.clauses.contains(&at) || p.tried.contains(&(at, known, turn)) {
+                let known: Vec<Place> = (before.iter())
+                    .chain(p.clauses.iter().filter(|c| !before.contains(c)))
+                    .copied()
+                    .collect();
+                if known.contains(at) || p.tried.contains(&(*at, known.len(), turn)) {
                     continue;
                 }
-                let mut hard = self.known_of_rules(model)?;
-                for (t, k) in self.recursion.proven[place].clauses.clone() {
+                let mut hard = self.known_of_rules(model, &about)?;
+                for &(t, k) in &known {
                     hard.push(self.clause(t, k)?);
                 }
-                let c = self.closure(*t)?;
+                let c = self.closure(at.0)?;
                 let mut proven = false;
                 for (v, least) in from {
-                    let part = &c.parts[*k as usize];
+                    let part = &c.parts[at.1 as usize];
                     proven =
                         proven || self.induction(&hard, part, (*v, least), WORK[turn], model)?;
                 }
                 let p = &mut self.recursion.proven[place];
                 if proven {
-                    p.clauses.push(at);
+                    p.clauses.push(*at);
                     more = true;
                 } else {
-                    p.tried.push((at, known, turn));
+                    p.tried.push((*at, known.len(), turn));
                 }
             }
             // What is new may make the others easy.
             turn = if more { 0 } else { turn + 1 };
         }
-        Ok(self.recursion.proven[place].clauses.clone())
+        Ok(())
+    }
+
+    /// The functions with a rule that a clause is about, or those are by their rules.
+    fn rests_on(&mut self, part: &Part, model: &Model) -> Vec<u32> {
+        let p = self.terms_and_context();
+        let mut out: Vec<u32> = Vec::new();
+        let mut stack: Vec<u32> = Vec::new();
+        for i in reach(&p, part.any.iter().map(|e| Item::Expr(e.index()))) {
+            let Item::Term(t) = i else { continue };
+            match p.t.store.get(t).op {
+                Op::Apply(f) => stack.push(f),
+                Op::Forall(q) => stack.extend(&p.t.store.quantifiers[q as usize].functions),
+                _ => {}
+            }
+        }
+        while let Some(f) = stack.pop() {
+            if let Some(rule) = model.rule(f)
+                && !out.contains(&f)
+            {
+                out.push(f);
+                stack.extend(&*rule.uses);
+            }
+        }
+        out.sort_unstable();
+        out
     }
 
     /// The variables of a clause that rules of its functions go down from, with the numbers
@@ -626,15 +833,24 @@ impl Engine<'_, '_> {
             let Item::Term(t) = i else { continue };
             let term = self.store.get(t);
             let Op::Apply(f) = term.op else { continue };
+            let args = term.args.clone();
             // (Nothing else has to hold for the rule.)
             if let Some(rule) = model.rule(f).cloned()
-                && let ([_], Some((p, _))) = (&*rule.when, &rule.falls)
-                && let (sum, more) = self.store.parts(term.args[*p])
+                && let Some((p, least)) = &rule.falls
+                && rule.beyond.is_none()
+                && match &*rule.when {
+                    [] => true,
+                    [e] => {
+                        let above = self.terms_and_context().above(*e, rule.vars[*p]);
+                        above.is_some_and(|l| l <= *least)
+                    }
+                    _ => false,
+                }
+                && let (sum, more) = self.store.parts(args[*p])
                 && matches!(&sum[..], [(v, k)] if *v == x && k.is_one())
                 && !more.is_negative()
                 && !more.is_zero()
             {
-                let args = term.args.clone();
                 let all: Vec<(Id, Id)> = rule.vars.iter().copied().zip(args).collect();
                 let none = Definitions::default();
                 let mut r = Rewriter::substitution(self.terms_and_context(), &none, None, &all)?;
@@ -765,7 +981,7 @@ impl Engine<'_, '_> {
         Ok(Some(out))
     }
 
-    fn with(&mut self, any: &[Expr], pairs: &[(Id, Id)]) -> Result<Vec<Expr>, Stop> {
+    pub(super) fn with(&mut self, any: &[Expr], pairs: &[(Id, Id)]) -> Result<Vec<Expr>, Stop> {
         let none = Definitions::default();
         let mut r = Rewriter::substitution(self.terms_and_context(), &none, None, pairs)?;
         let all: Result<Vec<Expr>, Error> = any.iter().map(|&e| r.expr(e)).collect();
@@ -773,7 +989,7 @@ impl Engine<'_, '_> {
     }
 
     /// Whether another search finds that these cannot hold together.
-    fn refutes(&mut self, hard: &[Expr], work: u64) -> Result<bool, Stop> {
+    pub(super) fn refutes(&mut self, hard: &[Expr], work: u64) -> Result<bool, Stop> {
         let budget = Budget::new(self.budget.left().min(work), self.budget.deadline);
         let mut inner = Engine::new(self.cx, self.store, self.sorts, &[], budget, self.limits);
         inner.inner = true;

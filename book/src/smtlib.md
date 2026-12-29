@@ -348,8 +348,8 @@ and 2000, and `get-model` defines `twice` as `(* 2 x0)`.
   alternations, and it finds values for free constants, irrational ones included.
 - `(forall ((x S)) (= (f x) t))` defines `f` if `t` does not depend on `f`. The definition then
   replaces `f`, and a model prints it.
-- `(forall ((i Int)) (=> (> i n) (= (f i) t)))` gives `f` by [recursion](#recursive-functions) if
-  `t` depends on `f` only at `i` minus a number.
+- `(forall ((x S)) (=> c (= (f x) t)))` gives `f` by [recursion](#recursive-functions) if `t` depends
+  on `f` for other arguments than `x`.
 - Named assertions with quantifiers appear in cores. They can be pushed, popped and assumed like
   others.
 - Quantified logic is undecidable. A check may go on until its limit and then answer `unknown`,
@@ -365,7 +365,48 @@ and 2000, and `get-model` defines `twice` as `(* 2 x0)`.
 
 ### Recursive functions
 
-A formula can give the value of a function by values of the same function for smaller integers.
+`define-fun-rec` and `define-funs-rec` define functions by values of the same functions.
+
+```smt2
+(set-logic ALL)
+(declare-datatypes ((List 0)) (((nil) (cons (head Int) (tail List)))))
+(define-fun-rec len ((x List)) Int
+  (match x ((nil 0) ((cons h t) (+ 1 (len t))))))
+(define-fun-rec app ((x List) (y List)) List
+  (match x ((nil y) ((cons h t) (cons h (app t y))))))
+(push)
+(assert (not (forall ((x List) (y List))
+  (= (len (app x y)) (+ (len x) (len y))))))
+(check-sat)
+(pop)
+(declare-const a List)
+(declare-const b List)
+(assert (= (app a b) (cons 1 (cons 2 (cons 3 nil)))))
+(assert (> (len a) (len b) 0))
+(check-sat)
+(get-value (a b (len (app b b))))
+```
+
+The first check is `unsat`, which is shown by induction. The second one is `sat`. `a` is
+`(cons 1 (cons 2 nil))`, `b` is `(cons 3 nil)` and the last value is 2.
+
+- As in the standard, a definition is an axiom: the function has this value for all arguments. No
+  function satisfies `(define-fun-rec f ((n Int)) Int (+ (f n) 1))`, so every check after it is
+  `unsat`.
+- For `sat` the solver has to prove that there is a function like that. It does so by finding
+  something that gets less with each step and cannot do so forever: an integer, a bit-vector, the
+  size of a value of a datatype, the length of a string, or several of them in order. Functions
+  that use each other are looked at together. Where a recursion has no end, it looks for a value
+  that satisfies the definition there. If it finds no proof, `sat` becomes `unknown`.
+- Claims about all values are proven by induction over the constants of a script and over the
+  arguments that get less. The solver does not invent lemmas. If a proof needs one, assert it for
+  all values, or prove it first in a scope of its own.
+- The commands work in `ALL`, in logics with quantifiers and in logics of numbers.
+  In other logics they work if the whole script is known at the start, as with
+  `bitwright solve file.smt2`. Where commands arrive one by one, set `ALL` before them.
+
+An axiom can define a function by recursion as well, for all arguments or for those that satisfy a
+condition.
 
 ```smt2
 (set-logic UFNIA)
@@ -384,7 +425,8 @@ A formula can give the value of a function by values of the same function for sm
 The answer is `sat` with `k` equal to 5, and `get-model` prints `pow2` with `define-fun-rec`.
 
 - In a model the formula is the definition of the function wherever its condition holds.
-  Elsewhere the function has a table as usual.
+  Elsewhere the function has a table as usual. Arguments can also be terms without variables, as in
+  `(forall ((a Int)) (= (f k a) (f (- k 1) a)))`.
 - Other formulas about the function, such as the third assertion, are proven by induction. If a
   proof fails, the solver looks for values that refute the formula. If it finds none, the answer
   is `unknown`.
@@ -393,7 +435,6 @@ The answer is `sat` with `k` equal to 5, and `get-model` prints `pow2` with `def
   `(= (pow2 3) 8)`, the solver tries `f(i) = a * f(i - 1) + b` with the numbers that fit. A
   model has to satisfy all assertions as always, and a contradiction with this guess proves
   nothing.
-- The commands `define-fun-rec` and `define-funs-rec` are not supported as input.
 
 ### Irrational values
 
@@ -553,7 +594,8 @@ model.
 Use `declare-datatype` for a single type or `declare-datatypes` for
 mutually recursive types. Each type needs a finite inhabitant. Fields
 can refer to `Bool` or declared datatypes and, in `QF_UFDT`, to
-uninterpreted sorts. Definitions with `define-fun` must be nonrecursive.
+uninterpreted sorts. Definitions with `define-fun` must be nonrecursive. See
+[Recursive functions](#recursive-functions) for others.
 Type parameters and combinations with other theories are unsupported.
 Use `reset` before switching to another logic.
 

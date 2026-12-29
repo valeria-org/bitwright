@@ -684,10 +684,11 @@ impl<'a, 's> State<'a, 's> {
                 }
             }
             "and" | "or" | "+" | "*" => {
-                if args.len() < 2 {
+                let least = if matches!(op, "+" | "*") { 2 } else { 1 };
+                if args.len() < least {
                     return Err(sx.err(at, "wrong number of operands"));
                 }
-                flat = sx.operands(op, args, 2)?;
+                flat = sx.operands(op, args, least)?;
                 args = &flat;
             }
             _ => {}

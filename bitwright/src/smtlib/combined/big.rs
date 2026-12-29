@@ -886,6 +886,18 @@ impl Rat {
         }
     }
 
+    /// Adds `c / size` times another number.
+    pub(super) fn add_part(&mut self, c: &Int, size: &Int, o: &Self) {
+        if let (Int::Small(x), Int::Small(1)) = (&self.num, &self.den)
+            && let (Int::Small(y), Int::Small(1)) = (&o.num, &o.den)
+            && let (Int::Small(c), Int::Small(1)) = (c, size)
+        {
+            self.num = Int::wide(i128::from(*c) * i128::from(*y) + i128::from(*x));
+            return;
+        }
+        *self = self.add(&Self::new(c.clone(), size.clone()).mul(o));
+    }
+
     /// The digits of numerator and denominator, in bits.
     pub(super) fn bits(&self) -> u32 {
         self.num.bits().saturating_add(self.den.bits())

@@ -10,6 +10,7 @@ use super::engine::{Engine, Outcome, Relevant, symbol_of};
 use super::graph::Symbol;
 use super::model::{Evaluator, Model, Value};
 use super::quantifier::{Part, reach};
+use super::rules::Rule;
 use super::simplify::{Definitions, Item, Reading, Rewriter};
 use super::terms::{Atom, Id, Leaf, Op, Sort, Store};
 use crate::expr::OpCode;
@@ -59,6 +60,34 @@ impl Engine<'_, '_> {
             .filter_map(|&(t, holds, _)| holds.then_some(t))
             .collect();
         let induced = self.induced(&held, model)?;
+        self.note_interest(&held)?;
+        if self.interest.take_turn() {
+            // These say more than values, which are for when no clause fails for the terms.
+            let values = self.interesting(relevant, model)?;
+            for &(t, holds, l) in &all {
+                if !holds {
+                    continue;
+                }
+                let c = self.closure(t)?;
+                for (k, part) in (0..).zip(&c.parts) {
+                    let at = (t, k);
+                    if model.rules().any(|r| r.by == at) || induced.contains(&at) {
+                        continue;
+                    }
+                    for terms in self.failing(at, part, &values, model)? {
+                        let age = terms.iter().map(|&t| self.age(t)).max().unwrap_or(0);
+                        self.add_instance(t, k, &terms, age, l, round)?;
+                    }
+                    self.budget.charge(model.steps())?;
+                    if round.lemmas.len() >= REFUTED {
+                        return Ok(false);
+                    }
+                }
+            }
+            if !round.is_empty() {
+                return Ok(false);
+            }
+        }
         let mut open = None;
         let mut by_value = None;
         for (t, holds, l) in all {
@@ -170,16 +199,22 @@ impl Engine<'_, '_> {
             }
         }
         // Functions with a rule are left in where their arguments are open.
-        let left = {
+        let mut left: Vec<u32> = Vec::new();
+        {
             let p = self.terms_and_context();
-            let all = reach(&p, hard.iter().map(|e| Item::Expr(e.index())));
-            all.iter().any(|i| {
-                let Item::Term(t) = i else { return false };
-                matches!(p.t.store.get(*t).op, Op::Apply(f) if model.rule(f).is_some())
-            })
-        };
-        if left {
-            let known = self.known_of_rules(model)?;
+            for i in reach(&p, hard.iter().map(|e| Item::Expr(e.index()))) {
+                if let Item::Term(t) = i
+                    && let Op::Apply(f) = p.t.store.get(t).op
+                    && model.rule(f).is_some()
+                    && !left.contains(&f)
+                {
+                    left.push(f);
+                }
+            }
+        }
+        if !left.is_empty() {
+            let about = |r: &Rule| r.returns || left.contains(&r.function);
+            let known = self.known_of_rules(model, about)?;
             let mut r = {
                 let reading = Reading {
                     model,
@@ -220,7 +255,7 @@ impl Engine<'_, '_> {
         let mut eval = Evaluator::new(self.cx, self.store, self.sorts, &found);
         let values: Result<Vec<_>, Error> = names.iter().map(|&t| eval.term(t)).collect();
         let values = values?;
-        if left {
+        if !left.is_empty() {
             // (The other search may have the functions differ where no rule applies.)
             let mut wrong = false;
             {
@@ -419,8 +454,10 @@ impl Engine<'_, '_> {
     }
 
     /// The value of `x` where a row is `bound`, or near that: whole quotients and floors are
-    /// taken for fractions, and what is no integer is rounded.
-    fn edge(&mut self, row: u32, bound: &Rat, x: Id) -> Result<Option<Id>, Stop> {
+    /// taken for fractions, and what is no integer is rounded. A quotient by something that is
+    /// no number, and what `x` is multiplied by, stay what they are in the model, and so do
+    /// conditions.
+    fn edge(&mut self, row: u32, bound: &Rat, x: Id, model: &Model) -> Result<Option<Id>, Stop> {
         let sort = self.store.sort(x);
         let mut todo: Vec<(Id, Rat)> = self.store.rows[row as usize].terms.to_vec();
         let mut rest: Vec<(Id, Rat)> = Vec::with_capacity(todo.len());
@@ -440,9 +477,37 @@ impl Engine<'_, '_> {
             let (inner, k) = match term.op {
                 Op::Quotient => match self.store.as_number(term.args[1]) {
                     Some(by) if !by.is_zero() => (term.args[0], k.div(by)),
-                    _ => return Ok(None),
+                    _ => {
+                        let Some(v) = self.number_in(t, model) else {
+                            return Ok(None);
+                        };
+                        constant = constant.sub(&v.mul(&k));
+                        continue;
+                    }
                 },
                 Op::Floor => (term.args[0], k),
+                Op::If(c) => {
+                    let v = Evaluator::new(self.cx, self.store, self.sorts, model).expr(c);
+                    let Ok(v) = v else { return Ok(None) };
+                    (term.args[usize::from(v.is_zero())], k)
+                }
+                Op::Product => {
+                    // Of the factors with `x` in them, a quotient is what stays.
+                    let (args, sort) = (term.args.clone(), term.sort);
+                    let quotient = |a: &Id| matches!(self.store.get(*a).op, Op::Quotient);
+                    let Some(at) = args.iter().position(quotient) else {
+                        return Ok(None);
+                    };
+                    let Some(v) = self.number_in(args[at], model) else {
+                        return Ok(None);
+                    };
+                    let others = (args.iter().enumerate()).filter(|(i, _)| *i != at);
+                    let mut rest = self.store.number(Rat::ONE, sort);
+                    for (_, &a) in others {
+                        rest = self.store.product(rest, a, sort);
+                    }
+                    (rest, k.mul(&v))
+                }
                 _ => return Ok(None),
             };
             let (parts, c) = self.store.parts(inner);
@@ -480,6 +545,11 @@ impl Engine<'_, '_> {
         }))
     }
 
+    fn number_in(&self, t: Id, model: &Model) -> Option<Rat> {
+        let v = Evaluator::new(self.cx, self.store, self.sorts, model).term(t);
+        v.ok()?.number().cloned()
+    }
+
     /// Where the comparisons of a clause change their truth, next to the value.
     fn near_numbers(
         &mut self,
@@ -501,7 +571,7 @@ impl Engine<'_, '_> {
                     let Atom::Below { row, ref bound, .. } = self.store.atoms[a as usize].0 else {
                         continue;
                     };
-                    let Some(edge) = self.edge(row, &bound.clone(), x)? else {
+                    let Some(edge) = self.edge(row, &bound.clone(), x, model)? else {
                         continue;
                     };
                     if !edges.contains(&edge) {

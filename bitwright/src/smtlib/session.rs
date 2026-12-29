@@ -84,8 +84,9 @@ pub struct Summary {
 /// `out` (one per line, as SMT-LIB prints them), until the end or `(exit)`.
 ///
 /// Commands: everything [`import`](super::import) reads (`set-logic`, `set-info`,
-/// `declare-const`, `declare-fun` without parameters, `define-fun`, `assert`), and `push`,
-/// `pop`, `minimize`, `maximize`, `get-objectives`, `check-sat`, `check-sat-assuming`,
+/// `declare-const`, `declare-fun` without parameters, `define-fun`, `assert`), and
+/// `define-fun-rec`, `define-funs-rec` (the definition is an axiom), `push`, `pop`,
+/// `minimize`, `maximize`, `get-objectives`, `check-sat`, `check-sat-assuming`,
 /// `get-model`, `get-value`, `get-unsat-core`
 /// (the `:named` assertions of a core), `get-unsat-assumptions`, `get-info` (`:name`,
 /// `:version`, `:error-behavior`, `:reason-unknown`), `set-option` (`:print-success`; any other is accepted and

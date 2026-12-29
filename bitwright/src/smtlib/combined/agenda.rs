@@ -26,12 +26,35 @@ pub(super) enum Duty {
     Either(u32),
 }
 
+/// A formula on the way to the next decision.
+struct Place {
+    /// The formula, which is no negation, and what it should be.
+    of: (u32, bool),
+    /// Where all parts are needed: the first open one, and what comes after it.
+    at: Option<(u32, bool)>,
+    rest: Vec<(u32, bool)>,
+    /// How much of the trail this rests on.
+    trail: usize,
+}
+
+impl Place {
+    fn new(of: (u32, bool), trail: usize) -> Self {
+        Self {
+            of,
+            at: None,
+            rest: Vec::new(),
+            trail,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Agenda {
     pub(super) duties: Vec<Duty>,
     next: usize,
     seen: IdSet<u64>,
     order: Vec<u64>,
+    path: Vec<Place>,
     /// Where things stood before what was done at each length of the trail.
     log: Vec<(usize, usize, usize, usize)>,
 }
@@ -51,11 +74,13 @@ impl Agenda {
         self.next = 0;
         self.seen.clear();
         self.order.clear();
+        self.path.clear();
         self.log.clear();
     }
 
     /// Takes back what relied on more of the trail than its first `keep` literals.
     pub(super) fn backtrack(&mut self, keep: usize) {
+        while self.path.pop_if(|p| p.trail > keep).is_some() {}
         while let Some(&(trail, duties, next, seen)) = self.log.last() {
             if trail <= keep {
                 break;
@@ -98,31 +123,12 @@ impl Engine<'_, '_> {
     /// when `f` says so.
     fn members(&self, e: u32, positive: bool, mut f: impl FnMut(u32, bool) -> bool) {
         let mut rest: Vec<(u32, bool)> = Vec::new();
-        let (mut e, mut whole) = (e, true);
-        let mut p = positive;
-        loop {
-            let n = self.cx.node(e);
-            let inner = match n.op {
-                OpCode::Not => {
-                    (e, p) = (n.a, !p);
-                    whole = false;
-                    continue;
-                }
-                OpCode::And => p,
-                OpCode::Or => !p,
-                _ => false,
-            };
-            if inner && (whole || self.known_literal(e).is_none()) {
-                whole = false;
-                rest.push((n.b, p));
-                e = n.a;
-                continue;
-            }
+        let mut next = self.following(&mut rest, (e, positive), true);
+        while let Some((e, p)) = next {
             if !f(e, p) {
                 return;
             }
-            let Some(next) = rest.pop() else { return };
-            (e, p) = next;
+            next = (rest.pop()).and_then(|next| self.following(&mut rest, next, false));
         }
     }
 
@@ -367,54 +373,115 @@ impl Engine<'_, '_> {
     }
 
     /// Finds an open literal below a formula, and the side of it that brings the formula
-    /// closer to a value.
-    fn towards(&self, mut e: u32, mut want: bool) -> Step {
-        loop {
+    /// closer to a value. Many a conjunction on the way has thousands of parts, most of them
+    /// settled, so the way of the last time is kept with where it was in these.
+    fn towards(&mut self, e: u32, want: bool) -> Step {
+        let trail = self.trail_length();
+        let mut path = std::mem::take(&mut self.agenda.path);
+        let mut next = (e, want);
+        let mut depth = 0;
+        let step = loop {
+            while self.cx.node(next.0).op == OpCode::Not {
+                next = (self.cx.node(next.0).a, !next.1);
+            }
+            if path.get(depth).is_none_or(|p| p.of != next) {
+                path.truncate(depth);
+                path.push(Place::new(next, trail));
+            }
+            let p = &mut path[depth];
+            depth += 1;
+            let (e, want) = p.of;
             let n = self.cx.node(e);
             if n.op == OpCode::Sym {
                 let l = self.known_literal(e).expect("a symbol has a variable");
                 if self.value(l).is_some() {
-                    return Step::Lost;
+                    break Step::Lost;
                 }
-                return Step::Decide(if want { l } else { !l });
+                break Step::Decide(if want { l } else { !l });
             }
             let of = |x| self.known(x, LOOK);
-            match n.op {
-                OpCode::Not => (e, want) = (n.a, !want),
+            next = match n.op {
+                OpCode::And | OpCode::Or if want == (n.op == OpCode::And) => {
+                    // All of them are needed, so those before the first open one are done with.
+                    if p.at.is_none() {
+                        p.at = self.following(&mut p.rest, p.of, true);
+                    }
+                    while let Some((x, _)) = p.at
+                        && of(x).is_some()
+                    {
+                        p.trail = trail;
+                        p.at = (p.rest.pop())
+                            .and_then(|next| self.following(&mut p.rest, next, false));
+                    }
+                    match p.at {
+                        Some(next) => next,
+                        None => break Step::Lost,
+                    }
+                }
                 OpCode::And | OpCode::Or => {
-                    let and = n.op == OpCode::And;
                     let mut open = None;
-                    self.members(e, and, |x, p| {
+                    self.members(e, !want, |x, p| {
                         if of(x).is_some() {
                             return true;
                         }
-                        // Where one member is enough, one that holds for the numbers now.
-                        let good = want == and || self.likely(x) != p;
+                        // One is enough: one that does for the numbers now, if there is one.
+                        let good = self.likely(x) != p;
                         if good || open.is_none() {
-                            open = Some((x, p == (want == and)));
+                            open = Some((x, !p));
                         }
                         !good
                     });
                     match open {
-                        Some(next) => (e, want) = next,
-                        None => return Step::Lost,
+                        Some(next) => next,
+                        None => break Step::Lost,
                     }
                 }
                 OpCode::Select => match of(n.a) {
-                    None => (e, want) = (n.a, self.likely(n.a)),
-                    Some(c) => e = if c { n.b } else { n.c },
+                    None => (n.a, self.likely(n.a)),
+                    Some(c) => (if c { n.b } else { n.c }, want),
                 },
                 OpCode::Eq | OpCode::Ne | OpCode::Xor => {
                     let same = (n.op == OpCode::Eq) == want;
-                    (e, want) = match (of(n.a), of(n.b)) {
+                    match (of(n.a), of(n.b)) {
                         (None, Some(y)) => (n.a, y == same),
                         (Some(x), None) => (n.b, x == same),
                         (None, None) => (n.a, self.likely(n.a)),
-                        _ => return Step::Lost,
-                    };
+                        _ => break Step::Lost,
+                    }
                 }
-                _ => return Step::Lost,
+                _ => break Step::Lost,
+            };
+        };
+        self.agenda.path = path;
+        step
+    }
+
+    /// The first member of a conjunction or denied disjunction below a formula, or the formula
+    /// if it is none. What comes after it goes to `rest`.
+    fn following(
+        &self,
+        rest: &mut Vec<(u32, bool)>,
+        (mut e, mut p): (u32, bool),
+        mut whole: bool,
+    ) -> Option<(u32, bool)> {
+        loop {
+            let n = self.cx.node(e);
+            let inner = match n.op {
+                OpCode::Not => {
+                    (e, p) = (n.a, !p);
+                    whole = false;
+                    continue;
+                }
+                OpCode::And => p,
+                OpCode::Or => !p,
+                _ => false,
+            };
+            if !inner || !whole && self.known_literal(e).is_some() {
+                return Some((e, p));
             }
+            whole = false;
+            rest.push((n.b, p));
+            e = n.a;
         }
     }
 

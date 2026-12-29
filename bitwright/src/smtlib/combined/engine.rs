@@ -51,6 +51,8 @@ pub(super) struct Way {
     /// all formulas come from models only. Else each would call for the next, and there would
     /// be no model.
     pub(super) ruled: bool,
+    /// Instances do not wait for all that can be said of products, which may have no end either.
+    pub(super) hasty: bool,
     /// Rules are supposed that values of functions suggest.
     pub(super) guessed: bool,
 }
@@ -184,6 +186,8 @@ pub(super) struct Engine<'a, 'w> {
     pub(super) agenda: Agenda,
     /// How often each factor of a product had a value tried.
     pub(super) tries: IdMap<Id, u32>,
+    /// Rounds in a row that were about products while instances waited.
+    pub(super) waited: u32,
     pub(super) patience: super::reals::Patience,
     /// The literals of each lemma, with the formulas of those that have one.
     pub(super) lemmas: Vec<Vec<(Lit, Option<u32>)>>,
@@ -202,6 +206,7 @@ pub(super) struct Engine<'a, 'w> {
     pub(super) instances: super::instances::Instances,
     pub(super) way: Way,
     pub(super) recursion: super::rules::Recursion,
+    pub(super) interest: super::interest::Interest,
     /// Asked by another search, about one of its models.
     pub(super) inner: bool,
     /// Elements of uninterpreted sorts that formulas may name, so that every model has them.
@@ -299,6 +304,7 @@ impl<'a, 'w> Engine<'a, 'w> {
             wishes: Vec::new(),
             agenda: Agenda::default(),
             tries: IdMap::default(),
+            waited: 0,
             patience: super::reals::Patience::default(),
             lemmas: Vec::new(),
             logical: true,
@@ -312,6 +318,7 @@ impl<'a, 'w> Engine<'a, 'w> {
             instances: super::instances::Instances::default(),
             way: Way::default(),
             recursion: super::rules::Recursion::default(),
+            interest: super::interest::Interest::default(),
             inner: false,
             elements,
             epsilon: Rat::ONE,
@@ -919,7 +926,12 @@ impl<'a, 'w> Engine<'a, 'w> {
 
     /// Whether the search has assigned this formula false.
     pub(super) fn denied_already(&self, e: Expr) -> bool {
-        (self.known_literal(e.index())).and_then(|l| self.value(l)) == Some(false)
+        self.assigned_already(e) == Some(false)
+    }
+
+    /// What the search has assigned this formula.
+    pub(super) fn assigned_already(&self, e: Expr) -> Option<bool> {
+        self.known_literal(e.index()).and_then(|l| self.value(l))
     }
 
     pub(super) fn value(&self, l: Lit) -> Option<bool> {
@@ -981,7 +993,7 @@ impl<'a, 'w> Engine<'a, 'w> {
             }
             for upper in [false, true] {
                 let (v, why) = (Delta::from(value.clone()), Why::Same(a, b));
-                if let Some(w) = (self.simplex).assert(column, upper, v, why, &mut self.budget)? {
+                if let Some(w) = (self.simplex).assert(column, upper, &v, why, &mut self.budget)? {
                     return Ok(Some(self.reasons(&w)));
                 }
             }
@@ -990,14 +1002,26 @@ impl<'a, 'w> Engine<'a, 'w> {
     }
 
     fn follow(&mut self, l: Lit) -> Result<Option<Vec<Lit>>, Stop> {
-        let at = l.0 as usize;
-        let count = self.watches.get(at).map_or(0, Vec::len);
-        for k in 0..count {
-            match self.watches[at][k].clone() {
+        let Some(events) = self.watches.get_mut(l.0 as usize) else {
+            return self.close();
+        };
+        // (Nothing watches the literal meanwhile.)
+        let events = std::mem::take(events);
+        let refuted = self.happen(l, &events);
+        self.watches[l.0 as usize] = events;
+        match refuted? {
+            None => self.close(),
+            refuted => Ok(refuted),
+        }
+    }
+
+    fn happen(&mut self, l: Lit, events: &[Event]) -> Result<Option<Vec<Lit>>, Stop> {
+        for e in events {
+            match *e {
                 Event::Bound {
                     column,
                     upper,
-                    value,
+                    ref value,
                 } => {
                     let why = Why::Lit(l);
                     let w = (self.simplex).assert(column, upper, value, why, &mut self.budget)?;
@@ -1018,7 +1042,7 @@ impl<'a, 'w> Engine<'a, 'w> {
                 }
             }
         }
-        self.close()
+        Ok(None)
     }
 
     /// Follows the trail of the search: a clause it must learn, if any.

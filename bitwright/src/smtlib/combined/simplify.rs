@@ -6,6 +6,7 @@ use super::big::{Int, Rat};
 use super::define::{Body, Functions};
 use super::model::{Evaluator, Model};
 use super::read::{Parts, number_of};
+use super::rules::Rule;
 use super::sorts::Sorts;
 use super::terms::{Atom, Id, Leaf, Op, Sort, Store};
 use crate::expr::OpCode;
@@ -561,6 +562,64 @@ impl<'a, 'd> Rewriter<'a, 'd> {
         }
     }
 
+    /// What a rule that is not recursive says of a function in a model.
+    fn ruled(&mut self, rule: &Rule, args: &[Id], r: Reading<'d>) -> Result<Id, Error> {
+        let none = Definitions::default();
+        let pairs: Vec<(Id, Id)> = rule
+            .vars
+            .iter()
+            .copied()
+            .zip(args.iter().copied())
+            .collect();
+        let depth = r.depth - 1;
+        let inner = Reading { depth, ..r };
+        let mut here = self.p.cx.bool(true)?;
+        for &e in &rule.when {
+            let e = Rewriter::substitution(self.p.again(), &none, None, &pairs)?.expr(e)?;
+            let e = Rewriter::reading(self.p.again(), self.d, inner).expr(e)?;
+            here = self.p.cx.bin(crate::BinOp::And, here, e)?;
+            if self.p.cx.as_const(here)?.is_some_and(|v| v.is_zero()) {
+                return self.listed(rule.function, args, r);
+            }
+        }
+        let value =
+            Rewriter::substitution(self.p.again(), &none, None, &pairs)?.term(rule.value)?;
+        let value = Rewriter::reading(self.p.again(), self.d, inner).term(value)?;
+        if self.p.cx.as_const(here)?.is_some() {
+            return Ok(value);
+        }
+        let rest = self.listed(rule.function, args, r)?;
+        self.p.t.store.choose(self.p.cx, here, value, rest)
+    }
+
+    /// What the table of a function in a model says.
+    fn listed(&mut self, f: u32, args: &[Id], r: Reading<'d>) -> Result<Id, Error> {
+        let element = &mut |s: &mut Store, sort, k| Ok(s.add(Op::Abstract(k), &[], sort));
+        let function = &self.p.t.store.functions[f as usize];
+        let (params, sort) = (function.params.clone(), function.result);
+        let rest = r.model.otherwise(self.p.t.sorts, f, sort)?;
+        let mut out = self.p.written(&rest, sort, element)?;
+        let mut rows: Vec<_> = r.model.function(f).filter(|(_, v)| **v != rest).collect();
+        rows.sort_unstable();
+        for (key, v) in rows {
+            let mut here = self.p.cx.bool(true)?;
+            for ((k, &s), &a) in key.iter().zip(&params).zip(args) {
+                let k = self.p.written(k, s, element)?;
+                let e = self.p.t.store.same(self.p.cx, a, k)?;
+                here = self.p.cx.bin(crate::BinOp::And, here, e)?;
+                if self.p.cx.as_const(here)?.is_some_and(|v| v.is_zero()) {
+                    break;
+                }
+            }
+            if self.p.cx.as_const(here)?.is_some_and(|v| v.is_zero()) {
+                continue;
+            }
+            let v = self.p.written(v, sort, element)?;
+            out = self.p.t.store.choose(self.p.cx, here, v, out)?;
+        }
+        Ok(out)
+    }
+
     /// The term for what a constant, a function at these arguments or a quantified formula is
     /// in the model.
     fn read(&mut self, t: Id, args: &[Id], r: Reading<'d>) -> Result<Option<Id>, Error> {
@@ -572,44 +631,25 @@ impl<'a, 'd> Rewriter<'a, 'd> {
                 let v = r.model.constant(self.p.t.sorts, t, sort)?;
                 self.p.written(&v, sort, element).map(Some)
             }
-            Op::Apply(f) if r.model.rule(f).is_some() => {
-                // At values it has a value. Elsewhere the rule itself is what is known.
+            Op::Apply(f) if let Some(rule) = r.model.rule(f) => {
+                // At values it has a value. Elsewhere the rule takes its place, unless that is
+                // recursive: then it is what is known.
                 let new = self.p.t.store.add(Op::Apply(f), args, sort);
                 let p = &self.p;
                 let plain = args.iter().all(|&a| {
                     let word = |e: Expr| p.cx.const_val(e.index()).is_some();
                     p.t.store.as_number(a).is_some() || p.t.store.known_expr(a).is_some_and(word)
                 });
-                if !plain {
+                if plain {
+                    let v = Evaluator::new(p.cx, p.t.store, p.t.sorts, r.model).term(new)?;
+                    return self.p.written(&v, sort, element).map(Some);
+                }
+                if rule.returns || r.depth == 0 {
                     return Ok(Some(new));
                 }
-                let v = Evaluator::new(p.cx, p.t.store, p.t.sorts, r.model).term(new)?;
-                self.p.written(&v, sort, element).map(Some)
+                self.ruled(rule, args, r).map(Some)
             }
-            Op::Apply(f) => {
-                let params = self.p.t.store.functions[f as usize].params.clone();
-                let rest = r.model.otherwise(self.p.t.sorts, f, sort)?;
-                let mut out = self.p.written(&rest, sort, element)?;
-                let mut rows: Vec<_> = r.model.function(f).filter(|(_, v)| **v != rest).collect();
-                rows.sort_unstable();
-                for (key, v) in rows {
-                    let mut here = self.p.cx.bool(true)?;
-                    for ((k, &s), &a) in key.iter().zip(&params).zip(args) {
-                        let k = self.p.written(k, s, element)?;
-                        let e = self.p.t.store.same(self.p.cx, a, k)?;
-                        here = self.p.cx.bin(crate::BinOp::And, here, e)?;
-                        if self.p.cx.as_const(here)?.is_some_and(|v| v.is_zero()) {
-                            break;
-                        }
-                    }
-                    if self.p.cx.as_const(here)?.is_some_and(|v| v.is_zero()) {
-                        continue;
-                    }
-                    let v = self.p.written(v, sort, element)?;
-                    out = self.p.t.store.choose(self.p.cx, here, v, out)?;
-                }
-                Ok(Some(out))
-            }
+            Op::Apply(f) => self.listed(f, args, r).map(Some),
             ref op @ Op::Forall(_) => {
                 if r.depth == 0 {
                     return Err(Error::Unsupported("quantifiers nested this deeply".into()));
@@ -870,7 +910,7 @@ impl<'a, 'd> Rewriter<'a, 'd> {
             Op::Quotient => match p.t.store.as_number(args[1]).cloned() {
                 Some(k) if k.is_zero() => p.t.store.number(Rat::ZERO, sort),
                 Some(k) => p.euclid(args[0], k.num()).0,
-                None => p.t.store.add(Op::Quotient, &args, sort),
+                None => p.quotient_by(args[0], args[1]),
             },
             Op::Divide => match p.t.store.as_number(args[1]).cloned() {
                 Some(k) if k.is_zero() => p.t.store.number(Rat::ZERO, sort),

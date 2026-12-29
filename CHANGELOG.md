@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.63.0
+
+- Read `define-fun-rec` and `define-funs-rec`. A definition holds for all arguments, over integers, bit-vectors, datatypes, strings and mixtures of them, and functions may use each other. `sat` counts only once the solver has proven that there is such a function. A definition that no function satisfies makes a check `unsat`. See [Recursive functions](book/src/smtlib.md#recursive-functions).
+- Prove claims about recursive functions by induction, such as `(= (len (app x y)) (+ (len x) (len y)))` for all lists. The solver finds the induction itself, but no lemmas. Such claims used to run until the limit.
+- Find models of functions that an axiom gives by recursion at one value of an argument, as in `(forall ((a Int)) (= (f k a) (f (- k 1) a)))`, over more than integers, and where the recursion has no end.
+- Solve more of `UFNIA` and other logics with functions, quantifiers and products. Products are told apart by factors that differ by a number, such as `i * i` and `(i + 1) * (i + 1)`. A formula that fails in a model is tried with the terms that its functions are applied to elsewhere before other values.
+- Do less work for each decision in large formulas. The search goes on from where the last decision was found, and bounds are no longer copied for each literal. Some large verification conditions take half the time. The median hardly changes.
+- Continue with the combined search in `QF_NIA` and `QF_UFNIA` when the integer engine gives up on products of unbounded integers. Such checks used to be `unknown`.
+- Accept `and` and `or` with one operand.
+
 ## 0.62.0
 
 - Decide products of real variables, in quantified and in quantifier-free formulas and in mixtures with other theories. `NRA` is decided as a game, like `LRA`. Solutions can be irrational. `get-value` and `get-model` print them as roots of polynomials, such as `(root-obj (+ (^ x 2) (- 2)) 2)` for the square root of two. See [Irrational values](book/src/smtlib.md#irrational-values).

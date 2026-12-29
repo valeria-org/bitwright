@@ -3296,7 +3296,7 @@ fn boolean_spines_and_asserted_let_chains_import_iteratively() {
     );
     let out = import(&mut Context::new(), &src).unwrap();
     assert_eq!(out.assertions.len(), 1);
-    for arg in ["(or x)", "(or)", "(or true #b1)"] {
+    for arg in ["(xor x)", "(or)", "(or true #b1)"] {
         let bad = format!("(declare-const x Bool) (assert (or false {arg}))");
         assert!(import(&mut Context::new(), &bad).is_err());
     }

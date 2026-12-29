@@ -83,6 +83,7 @@ impl Needs {
     const SORTS: u16 = 1 << 8;
     const DATATYPES: u16 = 1 << 9;
     const TEXT: u16 = 1 << 10;
+    const RECURSION: u16 = 1 << 11;
 
     fn any(self, of: u16) -> bool {
         self.0 & of != 0
@@ -95,6 +96,9 @@ impl Needs {
     fn engine(self) -> Engine {
         use Engine::{Combined, Of};
         let free = Self::FUNCTIONS | Self::SORTS;
+        if self.any(Self::RECURSION) {
+            return Combined;
+        }
         if self.any(Self::TEXT) {
             let good = self.within(Self::TEXT | Self::INTS | Self::SUMS);
             return if good { Of("QF_SLIA") } else { Combined };
@@ -157,6 +161,7 @@ impl Needs {
             Some("declare-fun") if args.get(1).is_some_and(|&a| sx.list(a) != Some(&[])) => {
                 self.0 |= Self::FUNCTIONS;
             }
+            Some(head) if is_recursive(head) => self.0 |= Self::RECURSION,
             _ => {}
         }
         let mut stack = args.to_vec();
@@ -178,6 +183,11 @@ impl Needs {
             }
         }
     }
+}
+
+/// Whether a command defines functions that may use themselves.
+fn is_recursive(command: &str) -> bool {
+    matches!(command, "define-fun-rec" | "define-funs-rec")
 }
 
 /// Sorts and constants of a theory.
@@ -339,7 +349,10 @@ impl Session<'_> {
                 && let Some(name) = sx.sym(name)
             {
                 let named = NUMBERS.iter().chain(&OTHERS).find(|&&l| l == name);
-                if named.is_some() || WORDS.contains(&name) {
+                // (No engine of a logic without quantifiers knows recursion.)
+                let recursive =
+                    rest.is_some_and(|rest| rest.contains("fun-rec") || rest.contains("funs-rec"));
+                if !recursive && (named.is_some() || WORDS.contains(&name)) {
                     self.change(Engine::Words)?;
                     self.choice.mode = Mode::Named;
                     self.choice.engine = named.map_or(Engine::Words, |l| Engine::Of(l));
@@ -369,6 +382,13 @@ impl Session<'_> {
             if let Some(engine) = self.choice.detour.take() {
                 self.change(engine)?;
             }
+        }
+        if is_recursive(head)
+            && self.choice.mode == Mode::Named
+            && matches!(self.choice.engine, Engine::Of(_))
+        {
+            self.change(Engine::Combined)?;
+            self.choice.settled = true;
         }
         // (A question about a model has to stay with the engine that found it.)
         if self.choice.mode == Mode::Open
@@ -528,6 +548,12 @@ impl Session<'_> {
         match (self.choice.mode, self.reason()) {
             (Mode::Open, Some(Unknown::Unsupported(_))) => true,
             (_, Some(Unknown::Budget { .. } | Unknown::Unsupported(_))) if self.returns() => true,
+            // Of integers without bounds this one knows little.
+            (_, Some(Unknown::Unsupported(_)))
+                if matches!(self.choice.engine, Engine::Of("QF_NIA" | "QF_UFNIA")) =>
+            {
+                true
+            }
             (Mode::Open, Some(Unknown::Budget { .. })) => {
                 let most = self.solver.config().prove.max_propagations;
                 self.choice.trial.is_some_and(|trial| trial < most)

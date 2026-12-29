@@ -338,7 +338,7 @@ impl Parts<'_> {
     }
 
     /// The two formulas this one says hold.
-    fn conjunction(&mut self, e: Expr) -> Result<Option<(Expr, Expr)>, Error> {
+    pub(super) fn conjunction(&mut self, e: Expr) -> Result<Option<(Expr, Expr)>, Error> {
         let (atom, positive) = self.literal(e);
         let n = self.cx.node(atom.index());
         let (a, b) = (self.cx.handle(n.a), self.cx.handle(n.b));

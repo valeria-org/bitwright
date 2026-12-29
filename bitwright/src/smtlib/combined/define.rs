@@ -79,11 +79,11 @@ impl Parts<'_> {
             };
             let quantifier = &self.t.store.quantifiers[q as usize];
             let (vars, body) = (quantifier.vars.clone(), quantifier.body);
-            if self.equations(body, &vars)?.is_empty() {
+            if self.equations(body, &vars, false)?.is_empty() {
                 continue;
             }
             let (vars, body) = self.body_of(t)?;
-            for Equation { function: f, body } in self.equations(body, &vars)? {
+            for Equation { function: f, body } in self.equations(body, &vars, false)? {
                 if !all && speak[&f] > 1 || out.bodies.contains_key(&f) {
                     continue;
                 }
@@ -111,9 +111,10 @@ impl Parts<'_> {
         Ok(out)
     }
 
-    /// Functions of just these variables that a formula gives a value, with that.
+    /// Functions of these variables that a formula gives a value, with that. Other arguments
+    /// than these mention none of them.
     pub(super) fn heads(&mut self, e: Expr, vars: &[Id]) -> Result<Vec<(u32, Body)>, Error> {
-        let all = self.equations(e, vars)?;
+        let all = self.equations(e, vars, true)?;
         Ok(all.into_iter().map(|e| (e.function, e.body)).collect())
     }
 
@@ -133,8 +134,9 @@ impl Parts<'_> {
         out
     }
 
-    /// Ways to read a formula as an equation for a function of just the variables.
-    fn equations(&mut self, e: Expr, vars: &[Id]) -> Result<Vec<Equation>, Error> {
+    /// Ways to read a formula as an equation for a function of the variables, and of nothing
+    /// else or of `more`.
+    fn equations(&mut self, e: Expr, vars: &[Id], more: bool) -> Result<Vec<Equation>, Error> {
         let (atom, positive) = self.literal(e);
         let i = atom.index();
         let atoms = &self.t.store.atoms;
@@ -149,7 +151,9 @@ impl Parts<'_> {
             },
             Some(Leaf::Term(_)) => Vec::new(),
             None => match self.t.store.sides.get(&i).copied() {
-                Some((x, y)) if positive => self.solutions(x, y, |p, t| p.head(t, vars).is_some()),
+                Some((x, y)) if positive => {
+                    self.solutions(x, y, |p, t| p.head(t, vars, more).is_some())
+                }
                 Some(_) => Vec::new(),
                 None => {
                     let n = self.cx.node(i);
@@ -162,7 +166,7 @@ impl Parts<'_> {
                             for (x, y) in [(a, b), (b, a)] {
                                 let (x, mut y) = (self.cx.handle(x), self.cx.handle(y));
                                 let x = self.t.store.word(x, Sort::Bool);
-                                if self.head(x, vars).is_some() {
+                                if self.head(x, vars, more).is_some() {
                                     if !same {
                                         y = self.cx.un(UnOp::Not, y)?;
                                     }
@@ -177,19 +181,31 @@ impl Parts<'_> {
             },
         };
         let known = |(x, value)| {
-            let (function, vars) = self.head(x, vars)?;
+            let (function, vars) = self.head(x, vars, more)?;
             let body = Body { vars, value };
             Some(Equation { function, body })
         };
         Ok(sides.into_iter().filter_map(known).collect())
     }
 
-    /// A declared function of exactly the variables, each of them once.
-    fn head(&self, t: Id, vars: &[Id]) -> Option<(u32, Box<[Id]>)> {
+    /// A declared function of the variables, each of them once, and of nothing else or of `more`
+    /// that does not mention them.
+    fn head(&self, t: Id, vars: &[Id], more: bool) -> Option<(u32, Box<[Id]>)> {
         let term = self.t.store.get(t);
         let Op::Apply(f) = term.op else { return None };
         let args = &term.args;
-        let each = args.len() == vars.len() && vars.iter().all(|v| args.contains(v));
-        (each && self.t.store.functions[f as usize].declared).then(|| (f, args.clone()))
+        let few = if more {
+            args.len() >= vars.len()
+        } else {
+            args.len() == vars.len()
+        };
+        let once = |v: &Id| args.iter().filter(|a| *a == v).count() == 1;
+        if !few || !self.t.store.functions[f as usize].declared || !vars.iter().all(once) {
+            return None;
+        }
+        let others = args.iter().filter(|a| !vars.contains(a));
+        let all = reach(self, others.map(|&a| Item::Term(a)));
+        let open = |i: &Item| matches!(i, Item::Term(t) if vars.contains(t));
+        (!all.iter().any(open)).then(|| (f, args.clone()))
     }
 }

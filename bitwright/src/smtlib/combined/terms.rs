@@ -187,6 +187,8 @@ pub(super) struct Function {
     pub(super) result: Sort,
     /// Part of the script, rather than what a partial operator leaves open.
     pub(super) declared: bool,
+    /// The script says what it is for all arguments, so no model has to.
+    pub(super) given: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -301,6 +303,7 @@ impl Store {
                     params: params.to_vec(),
                     result,
                     declared: false,
+                    given: false,
                 })
             },
             |i| i as u32,

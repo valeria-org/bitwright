@@ -18,7 +18,10 @@ use crate::prove::Unknown;
 use crate::prove::sat::Lit;
 use crate::{BitVec, Context, Error, Expr, RoundingMode, SymbolId, UnOp};
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -30,8 +33,47 @@ pub(super) enum Value {
     Text(Rc<[u32]>),
     /// An element of an uninterpreted sort.
     Element(u32),
-    Data(u32, Rc<[Value]>),
+    Data(Rc<Data>),
     Array(Rc<Cells>),
+}
+
+/// A constructor with its arguments. Values of datatypes can be deep, so each knows its hash.
+#[derive(Debug)]
+pub(super) struct Data {
+    pub(super) constructor: u32,
+    pub(super) args: Box<[Value]>,
+    hash: u64,
+}
+
+impl PartialEq for Data {
+    fn eq(&self, other: &Self) -> bool {
+        let shape = |d: &Self| (d.hash, d.constructor);
+        std::ptr::eq(self, other) || shape(self) == shape(other) && self.args == other.args
+    }
+}
+
+impl Eq for Data {}
+
+impl Hash for Data {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+impl PartialOrd for Data {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Data {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if std::ptr::eq(self, other) {
+            return Ordering::Equal;
+        }
+        let constructor = self.constructor.cmp(&other.constructor);
+        constructor.then_with(|| self.args.cmp(&other.args))
+    }
 }
 
 /// An array: one value almost everywhere. No cell repeats it.
@@ -44,6 +86,16 @@ pub(super) struct Cells {
 impl Value {
     pub(super) fn word(v: &BitVec) -> Self {
         Self::Word(v.limbs().to_vec(), v.width().bits())
+    }
+
+    pub(super) fn data(constructor: u32, args: Vec<Value>) -> Self {
+        let mut state = DefaultHasher::new();
+        (constructor, &args).hash(&mut state);
+        Self::Data(Rc::new(Data {
+            constructor,
+            args: args.into(),
+            hash: state.finish(),
+        }))
     }
 
     pub(super) fn bits(&self) -> Option<BitVec> {
@@ -127,6 +179,8 @@ pub(super) type Row = (Vec<Value>, Value);
 
 /// How many rounds with integers alone go by until curves come first in one.
 const CURVES: u32 = 4;
+/// How many rounds in a row instances wait for products in a hasty search.
+const PATIENCE: u32 = 2;
 /// The work of a step to the value a rule gives.
 const STEP: usize = 64;
 /// How many rules one after the other a value may rest on.
@@ -191,7 +245,7 @@ pub(super) fn nth(sorts: &Sorts, sort: Sort, k: u64) -> Option<Value> {
                         args.push(nth(sorts, *s, k % m)?);
                         k /= m;
                     }
-                    return Some(Value::Data(c, args.into()));
+                    return Some(Value::data(c, args));
                 }
                 return None;
             }
@@ -213,7 +267,7 @@ pub(super) fn nth(sorts: &Sorts, sort: Sort, k: u64) -> Option<Value> {
                         base(sorts, *s, &mut Vec::new())?
                     });
                 }
-                return Some(Value::Data(c, args.into()));
+                return Some(Value::data(c, args));
             }
             return None;
         }
@@ -238,7 +292,7 @@ fn base(sorts: &Sorts, sort: Sort, open: &mut Vec<u32>) -> Option<Value> {
     let found = sorts.data[d as usize].constructors.clone().find_map(|c| {
         let fields = &sorts.constructors[c as usize].fields;
         let args: Option<Vec<_>> = fields.iter().map(|f| base(sorts, f.1, open)).collect();
-        Some(Value::Data(c, args?.into()))
+        Some(Value::data(c, args?))
     });
     open.pop();
     found
@@ -353,13 +407,25 @@ impl<'a> Evaluator<'a> {
             let mut inner = Evaluator::new(self.cx, self.store, self.sorts, self.model);
             inner.used = Some(RefCell::default());
             inner.assume(&rule.vars, args);
+            let mut goal = Item::Term(rule.value);
             let found = match inner.applies(rule) {
-                Ok(true) => inner.term(rule.value),
+                Ok(true) => match &rule.beyond {
+                    Some((inside, value)) if inner.expr(*inside).is_ok_and(|v| v.is_zero()) => {
+                        inner.term(*value)
+                    }
+                    _ => inner.term(rule.value),
+                },
                 Ok(false) => self.listed(*f, args),
-                Err(e) => Err(e),
+                Err((e, why)) => {
+                    goal = Item::Expr(e.index());
+                    Err(why)
+                }
             };
+            let open = (found.is_err())
+                .then(|| inner.missing(goal))
+                .flatten()
+                .filter(|u| known(u).is_none());
             let used = inner.used.take().expect("a list").into_inner();
-            let open = used.iter().find(|&u| known(u).is_none()).cloned();
             match (found, open) {
                 (Err(_), Some(u)) if stack.len() < DEEP => stack.extend([last, u]),
                 (found, _) => {
@@ -383,13 +449,75 @@ impl<'a> Evaluator<'a> {
         self.locals.extend(pairs);
     }
 
-    fn applies(&mut self, rule: &Rule) -> Result<bool, Error> {
+    /// Whether the conditions of a rule hold, or the first that this cannot tell.
+    fn applies(&mut self, rule: &Rule) -> Result<bool, (Expr, Error)> {
         for &e in &rule.when {
-            if self.expr(e)?.is_zero() {
+            if self.expr(e).map_err(|why| (e, why))?.is_zero() {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    /// The application of a function with a rule that something has no value for want of:
+    /// the first one that no condition makes needless.
+    fn missing(&self, goal: Item) -> Option<Use> {
+        let mut at = goal;
+        let mut parts = Vec::new();
+        let open = |i: &Item| self.open.contains(&code(*i));
+        loop {
+            if let Some((c, arms)) = self.conditional(at) {
+                at = match self.condition(c) {
+                    Some(holds) => arms[usize::from(!holds)],
+                    None => Item::Expr(c),
+                };
+                continue;
+            }
+            parts.clear();
+            parts_of(self.cx, self.store, at, &mut parts);
+            if let Some(&next) = parts.iter().find(|i| open(i)) {
+                at = next;
+                continue;
+            }
+            let Item::Term(t) = at else { return None };
+            let term = self.store.get(t);
+            let Op::Apply(f) = term.op else { return None };
+            let args = term.args.iter().map(|a| self.terms.get(a).cloned());
+            return Some((f, args.collect::<Option<_>>()?))
+                .filter(|u| self.model.rule(u.0).is_some());
+        }
+    }
+
+    /// The condition and arms of a conditional.
+    fn conditional(&self, i: Item) -> Option<(u32, [Item; 2])> {
+        match i {
+            Item::Term(t) => {
+                let term = self.store.get(t);
+                let Op::If(c) = term.op else { return None };
+                Some((c.index(), [term.args[0], term.args[1]].map(Item::Term)))
+            }
+            Item::Expr(e) if self.store.leaves.contains_key(&e) => None,
+            Item::Expr(e) => {
+                let n = self.cx.node(e);
+                (n.op == OpCode::Select).then(|| (n.a, [n.b, n.c].map(Item::Expr)))
+            }
+        }
+    }
+
+    /// The truth of a condition, once it was asked for and if there is one.
+    fn condition(&self, c: u32) -> Option<bool> {
+        self.exprs.get(&c).map(|v| !v.is_zero())
+    }
+
+    /// The applications of functions with rules that had to have a value.
+    pub(super) fn by_rules(&self) -> Vec<Id> {
+        let mut out: Vec<Id> = (self.terms.keys().copied())
+            .filter(
+                |&t| matches!(self.store.get(t).op, Op::Apply(f) if self.model.rule(f).is_some()),
+            )
+            .collect();
+        out.sort_unstable();
+        out
     }
 
     /// The value of a function by the table of the model.
@@ -480,14 +608,33 @@ impl<'a> Evaluator<'a> {
             if self.done(item) {
                 continue;
             }
-            parts.clear();
-            parts_of(self.cx, self.store, item, &mut parts);
-            if !ready {
-                stack.push((item, true));
-                stack.extend(parts.iter().map(|&p| (p, false)));
-                continue;
+            let mut whole = true;
+            if let Some((c, arms)) = self.conditional(item) {
+                // Only one arm counts, and the other may have no value.
+                let c = Item::Expr(c);
+                if !self.done(c) {
+                    stack.extend([(item, false), (c, false)]);
+                    continue;
+                }
+                let Item::Expr(e) = c else { unreachable!() };
+                if let Some(holds) = self.condition(e) {
+                    let arm = arms[usize::from(!holds)];
+                    if !self.done(arm) {
+                        stack.extend([(item, false), (arm, false)]);
+                        continue;
+                    }
+                }
+                whole = false;
+            } else {
+                parts.clear();
+                parts_of(self.cx, self.store, item, &mut parts);
+                if !ready {
+                    stack.push((item, true));
+                    stack.extend(parts.iter().map(|&p| (p, false)));
+                    continue;
+                }
+                whole &= !parts.iter().any(|&p| self.open.contains(&code(p)));
             }
-            let whole = !parts.iter().any(|&p| self.open.contains(&code(p)));
             let found = match item {
                 Item::Term(t) => {
                     let v = if whole { self.apply(t) } else { self.arm(t) };
@@ -512,7 +659,7 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
-    /// The arm of a conditional term that counts, if only the other one is unknown.
+    /// The arm of a conditional term that counts.
     fn arm(&self, t: Id) -> Result<Value, Error> {
         let term = self.store.get(t);
         let Op::If(c) = term.op else {
@@ -537,7 +684,8 @@ impl<'a> Evaluator<'a> {
                 (decides(n.a) || decides(n.b)).then_some(end)
             }
             OpCode::Select => {
-                of(n.a).and_then(|c| of(if c.is_zero() { n.c } else { n.b }).copied())
+                let holds = self.condition(n.a);
+                holds.and_then(|h| of(if h { n.b } else { n.c }).copied())
             }
             _ => None,
         }
@@ -561,7 +709,7 @@ impl<'a> Evaluator<'a> {
                     }
                     Atom::Same(x, y) => truth(self.terms[x] == self.terms[y]),
                     Atom::Test(c, x) => match &self.terms[x] {
-                        Value::Data(d, _) => truth(c == d),
+                        Value::Data(d) => truth(*c == d.constructor),
                         _ => Err(unknown()),
                     },
                     Atom::Truth(x) => self.terms[x].bits().ok_or_else(unknown),
@@ -615,7 +763,6 @@ impl<'a> Evaluator<'a> {
                 Op::Product => reals::product(&args),
                 Op::Divide => reals::quotient(args[0], args[1]),
                 Op::Floor => reals::floor(args[0]).map(|k| Value::Number(k.into())),
-                Op::If(c) => Some(args[usize::from(self.exprs[&c.index()].is_zero())].clone()),
                 // (What is not found is not known.)
                 Op::Forall(q) => self.said(*q, &args),
                 _ => None,
@@ -640,7 +787,7 @@ impl<'a> Evaluator<'a> {
                 }
                 self.listed(*f, &key)?
             }
-            Op::If(c) => args[usize::from(self.exprs[&c.index()].is_zero())].clone(),
+            Op::If(_) => unreachable!("an arm of it"),
             Op::Number(x) => Value::Number(x.clone()),
             Op::Sum(factors, constant) => self.total(args.into_iter().zip(factors), constant)?,
             Op::Product => {
@@ -678,9 +825,9 @@ impl<'a> Evaluator<'a> {
                 rest: args[0].clone(),
                 cells: BTreeMap::new(),
             })),
-            Op::Construct(c) => Value::Data(*c, args.into_iter().cloned().collect()),
+            Op::Construct(c) => Value::data(*c, args.into_iter().cloned().collect()),
             Op::Field(c, i) => match args[0] {
-                Value::Data(d, fields) if d == c => fields[*i as usize].clone(),
+                Value::Data(d) if d.constructor == *c => d.args[*i as usize].clone(),
                 x => match self.model.fields.get(&(*c, *i, x.clone())) {
                     Some(v) => v.clone(),
                     None => default()?,
@@ -778,8 +925,8 @@ impl Model {
         self.unrolled.get_mut().clear();
     }
 
-    pub(super) fn set_rules(&mut self, rules: Vec<Rc<Rule>>) {
-        self.rules = rules.into_iter().map(|r| (r.function, r)).collect();
+    pub(super) fn set_rules(&mut self, rules: &[Rc<Rule>]) {
+        self.rules = (rules.iter()).map(|r| (r.function, Rc::clone(r))).collect();
         self.unrolled.get_mut().clear();
     }
 
@@ -814,6 +961,26 @@ impl Model {
             }
         }
         out
+    }
+
+    /// What the table of a function has for some arguments.
+    pub(super) fn tabled(&self, f: u32, args: &[Value]) -> Option<&Value> {
+        self.functions.get(&f)?.get(args)
+    }
+
+    /// Whether the rule of a function says what it is for some arguments.
+    pub(super) fn applies(
+        &self,
+        f: u32,
+        args: &[Value],
+        cx: &Context,
+        store: &Store,
+        sorts: &Sorts,
+    ) -> bool {
+        let rule = &self.rules[&f];
+        let mut eval = Evaluator::new(cx, store, sorts, self);
+        eval.assume(&rule.vars, args);
+        matches!(eval.applies(rule), Ok(true))
     }
 
     /// The table of a function where its rule does not apply.
@@ -934,8 +1101,9 @@ pub(super) fn write(sorts: &Sorts, sort: Sort, v: &Value, out: &mut String) {
             Value::Element(k) => {
                 let _ = write!(out, "(as @v{k} {})", sorts.text(sort));
             }
-            Value::Data(c, args) => {
-                let made = &sorts.constructors[*c as usize];
+            Value::Data(d) => {
+                let args = &d.args;
+                let made = &sorts.constructors[d.constructor as usize];
                 let mut name = super::quoted(&made.name);
                 // A constructor of a datatype with parameters needs its sort.
                 if sorts.data[made.data as usize].name.starts_with('(') {
@@ -969,6 +1137,9 @@ pub(super) fn write(sorts: &Sorts, sort: Sort, v: &Value, out: &mut String) {
         }
     }
 }
+
+/// An operator, the sort of its application, and that of the first argument.
+type Kind = (Symbol, Sort, Option<Sort>);
 
 impl Engine<'_, '_> {
     pub(super) fn number_value(&self, t: Id) -> Rat {
@@ -1014,10 +1185,21 @@ impl Engine<'_, '_> {
         Ok(())
     }
 
+    /// What an application is of, and the sorts that says it for: arrays of all sorts have the
+    /// same operators.
+    fn kind(&self, n: u32) -> Kind {
+        let sort = |n: u32| self.store.sort(self.terms[n as usize]);
+        (
+            self.graph.symbol(n),
+            sort(n),
+            self.graph.args(n).first().map(|&a| sort(a)),
+        )
+    }
+
     /// Two applications whose arguments have the same values must be equal. Where only
     /// the values agree, not the classes, the search decides whether they are the same.
     fn combine(&mut self, relevant: &Relevant, round: &mut Round) -> Result<(), Stop> {
-        let mut table: HashMap<(Symbol, Vec<Key>), u32> = HashMap::new();
+        let mut table: HashMap<(Kind, Vec<Key>), u32> = HashMap::new();
         let mut words: IdMap<u32, (u32, BitVec)> = IdMap::default();
         for &t in &relevant.terms {
             let Some(n) = self.node(t) else { continue };
@@ -1048,7 +1230,7 @@ impl Engine<'_, '_> {
                 continue;
             }
             let keys = args.iter().map(|&a| self.key(a)).collect();
-            let m = *table.entry((symbol, keys)).or_insert(n);
+            let m = *table.entry((self.kind(n), keys)).or_insert(n);
             if self.graph.root(m) != self.graph.root(n) {
                 self.distinguish(m, n, round)?;
             }
@@ -1094,7 +1276,7 @@ impl Engine<'_, '_> {
         let mut round = Round::default();
         self.settle_numbers();
         let relevant = self.relevant()?;
-        if self.way.ruled && self.rules(&relevant)?.iter().all(|r| r.falls.is_none()) {
+        if self.way.ruled && !self.rules(&relevant)?.iter().any(|r| r.returns) {
             return Err(incomplete());
         }
         self.integers(&relevant, &mut round)?;
@@ -1117,13 +1299,15 @@ impl Engine<'_, '_> {
             }
             return Ok(Refined::Round(round));
         }
-        if !self.store.quantifiers.is_empty() {
+        if !self.store.quantifiers.is_empty() && (!self.way.hasty || self.waited < PATIENCE) {
             // Of instances there may be no end, so what is known of products comes first.
             self.products(&relevant, false, &mut round)?;
             if !round.is_empty() {
+                self.waited += 1;
                 return Ok(Refined::Round(round));
             }
         }
+        self.waited = 0;
         self.quantify(&relevant, &shapes, true, &mut round)?;
         if !round.is_empty() {
             return Ok(Refined::Round(round));
@@ -1139,7 +1323,7 @@ impl Engine<'_, '_> {
         if self.way.ruled {
             let rules = self.rules(&relevant)?;
             if !rules.is_empty() {
-                model.set_rules(rules);
+                model.set_rules(&rules);
                 self.unroll(&relevant, &model, &mut round)?;
                 self.budget.charge(model.steps())?;
                 if !round.is_empty() {
@@ -1292,7 +1476,7 @@ impl Engine<'_, '_> {
             model.words.insert(*e, *bits);
         }
         let mut quantified: Vec<(Id, bool)> = Vec::new();
-        let mut firsts: HashMap<(Symbol, Vec<Value>), u32> = HashMap::new();
+        let mut firsts: HashMap<(Kind, Vec<Value>), u32> = HashMap::new();
         for &t in &relevant.terms {
             let Some(n) = self.node(t) else { continue };
             let v = b.values[&self.graph.root(n)].clone();
@@ -1300,7 +1484,7 @@ impl Engine<'_, '_> {
                 .map(|&a| b.values[&self.graph.root(a)].clone())
                 .collect();
             if !args.is_empty() && !matches!(self.graph.symbol(n), Symbol::Times | Symbol::Over) {
-                let first = *(firsts.entry((self.graph.symbol(n), args.clone()))).or_insert(n);
+                let first = *firsts.entry((self.kind(n), args.clone())).or_insert(n);
                 if b.values[&self.graph.root(first)] != v {
                     self.distinguish(first, n, round)?;
                     continue;
@@ -1314,7 +1498,7 @@ impl Engine<'_, '_> {
                     model.functions.entry(f).or_default().insert(args, v);
                 }
                 Op::Forall(_) => quantified.push((t, v == Value::truth(true))),
-                Op::Field(c, i) if !matches!(&args[0], Value::Data(d, _) if *d == c) => {
+                Op::Field(c, i) if !matches!(&args[0], Value::Data(d) if d.constructor == c) => {
                     let [x] = <[Value; 1]>::try_from(args).expect("one argument");
                     model.fields.insert((c, i, x), v);
                 }
@@ -1421,11 +1605,8 @@ impl Engine<'_, '_> {
                     unreachable!("a constructor")
                 };
                 let args = self.graph.args(c).iter();
-                Value::Data(
-                    con,
-                    args.map(|&a| b.values[&self.graph.root(a)].clone())
-                        .collect(),
-                )
+                let args = args.map(|&a| b.values[&self.graph.root(a)].clone());
+                Value::data(con, args.collect())
             } else if let (Some((index, element)), Some(s)) = (self.sorts.cells(sort), shape) {
                 let rest = match (s.rest, b.rests.get(&s.group)) {
                     (Some(r), _) => b.values[&self.graph.root(r)].clone(),

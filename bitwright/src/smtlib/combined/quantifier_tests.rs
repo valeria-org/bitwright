@@ -69,6 +69,26 @@ fn instances_come_from_the_terms_there_are() {
     ]);
 }
 
+/// Arrays of different sorts have the same operators, but not the same terms.
+#[test]
+fn arrays_of_different_sorts_are_kept_apart() {
+    all(&[
+        (
+            "(define-sort FB () (_ FloatingPoint 4 4))
+             (declare-const v0 Int)
+             (declare-const v3 (Array FB Int))
+             (declare-const v17 FB)
+             (declare-const v18 Real)
+             (declare-fun f0 ((Array FB Int) (Array Int Real)) Real)
+             (assert (forall ((q1 (Array FB Int)) (q2 (Array Int Real))) (= (f0 q1 q2) (select q2 v0))))
+             (assert (>= (to_real (select v3 v17)) (fp.to_real (fp.add RNE (_ +zero 4 4) v17))))
+             (assert (forall ((q3 (Array FB Int)) (q4 (Array Int Real))) (= (f0 q3 q4) v18)))
+             (check-sat)",
+            "unsat",
+        ),
+    ]);
+}
+
 /// What holds at every integer says nothing of a half, although both are arguments of one
 /// function.
 #[test]
@@ -441,7 +461,7 @@ fn a_constant_can_have_to_be_a_root() {
 }
 
 /// With as much work as a few of the plans take.
-fn limited(script: &str) -> String {
+pub(super) fn limited(script: &str) -> String {
     let limit = crate::prove::Config::default().with_max_propagations(1 << 25);
     let cfg = Config::default().with_prove(limit);
     let mut out = String::new();

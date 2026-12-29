@@ -130,6 +130,32 @@ fn operations_outside_their_domain_are_functions_of_their_arguments() {
     }
 }
 
+/// `(i + 1) * (i + 1)` takes `i * (i + 1)` to be known by `i * i`, where the search has it that
+/// `j` is `i + 1`.
+#[test]
+fn products_follow_from_those_of_other_factors() {
+    let steps = |more: &str| {
+        format!(
+            "(set-logic ALL) (declare-const q Bool) (declare-const u Int) (declare-const i Int)
+             (declare-const j Int) (declare-const r Int) (declare-const s Int)
+             (assert (or (and q (= r (* i i))) (= u 1))) (assert (=> q (= j (+ (* 2 i) 3))))
+             (assert (=> q (= s (+ (* 4 r) (* 12 i) {more}))))
+             (assert (or (distinct s (* j j)) (= u 2))) (assert (= u 0)) (check-sat)"
+        )
+    };
+    all(&[(&steps("9"), "unsat"), (&steps("8"), "sat")]);
+}
+
+#[test]
+fn a_list_of_one_can_be_joined() {
+    all(&[(
+        "(set-logic ALL) (declare-const p Bool) (declare-const q Bool)
+         (assert (and (and p) (or (or q)))) (push)
+         (assert (not (and (or q) (and p)))) (check-sat) (pop) (check-sat)",
+        "unsat sat",
+    )]);
+}
+
 #[test]
 fn datatypes_are_free_and_finite() {
     let list = |s: &str| format!("{LIST} (declare-const a L) (declare-const b L) {s} (check-sat)");
@@ -482,6 +508,19 @@ fn what_one_engine_leaves_open_another_decides() {
         assert_eq!(
             answers(&format!("(set-logic {logic}) {wide}")),
             "unsat unsat",
+            "{logic}"
+        );
+    }
+    // Products of integers without bounds.
+    let square =
+        "(declare-const i Int) (declare-const n Int) (declare-const r Int) (declare-const p Bool)
+        (assert (or p (and (<= i n) (>= i n) (= r (* i i)) (distinct r (* n n)))))
+        (assert (or (not p) (and (= i (+ n 1)) (= r (* i i)) (distinct r (+ (* n n) (* 2 n) 1)))))
+        (check-sat)";
+    for logic in ["QF_NIA", "ALL"] {
+        assert_eq!(
+            answers(&format!("(set-logic {logic}) {square}")),
+            "unsat",
             "{logic}"
         );
     }

@@ -11,9 +11,12 @@
 //! A quantified formula ([`quantifier`]) is one more atom. Its instances and witnesses are
 //! lemmas ([`instances`]), chosen by what an assignment says of the terms there are
 //! ([`world`]), so a contradiction needs no other trust. A model counts only once each formula
-//! it relies on is proven in it ([`counterexample`]). Functions with a definition need neither
-//! ([`define`]). One given by recursion is in a model what the formula says, and other claims
-//! about it follow by induction ([`rules`]).
+//! it relies on is proven in it ([`counterexample`]). Terms that a clause is about go before the
+//! values it fails for ([`interest`]). Functions with a definition need neither ([`define`]).
+//! One given by recursion is in a model what the formula says, once it is clear that there is
+//! such a function ([`founded`]), and other claims about it follow by induction ([`rules`]).
+//! Where there is no model, constants can be taken to be the least ones with what is said of
+//! them ([`least`]).
 //!
 //! Where only arithmetic stands between the quantifiers, two players ([`player`]) choose the
 //! values of `exists` and `forall` in turn ([`game`]). Who loses learns from the position,
@@ -39,9 +42,12 @@ mod data;
 mod define;
 mod engine;
 mod floats;
+mod founded;
 mod game;
 mod graph;
 mod instances;
+mod interest;
+mod least;
 mod model;
 mod numbers;
 mod place;
@@ -54,6 +60,8 @@ mod quantifier;
 mod quantifier_tests;
 mod read;
 mod reals;
+#[cfg(test)]
+mod recursion_tests;
 mod rules;
 mod simplex;
 mod simplify;
@@ -72,13 +80,15 @@ use crate::prove::Unknown;
 use crate::solve::{DecidedBy, Solver, Status};
 use crate::{BitVec, Context, Error, Expr};
 use engine::Way;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write;
 pub(super) use terms::Sort;
 use terms::{Op, Store};
 
-/// Work of a try, about half a second's.
-const TRY: u64 = 1 << 23;
+/// Work of the shortest try, about ten milliseconds'.
+const SHORT: u64 = 1 << 18;
+/// So many of these are the usual one.
+const TRY: u64 = 32;
 
 const NEEDED: Way = Way {
     own: false,
@@ -86,6 +96,7 @@ const NEEDED: Way = Way {
     eager: false,
     defined: false,
     ruled: false,
+    hasty: false,
     guessed: false,
 };
 
@@ -96,6 +107,8 @@ enum Plan {
     Search(Way, u64),
     /// As a game about linear arithmetic.
     Game(u64),
+    /// By instances, with constants that are least.
+    Least(u64),
 }
 
 /// The share of whatever is left.
@@ -109,21 +122,28 @@ const OWN: Way = Way {
 /// Which instances turn up when is much of what decides how long a check with quantifiers
 /// takes, and no order is best for all. So each gets a try before the last goes on.
 const TRIES: [Plan; 6] = [
-    Plan::Search(NEEDED, 1),
-    Plan::Search(Way { eager: true, ..OWN }, 1),
+    Plan::Search(NEEDED, TRY),
+    Plan::Search(
+        Way {
+            eager: true,
+            hasty: true,
+            ..OWN
+        },
+        TRY,
+    ),
     Plan::Search(
         Way {
             defined: true,
             ..NEEDED
         },
-        1,
+        TRY,
     ),
     Plan::Search(
         Way {
             eager: true,
             ..NEEDED
         },
-        1,
+        TRY,
     ),
     Plan::Search(
         Way {
@@ -131,43 +151,63 @@ const TRIES: [Plan; 6] = [
             eager: true,
             ..NEEDED
         },
-        1,
+        TRY,
     ),
     Plan::Search(OWN, REST),
 ];
 
-/// Where functions are given by recursion, models of these come next, and once more before the
-/// last if there was any success with proofs by induction.
-const RULED: [Plan; 2] = ruled(false);
+/// Plans to put before the first of others, after it, and before the last.
+type Between = [&'static [Plan]; 3];
+
+fn ordered(plans: &[Plan], [start, short, long]: Between) -> VecDeque<Plan> {
+    let (first, rest) = plans.split_at(1);
+    let (rest, last) = rest.split_at(rest.len().saturating_sub(1));
+    let all = [start, first, short, rest, long, last];
+    all.into_iter().flatten().copied().collect()
+}
+
+const RULED: Way = Way {
+    ruled: true,
+    ..NEEDED
+};
+
+/// Where functions are given by recursion, short tries go to models of these and to induction
+/// before anything else but the contradictions that are found at once. There is a last turn for
+/// models only if some claim was proven in one.
+const RECURSIVE: Between = [
+    &[Plan::Search(RULED, 4), Plan::Least(4)],
+    &[Plan::Search(RULED, 2 * TRY), Plan::Least(TRY)],
+    &[Plan::Search(RULED, 16 * TRY), Plan::Least(4 * TRY)],
+];
+
+const GUESS: Way = Way {
+    guessed: true,
+    ..RULED
+};
 
 /// The same with rules that are only a guess.
-const GUESSED: [Plan; 2] = ruled(true);
-
-const fn ruled(guessed: bool) -> [Plan; 2] {
-    let way = Way {
-        ruled: true,
-        guessed,
-        ..NEEDED
-    };
-    [Plan::Search(way, 2), Plan::Search(way, 16)]
-}
+const GUESSED: Between = [
+    &[Plan::Search(GUESS, 4)],
+    &[Plan::Search(GUESS, 2 * TRY)],
+    &[Plan::Search(GUESS, 16 * TRY)],
+];
 
 /// Fractions between two numbers need no case for each: the game is best to the end.
 const FRACTIONS: [Plan; 1] = [Plan::Game(REST)];
 
 /// Roots can take the game long.
-const ROOTS: [Plan; 3] = [Plan::Game(4), TRIES[0], Plan::Game(REST)];
+const ROOTS: [Plan; 3] = [Plan::Game(4 * TRY), TRIES[0], Plan::Game(REST)];
 
 /// With integers the game may have to tell many remainders apart.
 const INTEGERS: [Plan; 9] = [
-    Plan::Game(1),
+    Plan::Game(TRY),
     TRIES[0],
     TRIES[1],
     TRIES[3],
-    Plan::Game(4),
-    Plan::Search(OWN, 4),
-    Plan::Game(16),
-    Plan::Search(OWN, 16),
+    Plan::Game(4 * TRY),
+    Plan::Search(OWN, 4 * TRY),
+    Plan::Game(16 * TRY),
+    Plan::Search(OWN, 16 * TRY),
     Plan::Game(REST),
 ];
 
@@ -375,36 +415,51 @@ impl Theory {
         let (mut used, mut conflicts) = (0, 0);
         let mut outcome = Err(Stop(Unknown::Unsupported("nothing tried".into())));
         let mut guessed = Vec::new();
-        // Many a contradiction needs no model of recursive functions, and little time.
-        let ruled: &'static [Plan] = if self.store.quantifiers.is_empty() {
-            &[]
-        } else {
-            let mut parts = read::Parts {
-                cx,
-                t: self.terms(),
+        // What the searches find out about the formulas themselves.
+        let mut closures = instances::Closures::default();
+        let mut recursion = rules::Recursion::default();
+        // Where functions could be given by recursion, that is looked into after a short try.
+        let about = |q: &terms::Quantifier| !q.functions.is_empty();
+        let mut later = self.store.quantifiers.iter().any(about).then_some(plans);
+        let mut plans: VecDeque<Plan> = match later {
+            #[cfg(test)]
+            Some(_) if recursion_tests::RULES_FIRST.get() => VecDeque::new(),
+            Some(_) => VecDeque::from([Plan::Search(NEEDED, 2)]),
+            None => plans.iter().copied().collect(),
+        };
+        let mut least: Option<Vec<Vec<Expr>>> = None;
+        // The share up to which turns for recursion are worth their time.
+        let mut most_ruled = 2 * TRY;
+        while !plans.is_empty() || later.is_some() {
+            let Some(plan) = plans.pop_front() else {
+                let limits = (cfg.max_nodes, cfg.max_conflicts);
+                let budget = Budget::new((work - used).min(SHORT), deadline);
+                let (store, sorts) = (&mut self.store, &mut self.sorts);
+                let mut engine = engine::Engine::new(cx, store, sorts, &[], budget, limits);
+                engine.instances.closures = std::mem::take(&mut closures);
+                let recursive = engine.recursive(&whole.0);
+                closures = std::mem::take(&mut engine.instances.closures);
+                recursion = std::mem::take(&mut engine.recursion);
+                used += engine.budget.used;
+                let mut between: Between = [&[]; 3];
+                if matches!(recursive, Ok(true)) {
+                    between = RECURSIVE;
+                } else {
+                    let mut parts = read::Parts {
+                        cx,
+                        t: self.terms(),
+                    };
+                    guessed = parts.guessed(&whole.0)?;
+                    if !guessed.is_empty() {
+                        between = GUESSED;
+                    }
+                }
+                plans = ordered(later.take().expect("some are left"), between);
+                continue;
             };
-            let roots: Vec<Expr> = whole.0.iter().chain(&whole.1).copied().collect();
-            if parts.recursive(&roots) {
-                &RULED
-            } else {
-                guessed = parts.guessed(&whole.0)?;
-                if guessed.is_empty() { &[] } else { &GUESSED }
-            }
-        };
-        let ordered = |plans: &'static [Plan]| {
-            let (short, long) = ruled.split_at(ruled.len() / 2);
-            let (first, rest) = plans.split_at(1);
-            let (rest, last) = rest.split_at(rest.len().saturating_sub(1));
-            let begin = first.iter().chain(short).chain(rest);
-            begin.chain(long).chain(last)
-        };
-        let mut plans = ordered(plans);
-        // Whether another turn for recursion is worth its time.
-        let mut more_ruled = true;
-        while let Some(&plan) = plans.next() {
             let left = work - used;
-            let (Plan::Search(_, share) | Plan::Game(share)) = plan;
-            let mut budget = Budget::new(left.min(share.saturating_mul(TRY)), deadline);
+            let (Plan::Search(_, share) | Plan::Game(share) | Plan::Least(share)) = plan;
+            let mut budget = Budget::new(left.min(share.saturating_mul(SHORT)), deadline);
             let mut limits = (cfg.max_nodes, cfg.max_conflicts.saturating_sub(conflicts));
             let mut more = simplify::Solved::default();
             outcome = match plan {
@@ -412,7 +467,40 @@ impl Theory {
                     let (hard, soft) = &whole;
                     self.play(cx, hard, soft, &mut budget, &mut limits.1)
                 }
-                Plan::Search(way, _) if way.ruled && !more_ruled => continue,
+                Plan::Least(_) => {
+                    let mut parts = read::Parts {
+                        cx,
+                        t: self.terms(),
+                    };
+                    if least.is_none() {
+                        least = Some(parts.least(&whole.0, &whole.1)?);
+                    }
+                    let all = least.as_ref().expect("made before");
+                    if all.is_empty() {
+                        continue;
+                    }
+                    let mut outcome = Err(engine::incomplete());
+                    for more in all {
+                        let share = budget.left() / all.len() as u64;
+                        let hard: Vec<Expr> = whole.0.iter().chain(more).copied().collect();
+                        let words = &self.words;
+                        let (store, sorts) = (&mut self.store, &mut self.sorts);
+                        let own = Budget::new(share, deadline);
+                        let mut engine = engine::Engine::new(cx, store, sorts, words, own, limits);
+                        engine.way = NEEDED;
+                        engine.instances.closures = std::mem::take(&mut closures);
+                        outcome = engine.solve(&hard, &whole.1);
+                        closures = std::mem::take(&mut engine.instances.closures);
+                        budget.used += engine.budget.used;
+                        limits = engine.limits;
+                        match &outcome {
+                            Ok(_) | Err(Stop(Unknown::Deadline)) => break,
+                            Err(_) => {}
+                        }
+                    }
+                    outcome
+                }
+                Plan::Search(way, _) if way.ruled && share > most_ruled => continue,
                 Plan::Search(way, _) => {
                     let mut defined = None;
                     if way.defined {
@@ -432,8 +520,16 @@ impl Theory {
                     let (store, sorts) = (&mut self.store, &mut self.sorts);
                     let mut engine = engine::Engine::new(cx, store, sorts, words, budget, limits);
                     engine.way = way;
+                    engine.instances.closures = std::mem::take(&mut closures);
+                    engine.recursion = std::mem::take(&mut recursion);
                     let outcome = engine.solve(hard, soft);
-                    more_ruled &= !way.ruled || engine.recursion.helped();
+                    if way.ruled && engine.recursion.helped() {
+                        most_ruled = REST;
+                    } else if way.ruled && !engine.recursion.found() {
+                        most_ruled = 0;
+                    }
+                    closures = std::mem::take(&mut engine.instances.closures);
+                    recursion = std::mem::take(&mut engine.recursion).kept();
                     (budget, limits) = (engine.budget, engine.limits);
                     match outcome {
                         Ok(engine::Outcome::Unsat(_)) if way.guessed => Err(engine::incomplete()),
@@ -445,7 +541,7 @@ impl Theory {
                 (plan, &outcome),
                 (Plan::Game(_), Err(Stop(Unknown::Unsupported(_))))
             ) {
-                plans = ordered(&TRIES);
+                plans = TRIES.into();
             }
             used += budget.used;
             conflicts = cfg.max_conflicts.saturating_sub(limits.1);
@@ -560,8 +656,11 @@ impl Theory {
         let mut all: Vec<(String, Vec<u32>)> = Vec::new();
         let mut places: IdMap<u32, usize> = IdMap::default();
         for name in self.function_journal.clone() {
-            places.insert(self.functions[&name], all.len());
-            all.push(self.write_function(cx, model, &name)?);
+            let f = self.functions[&name];
+            if !self.store.functions[f as usize].given {
+                places.insert(f, all.len());
+                all.push(self.write_function(cx, model, &name)?);
+            }
         }
         // What a function rests on comes before it. (Rules do not lead back to it.)
         let mut done = vec![false; all.len()];
@@ -595,7 +694,7 @@ impl Theory {
             (declared.params.clone(), declared.result)
         };
         let rule = model.rule(f).cloned();
-        let recursive = rule.as_ref().is_some_and(|r| r.falls.is_some());
+        let recursive = (rule.as_ref()).is_some_and(|r| r.returns || r.uses.contains(&f));
         let define = if recursive {
             "define-fun-rec"
         } else {
@@ -634,7 +733,11 @@ impl Theory {
                 when = cx.bin(crate::BinOp::And, when, e)?;
             }
             let when = self.store.word(when, Sort::Bool);
-            for t in [when, rule.value] {
+            let value = match rule.beyond {
+                Some((inside, value)) => self.store.choose(cx, inside, rule.value, value)?,
+                None => rule.value,
+            };
+            for t in [when, value] {
                 let text = written(self, cx, &rule.vars, t)?;
                 let _ = write!(out, "{}{text} ", if t == when { "(ite " } else { "" });
             }

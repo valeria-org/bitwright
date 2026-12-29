@@ -29,6 +29,20 @@ pub(in crate::smtlib) struct Parts<'a> {
 /// What a pattern binds.
 type Bindings<'s> = Vec<(&'s str, Val)>;
 
+/// The factors of a product besides those of another one or a term, if these are among them.
+fn without(store: &Store, t: Id, d: Id) -> Option<Vec<Id>> {
+    let factors = |t: Id| match store.get(t).op {
+        Op::Product => store.get(t).args.to_vec(),
+        _ => vec![t],
+    };
+    let mut out = factors(t);
+    for d in factors(d) {
+        let at = out.iter().position(|&t| t == d)?;
+        out.remove(at);
+    }
+    Some(out)
+}
+
 impl Parts<'_> {
     fn number(&mut self, x: impl Into<Rat>, sort: Sort) -> Id {
         self.t.store.number(x.into(), sort)
@@ -72,6 +86,59 @@ impl Parts<'_> {
         (quotient, remainder)
     }
 
+    /// `x div y` for a divisor that is no number, and not zero. Multiples of it leave the
+    /// quotient here too, which is all there is to many a remainder of remainders.
+    pub(super) fn quotient_by(&mut self, x: Id, y: Id) -> Id {
+        let store = &mut *self.t.store;
+        let (terms, constant) = store.parts(x);
+        let (divisor, more) = store.parts(y);
+        let mut out: Vec<(Id, Rat)> = Vec::new();
+        let mut whole = Rat::ZERO;
+        let mut rest = x;
+        if let [(d, k)] = &divisor[..]
+            && more.is_zero()
+        {
+            let mut left = Vec::with_capacity(terms.len());
+            for (t, f) in terms {
+                let (q, r) = f.num().euclid(k.num());
+                let others = (!q.is_zero()).then(|| without(store, t, *d)).flatten();
+                let Some(others) = others else {
+                    left.push((t, f));
+                    continue;
+                };
+                if others.is_empty() {
+                    whole = whole.add(&q.into());
+                } else {
+                    let t = if let [t] = others[..] {
+                        t
+                    } else {
+                        store.add(Op::Product, &others, Sort::Int)
+                    };
+                    out.push((t, q.into()));
+                }
+                if !r.is_zero() {
+                    left.push((t, r.into()));
+                }
+            }
+            rest = store.sum(&left, constant, Sort::Int);
+        } else if let Some((d, k)) = divisor.first()
+            && let Some((_, f)) = terms.iter().find(|(t, _)| t == d)
+            && let times = f.div(k)
+            && times.is_int()
+            && divisor
+                .iter()
+                .all(|(d, k)| terms.contains(&(*d, k.mul(&times))))
+        {
+            rest = store.sum(&[(x, Rat::ONE), (y, times.neg())], Rat::ZERO, Sort::Int);
+            whole = times;
+        }
+        if store.as_number(rest).is_none_or(|c| !c.is_zero()) {
+            let q = store.add(Op::Quotient, &[rest, y], Sort::Int);
+            out.push((q, Rat::ONE));
+        }
+        store.sum(&out, whole, Sort::Int)
+    }
+
     /// What `name` leaves open at `x`, as a function of it.
     pub(super) fn open(&mut self, name: &str, x: Id, result: Sort) -> Id {
         let sort = self.t.store.sort(x);
@@ -104,9 +171,10 @@ impl Parts<'_> {
             };
             let store = &mut *self.t.store;
             out.push(match v {
-                Value::Data(c, args) => {
-                    let fields = &self.t.sorts.constructors[*c as usize].fields;
-                    steps.push(Step::Make(Op::Construct(*c), args.len(), sort));
+                Value::Data(d) => {
+                    let (c, args) = (d.constructor, &d.args);
+                    let fields = &self.t.sorts.constructors[c as usize].fields;
+                    steps.push(Step::Make(Op::Construct(c), args.len(), sort));
                     let parts = args.iter().zip(fields).rev();
                     steps.extend(parts.map(|(v, f)| Step::Write(v, f.1)));
                     continue;
@@ -180,7 +248,18 @@ impl Parts<'_> {
             return Ok(if modulo { r } else { q });
         }
         let open = self.open(name, x, Sort::Int);
-        let q = self.t.store.add(Op::Quotient, &[x, y], Sort::Int);
+        let zero = self.number(0, Sort::Int);
+        let c = self.t.store.same(self.cx, y, zero)?;
+        // What follows is for divisors other than zero, and so are the arms for these in it.
+        let (mut terms, constant) = self.t.store.parts(x);
+        for (t, _) in &mut terms {
+            let term = self.t.store.get(*t);
+            if term.op == Op::If(c) {
+                *t = term.args[1];
+            }
+        }
+        let x = self.t.store.sum(&terms, constant, Sort::Int);
+        let q = self.quotient_by(x, y);
         let value = if modulo {
             let p = self.t.store.product(y, q, Sort::Int);
             let items = [(x, Rat::ONE), (p, Rat::MINUS_ONE)];
@@ -188,8 +267,6 @@ impl Parts<'_> {
         } else {
             q
         };
-        let zero = self.number(0, Sort::Int);
-        let c = self.t.store.same(self.cx, y, zero)?;
         self.t.store.choose(self.cx, c, open, value)
     }
 
@@ -1154,28 +1231,107 @@ impl<'s> State<'_, 's> {
             ("declare-fun", &[name, params, result])
                 if sx.list(params).is_some_and(|p| !p.is_empty()) =>
             {
-                let text = sx.name(name)?;
-                if self.taken(text) {
-                    return Err(sx.err(name, "already declared"));
-                }
                 let t = self.theory();
                 let sorts = sx.list(params).unwrap_or_default();
                 let params = (sorts.iter())
                     .map(|&p| t.sorts.read(sx, p))
                     .collect::<Result<_, _>>()?;
                 let result = t.sorts.read(sx, result)?;
-                let f = t.store.function(Function {
-                    name: text.to_string(),
-                    params,
-                    result,
-                    declared: true,
-                });
-                t.functions.insert(text.to_string(), f);
-                t.function_journal.push(text.to_string());
+                self.function(sx, name, params, result, false)?;
+            }
+            ("define-fun-rec", &[name, params, result, body]) => {
+                self.recursive(sx, &[[name, params, result]], &[body])?;
+            }
+            ("define-funs-rec", &[heads, bodies]) => {
+                let (Some(list), Some(bodies)) = (sx.list(heads), sx.list(bodies)) else {
+                    return Err(sx.err(id, "expected function declarations and terms"));
+                };
+                let mut out = Vec::with_capacity(list.len());
+                for &h in list {
+                    match sx.list(h) {
+                        Some(&[name, params, result]) => out.push([name, params, result]),
+                        _ => return Err(sx.err(h, "expected (name (parameters) sort)")),
+                    }
+                }
+                if out.is_empty() || out.len() != bodies.len() {
+                    return Err(sx.err(id, "expected one term for each function"));
+                }
+                self.recursive(sx, &out, bodies)?;
             }
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    fn function(
+        &mut self,
+        sx: &Sx<'s>,
+        at: u32,
+        params: Vec<Sort>,
+        result: Sort,
+        given: bool,
+    ) -> Result<u32, Error> {
+        let name = sx.name(at)?;
+        if self.taken(name) {
+            return Err(sx.err(at, "already declared"));
+        }
+        let t = self.theory();
+        let f = t.store.function(Function {
+            name: name.to_string(),
+            params,
+            result,
+            declared: true,
+            given,
+        });
+        t.functions.insert(name.to_string(), f);
+        t.function_journal.push(name.to_string());
+        Ok(f)
+    }
+
+    /// Declares functions, and asserts of each that it is its term for all arguments. This is
+    /// what SMT-LIB has such definitions mean. No function need be like that: with
+    /// `f(x) = f(x) + 1` nothing holds.
+    fn recursive(&mut self, sx: &Sx<'s>, heads: &[[u32; 3]], bodies: &[u32]) -> Result<(), Error> {
+        let mut all = Vec::with_capacity(heads.len());
+        for &[name, params, result] in heads {
+            let mut vars: Vec<(&'s str, Val, Id)> = Vec::new();
+            for (x, sort) in self.bound(sx, params)? {
+                if vars.iter().any(|v| v.0 == x) {
+                    return Err(sx.err(params, "two parameters of one name"));
+                }
+                let (v, t) = self.combined_variable(sort)?;
+                vars.push((x, v, t));
+            }
+            let ids: Vec<Id> = vars.iter().map(|v| v.2).collect();
+            let value = if ids.is_empty() {
+                self.declare(sx, name, result)?;
+                self.term(sx, name)?
+            } else {
+                let t = self.theory();
+                let result = t.sorts.read(sx, result)?;
+                let params = ids.iter().map(|&x| t.store.sort(x)).collect();
+                let f = self.function(sx, name, params, result, true)?;
+                let t = self.theory().store.add(Op::Apply(f), &ids, result);
+                self.value_of(t)?
+            };
+            all.push((name, vars, ids, value));
+        }
+        for ((name, vars, ids, value), &body) in all.into_iter().zip(bodies) {
+            let outer = self.scope.len();
+            for &(x, v, _) in &vars {
+                self.scope.push(x, Some(v));
+            }
+            let is = self.term(sx, body)?;
+            self.scope.truncate(outer);
+            let Val::Bool(same) = self.apply(sx, body, "=", &[(name, value), (body, is)])? else {
+                unreachable!("an equation")
+            };
+            let Val::Bool(all) = self.quantified(true, &ids, same, Vec::new())? else {
+                unreachable!("a formula")
+            };
+            self.env.out.assertions.push(all);
+        }
+        Ok(())
     }
 
     fn datatypes(
@@ -1262,6 +1418,7 @@ impl<'s> State<'_, 's> {
             params: vec![sort],
             result: numbers,
             declared: false,
+            given: false,
         });
         let mut all = p.cx.bool(true)?;
         for (i, &x) in xs.iter().enumerate() {

@@ -1462,6 +1462,9 @@ impl<'a, 's> State<'a, 's> {
                 self.env.out.assertions.push(e);
                 Ok(())
             }
+            Some(c @ ("define-fun-rec" | "define-funs-rec")) => Err(Error::Unsupported(format!(
+                "{c} in this logic, set ALL or one with quantifiers and functions"
+            ))),
             Some(c) => Err(Error::Unsupported(format!(
                 "the command {c} (or its arity)"
             ))),
@@ -3123,7 +3126,8 @@ impl<'a, 's> State<'a, 's> {
                 Ok(Val::Bool(self.cx.un(UnOp::Not, a)?))
             }
             "and" | "or" | "xor" => {
-                arity(n >= 2)?;
+                // (One operand is what programs write for a list that happens to be short.)
+                arity(n >= 2 || n == 1 && op != "xor")?;
                 let b = match op {
                     "and" => BinOp::And,
                     "or" => BinOp::Or,

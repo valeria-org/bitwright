@@ -29,9 +29,12 @@ const LEVEL: u32 = 6;
 /// How many times as long proofs in a model may take where nothing else is left to do.
 const LONGER: u64 = 8;
 
+/// Quantified formulas as they are used.
+pub(super) type Closures = IdMap<Id, Rc<Closure>>;
+
 /// What is known of quantified formulas so far.
 pub(super) struct Instances {
-    closures: IdMap<Id, Rc<Closure>>,
+    pub(super) closures: Closures,
     /// The witnesses of those that fail.
     pub(super) witnesses: IdMap<Id, Box<[Id]>>,
     /// Instances added: formula, clause and terms.
