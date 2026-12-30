@@ -6,6 +6,7 @@
 
 use super::{Op, Program, Symbol, binary, eval_fp_u64, signed};
 use crate::fp::node::Desc as FpDesc;
+use crate::threads::Threads;
 use crate::{CmpOp, UnOp};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -324,12 +325,13 @@ fn binary2(
     }
 }
 
-/// Runs `work` on claimed stripes of `0..total` across the available threads, or on this
+/// Runs `work` on claimed stripes of `0..total` on what `threads` has left, or on this
 /// thread alone where threads cannot be spawned. Each worker initializes its scratch state
 /// once via `init` and stops claiming further stripes as soon as `work` returns `false`.
 pub(in crate::prove) fn stripes_with<S>(
     total: u64,
     stripe: u64,
+    threads: &Threads,
     init: impl Fn() -> S + Sync,
     work: impl Fn(&mut S, u64, u64) -> bool + Sync,
 ) {
@@ -343,10 +345,10 @@ pub(in crate::prove) fn stripes_with<S>(
             }
         }
     };
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let threads = threads.min(usize::try_from(total.div_ceil(stripe)).unwrap_or(usize::MAX));
+    let stripes = usize::try_from(total.div_ceil(stripe)).unwrap_or(usize::MAX);
+    let taken = threads.take(stripes.saturating_sub(1));
     std::thread::scope(|scope| {
-        for _ in 1..threads {
+        for _ in 0..taken.others {
             // A target without threads still finishes every stripe on the calling thread.
             if crate::threads::builder()
                 .spawn_scoped(scope, worker)
@@ -366,6 +368,7 @@ impl Program {
         &self,
         limit: u8,
         deadline: Option<crate::engine::Deadline<'_>>,
+        threads: &Threads,
     ) -> Option<(Exhausted, u64)> {
         if self.inputs > u32::from(limit.min(63)) {
             return None;
@@ -384,6 +387,7 @@ impl Program {
             stripes_with(
                 total,
                 STRIPE,
+                threads,
                 || vec![[0u64; LANES]; plan.steps.len()],
                 |values, start, end| {
                     let done = |i| i >= first.load(Ordering::Relaxed);

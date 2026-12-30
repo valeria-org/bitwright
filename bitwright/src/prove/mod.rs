@@ -73,6 +73,7 @@ use crate::error::Error;
 use crate::expr::{Context, Expr, ExtCallKey, OpCode};
 use crate::facts::{Assumptions, KnownBits};
 use crate::hash::{IdMap, IdSet};
+use crate::threads::Threads;
 use crate::{BitVec, SymbolKey, Width};
 
 pub use crate::expr::Model;
@@ -644,6 +645,12 @@ impl Simplifiers {
 /// ([`Config::opaque_checks`]).
 pub(crate) const OPAQUE_DEPTH: u8 = 4;
 
+/// The search between two readings of a deadline ([`Question::solve_in_slices`]).
+const SLICE: Limits = Limits {
+    conflicts: 2_000,
+    propagations: 2_000_000,
+};
+
 /// The engines of the entry points that are given none.
 static PROCESS: Simplifiers = Simplifiers::new();
 
@@ -669,6 +676,8 @@ pub(crate) struct Env<'a> {
     /// From which size products and divisions start as unknowns ([`lazy`]). None unless asked
     /// for: a proof is then of the complete circuit.
     pub(crate) lazy: Option<lazy::Floor>,
+    /// What an enumeration may start threads of. No answer depends on how many there are.
+    pub(crate) threads: &'a Threads,
 }
 
 impl Env<'static> {
@@ -682,6 +691,7 @@ impl Env<'static> {
             in_lane_proof: false,
             handover: None,
             lazy: None,
+            threads: &Threads::All,
         }
     }
 }
@@ -2118,6 +2128,8 @@ struct Escalation {
     threshold: Limits,
     /// [`Env::lazy`] of the question.
     lazy: Option<lazy::Floor>,
+    /// [`Env::threads`] of the question.
+    threads: Threads,
 }
 
 /// The most nodes of a question that is simplified within the whole of its configured budget.
@@ -2253,13 +2265,7 @@ impl Question {
     ) -> Result<Question, Error> {
         let env = Env {
             simplifiers,
-            deadline: None,
-            escalated: false,
-            after: None,
-            opaque: OPAQUE_DEPTH,
-            in_lane_proof: false,
-            handover: None,
-            lazy: None,
+            ..Env::process()
         };
         Self::build(cx, p, assumptions, &[], cfg, env)
     }
@@ -2368,6 +2374,7 @@ impl Question {
                 assumptions,
                 cfg,
                 env.deadline,
+                env.threads,
             )
         {
             q.stats.samples = q.stats.samples.saturating_add(evaluated);
@@ -3298,11 +3305,12 @@ impl Question {
                             .pass_work
                             .saturating_sub(allowance.spent().pass_work)
                             .min(1 << 20);
-                        let after = mixer::simplify_predicate(
+                        let after = mixer::simplify_predicate_on(
                             cx,
                             cx.handle(joint_imp),
                             assumptions,
                             domain_fuel,
+                            env.threads,
                         )?;
                         let after_id = cx.id(after)?;
                         if cx.const_val(after_id).is_some_and(|v| !v.is_zero()) {
@@ -3856,8 +3864,13 @@ impl Question {
                         .pass_work
                         .saturating_sub(allowance.spent().pass_work)
                         .min(1 << 20);
-                    let after =
-                        mixer::simplify_predicate(cx, cx.handle(s), assumptions, domain_fuel)?;
+                    let after = mixer::simplify_predicate_on(
+                        cx,
+                        cx.handle(s),
+                        assumptions,
+                        domain_fuel,
+                        env.threads,
+                    )?;
                     let after_id = cx.id(after)?;
                     if after_id != s {
                         q.stats.rewritten = true;
@@ -3963,6 +3976,7 @@ impl Question {
                     selected_form,
                     threshold,
                     lazy: env.lazy,
+                    threads: env.threads.clone(),
                 })
             })
         };
@@ -4088,6 +4102,7 @@ impl Question {
                 eff_assumptions,
                 cfg,
                 env.deadline,
+                env.threads,
             )
         {
             q.stats.samples += evaluated;
@@ -4781,6 +4796,53 @@ impl Question {
         self.solve(cx, rem)
     }
 
+    /// [`solve_until`](Self::solve_until) `total` is spent, in slices where there is a
+    /// deadline: a search does not look at it. The answer and the work are the same, or it is
+    /// [`Unknown::Deadline`] at most a slice after it passed.
+    pub(crate) fn solve_in_slices(
+        &mut self,
+        cx: &mut Context,
+        total: Limits,
+        deadline: Option<crate::engine::Deadline<'_>>,
+    ) -> Result<Outcome, Error> {
+        let before = self.stats();
+        loop {
+            let now = self.stats();
+            // What is left of the limits, counted from the first search as one search's are.
+            let left = Limits {
+                conflicts: (total.conflicts).saturating_sub(now.conflicts - before.conflicts),
+                propagations: (total.propagations)
+                    .saturating_sub(now.propagations - before.propagations),
+            };
+            // (A limit used up leaves nothing to slice: the search says so itself.)
+            let slice = if deadline.is_none() || left.conflicts == 0 || left.propagations == 0 {
+                left
+            } else {
+                Limits {
+                    conflicts: left.conflicts.min(SLICE.conflicts),
+                    propagations: left.propagations.min(SLICE.propagations),
+                }
+            };
+            match self.solve_until(cx, slice, deadline)? {
+                Outcome::Unknown(why)
+                    if matches!(why.reason(), Unknown::Budget { .. }) && slice != left =>
+                {
+                    if deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
+                        return Ok(Outcome::Unknown(Unknown::Deadline));
+                    }
+                    let after = self.stats();
+                    if self.outcome().is_some()
+                        || (after.conflicts, after.propagations)
+                            == (now.conflicts, now.propagations)
+                    {
+                        return Ok(Outcome::Unknown(why));
+                    }
+                }
+                o => return Ok(o),
+            }
+        }
+    }
+
     pub(crate) fn solve_until(
         &mut self,
         cx: &mut Context,
@@ -5445,6 +5507,7 @@ impl Question {
                     e.assumptions.as_ref(),
                     &cfg,
                     deadline,
+                    &e.threads,
                 )
             {
                 self.stats.samples += evaluated;
@@ -5544,6 +5607,7 @@ impl Question {
             // The other solver already searched the circuit this question comes from.
             handover: None,
             lazy: e.lazy,
+            threads: &e.threads,
         };
         let mut again = Question::build(cx, e.p, e.assumptions.as_ref(), &[], &cfg, env)?;
         let out = again.solve_until(cx, cfg.limits(), deadline)?;

@@ -38,6 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::expr::OpCode;
 use crate::ext::{ExtInverse, ExtOp, ExtSig, InverseArg, Invertible, Registry};
 use crate::hash::{IdMap, IdSet};
+use crate::threads::Threads;
 use crate::{
     Assumptions, BinOp, BitVec, CmpOp, Context, Error, Expr, Facts, KnownBits, UnOp, Width,
 };
@@ -1900,6 +1901,9 @@ impl<'a> FastEvaluator<'a> {
     }
 }
 
+/// Inputs claimed by a worker at a time.
+const STRIPE: u64 = 1 << 16;
+
 fn run_stripes(total: u64, stripe: u64, threads: usize, work: impl Fn(usize, u64, u64) + Sync) {
     if total == 0 {
         return;
@@ -2072,7 +2076,6 @@ pub fn solve_bounded(system: &System, domain: &Domain, limits: &Limits) -> Solve
     let total = total_128 as u64;
     let fast = FastEvaluator::new(&reduced_eqs);
 
-    const STRIPE: u64 = 1 << 16;
     let num_stripes = total.div_ceil(STRIPE) as usize;
     let stripe_hits: Vec<Mutex<Vec<u64>>> =
         (0..num_stripes).map(|_| Mutex::new(Vec::new())).collect();
@@ -2612,6 +2615,17 @@ pub fn simplify_predicate(
     assumptions: Option<&Assumptions>,
     domain_fuel: u64,
 ) -> Result<Expr, Error> {
+    simplify_predicate_on(cx, predicate, assumptions, domain_fuel, &Threads::All)
+}
+
+/// [`simplify_predicate`], enumerating on what `threads` has left.
+pub(super) fn simplify_predicate_on(
+    cx: &mut Context,
+    predicate: Expr,
+    assumptions: Option<&Assumptions>,
+    domain_fuel: u64,
+    threads: &Threads,
+) -> Result<Expr, Error> {
     let root = cx.id(predicate)?;
     if cx.wid(root) != 1 {
         return Ok(predicate);
@@ -2773,13 +2787,7 @@ pub fn simplify_predicate(
                     if fuel_left > 0 {
                         let dom = Domain::derive(cx, inp, assumptions)?;
                         if dom.len() <= u128::from(fuel_left) {
-                            let solved = solve_bounded(
-                                sys,
-                                &dom,
-                                &Limits::default()
-                                    .with_max_inputs(fuel_left)
-                                    .with_max_solutions(16),
-                            );
+                            let solved = solve_few(sys, &dom, fuel_left, threads);
                             if let SolveOutcome::Complete {
                                 solutions,
                                 evaluated,
@@ -2838,7 +2846,7 @@ pub fn simplify_predicate(
     // Step 4: Also rewrite standalone bounded-domain mixer comparisons anywhere inside `cur_root`
     // (e.g. positive equality `(H(zext(x:8), a) ^ H(zext(x:8), b)) == K` -> `x == cand` or `false`!).
     if fuel_left > 0 {
-        cur_root = reduce_bounded_subguards(cx, cur_root, assumptions, &mut fuel_left)?;
+        cur_root = reduce_bounded_subguards(cx, cur_root, assumptions, &mut fuel_left, threads)?;
     }
 
     Ok(cx.handle(cur_root))
@@ -3064,11 +3072,23 @@ fn build_input_eq(
     }
 }
 
+/// The solutions of `sys` in `dom` if they are at most 16, on what `threads` has left.
+fn solve_few(sys: &System, dom: &Domain, fuel: u64, threads: &Threads) -> SolveOutcome {
+    let stripes = usize::try_from(dom.len().div_ceil(u128::from(STRIPE))).unwrap_or(usize::MAX);
+    let taken = threads.take(stripes.saturating_sub(1));
+    let limits = Limits::default()
+        .with_max_inputs(fuel)
+        .with_max_solutions(16)
+        .with_threads(1 + taken.others);
+    solve_bounded(sys, dom, &limits)
+}
+
 fn reduce_bounded_subguards(
     cx: &mut Context,
     root: u32,
     assumptions: Option<&Assumptions>,
     fuel_left: &mut u64,
+    threads: &Threads,
 ) -> Result<u32, Error> {
     let order = cx.post_order_ids(&[root]);
     if order.len() > 4096 {
@@ -3101,13 +3121,7 @@ fn reduce_bounded_subguards(
             {
                 let dom = Domain::derive(cx, inp, assumptions)?;
                 if dom.len() <= u128::from(*fuel_left) {
-                    let solved = solve_bounded(
-                        sys,
-                        &dom,
-                        &Limits::default()
-                            .with_max_inputs(*fuel_left)
-                            .with_max_solutions(16),
-                    );
+                    let solved = solve_few(sys, &dom, *fuel_left, threads);
                     if let SolveOutcome::Complete {
                         solutions,
                         evaluated,

@@ -2,6 +2,7 @@
 //! prove a predicate; unsupported graphs and partial samples retain the bit-blast/SAT path.
 
 use super::{Config, Model, SampleMode, sample, small_sample};
+use crate::threads::Threads;
 use crate::{
     Assumptions, BinOp, BitVec, CmpOp, Context, SymbolKey, UnOp, Width,
     expr::OpCode,
@@ -2367,6 +2368,7 @@ pub(super) fn try_enumerate(
     assumptions: Option<&Assumptions>,
     cfg: &Config,
     deadline: Option<crate::engine::Deadline<'_>>,
+    threads: &Threads,
 ) -> Option<(super::Outcome, u64)> {
     let program =
         Program::compile_with_limit(cx, goal, constraints, assumptions, EARLY_ENUM_MAX_NODES)?;
@@ -2379,7 +2381,7 @@ pub(super) fn try_enumerate(
         }
         program.inputs as u8
     };
-    let (found, evaluated) = program.exhaust(limit, deadline)?;
+    let (found, evaluated) = program.exhaust(limit, deadline, threads)?;
     let outcome = match found {
         exhaust::Exhausted::Holds => super::Outcome::Proved(None),
         exhaust::Exhausted::Deadline => super::Outcome::Unknown(super::Unknown::Deadline),
@@ -2455,6 +2457,7 @@ pub(super) fn try_early_enumerate(
     assumptions: Option<&Assumptions>,
     cfg: &Config,
     deadline: Option<crate::engine::Deadline<'_>>,
+    threads: &Threads,
 ) -> Option<(super::Outcome, u64, u64, bool)> {
     let max_bits = cfg
         .early_enumeration_bits
@@ -2478,7 +2481,7 @@ pub(super) fn try_early_enumerate(
     if total.saturating_mul(program.ops.len().max(1) as u64) > max_evals {
         return None;
     }
-    let (found, evaluated) = program.exhaust(max_bits, deadline)?;
+    let (found, evaluated) = program.exhaust(max_bits, deadline, threads)?;
     let outcome = match found {
         exhaust::Exhausted::Holds => super::Outcome::Proved(None),
         exhaust::Exhausted::Deadline => super::Outcome::Unknown(super::Unknown::Deadline),

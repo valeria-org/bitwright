@@ -80,8 +80,8 @@ fn one_question_uses_workers_for_independent_equivalences() -> Result<(), Error>
     let expected = serial.run(&mut cx, &asks)?;
     assert_eq!(parallel.run(&mut cx, &asks)?, expected);
     assert!(parallel.stats().hubs_proved >= 2);
-    assert_eq!(serial.lock().workers, 1);
-    assert_eq!(parallel.lock().workers, 2);
+    assert_eq!(serial.inner.lock().workers, 1);
+    assert_eq!(parallel.inner.lock().workers, 2);
     Ok(())
 }
 
@@ -102,11 +102,11 @@ fn stopped_whole_asks_do_not_start_extra_workers() -> Result<(), Error> {
         let replies = session.run(&mut cx, &asks)?;
         assert!(matches!(replies[0].answer, Answer::Simplified { .. }));
         assert_eq!(replies[1].answer, Answer::Cancelled);
-        assert_eq!(session.lock().workers, 1);
+        assert_eq!(session.inner.lock().workers, 1);
         let again = session.run(&mut cx, &asks)?;
         assert_eq!(again[0].source, Source::Stored);
         assert_eq!(again[1], replies[1]);
-        assert_eq!(session.lock().workers, 0);
+        assert_eq!(session.inner.lock().workers, 0);
     }
     Ok(())
 }
@@ -304,5 +304,38 @@ fn sparse_unconditional_bool_hubs_are_skipped_while_nested_mba_hubs_are_kept() -
     let _ = s2.run(&mut cx, &[Ask::simplify(nested_mba)])?;
     let st = s2.stats();
     assert!(st.hubs >= 1 && st.hubs_proved >= 1);
+    Ok(())
+}
+
+/// One round of a keyed mixer over 20 unknown bits, never equal to a constant: the mixer
+/// theory enumerates the bits, in 16 stripes.
+fn mixer(cx: &mut Context) -> Expr {
+    let round = |k: u64| {
+        let t = format!("({k} * (zext<64>(trunc<20>(p)) ^ {k}))");
+        format!("({k} * ({t} ^ (({t} >>u 32) >>u ({t} >>u 60))))")
+    };
+    let (a, b) = (round(0x3188_e5d3_9d63_b2d3), round(0x9b1d_b13a_6e8e_3927));
+    let text = format!("({a} ^ {b}) != 0x661a3797479e6266");
+    cx.parse(&text, &ParseOptions::width(Width::W64)).unwrap()
+}
+
+#[test]
+fn a_call_starts_no_more_threads_than_it_may_use() -> Result<(), Error> {
+    let started = |session: &Session| -> Result<_, Error> {
+        let mut cx = Context::new();
+        let asks = [Ask::valid(mixer(&mut cx))];
+        // (The only task is the caller's, so its threads are started here.)
+        let before = crate::threads::STARTED.get();
+        let reply = session.run(&mut cx, &asks)?.remove(0);
+        Ok((crate::threads::STARTED.get() - before, reply))
+    };
+    let (none, expected) = started(&Session::new(Config::default().with_threads(1)))?;
+    assert_eq!((none, &expected.answer), (0, &Answer::Proved));
+    let (two, reply) = started(&Session::new(Config::default().with_threads(3)))?;
+    assert_eq!((two, &reply), (2, &expected));
+    // With a host's helpers a proof keeps to one thread: the pool would not know of others.
+    let pool = Arc::new(Pool::new(4));
+    let shared = Session::new(Config::default().with_threads(8)).with_helpers(pool);
+    assert_eq!(started(&shared)?, (0, expected));
     Ok(())
 }

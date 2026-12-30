@@ -27,6 +27,7 @@ use crate::facts::Assumptions;
 use crate::facts::constraint::worlds;
 use crate::hash::IdMap;
 use crate::ops::{BinOp, CmpOp, UnOp};
+use crate::threads::Threads;
 
 use super::aig::{self, Cnf};
 use super::anf;
@@ -828,7 +829,16 @@ impl<'a> SubProver<'a> {
                     .min(allowance.remaining().pass_work),
             );
         if let Some((out, _, word_evaluations, false)) =
-            sample_words::try_early_enumerate(cx, sid, &[], None, &enum_cfg, self.deadline)
+            // (Ten bits are no work to share.)
+            sample_words::try_early_enumerate(
+                cx,
+                sid,
+                &[],
+                None,
+                &enum_cfg,
+                self.deadline,
+                &Threads::One,
+            )
         {
             if !charge_work(allowance, word_evaluations) {
                 return Ok(false);

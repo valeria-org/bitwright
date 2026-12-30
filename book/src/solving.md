@@ -342,6 +342,58 @@ and flushes. `Config::store_nodes` bounds retention between calls. It does
 not cap peak memory during a call. Split unusually large inputs into smaller
 batches to control that peak, or use `Session::forget` to drop all answers.
 
+### Sharing threads between sessions
+
+Calls on one session take turns. To answer unrelated questions side by side, give
+each caller a session of its own. By default every call starts threads of its own,
+up to `Config::threads`, so many callers at once can start many more threads than
+there are CPUs. A `Pool` is one set of threads for all of them:
+
+```rust
+use std::sync::Arc;
+use bitwright::batch::{Answer, Ask, Config, Pool, Session};
+use bitwright::{Context, ParseOptions};
+
+let pool = Arc::new(Pool::new(8));
+std::thread::scope(|scope| {
+    for k in 0..4 {
+        let session = Session::new(Config::default()).with_helpers(pool.clone());
+        scope.spawn(move || {
+            let mut cx = Context::new();
+            let text = format!("(x:32 ^ y:32) + 2 * (x & y) + {k} == x + y + {k}");
+            let claim = cx.parse(&text, &ParseOptions::default())?;
+            let replies = session.run(&mut cx, &[Ask::valid(claim)])?;
+            assert_eq!(replies[0].answer, Answer::Proved);
+            Ok::<(), bitwright::Error>(())
+        });
+    }
+});
+```
+
+The calling thread always works on its own call and never waits for a helper to
+become free. A thread of the pool that becomes free joins whichever call offered
+work first, and after a few tasks it looks at the other calls again. A session may
+be asked from inside a task of another one, for example by an MBA solver of yours,
+even if every thread of the pool is busy. Do not ask a session from inside one of
+its own tasks: that call waits for itself.
+
+- **Size.** The callers come on top of the pool. With 4 callers and a pool of 8, up
+  to 12 threads work at once. For a hard limit, subtract the callers from the CPUs.
+  `Pool::new(0)` makes every call work alone.
+- **`Config::threads`** still limits one call, with the caller counted.
+- **Answers and costs** do not depend on the pool, its size or its load.
+- **Speed.** A pool saves the start of threads, which matters for batches of
+  questions that take well under a millisecond each. For longer ones expect about
+  the same time as with threads of the call's own.
+
+To use an executor of your own, implement `Helpers`. Its one method gets a `Help`,
+to run on another thread now or later, or to drop. Its threads need a large stack
+(`Help::STACK`), because expressions can be nested deeply.
+
+A call waits while another one uses the same session. It stops waiting within about
+10 milliseconds once **all** of its questions are cancelled, and replies `Cancelled`
+to each.
+
 ### Retrying complex batches
 
 Enable shared normalization to reuse unconditional rewrites on common

@@ -75,7 +75,9 @@ fn the_first_failure_in_index_order_is_reported_whatever_the_stripes() {
     let p = cx.and(a, b).unwrap();
     for _ in 0..8 {
         let program = Program::compile(&mut cx, p.index(), &[], None).unwrap();
-        let (found, evaluated) = program.exhaust(20, None).unwrap();
+        let (found, evaluated) = program
+            .exhaust(20, None, &crate::threads::Threads::All)
+            .unwrap();
         let Exhausted::Fails(values) = found else {
             panic!("two failing assignments");
         };
@@ -84,7 +86,9 @@ fn the_first_failure_in_index_order_is_reported_whatever_the_stripes() {
     }
     let program = Program::compile(&mut cx, a.index(), &[], None).unwrap();
     assert!(
-        program.exhaust(19, None).is_none(),
+        program
+            .exhaust(19, None, &crate::threads::Threads::All)
+            .is_none(),
         "a limit below the domain declines"
     );
 }
@@ -110,13 +114,17 @@ fn constraints_filter_and_declared_bits_fix_the_enumerated_domain() {
     let p = cx.ne(x, largest).unwrap();
     let program = Program::compile(&mut cx, p.index(), &[], None).unwrap();
     assert_eq!(program.inputs, 7);
-    let (found, evaluated) = program.exhaust(7, None).unwrap();
+    let (found, evaluated) = program
+        .exhaust(7, None, &crate::threads::Threads::All)
+        .unwrap();
     assert!(matches!(found, Exhausted::Fails(ref v) if *v == vec![unknown | ones]));
     assert_eq!(evaluated, 128);
     // The same point excluded by a constraint: nothing else fails.
     let constraint = cx.ne(x, largest).unwrap();
     let program = Program::compile(&mut cx, p.index(), &[constraint.index()], None).unwrap();
-    let (found, evaluated) = program.exhaust(7, None).unwrap();
+    let (found, evaluated) = program
+        .exhaust(7, None, &crate::threads::Threads::All)
+        .unwrap();
     assert!(matches!(found, Exhausted::Holds));
     assert_eq!(evaluated, 128);
 }
@@ -139,10 +147,14 @@ fn partial_enumeration_is_not_a_proof() {
     let program = Program::compile(&mut cx, p.index(), &[], None).unwrap();
     let clock = Clock(Cell::new(0));
     let deadline = crate::engine::Deadline::new(&clock, 1);
-    let (out, evaluated) = program.exhaust(16, Some(deadline)).unwrap();
+    let (out, evaluated) = program
+        .exhaust(16, Some(deadline), &crate::threads::Threads::All)
+        .unwrap();
     assert!(matches!(out, Exhausted::Deadline));
     assert_eq!(evaluated, LANES as u64);
-    let (out, evaluated) = program.exhaust(16, None).unwrap();
+    let (out, evaluated) = program
+        .exhaust(16, None, &crate::threads::Threads::All)
+        .unwrap();
     assert!(matches!(out, Exhausted::Fails(v) if v == [65535]));
     assert_eq!(evaluated, 65536);
 }

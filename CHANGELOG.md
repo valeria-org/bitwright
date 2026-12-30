@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.65.0
+
+- Share threads between batch sessions. `Session::with_helpers` and `Portfolio::with_helpers` take a `Pool`, whose threads outlive calls and serve any number of sessions, or your own executor behind the new trait `Helpers`. A call offers work and never waits for a helper, so the calling thread goes on alone where none is free, a thread that frees up in the middle of a call joins it, and sessions asked from inside the tasks of others cannot run out of threads. Answers and costs are the same with any number of helpers. Without `with_helpers` nothing changes. See [Sharing threads between sessions](book/src/solving.md#sharing-threads-between-sessions).
+- Return from a batch call that is still waiting for another call on the same session once all of its questions are cancelled. Such a call used to wait until the other one was done.
+- **Behavior change.** If all questions of a call are cancelled while the session is busy, the replies are `Cancelled`, even if the session has an answer in its store.
+- Keep to `Config::threads` in a batch. Proofs that try all values of a few bits used to start a thread for every CPU, also with `threads` set to 1.
+- Stop within milliseconds when a batch question is cancelled during the proof of a vector lane. This could take seconds. SMT-LIB scripts and other proofs with a deadline also stop sooner there.
+- Answer the next call on a session after a panic was caught. That call used to fail once. A panic in a thread that helps a call now arrives at the caller with its own message.
+
 ## 0.64.0
 
 - Find the lemmas that a proof by induction needs. For a claim such as `(= (rev (rev x)) x)` the solver looks for equations and implications between the functions involved that hold for many small values, proves them by induction one after the other, and uses only what it has proven. Such claims used to run until the limit. See [Recursive functions](book/src/smtlib.md#recursive-functions).

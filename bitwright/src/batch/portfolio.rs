@@ -1,7 +1,7 @@
 //! A bounded sequence of sessions. Retrying at the batch boundary lets
 //! each stage share work across all the questions that reached it.
 
-use super::{Answer, Ask, Config, Context, Error, Reply, Session, Source, Unknown};
+use super::{Answer, Ask, Config, Context, Error, Helpers, Reply, Session, Source, Unknown};
 
 /// An ordered set of batch configurations. Each stage has its own persistent
 /// [`Session`]. Only answers limited by search or circuit size advance.
@@ -44,7 +44,21 @@ impl Portfolio {
     /// applies independently to each attempt, as in [`Session::new`].
     #[must_use]
     pub fn with_retry(mut self, next: Config) -> Self {
-        self.stages.push(Session::new(next));
+        let helpers = self.stages[0].helpers.clone();
+        self.stages.push(Session {
+            helpers,
+            ..Session::new(next)
+        });
+        self
+    }
+
+    /// Gets the helpers of every stage, those added later included, from
+    /// `helpers`, as in [`Session::with_helpers`].
+    #[must_use]
+    pub fn with_helpers(mut self, helpers: std::sync::Arc<dyn Helpers>) -> Self {
+        for stage in &mut self.stages {
+            stage.helpers = Some(helpers.clone());
+        }
         self
     }
 

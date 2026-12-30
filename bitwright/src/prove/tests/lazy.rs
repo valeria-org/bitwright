@@ -819,6 +819,7 @@ fn an_escalation_answers_over_records() {
         selected_form: None,
         threshold: Limits::conflicts(0),
         lazy: Some(Floor::SEARCH),
+        threads: Threads::All,
     }));
     let limits = Limits::conflicts(20_000);
     let out = q.escalate(&mut cx, limits, None, None).unwrap();

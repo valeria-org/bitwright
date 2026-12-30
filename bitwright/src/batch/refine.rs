@@ -1,9 +1,7 @@
 //! Bounded retries. A continuation depends only on ordinary, independently
 //! cached leaves. A hit from a different root saves work but cannot change
 //! which candidates are considered or what their logical cost is.
-use super::{
-    Cost, End, Error, Key, OpCode, Plan, Res, Session, State, Store, Unknown, What, factor,
-};
+use super::{Cost, End, Error, Inner, Key, OpCode, Plan, Res, State, Store, Unknown, What, factor};
 
 /// A pair of sufficient proofs for the two values of a shared factor.
 /// Keep the result local to this question, including when exactly one case
@@ -45,7 +43,7 @@ impl Store {
     }
 }
 
-impl Session {
+impl Inner {
     pub(super) fn simplification(&self) -> What {
         if self.config.refinement > 0
             || self.config.proof_feedback

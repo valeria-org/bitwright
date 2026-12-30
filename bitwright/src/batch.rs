@@ -22,6 +22,10 @@
 //! because the samples agreed. A hub is one task however many questions contain it, and its
 //! answer is kept in the store.
 //!
+//! A call works on the thread that makes it and on threads of its own, up to
+//! [`Config::threads`]. Sessions that run side by side can share their helpers instead
+//! ([`Session::with_helpers`]): a [`Pool`], or a host's executor behind [`Helpers`].
+//!
 //! A [`Portfolio`] can send just the unresolved questions to other sessions
 //! with different simplifiers or larger budgets.
 //!
@@ -52,6 +56,7 @@
 //! ```
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -60,11 +65,13 @@ use crate::error::Error;
 use crate::expr::{Context, Expr, OpCode};
 use crate::facts::{Assumptions, Facts};
 use crate::hash::IdMap;
-use crate::prove::{self, Env, Limits, Model, Outcome, Question, Simplifiers, Unknown};
+use crate::prove::{self, Env, Model, Outcome, Question, Simplifiers, Unknown};
+use crate::threads::Threads;
 use crate::{BinOp, BitVec, CmpOp, SymbolKey, UnOp, Width};
 
 mod arms;
 mod factor;
+mod helpers;
 mod normalize;
 mod portfolio;
 mod refine;
@@ -72,7 +79,10 @@ mod refine;
 mod tests;
 mod transfer;
 
+pub use helpers::{Help, Helpers, Pool};
 pub use portfolio::Portfolio;
+
+use helpers::{Gate, Host, Stop};
 
 /// Where questions are cut ([`Config::split`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -214,8 +224,10 @@ setters!(Split {
 #[non_exhaustive]
 pub struct Config {
     /// Threads a call may use, the calling thread among them (0: as many as the machine
-    /// runs at once). The others live for the call only; a session keeps no pool. It
-    /// changes how long a call takes and nothing else.
+    /// runs at once), those that enumerate values for one proof included. The others live for
+    /// the call only, unless the session [shares helpers](Session::with_helpers): it then has
+    /// at most so many less one at a time, and each proof keeps to one thread. It changes how
+    /// long a call takes and nothing else.
     pub threads: usize,
     /// How every task is decided: the search's limits, the simplifier's budget
     /// ([`prove::Config::simplify_budget`], also the budget of a [`Ask::simplify`]), and
@@ -306,7 +318,8 @@ impl Config {
 }
 
 /// Stops the questions it was given to ([`Ask::cancellable`]) once [`cancel`](Self::cancel)
-/// is called, from any thread. Clones are one flag.
+/// is called, from any thread. Clones are one flag. A call all of whose questions are
+/// cancelled does not wait for its turn at a session that is busy either.
 #[derive(Clone, Debug, Default)]
 pub struct Cancel(Arc<AtomicBool>);
 
@@ -737,7 +750,7 @@ enum Plan {
         hubs: Vec<usize>,
         /// The question asked whole ([`Split::whole_first`]).
         first: Option<usize>,
-        /// What the remainder asked ([`advance`](Session::advance) fills them in).
+        /// What the remainder asked ([`advance`](Inner::advance) fills them in).
         pred: u32,
         rest: Option<usize>,
         cases: Option<(usize, usize)>,
@@ -777,11 +790,17 @@ struct Graph {
 struct Stores {
     slots: Vec<Store>,
     ready: VecDeque<usize>,
-    /// Workers started for this call, including the caller. Only those in
-    /// `running` are outside the scheduler solving a leaf.
+    /// Workers of this call, including the caller. Only those in `running` are
+    /// outside the scheduler solving a leaf. The call's own threads stay until
+    /// its end; a host's helpers come and go.
     workers: usize,
     running: usize,
-    error: Option<Error>,
+    /// Helpers offered to the host that have neither come nor been refused.
+    offers: usize,
+    /// Where this call's helpers run, if not on threads of its own.
+    host: Option<Host>,
+    /// Set, every worker leaves.
+    stop: Option<Stop>,
     prior: Stats,
 }
 
@@ -817,6 +836,36 @@ impl Stores {
         };
         self.slots.clear();
         self.ready.clear();
+    }
+
+    /// How many more helpers the ready tasks are worth, for at most `most` workers.
+    fn offers_for(&self, most: usize) -> usize {
+        let room = most.saturating_sub(self.workers + self.offers);
+        // Workers and helpers already on their way to a task.
+        let coming = self.workers - self.running + self.offers;
+        let mut ready = 0;
+        for &slot in &self.ready {
+            if ready >= coming + room {
+                break;
+            }
+            ready += self.slots[slot].graph.ready.len();
+        }
+        ready.saturating_sub(coming).min(room)
+    }
+
+    /// The call is over for its host: what it offered does nothing any more.
+    fn close_to_helpers(&mut self) {
+        if let Some(host) = self.host.take() {
+            host.over.store(true, Ordering::Release);
+        }
+        self.offers = 0;
+    }
+
+    /// Leaves nothing of a call, however it ended, but answers.
+    fn end_call(&mut self) {
+        self.running = 0;
+        self.stop = None;
+        self.reset_graphs();
     }
 
     fn reset_graphs(&mut self) {
@@ -2151,27 +2200,43 @@ enum Step {
     Settled,
 }
 
-/// The search between two readings of the cancel flags.
-const SLICE: Limits = Limits {
-    conflicts: 2_000,
-    propagations: 2_000_000,
-};
+/// The tasks a host's helper takes before its thread is others' again.
+const TURN: usize = 16;
+
+/// Where the other workers of a call are.
+#[derive(Copy, Clone)]
+enum Place<'s, 'e> {
+    /// On threads started for the call and joined when it ends, as many as there are left.
+    Own(&'s std::thread::Scope<'s, 'e>, &'s Threads),
+    /// Wherever the host runs them; `guest` where this worker is one of them.
+    Host { host: &'s Host, guest: bool },
+}
 
 /// Questions answered in batches, on the caller's threads, with a store of what was proved.
 /// See the [module](self).
+///
+/// Calls of one session take turns, also from several threads: its store is their workspace.
+/// Questions that have nothing in common are answered side by side by a session each. Asking
+/// a session from inside one of its own tasks (from an MBA solver it uses, say) waits forever.
 pub struct Session {
+    inner: Arc<Inner>,
+    helpers: Option<Arc<dyn Helpers>>,
+}
+
+/// What workers need of a session: nothing of its caller's stack.
+struct Inner {
     config: Config,
     simplifiers: Simplifiers,
     store: Mutex<Stores>,
     wake: Condvar,
     /// One call at a time: the store's context is the calls' workspace.
-    calls: Mutex<()>,
+    gate: Gate,
 }
 
 impl core::fmt::Debug for Session {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Session")
-            .field("config", &self.config)
+            .field("config", &self.inner.config)
             .finish_non_exhaustive()
     }
 }
@@ -2199,38 +2264,73 @@ impl Session {
             .get_or_insert_with(|| config.prove.with_escalation(false))
             .certificate = false;
         Session {
-            config,
-            simplifiers,
-            store: Mutex::new(Stores::default()),
-            wake: Condvar::new(),
-            calls: Mutex::new(()),
+            inner: Arc::new(Inner {
+                config,
+                simplifiers,
+                store: Mutex::new(Stores::default()),
+                wake: Condvar::new(),
+                gate: Gate::default(),
+            }),
+            helpers: None,
         }
+    }
+
+    /// Gets its calls' helpers from `helpers`, which other sessions can share, and starts no
+    /// threads of its own. The calling thread works in any case, and a call without a helper
+    /// is done by it alone. Answers and costs are the same wherever helpers run.
+    ///
+    /// Sessions may be asked from inside the tasks of others that share the helpers: no call
+    /// waits for a helper to come.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use bitwright::batch::{Answer, Ask, Config, Pool, Session};
+    /// use bitwright::{Context, ParseOptions};
+    ///
+    /// // Four callers, and four helpers between them.
+    /// let pool = Arc::new(Pool::new(4));
+    /// std::thread::scope(|s| {
+    ///     for _ in 0..4 {
+    ///         let session = Session::new(Config::default()).with_helpers(pool.clone());
+    ///         s.spawn(move || {
+    ///             let mut cx = Context::new();
+    ///             let p = cx.parse("(x:32 ^ y:32) + 2 * (x & y) == x + y", &ParseOptions::default())?;
+    ///             assert_eq!(session.run(&mut cx, &[Ask::valid(p)])?[0].answer, Answer::Proved);
+    ///             Ok::<(), bitwright::Error>(())
+    ///         });
+    ///     }
+    /// });
+    /// ```
+    #[must_use]
+    pub fn with_helpers(mut self, helpers: Arc<dyn Helpers>) -> Session {
+        self.helpers = Some(helpers);
+        self
     }
 
     /// Its configuration.
     pub fn config(&self) -> &Config {
-        &self.config
+        &self.inner.config
     }
 
     /// What it has done so far.
     pub fn stats(&self) -> Stats {
-        self.lock().stats()
+        self.inner.lock().stats()
     }
 
     /// Empties the store. The next answers are the same, and take the time they first did.
     pub fn forget(&self) {
-        let _call = self.calls.lock().unwrap_or_else(|e| e.into_inner());
-        self.lock().flush();
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Stores> {
-        self.store.lock().unwrap_or_else(|e| e.into_inner())
+        let _turn = self.inner.gate.enter();
+        self.inner.lock().flush();
     }
 
     /// Answers `asks`, questions about expressions of `cx`: `replies[i]` answers `asks[i]`.
-    /// The calling thread and up to [`Config::threads`]` - 1` others, started here and gone
-    /// when this returns, decide them. Independent hubs of a single question can also
-    /// use those threads. Results that are expressions are built in `cx`.
+    /// The calling thread and up to [`Config::threads`]` - 1` others decide them: threads
+    /// started here and gone when this returns, or [shared helpers](Self::with_helpers).
+    /// Independent hubs of a single question can also use those threads. Results that are
+    /// expressions are built in `cx`.
+    ///
+    /// While another thread's call is under way this one waits. It gives up waiting once
+    /// every one of its questions is [cancelled](Ask::cancellable).
     ///
     /// An error is of the questions as posed (an expression of another context, widths
     /// that do not fit) or a broken invariant; a question not decided is an
@@ -2251,112 +2351,174 @@ impl Session {
     /// Only stores used in the latest nonempty call are retained, subject to
     /// [`Config::store_nodes`] on their combined size. As with
     /// [`Self::run`], a malformed question fails the entire call and a cancelled
-    /// question can still receive a shared result.
+    /// question can still receive a shared result. It does not where all of the
+    /// call's questions were cancelled while it waited for another call to end.
     pub fn run_contexts(
         &self,
         groups: &mut [(&mut Context, &[Ask<'_>])],
     ) -> Result<Vec<Vec<Reply>>, Error> {
-        let _call = self.calls.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = &self.inner;
+        let turn = inner.gate.try_enter().or_else(|| {
+            let asks = groups.iter().flat_map(|(_, asks)| asks.iter());
+            let cancels: Option<Vec<&Cancel>> = asks.map(|a| a.cancel.as_ref()).collect();
+            match cancels {
+                Some(all) if !all.is_empty() => {
+                    (inner.gate).enter_unless(|| all.iter().all(|c| c.is_cancelled()))
+                }
+                _ => Some(inner.gate.enter()),
+            }
+        });
+        let Some(_turn) = turn else {
+            return inner.give_up(groups);
+        };
+        let called = catch_unwind(AssertUnwindSafe(|| {
+            inner.call(self.helpers.as_ref(), groups)
+        }));
+        let mut stores = inner.lock();
+        if called.is_err() {
+            // What the panic left half done is not known: answers are found again.
+            stores.flush();
+        }
+        stores.end_call();
+        drop(stores);
+        called.unwrap_or_else(|panic| resume_unwind(panic))
+    }
+}
+
+impl Inner {
+    fn lock(&self) -> MutexGuard<'_, Stores> {
+        self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The replies to questions cancelled before their call began. A malformed one is an
+    /// error even so.
+    fn give_up(&self, groups: &[(&mut Context, &[Ask<'_>])]) -> Result<Vec<Vec<Reply>>, Error> {
+        let given_up = Reply {
+            answer: Answer::Cancelled,
+            cost: Cost::default(),
+            source: Source::Solved,
+        };
+        (groups.iter())
+            .map(|(cx, asks)| {
+                Self::declarations(cx, asks)?;
+                self.import(&mut Store::new(cx), cx, asks)?;
+                Ok(vec![given_up.clone(); asks.len()])
+            })
+            .collect()
+    }
+
+    fn call(
+        self: &Arc<Self>,
+        helpers: Option<&Arc<dyn Helpers>>,
+        groups: &mut [(&mut Context, &[Ask<'_>])],
+    ) -> Result<Vec<Vec<Reply>>, Error> {
         let mut stores = self.lock();
         if stores.slots.iter().map(|st| st.cx.len()).sum::<usize>() > self.config.store_nodes {
             stores.flush();
         }
         let mut fresh = vec![Vec::new(); stores.slots.len()];
         let mut planned = Vec::with_capacity(groups.len());
-        let plan = (|| {
-            for (cx, asks) in groups.iter() {
-                if asks.is_empty() {
-                    planned.push(None);
-                    continue;
+        for (cx, asks) in groups.iter() {
+            if asks.is_empty() {
+                planned.push(None);
+                continue;
+            }
+            // In short-lived contexts it is cheaper to check every
+            // declaration than to walk the DAG just to find its inputs.
+            // A conflict may be unrelated to these roots, so in that
+            // case fall back to the exact reachable set.
+            let first = stores.slots.first().is_some_and(|st| {
+                cx.symbols.entries.len() <= 64
+                    && cx.arr_symbols.entries.is_empty()
+                    && st.compatible(cx, cx.symbols.entries.iter().map(|s| s.node))
+            });
+            let symbols = if first {
+                for a in *asks {
+                    if let Some(asm) = a.assumptions {
+                        asm.check_context(cx)?;
+                    }
                 }
-                // In short-lived contexts it is cheaper to check every
-                // declaration than to walk the DAG just to find its inputs.
-                // A conflict may be unrelated to these roots, so in that
-                // case fall back to the exact reachable set.
-                let first = stores.slots.first().is_some_and(|st| {
-                    cx.symbols.entries.len() <= 64
-                        && cx.arr_symbols.entries.is_empty()
-                        && st.compatible(cx, cx.symbols.entries.iter().map(|s| s.node))
+                Vec::new()
+            } else {
+                Self::declarations(cx, asks)?
+            };
+            let slot = stores
+                .slots
+                .iter()
+                .position(|st| st.compatible(cx, symbols.iter().copied()))
+                .unwrap_or_else(|| {
+                    // As in run, replace a single incompatible workspace between calls.
+                    if groups.len() == 1 && !stores.slots.is_empty() {
+                        stores.flush();
+                        fresh.clear();
+                    }
+                    let i = stores.slots.len();
+                    stores.slots.push(Store::new(cx));
+                    fresh.push(Vec::new());
+                    i
                 });
-                let symbols = if first {
-                    for a in *asks {
-                        if let Some(asm) = a.assumptions {
-                            asm.check_context(cx)?;
-                        }
-                    }
-                    Vec::new()
-                } else {
-                    Self::declarations(cx, asks)?
-                };
-                let slot = stores
-                    .slots
-                    .iter()
-                    .position(|st| st.compatible(cx, symbols.iter().copied()))
-                    .unwrap_or_else(|| {
-                        // As in run, replace a single incompatible workspace between calls.
-                        if groups.len() == 1 && !stores.slots.is_empty() {
-                            stores.flush();
-                            fresh.clear();
-                        }
-                        let i = stores.slots.len();
-                        stores.slots.push(Store::new(cx));
-                        fresh.push(Vec::new());
-                        i
-                    });
-                let tops = self.plan(&mut stores.slots[slot], cx, asks, &mut fresh[slot])?;
-                planned.push(Some((slot, tops)));
-            }
-            let mut pending = 0;
-            for (slot, jobs) in fresh.iter().enumerate() {
-                let st = &mut stores.slots[slot];
-                // All groups have been validated and duplicate asks have joined
-                // their cancel flags. Only live asks should enter the worker
-                // queue or be sampled and cut. Stored replies are not in `fresh`.
-                for &j in jobs {
-                    let job = &st.graph.jobs[j];
-                    if job.wanted.stopped() {
-                        self.cancel(st, j, Cost::default());
-                    } else if matches!(job.plan, Plan::Leaf | Plan::Refine(_)) {
-                        self.ready_if(st, j);
-                    }
+            let tops = self.plan(&mut stores.slots[slot], cx, asks, &mut fresh[slot])?;
+            planned.push(Some((slot, tops)));
+        }
+        let mut pending = 0;
+        for (slot, jobs) in fresh.iter().enumerate() {
+            let st = &mut stores.slots[slot];
+            // All groups have been validated and duplicate asks have joined
+            // their cancel flags. Only live asks should enter the worker
+            // queue or be sampled and cut. Stored replies are not in `fresh`.
+            for &j in jobs {
+                let job = &st.graph.jobs[j];
+                if job.wanted.stopped() {
+                    self.cancel(st, j, Cost::default());
+                } else if matches!(job.plan, Plan::Leaf | Plan::Refine(_)) {
+                    self.ready_if(st, j);
                 }
-                self.plan_asks(st, jobs)?;
-                pending += st.graph.open;
-                stores.enqueue(slot);
             }
-            Ok(pending)
-        })();
-        let pending = match plan {
-            Ok(p) => p,
-            Err(e) => {
-                stores.reset_graphs();
-                return Err(e);
-            }
-        };
+            self.plan_asks(st, jobs)?;
+            pending += st.graph.open;
+            stores.enqueue(slot);
+        }
         stores.workers = usize::from(pending > 0);
         if pending > 0 {
-            drop(stores);
-            let threads = match self.config.threads {
-                0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+            let most = match self.config.threads {
+                0 => crate::threads::machine(),
                 n => n,
             };
-            std::thread::scope(|scope| self.work(scope, threads));
+            match helpers {
+                None => {
+                    drop(stores);
+                    let threads = Threads::with_others(most - 1);
+                    std::thread::scope(|scope| self.work(Place::Own(scope, &threads)));
+                }
+                Some(helpers) => {
+                    let host = Host {
+                        helpers: helpers.clone(),
+                        over: Arc::default(),
+                        most,
+                    };
+                    stores.host = Some(host.clone());
+                    drop(stores);
+                    self.work(Place::Host {
+                        host: &host,
+                        guest: false,
+                    });
+                }
+            }
             stores = self.lock();
         }
-        let replies = if let Some(e) = stores.error.take() {
-            Err(e)
-        } else {
-            groups
-                .iter_mut()
-                .zip(planned)
-                .map(|((cx, _), plan)| match plan {
-                    Some((slot, tops)) => Self::replies(&stores.slots[slot], cx, &tops),
-                    None => Ok(Vec::new()),
-                })
-                .collect()
-        };
-        stores.reset_graphs();
-        replies
+        match stores.stop.take() {
+            Some(Stop::Error(e)) => return Err(e),
+            Some(Stop::Panic(panic)) => resume_unwind(panic),
+            None => {}
+        }
+        groups
+            .iter_mut()
+            .zip(planned)
+            .map(|((cx, _), plan)| match plan {
+                Some((slot, tops)) => Self::replies(&stores.slots[slot], cx, &tops),
+                None => Ok(Vec::new()),
+            })
+            .collect()
     }
 
     fn replies(st: &Store, cx: &mut Context, tops: &[(usize, bool)]) -> Result<Vec<Reply>, Error> {
@@ -4104,24 +4266,75 @@ impl Session {
         self.wake.notify_all();
     }
 
-    /// A worker: takes ready tasks until every ask is answered.
-    fn work<'s>(&'s self, scope: &'s std::thread::Scope<'s, '_>, threads: usize) {
+    /// A worker, and for the caller the end of the call: no other is at work on it then.
+    fn work<'s>(self: &'s Arc<Self>, place: Place<'s, '_>) {
         // A worker processes one task at a time. Reuse the runner storage,
         // never proofs, fact values or node ids from a previous arena.
+        // (Declared first, so that it is freed after the queue is unlocked.)
         let mut scratch = crate::engine::Scratch::new();
+        let worked = catch_unwind(AssertUnwindSafe(|| self.take_tasks(place, &mut scratch)));
+        let mut stores = match worked {
+            Ok(stores) => stores,
+            Err(panic) => {
+                let mut stores = self.lock();
+                if !matches!(stores.stop, Some(Stop::Panic(_))) {
+                    stores.stop = Some(Stop::Panic(panic));
+                }
+                stores
+            }
+        };
+        if let Place::Host { guest, .. } = place {
+            if guest {
+                stores.workers -= 1;
+            } else {
+                while stores.workers > 1 {
+                    stores = self.wake.wait(stores).unwrap_or_else(|e| e.into_inner());
+                }
+                // Before the store is unlocked: a helper that comes from now on is too late.
+                stores.close_to_helpers();
+            }
+        }
+        // (A caller that waits looks again at what is ready, and at who is left.)
+        self.wake.notify_all();
+    }
+
+    /// Takes ready tasks until every ask is answered. A host's helper leaves as soon as none
+    /// is ready, and when it has had its turn.
+    fn take_tasks<'s>(
+        self: &'s Arc<Self>,
+        place: Place<'s, '_>,
+        scratch: &mut crate::engine::Scratch,
+    ) -> MutexGuard<'s, Stores> {
+        let (threads, guest) = match place {
+            Place::Own(_, threads) => (threads, None),
+            Place::Host { host, guest } => (&Threads::One, guest.then_some(host)),
+        };
+        let mut turn = TURN;
         let mut stores = self.lock();
         loop {
-            if stores.error.is_some() {
-                self.wake.notify_all();
-                return;
+            if stores.stop.is_some() {
+                return stores;
             }
+            if let Some(host) = guest
+                && turn == 0
+                && !stores.ready.is_empty()
+            {
+                stores.offers += 1;
+                drop(stores);
+                host.helpers.offer(Help::new(self, host));
+                return self.lock();
+            }
+            turn = turn.saturating_sub(1);
             let Some(slot) = stores.ready.pop_front() else {
                 if stores.running == 0 {
                     if stores.slots.iter().any(|st| st.graph.open > 0) {
-                        stores.error = Some(Error::Contract("tasks left with none ready".into()));
+                        let e = Error::Contract("tasks left with none ready".into());
+                        stores.stop = Some(Stop::Error(e));
                     }
-                    self.wake.notify_all();
-                    return;
+                    return stores;
+                }
+                if guest.is_some() {
+                    return stores;
                 }
                 stores = self.wake.wait(stores).unwrap_or_else(|e| e.into_inner());
                 continue;
@@ -4145,7 +4358,7 @@ impl Session {
                 Ok(Step::Settled) => continue,
                 Ok(Step::Solve(spec)) => spec,
                 Err(e) => {
-                    stores.error = Some(e);
+                    stores.stop = Some(Stop::Error(e));
                     continue;
                 }
             };
@@ -4157,18 +4370,33 @@ impl Session {
             if !stores.ready.is_empty() {
                 if stores.running < stores.workers {
                     self.wake.notify_one();
-                } else if stores.workers < threads
-                    && crate::threads::builder()
-                        .spawn_scoped(scope, move || self.work(scope, threads))
-                        .is_ok()
-                {
-                    stores.workers += 1;
+                } else if let Place::Own(scope, threads) = place {
+                    let taken = threads.take(1);
+                    if taken.others == 1
+                        && crate::threads::builder()
+                            .spawn_scoped(scope, move || {
+                                let _taken = taken;
+                                self.work(place);
+                            })
+                            .is_ok()
+                    {
+                        stores.workers += 1;
+                    }
                 }
             }
-            drop(stores);
-            let solved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.solve(*spec, &mut scratch)
-            }));
+            // A host is told at once of all that is ready: its threads may sleep, and
+            // wake together sooner than one after the other.
+            if let Place::Host { host, .. } = place {
+                let offers = stores.offers_for(host.most);
+                stores.offers += offers;
+                drop(stores);
+                for _ in 0..offers {
+                    host.helpers.offer(Help::new(self, host));
+                }
+            } else {
+                drop(stores);
+            }
+            let solved = catch_unwind(AssertUnwindSafe(|| self.solve(*spec, scratch, threads)));
             stores = self.lock();
             stores.running -= 1;
             let st = &mut stores.slots[slot];
@@ -4179,7 +4407,7 @@ impl Session {
                 Err(_) => Err(Error::Contract("a task panicked".into())),
             };
             if let Err(e) = merged {
-                stores.error = Some(e);
+                stores.stop = Some(Stop::Error(e));
             } else if !queued {
                 stores.enqueue(slot);
             }
@@ -4221,7 +4449,12 @@ impl Session {
     }
 
     /// Decides a leaf in its own context: the engine on its root, or a proof of it.
-    fn solve(&self, spec: Spec, scratch: &mut crate::engine::Scratch) -> Result<Solved, Error> {
+    fn solve(
+        &self,
+        spec: Spec,
+        scratch: &mut crate::engine::Scratch,
+        threads: &Threads,
+    ) -> Result<Solved, Error> {
         let Spec {
             job,
             simplify,
@@ -4337,12 +4570,8 @@ impl Session {
         let env = Env {
             simplifiers: &self.simplifiers,
             deadline,
-            escalated: false,
-            after: None,
-            opaque: crate::prove::OPAQUE_DEPTH,
-            in_lane_proof: false,
-            handover: None,
-            lazy: None,
+            threads,
+            ..Env::process()
         };
         let before_build = cost.simplify;
         let mut second_cfg;
@@ -4358,46 +4587,9 @@ impl Session {
             cfg
         };
         let mut q = Question::build(&mut cx, root, assumptions, &[], q_cfg, env)?;
-        let total = q_cfg.limits();
-        let before = q.stats();
-        let outcome = loop {
-            let now = q.stats();
-            // What is left of the limits, counted from the first search as one search's are.
-            let left = Limits {
-                conflicts: total
-                    .conflicts
-                    .saturating_sub(now.conflicts - before.conflicts),
-                propagations: total
-                    .propagations
-                    .saturating_sub(now.propagations - before.propagations),
-            };
-            // (A limit used up leaves nothing to slice: the search says so itself.)
-            let whole = wanted.always || left.conflicts == 0 || left.propagations == 0;
-            let slice = match whole {
-                true => left,
-                false => Limits {
-                    conflicts: left.conflicts.min(SLICE.conflicts),
-                    propagations: left.propagations.min(SLICE.propagations),
-                },
-            };
-            match q.solve_until(&mut cx, slice, deadline)? {
-                Outcome::Unknown(u)
-                    if matches!(u.reason(), Unknown::Budget { .. }) && slice != left =>
-                {
-                    if wanted.stopped() {
-                        break None;
-                    }
-                    let after = q.stats();
-                    if q.outcome().is_some()
-                        || (after.conflicts, after.propagations)
-                            == (now.conflicts, now.propagations)
-                    {
-                        break Some(Outcome::Unknown(u));
-                    }
-                }
-                Outcome::Unknown(u) if matches!(u.reason(), Unknown::Deadline) => break None,
-                o => break Some(o),
-            }
+        let outcome = match q.solve_in_slices(&mut cx, q_cfg.limits(), deadline)? {
+            Outcome::Unknown(why) if matches!(why.reason(), Unknown::Deadline) => None,
+            o => Some(o),
         };
         let stats = q.stats();
         cost.simplify = stats.simplification.spent;

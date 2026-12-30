@@ -15,6 +15,7 @@
 
 use super::aig::L;
 use super::sample_words::stripes_with;
+use crate::threads::Threads;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Assignments simulated together: sixteen 64-bit words per register.
@@ -374,6 +375,7 @@ impl Exhaustion {
         stripes_with(
             blocks,
             STRIPE,
+            &Threads::All,
             || {
                 let mut regs = vec![[0u64; WORDS]; schedule.registers];
                 for k in 0..low {

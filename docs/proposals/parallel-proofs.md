@@ -72,7 +72,7 @@ let replies = session.run(&mut cx, &asks)?;          // replies[i] answers asks[
 - **`Session`** owns what outlives a call: its engines (`prove::Simplifiers`, not the
   process's), their solver, and the store. Two sessions share nothing.
 - **`Config`** is fixed at construction: `threads` (the calling thread and scoped threads
-  that end with the call; no pool), the `prove::Config` of every task, optionally another for
+  that end with the call, or a host's: [below](#shared-helpers)), the `prove::Config` of every task, optionally another for
   hubs (`hub`), the MBA configuration, `Split`, and `store_nodes`.
 - **`Ask`**: `simplify`, `constant`, `valid`, `equal`, each optionally `.under(&Assumptions)`
   and `.cancellable(&Cancel)`. The caller builds every question of a batch in one context,
@@ -129,6 +129,29 @@ nothing. So threads, order, a warm or emptied store and cancellation change time
 `Cancel` is a clock that has passed once the flag is set, now threaded through
 `prove::Question`. The search runs in slices of 2,000 conflicts with the flag read between
 them. Building the circuit and sweeping it are not interrupted.
+
+### Shared helpers
+
+`Session::with_helpers` replaces the scoped threads by those of a host (`Helpers`, or the
+`Pool` that comes with it), which any number of sessions can share. The rules that keep it
+correct:
+
+- *A call never waits for an offer*, only for helpers that have joined it, and those are on a
+  thread and at work. So no number of permits, and no nesting of sessions, can stop it.
+- *A call ends when every helper that joined has left*, also after an error or a panic. From
+  then on its offers do nothing: a flag that is set with the store locked says so.
+- *A helper waits for nothing.* It leaves when no task is ready, and after 16 tasks, when it
+  offers itself again behind the others. Whoever leaves wakes the caller, which may be the
+  only one left to do what is ready.
+- *Ready tasks are offered all at once*, since sleeping threads wake sooner together than one
+  after the other.
+- *Below a task everything is on its own thread*, as the host does not know of other threads.
+  Without a host, the enumerations of a proof and the workers of a call draw on one count, so
+  `Config::threads` holds for both together.
+
+One call at a time uses a session, as the store's context is the calls' workspace and memory
+is freed between them. A call that waits for its turn looks every 10 ms whether all its
+questions were cancelled. A flag that wakes it would make `Cancel::cancel` take locks.
 
 **Budgets of memos.**
 

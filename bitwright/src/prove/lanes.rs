@@ -301,7 +301,7 @@ fn prove_template(
         canon_cx.or(not_c, goal_e)?
     };
     let mut sub_q = Question::build(canon_cx, predicate, None, &[], cfg, *env)?;
-    sub_q.solve_until(canon_cx, cfg.limits(), env.deadline)
+    sub_q.solve_in_slices(canon_cx, cfg.limits(), env.deadline)
 }
 
 fn lift_counterexample(
@@ -1037,5 +1037,75 @@ impl<'a> LaneProjector<'a> {
         let _ = (BinOp::Add, bv_xor);
         self.memo.insert(key, res);
         Ok(Some(res))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Limits;
+    use super::*;
+    use crate::ParseOptions;
+    use crate::engine::{Clock, Deadline};
+    use std::cell::Cell;
+
+    /// Passes at the reading `at`.
+    struct Readings(Cell<u64>);
+    impl Clock for Readings {
+        fn now_ticks(&self) -> u64 {
+            self.0.set(self.0.get() + 1);
+            self.0.get()
+        }
+    }
+
+    /// Takes the search about 13,000 conflicts.
+    const PRODUCTS: &str = "(x:5 + y:5) * z:5 == x * z + y * z";
+
+    fn plain() -> Config {
+        Config::default()
+            .with_simplify(false)
+            .with_samples(0)
+            .with_algebra_work(0)
+            .with_enumeration_work(0)
+            .with_sweeping(false)
+            .with_escalation(false)
+    }
+
+    #[test]
+    fn slices_change_neither_the_answer_nor_the_work() {
+        for limits in [Limits::conflicts(1_000_000), Limits::conflicts(5_000)] {
+            let ask = |slices: bool| {
+                let mut cx = Context::new();
+                let p = cx.parse(PRODUCTS, &ParseOptions::default()).unwrap();
+                let mut q = Question::valid_under(&mut cx, p, None, &plain()).unwrap();
+                let clock = Readings(Cell::new(0));
+                let never = Deadline::new(&clock, u64::MAX);
+                let out = match slices {
+                    true => q.solve_in_slices(&mut cx, limits, Some(never)),
+                    false => q.solve_until(&mut cx, limits, None),
+                };
+                let s = q.stats();
+                assert_eq!(clock.0.get() > 1, slices);
+                let work = (s.conflicts, s.propagations, s.decisions);
+                (format!("{:?}", out.unwrap()), work)
+            };
+            assert_eq!(ask(true), ask(false));
+            assert!(ask(true).1.0 >= 5_000);
+        }
+    }
+
+    #[test]
+    fn the_proof_of_a_lane_stops_at_the_deadline() {
+        let prove = |at| {
+            let mut cx = Context::new();
+            let p = cx.parse(PRODUCTS, &ParseOptions::default()).unwrap();
+            let clock = Readings(Cell::new(0));
+            let env = Env {
+                deadline: Some(Deadline::new(&clock, at)),
+                ..Env::process()
+            };
+            prove_template(&mut cx, p, &[], &plain(), &env).unwrap()
+        };
+        assert!(matches!(prove(u64::MAX), Outcome::Proved(_)));
+        assert!(matches!(prove(3), Outcome::Unknown(Unknown::Deadline)));
     }
 }
