@@ -20,9 +20,13 @@ const TRIED: usize = 4;
 /// The most terms and formulas around a constant that are said again of less.
 const SIZE: usize = 1 << 12;
 
+/// Where functions go on with something else than their own argument, and the number an integer
+/// there is above.
+pub(super) type Descents = IdMap<u32, Vec<(usize, Rat)>>;
+
 impl Parts<'_> {
     /// Constants in a formula, apart from those that only stand for a value it asks for.
-    fn constants(&mut self, e: Expr) -> Result<(Vec<Id>, usize), Error> {
+    pub(super) fn constants(&mut self, e: Expr) -> Result<(Vec<Id>, usize), Error> {
         let mut out = Vec::new();
         let all = reach(self, [Item::Expr(e.index())]);
         for &i in &all {
@@ -49,8 +53,8 @@ impl Parts<'_> {
 
     /// Where functions of the assertions that use themselves, at once or by way of others, are
     /// given something else than their own argument, and the number an integer there is above.
-    fn descents(&mut self, hard: &[Expr]) -> Result<IdMap<u32, Vec<(usize, Rat)>>, Error> {
-        let mut out: IdMap<u32, Vec<(usize, Rat)>> = IdMap::default();
+    pub(super) fn descents(&mut self, hard: &[Expr]) -> Result<Descents, Error> {
+        let mut out = Descents::default();
         let mut others: Vec<Rc<Rule>> = Vec::new();
         let mut places: IdMap<u32, usize> = IdMap::default();
         for &e in hard {
@@ -145,29 +149,9 @@ impl Parts<'_> {
         for &e in soft {
             taken.extend(self.constants(e)?.0);
         }
-        // How often each is where a function goes on with something else.
-        let mut count: IdMap<Id, (usize, Rat)> = IdMap::default();
-        let all = reach(self, roots.iter().map(|r| Item::Expr(r.0.index())));
-        for i in all {
-            let Item::Term(t) = i else { continue };
-            let term = self.t.store.get(t);
-            let Op::Apply(f) = term.op else { continue };
-            for (p, least) in descents.get(&f).into_iter().flatten() {
-                for (x, _) in self.t.store.parts(term.args[*p]).0 {
-                    let constant =
-                        matches!(self.t.store.get(x).op, Op::Variable(_) | Op::Witness(_));
-                    if constant && matches!(self.t.store.sort(x), Sort::Int | Sort::Data(_)) {
-                        let known = count.entry(x).or_insert((0, least.clone()));
-                        known.0 += 1;
-                    }
-                }
-            }
-        }
-        let mut order: Vec<(Id, usize, Rat)> =
-            count.into_iter().map(|(x, (n, l))| (x, n, l)).collect();
-        order.sort_unstable_by_key(|&(x, n, _)| (std::cmp::Reverse(n), x));
+        let order = self.inductive(roots.iter().map(|r| r.0), &descents);
         let mut out = Vec::new();
-        for (x, _, least) in order {
+        for (x, least) in order {
             if out.len() == TRIED {
                 break;
             }
@@ -202,8 +186,37 @@ impl Parts<'_> {
         Ok(out)
     }
 
+    /// Constants that induction may be about, those first that are most often where a function
+    /// goes on with something else.
+    pub(super) fn inductive(
+        &self,
+        of: impl Iterator<Item = Expr>,
+        descents: &Descents,
+    ) -> Vec<(Id, Rat)> {
+        let mut count: IdMap<Id, (usize, Rat)> = IdMap::default();
+        for i in reach(self, of.map(|e| Item::Expr(e.index()))) {
+            let Item::Term(t) = i else { continue };
+            let term = self.t.store.get(t);
+            let Op::Apply(f) = term.op else { continue };
+            for (p, least) in descents.get(&f).into_iter().flatten() {
+                for (x, _) in self.t.store.parts(term.args[*p]).0 {
+                    let constant =
+                        matches!(self.t.store.get(x).op, Op::Variable(_) | Op::Witness(_));
+                    if constant && matches!(self.t.store.sort(x), Sort::Int | Sort::Data(_)) {
+                        let known = count.entry(x).or_insert((0, least.clone()));
+                        known.0 += 1;
+                    }
+                }
+            }
+        }
+        let mut order: Vec<(Id, usize, Rat)> =
+            count.into_iter().map(|(x, (n, l))| (x, n, l)).collect();
+        order.sort_unstable_by_key(|&(x, n, _)| (std::cmp::Reverse(n), x));
+        order.into_iter().map(|(x, _, least)| (x, least)).collect()
+    }
+
     /// That these formulas fail for all values of the constants with less for `x`.
-    fn hypotheses(
+    pub(super) fn hypotheses(
         &mut self,
         x: Id,
         constants: &[Id],

@@ -597,8 +597,112 @@ simplifiers of z3 and Bitwuzla, through their C APIs, on random bit-vector DAGs 
 operators SMT-LIB has natively and on random floating-point DAGs, and on 651 identities in
 seven fact sets (`compare/facts/`: bit-vector algebra, number theory, orders, slices, bit
 tricks, canonical forms, floating point). It is its own Cargo workspace and needs the other engines
-installed; its README has the setup. The top-level README reports both comparisons
-([Benchmarks](../README.md#benchmarks)).
+installed; its README has the setup.
+
+### Word-level decisions
+
+The [0.37.0 solver comparison](word-variants.md) covers 779 selected bit-vector
+questions in fresh and persistent CLI sessions. Bitwright gave the expected answer
+in all 4,674 trials with a one-second cutoff. The report includes comparisons
+with Z3 and Bitwuzla on 385 of the questions, per-query results, overhead on
+unrelated expressions and [the 57 misses from 0.36.0](word-residuals.md).
+
+### Measurements of 0.30.2
+
+Snapshot measured on **bitwright 0.30.2** (one performance core of an Intel Core Ultra 7 265,
+Linux, Rust 1.98). In every comparison, each tool's output is parsed into bitwright, measured in
+canonical DAG nodes (shared subterms counted once), and checked against the input at 64 points—no
+tool produced a wrong answer. See [`compare/`](../compare/README.md)
+to reproduce them.
+
+#### Single operations
+
+Fastest of 7 runs via `cargo run --release -p bitwright-bench` ([all rows](#reference-numbers)):
+
+| Operation | CPU time |
+|-|-:|
+| 64-bit value operation (`add`, `mul`, `udiv`, `shl`) | 7–8 ns |
+| Build a node (hash-consing + canonicalization) | 44 ns |
+| Evaluate one DAG node | 2 ns |
+| Node facts, computed / cached | 0.11 µs / 28 ns |
+| Simplify in a fresh 3-node context | 4.4 µs |
+| Simplify a random 40-node expression | 0.24 ms |
+| Deobfuscate a linear / nonlinear MBA expression | 0.43 ms / 0.11 ms |
+| 200-instruction SSA function (`Strategy::compile()` / memoized) | 0.59 ms / 27 µs |
+
+#### Simplification against z3 and Bitwuzla
+
+200 random DAGs per row from identical SMT-LIB text, timed in-process including parsing
+(`Engine::standard()`, z3 5.1.0 `simplify`, Bitwuzla 0.9.1 `simplify_term`, default settings).
+Cells report total canonical DAG nodes after simplification and median time per DAG:
+
+| Random DAGs | Before | bitwright | z3 | Bitwuzla |
+|-|-:|-:|-:|-:|
+| 40 nodes, 8 bits | 10,933 | **9,168**, 0.24 ms | 64,240, 0.44 ms | 14,981, 0.17 ms |
+| 40 nodes, 64 bits | 11,137 | **9,439**, 0.25 ms | 572,271, 2.2 ms | 15,330, 0.18 ms |
+| 40 nodes, 64 bits (div + var shifts) | 11,041 | **9,293**, 0.23 ms | 412,472, 1.4 ms | 16,005, 0.18 ms |
+| 400 nodes, 64 bits | 59,877 | **51,819**, 3.1 ms | 3,766,878, 13 ms | 90,232, 0.67 ms |
+| 40 floats, `binary32` | 10,677 | **10,253**, 0.17 ms | 10,698, 0.20 ms | 11,650, 0.15 ms |
+| 40 floats, `binary64` | 10,686 | **10,272**, 0.17 ms | 10,707, 0.20 ms | 11,659, 0.15 ms |
+
+- **Size:** bitwright produces the smallest DAG on all 800 bit-vector cases and 362/400 float
+  cases. SMT solvers rewrite toward SAT-solving rather than compact expressions, so their outputs
+  are typically larger than the input.
+- **Speed:** Bitwuzla is 1.1–4.7× faster; bitwright is faster than z3 in every row.
+
+#### Textbook identities against z3 and Bitwuzla
+
+651 identities across 7 sets ([`compare/facts/`](../compare/facts)), run at 8/64 bits (`binary32`/`binary64`
+for floats) over plain variables and compound terms (2,604 cases total):
+
+| Fact set | Cases | bitwright | bitwright `simplify` | z3 | Bitwuzla |
+|-|-:|-:|-:|-:|-:|
+| Bit-vector algebra | 1,508 | 1,446 | **1,500** | 780 | 636 |
+| Number theory | 220 | 172 | **210** | 94 | 68 |
+| Orders | 220 | **218** | **218** | 36 | 52 |
+| Bit slices | 132 | 118 | **128** | 84 | 58 |
+| Bit tricks | 140 | 124 | **140** | 31 | 15 |
+| Canonical forms | 100 | 74 | **86** | 84 | 42 |
+| Floating point | 284 | **260** | **260** | 180 | 208 |
+| **All** | **2,604** | 2,412 (92.6 %) | **2,542 (97.6 %)** | 1,289 (49.5 %) | 1,079 (41.4 %) |
+| Median time / case | | **12 µs** | 20 µs | 99 µs | 72 µs |
+
+<details>
+<summary>Breakdown of the 62 cases missed by <code>bitwright simplify</code></summary>
+
+- **24** floating-point identities that hold only on values, not NaN bit patterns (opt-in via
+  `--float-values` or `Strategy::with_float_values`).
+- **14** canonical forms of long sums and products.
+- **24** cases of shifts, division, parity, squares, extension, and monotone operations.
+
+Run `versus-smt --facts` to print every group and each tool's unsolved cases.
+
+</details>
+
+#### Deobfuscation against CoBRA
+
+75,737 valid expressions from the [CoBRA](https://github.com/trailofbits/CoBRA) benchmark collection
+(SiMBA, GAMBA, NeuReduce, MBA-Obfuscator, MBA-Solver, QSynth, Loki, OSES, and others), timed from
+text input to proved output:
+
+| Tool | Solved | Exact ground truth | Median | 95th percentile |
+|-|-:|-:|-:|-:|
+| bitwright 0.30.2 | **75,665 (99.9 %)** | **50,543** | **0.09 ms** | **1.6 ms** |
+| CoBRA (C++, `af44b8a`)* | 64,396 (85.0 %) | 47,797 | 1.4 ms | 171 ms |
+
+<sub>*CoBRA's row is from an earlier measurement on a different machine.</sub>
+
+<details>
+<summary>Details on MBA scoring and solver configuration</summary>
+
+- bitwright runs `NormalFormSolver` (the CLI `simplify` default) and proves every answer at every
+  input.
+- Of the 75,737 scored expressions, 21,564 simplify smaller than ground truth, 50,543 match ground
+  truth exactly, and 72 are larger (42 by one node). None is wrong and none failed.
+- Without the MBA service, the deobfuscation strategy solves 87.8 % (median 0.07 ms) and the
+  standard strategy solves 31.8 % (median 0.09 ms).
+
+</details>
 
 ## Keyed mixers and fingerprints
 

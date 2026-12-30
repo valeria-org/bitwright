@@ -3,13 +3,18 @@
 
 use super::super::{BoundSort, CellSort, Env, FpTest, State, Sx, Val};
 use super::big::{Int, Rat};
-use super::model::Value;
+use super::model::{Data, Value};
+use super::quantifier::reach;
+use super::simplify::{Definitions, Item, Rewriter};
 use super::sorts::{Member, Sorts};
 use super::terms::{Atom, Function, Id, Leaf, Op, Sort, Store, TextOp};
 use super::{Error, Theory};
 use crate::expr::OpCode;
 use crate::fp::exact::Rational;
+use crate::hash::IdSet;
 use crate::{BinOp, BitVec, Context, Expr, FpFormat, RoundingMode, UnOp, Width};
+use std::collections::HashMap;
+use std::rc::Rc;
 
 /// A function of the script, as reading its applications needs it.
 pub(super) type Signature = (Vec<Sort>, Sort);
@@ -139,6 +144,93 @@ impl Parts<'_> {
         store.sum(&out, whole, Sort::Int)
     }
 
+    /// A number where a condition is known not to hold: choices by it in sums and products are
+    /// made, which can be all there is between two remainders. (What functions and quotients are
+    /// of stays as it is. An instance may need just that term.)
+    fn supposing(&mut self, c: Expr, mut x: Id) -> Result<Id, Error> {
+        // (Else every one of many conditions inside each other would look through the rest.)
+        const NEAR: usize = 256;
+        let none = Definitions::default();
+        // What is chosen can have a choice by the same again.
+        loop {
+            let mut seen: IdSet<Id> = IdSet::default();
+            let mut pairs = Vec::new();
+            let mut stack = vec![x];
+            while let Some(t) = stack.pop() {
+                if !seen.insert(t) {
+                    continue;
+                }
+                if seen.len() > NEAR {
+                    return Ok(x);
+                }
+                let term = self.t.store.get(t);
+                if term.op == Op::If(c) {
+                    pairs.push((t, term.args[1]));
+                } else if matches!(term.op, Op::Sum(..) | Op::Product) {
+                    stack.extend(&*term.args);
+                }
+            }
+            if pairs.is_empty() {
+                return Ok(x);
+            }
+            x = Rewriter::substitution(self.again(), &none, None, &pairs)?.term(x)?;
+        }
+    }
+
+    /// Where all products in the difference of two numbers have a factor in common, these are
+    /// equal if that is zero or what is left without it: one of the two, as a formula.
+    fn split_product(&mut self, a: Id, b: Id) -> Result<Option<Expr>, Error> {
+        let store = &mut *self.t.store;
+        if !store.sort(a).is_number() {
+            return Ok(None);
+        }
+        let d = store.sum(&[(a, Rat::ONE), (b, Rat::MINUS_ONE)], Rat::ZERO, Sort::Real);
+        let (terms, constant) = store.parts(d);
+        let factors = |store: &Store, t: Id| {
+            let term = store.get(t);
+            (term.op == Op::Product).then(|| term.args.to_vec())
+        };
+        let Some(first) = terms.first().and_then(|t| factors(store, t.0)) else {
+            return Ok(None);
+        };
+        let common = first.into_iter().find(|c| {
+            let has = |t: &(Id, Rat)| factors(store, t.0).is_some_and(|all| all.contains(c));
+            terms.iter().all(has)
+        });
+        let (Some(common), true) = (common, constant.is_zero()) else {
+            return Ok(None);
+        };
+        // (What a quantifier says is matched as it is written.)
+        let bound = |i: &Item| matches!(i, Item::Term(t) if matches!(self.t.store.get(*t).op, Op::Bound(_)));
+        if reach(self, [Item::Term(d)]).iter().any(bound) {
+            return Ok(None);
+        }
+        let store = &mut *self.t.store;
+        let mut rest = Vec::with_capacity(terms.len());
+        for (t, k) in terms {
+            let mut all = factors(store, t).expect("a product");
+            let at = all.iter().position(|&x| x == common).expect("a factor");
+            all.remove(at);
+            let one = store.number(Rat::ONE, Sort::Int);
+            let left = (all.into_iter()).fold(one, |p, x| {
+                let sort = if store.sort(p) == Sort::Int {
+                    store.sort(x)
+                } else {
+                    Sort::Real
+                };
+                store.product(p, x, sort)
+            });
+            rest.push((left, k));
+        }
+        let rest = store.sum(&rest, Rat::ZERO, Sort::Real);
+        let zero = store.number(Rat::ZERO, Sort::Int);
+        let either = [
+            store.same(self.cx, common, zero)?,
+            store.same(self.cx, rest, zero)?,
+        ];
+        self.cx.bin(BinOp::Or, either[0], either[1]).map(Some)
+    }
+
     /// What `name` leaves open at `x`, as a function of it.
     pub(super) fn open(&mut self, name: &str, x: Id, result: Sort) -> Id {
         let sort = self.t.store.sort(x);
@@ -157,7 +249,10 @@ impl Parts<'_> {
             Write(&'v Value, Sort),
             /// Applies an operator to the last terms.
             Make(Op, usize, Sort),
+            /// Notes the last term as that of a value, which others can share.
+            Note(*const Data),
         }
+        let mut known: HashMap<*const Data, Id> = HashMap::new();
         let mut steps = vec![Step::Write(v, sort)];
         let mut out: Vec<Id> = Vec::new();
         while let Some(step) = steps.pop() {
@@ -167,12 +262,18 @@ impl Parts<'_> {
                     out.push(self.t.store.add(op, &args, sort));
                     continue;
                 }
+                Step::Note(d) => {
+                    known.extend(out.last().map(|&t| (d, t)));
+                    continue;
+                }
                 Step::Write(v, sort) => (v, sort),
             };
             let store = &mut *self.t.store;
             out.push(match v {
+                Value::Data(d) if known.contains_key(&Rc::as_ptr(d)) => known[&Rc::as_ptr(d)],
                 Value::Data(d) => {
                     let (c, args) = (d.constructor, &d.args);
+                    steps.push(Step::Note(Rc::as_ptr(d)));
                     let fields = &self.t.sorts.constructors[c as usize].fields;
                     steps.push(Step::Make(Op::Construct(c), args.len(), sort));
                     let parts = args.iter().zip(fields).rev();
@@ -251,14 +352,7 @@ impl Parts<'_> {
         let zero = self.number(0, Sort::Int);
         let c = self.t.store.same(self.cx, y, zero)?;
         // What follows is for divisors other than zero, and so are the arms for these in it.
-        let (mut terms, constant) = self.t.store.parts(x);
-        for (t, _) in &mut terms {
-            let term = self.t.store.get(*t);
-            if term.op == Op::If(c) {
-                *t = term.args[1];
-            }
-        }
-        let x = self.t.store.sum(&terms, constant, Sort::Int);
+        let x = self.supposing(c, x)?;
         let q = self.quotient_by(x, y);
         let value = if modulo {
             let p = self.t.store.product(y, q, Sort::Int);
@@ -566,8 +660,13 @@ impl<'s> State<'_, 's> {
 
     /// Equality of terms of one sort, at least one of them no word.
     pub(super) fn same_terms(&mut self, a: Id, b: Id) -> Result<Expr, Error> {
-        let p = self.parts();
-        p.t.store.same(p.cx, a, b)
+        let mut p = self.parts();
+        let e = p.t.store.same(p.cx, a, b)?;
+        match p.split_product(a, b)? {
+            // (Both say the same. The first alone has the products as a sum.)
+            Some(split) => p.cx.bin(BinOp::And, e, split),
+            None => Ok(e),
+        }
     }
 
     /// Applies an operator the combined theories know. `None` leaves it to the reader of

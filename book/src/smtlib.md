@@ -299,7 +299,8 @@ What to expect of mixtures:
 - Products of real variables are decided, though many of them together can take long, and
   [irrational](#irrational-values) solutions are found. Such a number can only take part in arithmetic. A model that needs one as an element of
   an array, or as an argument of a function or constructor, is `unknown`.
-- Products of integer variables are handled by lemmas. No procedure decides all of them.
+- Products of integer variables, and `div` and `mod` by a variable, are handled by lemmas. No
+  procedure decides all of them.
 - An uninterpreted sort has at least one element. Nothing assumes that there are more.
 - Words have at most 512 bits.
 - Division by zero, `hd` of an empty list and `fp.to_real` of a NaN have some value, the same
@@ -399,11 +400,55 @@ The first check is `unsat`, which is shown by induction. The second one is `sat`
   that use each other are looked at together. Where a recursion has no end, it looks for a value
   that satisfies the definition there. If it finds no proof, `sat` becomes `unknown`.
 - Claims about all values are proven by induction over the constants of a script and over the
-  arguments that get less. The solver does not invent lemmas. If a proof needs one, assert it for
-  all values, or prove it first in a scope of its own.
+  arguments that get less. If a proof needs [other facts](#facts-found-on-the-way), the solver
+  looks for them.
+- A claim that is false for small values is refuted by computing it for some of them. If it is
+  about declared constants instead of `forall`, `get-value` prints these values.
 - The commands work in `ALL`, in logics with quantifiers and in logics of numbers.
   In other logics they work if the whole script is known at the start, as with
   `bitwright solve file.smt2`. Where commands arrive one by one, set `ALL` before them.
+
+#### Facts found on the way
+
+Many claims do not follow by one induction. Here `rev` reverses a list, and `onto` does the same
+with an accumulator.
+
+```smt2
+(set-logic ALL)
+(declare-datatypes ((List 0)) (((nil) (cons (head Int) (tail List)))))
+(define-fun-rec app ((x List) (y List)) List
+  (match x ((nil y) ((cons h t) (cons h (app t y))))))
+(define-fun-rec rev ((x List)) List
+  (match x ((nil nil) ((cons h t) (app (rev t) (cons h nil))))))
+(define-fun-rec onto ((x List) (y List)) List
+  (match x ((nil y) ((cons h t) (onto t (cons h y))))))
+(push)
+(assert (not (forall ((x List)) (= (rev (rev x)) x))))
+(check-sat)
+(pop)
+(push)
+(assert (not (forall ((x List)) (= (onto x nil) (rev x)))))
+(check-sat)
+(pop)
+(assert (not (forall ((x List) (y List))
+  (= (rev (app x y)) (app (rev x) (rev y))))))
+(check-sat)
+```
+
+The answers are `unsat`, `unsat` and `sat`. The first claim rests on
+`rev(app(x, cons(h, nil))) = cons(h, rev(x))`, which the script does not mention.
+
+- The solver builds small terms from the functions that a claim is about and computes them for 96
+  tuples of values. Two terms that always agree make a conjecture, and so does a condition that
+  always holds when another one does.
+- A conjecture counts once it is proven by induction from the assertions and from conjectures
+  proven before it. One that is not proven is dropped, so it cannot make an answer wrong.
+- This covers functions over datatypes, integers and Booleans whose recursion ends. A proof can
+  still be out of reach: if it needs a large term, or an induction over something else than an
+  argument, such as the length of a list. You can then assert the missing fact for all values, or
+  prove it first in a scope of its own.
+
+#### Axioms with recursion
 
 An axiom can define a function by recursion as well, for all arguments or for those that satisfy a
 condition.

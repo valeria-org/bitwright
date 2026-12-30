@@ -6,7 +6,7 @@
 
 use super::big::{Int, Rat};
 use super::engine::{Engine, Outcome, Relevant, Round};
-use super::model::{Evaluator, Model, Value};
+use super::model::{Evaluated, Evaluator, Model, Value};
 use super::quantifier::{Part, reach};
 use super::read::Parts;
 use super::simplify::{Definitions, Item, Rewriter, code};
@@ -127,6 +127,43 @@ impl Parts<'_> {
             }
         }
         Ok(out)
+    }
+
+    /// What several rules for one function say together, the first that applies.
+    pub(super) fn merged(&mut self, rules: &[Rc<Rule>]) -> Result<Rc<Rule>, Error> {
+        let [first, .., last] = rules else {
+            return Ok(Rc::clone(&rules[0]));
+        };
+        let none = Definitions::default();
+        let mut value = last.value;
+        let mut any = self.cx.bool(false)?;
+        for rule in rules.iter().rev() {
+            let pairs: Vec<(Id, Id)> = (rule.vars.iter().copied())
+                .zip(first.vars.iter().copied())
+                .collect();
+            let mut r = Rewriter::substitution(self.again(), &none, None, &pairs)?;
+            let here = r.term(rule.value)?;
+            let when: Result<Vec<Expr>, Error> = rule.when.iter().map(|&e| r.expr(e)).collect();
+            let mut all = self.cx.bool(true)?;
+            for e in when? {
+                all = self.cx.bin(BinOp::And, all, e)?;
+            }
+            value = if Rc::ptr_eq(rule, last) {
+                here
+            } else {
+                self.t.store.choose(self.cx, all, here, value)?
+            };
+            any = self.cx.bin(BinOp::Or, any, all)?;
+        }
+        let mut uses: Vec<u32> = rules.iter().flat_map(|r| r.uses.iter().copied()).collect();
+        uses.sort_unstable();
+        uses.dedup();
+        Ok(Rc::new(Rule {
+            when: [any].into(),
+            value,
+            uses: uses.into(),
+            ..Rule::clone(first)
+        }))
     }
 
     /// Whether a term is an integer variable minus a positive number.
@@ -423,6 +460,7 @@ impl Engine<'_, '_> {
         let literals: IdMap<Id, Lit> = (self.quantified(relevant).into_iter())
             .map(|(t, _, l)| (t, l))
             .collect();
+        let mut known = Evaluated::default();
         for &t in &relevant.terms {
             let term = self.store.get(t);
             let Op::Apply(f) = term.op else { continue };
@@ -443,10 +481,15 @@ impl Engine<'_, '_> {
                 continue;
             }
             let (value, values, used) = {
-                let mut eval = Evaluator::new(self.cx, self.store, self.sorts, model);
-                let Ok(value) = eval.term(t) else { continue };
+                let eval = Evaluator::new(self.cx, self.store, self.sorts, model);
+                let mut eval = eval.with(std::mem::take(&mut known));
+                let before = eval.size();
+                let value = eval.term(t);
                 let values: Result<Vec<Value>, Error> =
                     args.iter().map(|&a| eval.term(a)).collect();
+                self.budget.charge(eval.size() - before + model.steps())?;
+                known = eval.known();
+                let Ok(value) = value else { continue };
                 let values = values?;
                 let used = model.unrolled(f, &values, TOLD);
                 (value, values, used)
@@ -459,7 +502,7 @@ impl Engine<'_, '_> {
             // Values say the most where there are plain ones for all arguments.
             let plain = |v: &Value| matches!(v, Value::Number(_) | Value::Word(..));
             if rule.when.is_empty() || !values.iter().all(plain) {
-                self.unfold(t, model, &literals, round)?;
+                self.unfold(t, model, &literals, &mut known, round)?;
             }
             if let Some((_, beyond)) = rule.beyond {
                 let e = self.store.same(self.cx, t, beyond)?;
@@ -499,6 +542,7 @@ impl Engine<'_, '_> {
         t: Id,
         model: &Model,
         literals: &IdMap<Id, Lit>,
+        known: &mut Evaluated,
         round: &mut Round,
     ) -> Result<(), Stop> {
         let mut seen: IdSet<Id> = IdSet::default();
@@ -514,9 +558,13 @@ impl Engine<'_, '_> {
                 continue;
             };
             if !rule.when.is_empty() {
-                let mut eval = Evaluator::new(self.cx, self.store, self.sorts, model);
+                let eval = Evaluator::new(self.cx, self.store, self.sorts, model);
+                let mut eval = eval.with(std::mem::take(known));
+                let before = eval.size();
                 let values: Result<Vec<Value>, Error> =
                     args.iter().map(|&a| eval.term(a)).collect();
+                self.budget.charge(eval.size() - before + 1)?;
+                *known = eval.known();
                 if !values.is_ok_and(|v| model.applies(f, &v, self.cx, self.store, self.sorts)) {
                     continue;
                 }
@@ -534,6 +582,7 @@ impl Engine<'_, '_> {
             if eval.term(value).is_ok() {
                 todo.extend(eval.by_rules());
             }
+            self.budget.charge(eval.size() + model.steps())?;
         }
         Ok(())
     }

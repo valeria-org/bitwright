@@ -47,8 +47,7 @@ pub(super) struct Data {
 
 impl PartialEq for Data {
     fn eq(&self, other: &Self) -> bool {
-        let shape = |d: &Self| (d.hash, d.constructor);
-        std::ptr::eq(self, other) || shape(self) == shape(other) && self.args == other.args
+        self.hash == other.hash && self.cmp(other).is_eq()
     }
 }
 
@@ -67,12 +66,38 @@ impl PartialOrd for Data {
 }
 
 impl Ord for Data {
+    /// By the first part that differs. Values can share parts, so two of these are compared
+    /// once, however often they meet.
     fn cmp(&self, other: &Self) -> Ordering {
-        if std::ptr::eq(self, other) {
-            return Ordering::Equal;
+        const FEW: usize = 64;
+        let mut seen: HashSet<(*const Self, *const Self)> = HashSet::new();
+        let mut steps = 0;
+        let mut stack: Vec<(&Value, &Value)> = Vec::new();
+        let mut next = Some((self, other));
+        loop {
+            if let Some((a, b)) = next.take()
+                && !std::ptr::eq(a, b)
+            {
+                steps += 1;
+                if steps <= FEW || seen.insert((a, b)) {
+                    let o = a.constructor.cmp(&b.constructor);
+                    if o.is_ne() {
+                        return o;
+                    }
+                    stack.extend(a.args.iter().zip(&b.args).rev());
+                }
+            }
+            match stack.pop() {
+                None => return Ordering::Equal,
+                Some((Value::Data(a), Value::Data(b))) => next = Some((a, b)),
+                Some((a, b)) => {
+                    let o = a.cmp(b);
+                    if o.is_ne() {
+                        return o;
+                    }
+                }
+            }
         }
-        let constructor = self.constructor.cmp(&other.constructor);
-        constructor.then_with(|| self.args.cmp(&other.args))
     }
 }
 
@@ -126,7 +151,7 @@ impl Value {
         }
     }
 
-    fn truth(v: bool) -> Self {
+    pub(super) fn truth(v: bool) -> Self {
         Self::Word(vec![v.into()], 1)
     }
 }
@@ -166,6 +191,8 @@ pub(super) struct Model {
     unrolled: RefCell<HashMap<Use, Unrolled>>,
     /// Steps made for these.
     steps: Cell<usize>,
+    /// The most there may be before they are asked for, if that is limited.
+    pub(super) most: Option<usize>,
 }
 
 /// A function with its arguments.
@@ -319,6 +346,14 @@ fn array(sorts: &Sorts, index: Sort, rest: Value, mut cells: BTreeMap<Value, Val
     Value::Array(Rc::new(Cells { rest, cells }))
 }
 
+/// What an evaluator has found out. That stays right as long as the model does not change.
+#[derive(Default)]
+pub(super) struct Evaluated {
+    terms: IdMap<Id, Value>,
+    exprs: IdMap<u32, BitVec>,
+    open: IdSet<u64>,
+}
+
 /// Evaluates terms and expressions in a model by what SMT-LIB says they mean.
 pub(super) struct Evaluator<'a> {
     pub(super) cx: &'a Context,
@@ -364,6 +399,30 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// Goes on with what is known, without values of variables.
+    pub(super) fn with(self, known: Evaluated) -> Self {
+        let Evaluated { terms, exprs, open } = known;
+        Self {
+            terms,
+            exprs,
+            open,
+            ..self
+        }
+    }
+
+    pub(super) fn known(self) -> Evaluated {
+        Evaluated {
+            terms: self.terms,
+            exprs: self.exprs,
+            open: self.open,
+        }
+    }
+
+    /// How many values were found.
+    pub(super) fn size(&self) -> usize {
+        self.terms.len() + self.exprs.len()
+    }
+
     pub(super) fn term(&mut self, t: Id) -> Result<Value, Error> {
         self.run(Item::Term(t))?;
         self.terms.get(&t).cloned().ok_or_else(unknown)
@@ -384,7 +443,7 @@ impl<'a> Evaluator<'a> {
     }
 
     /// The value of a function with a rule.
-    fn by_rule(&self, f: u32, args: Vec<Value>) -> Result<Value, Error> {
+    pub(super) fn by_rule(&self, f: u32, args: Vec<Value>) -> Result<Value, Error> {
         let goal = (f, args);
         let known = |u: &Use| {
             let all = self.model.unrolled.borrow();
@@ -401,6 +460,9 @@ impl<'a> Evaluator<'a> {
                 continue;
             }
             let steps = self.model.steps.get() + 1;
+            if self.model.most.is_some_and(|most| steps > most) {
+                return Err(unknown());
+            }
             self.model.steps.set(steps);
             let (f, args) = &last;
             let rule = &self.model.rules[f];
@@ -925,6 +987,11 @@ impl Model {
         self.unrolled.get_mut().clear();
     }
 
+    /// Gives a constant a value, in place of the one it had.
+    pub(super) fn suppose(&mut self, t: Id, v: Value) {
+        self.constants.insert(t, v);
+    }
+
     pub(super) fn set_rules(&mut self, rules: &[Rc<Rule>]) {
         self.rules = (rules.iter()).map(|r| (r.function, Rc::clone(r))).collect();
         self.unrolled.get_mut().clear();
@@ -1402,8 +1469,7 @@ impl Engine<'_, '_> {
                 }
             }
         }
-        self.budget
-            .charge(eval.exprs.len() + eval.terms.len() + model.steps())?;
+        self.budget.charge(eval.size() + model.steps())?;
         Ok(true)
     }
 
@@ -1672,5 +1738,28 @@ impl Builder {
             }
         }
         Ok(default(sorts, sort)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two trees made separately, where each place has the same part twice.
+    #[test]
+    fn values_that_share_parts_are_compared_once() {
+        let full = |end: u32, depth: usize| {
+            (0..depth).fold(Value::data(end, Vec::new()), |v, _| {
+                Value::data(2, vec![v.clone(), v])
+            })
+        };
+        assert_eq!(full(0, 100), full(0, 100));
+        assert_ne!(full(0, 100), full(1, 100));
+        assert!(full(0, 100) < full(1, 100));
+        // The first part that differs decides, whatever comes after it.
+        let pair = |a: Value, b: Value| Value::data(2, vec![a, b]);
+        let [one, two] = [1, 2].map(|k| Value::Number(k.into()));
+        let (low, high) = (pair(full(0, 3), two), pair(full(1, 3), one));
+        assert!(low < high && high > low);
     }
 }

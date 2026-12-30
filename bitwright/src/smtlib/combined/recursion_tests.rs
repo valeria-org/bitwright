@@ -133,6 +133,81 @@ fn claims_follow_by_induction_over_constants() {
     ]);
 }
 
+const LISTS: &str = "(set-logic ALL)
+    (declare-datatypes ((N 0) (L 0)) (((z) (s (p N))) ((nil) (cons (hd N) (tl L)))))
+    (define-funs-rec ((add ((x N) (y N)) N) (leq ((x N) (y N)) Bool) (eq ((x N) (y N)) Bool)
+        (app ((x L) (y L)) L) (rev ((x L)) L) (len ((x L)) N) (rotate ((n N) (x L)) L)
+        (drop ((n N) (x L)) L) (elem ((a N) (x L)) Bool) (union ((x L) (y L)) L)
+        (ins ((a N) (x L)) L) (sorted ((x L)) Bool) (count ((x L)) Int))
+      ((match x ((z y) ((s a) (s (add a y)))))
+       (match x ((z true) ((s a) (match y ((z false) ((s b) (leq a b)))))))
+       (match x ((z (match y ((z true) ((s b) false)))) ((s a) (match y ((z false) ((s b) (eq a b)))))))
+       (match x ((nil y) ((cons h t) (cons h (app t y)))))
+       (match x ((nil nil) ((cons h t) (app (rev t) (cons h nil)))))
+       (match x ((nil z) ((cons h t) (s (len t)))))
+       (match n ((z x) ((s m) (match x ((nil nil) ((cons h t) (rotate m (app t (cons h nil)))))))))
+       (match n ((z x) ((s m) (match x ((nil nil) ((cons h t) (drop m t)))))))
+       (match x ((nil false) ((cons h t) (or (eq a h) (elem a t)))))
+       (match x ((nil y) ((cons h t) (ite (elem h y) (union t y) (cons h (union t y))))))
+       (match x ((nil (cons a nil)) ((cons h t) (ite (leq a h) (cons a x) (cons h (ins a t))))))
+       (match x ((nil true) ((cons h t) (match t ((nil true) ((cons i r) (and (leq h i) (sorted t))))))))
+       (match x ((nil 0) ((cons h t) (+ 1 (count t)))))))";
+
+fn claim(about: &str) -> String {
+    let said = format!("{LISTS} (assert (not (forall {about}))) (check-sat)");
+    limited(&said).trim().to_string()
+}
+
+/// None of these follows from the definitions by one induction.
+#[test]
+fn facts_that_an_induction_needs_are_found() {
+    for about in [
+        "((x N) (y N)) (= (add x y) (add y x))",
+        "((x N) (y N) (a N)) (= (add (add x a) y) (add (add y x) a))",
+        "((x L)) (= (rev (rev x)) x)",
+        "((x L)) (= (len (rev x)) (len x))",
+        "((x L) (y L)) (= (count (rev (app x y))) (+ (count y) (count x)))",
+        "((n N) (m N) (x L)) (= (drop n (drop m x)) (drop (add m n) x))",
+        // Conditions that follow from others, and a comparison that is equality.
+        "((a N) (x L)) (=> (sorted x) (sorted (ins a x)))",
+        "((a N) (x L) (y L)) (=> (elem a x) (elem a (union x y)))",
+    ] {
+        assert_eq!(claim(about), "unsat", "{about}");
+    }
+}
+
+/// These hold for the least values and for many others.
+#[test]
+fn claims_that_fail_somewhere_get_an_example() {
+    for about in [
+        "((x N)) (= (add x x) x)",
+        "((x L) (y L)) (= (app x y) (app y x))",
+        "((x L)) (= (rotate (s (s (s z))) x) x)",
+        "((n N) (m N) (x L)) (= (rotate n (app x x)) (app x (rotate n x)))",
+        "((a N) (x L)) (=> (sorted x) (sorted (cons a x)))",
+        "((x N) (y N)) (or (leq (s x) y) (leq (s y) x) (= x z))",
+        "((x L)) (or (sorted x) (leq (hd (tl x)) (s (s (s z)))))",
+    ] {
+        let found = claim(about);
+        assert_eq!(found, "sat", "{about}");
+    }
+}
+
+/// The trees this makes have more places than anyone can visit, but few that differ.
+#[test]
+fn values_with_parts_in_common_are_no_trouble() {
+    let out = limited(
+        "(set-logic ALL)
+         (declare-datatypes ((N 0) (T 0)) (((z) (s (p N))) ((leaf) (node (l T) (k Int) (r T)))))
+         (define-funs-rec ((full ((n N)) T) (same ((n N) (t T) (m N)) N))
+           ((match n ((z (node leaf 0 leaf)) ((s m) (node (full m) 1 (full m)))))
+            (match n ((z (s m)) ((s i) (same i t m))))))
+         (assert (not (forall ((x N) (y N))
+           (= (full (same y (full y) x)) (full (same y leaf x)))))) (check-sat)",
+    );
+    assert_eq!(out.trim(), "unsat");
+}
+
 /// An axiom can give a function by recursion for some arguments. Elsewhere it is something else,
 /// also in the values that rest on that.
 #[test]

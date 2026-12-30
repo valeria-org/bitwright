@@ -16,7 +16,8 @@
 //! One given by recursion is in a model what the formula says, once it is clear that there is
 //! such a function ([`founded`]), and other claims about it follow by induction ([`rules`]).
 //! Where there is no model, constants can be taken to be the least ones with what is said of
-//! them ([`least`]).
+//! them ([`least`]). What else that takes to know of the functions is looked for among small
+//! equations between their values ([`explore`]).
 //!
 //! Where only arithmetic stands between the quantifiers, two players ([`player`]) choose the
 //! values of `exists` and `forall` in turn ([`game`]). Who loses learns from the position,
@@ -41,6 +42,7 @@ mod counterexample;
 mod data;
 mod define;
 mod engine;
+mod explore;
 mod floats;
 mod founded;
 mod game;
@@ -71,6 +73,7 @@ mod terms;
 #[cfg(test)]
 mod tests;
 mod text;
+mod trees;
 mod world;
 
 use super::Val;
@@ -109,6 +112,8 @@ enum Plan {
     Game(u64),
     /// By instances, with constants that are least.
     Least(u64),
+    /// The same, with facts that are found on the way.
+    Explore(u64),
 }
 
 /// The share of whatever is left.
@@ -118,42 +123,40 @@ const OWN: Way = Way {
     own: true,
     ..NEEDED
 };
+const EAGER: Way = Way {
+    eager: true,
+    ..NEEDED
+};
+const HASTY: Way = Way {
+    eager: true,
+    hasty: true,
+    ..OWN
+};
 
 /// Which instances turn up when is much of what decides how long a check with quantifiers
-/// takes, and no order is best for all. So each gets a try before the last goes on.
-const TRIES: [Plan; 6] = [
-    Plan::Search(NEEDED, TRY),
-    Plan::Search(
-        Way {
-            eager: true,
-            hasty: true,
-            ..OWN
-        },
-        TRY,
-    ),
+/// takes, and no order is best for all. So each gets a short try, and the two that together
+/// find most take turns from there. (What the tries take is time these do not have.)
+const TRIES: [Plan; 8] = [
+    Plan::Search(NEEDED, TRY / 4),
+    Plan::Search(OWN, TRY),
+    Plan::Search(HASTY, TRY / 4),
     Plan::Search(
         Way {
             defined: true,
             ..NEEDED
         },
-        TRY,
-    ),
-    Plan::Search(
-        Way {
-            eager: true,
-            ..NEEDED
-        },
-        TRY,
+        TRY / 4,
     ),
     Plan::Search(
         Way {
             every: true,
-            eager: true,
-            ..NEEDED
+            ..EAGER
         },
-        TRY,
+        TRY / 4,
     ),
-    Plan::Search(OWN, REST),
+    Plan::Search(EAGER, 16 * TRY),
+    Plan::Search(OWN, 16 * TRY),
+    Plan::Search(EAGER, REST),
 ];
 
 /// Plans to put before the first of others, after it, and before the last.
@@ -175,10 +178,28 @@ const RULED: Way = Way {
 /// before anything else but the contradictions that are found at once. There is a last turn for
 /// models only if some claim was proven in one.
 const RECURSIVE: Between = [
-    &[Plan::Search(RULED, 4), Plan::Least(4)],
-    &[Plan::Search(RULED, 2 * TRY), Plan::Least(TRY)],
-    &[Plan::Search(RULED, 16 * TRY), Plan::Least(4 * TRY)],
+    &[
+        Plan::Least(1),
+        Plan::Explore(4),
+        Plan::Search(RULED, 4),
+        Plan::Explore(16),
+    ],
+    &[
+        Plan::Explore(4 * TRY),
+        Plan::Search(RULED, 2 * TRY),
+        Plan::Least(TRY),
+    ],
+    &[
+        Plan::Explore(16 * TRY),
+        Plan::Search(RULED, 16 * TRY),
+        Plan::Least(4 * TRY),
+        Plan::Explore(64 * TRY),
+    ],
 ];
+
+/// The least and the most work for a claim each time that more is known, and the share of what
+/// that took.
+const CLAIM: (u64, u64, u64) = (1 << 14, 1 << 21, 4);
 
 const GUESS: Way = Way {
     guessed: true,
@@ -196,14 +217,18 @@ const GUESSED: Between = [
 const FRACTIONS: [Plan; 1] = [Plan::Game(REST)];
 
 /// Roots can take the game long.
-const ROOTS: [Plan; 3] = [Plan::Game(4 * TRY), TRIES[0], Plan::Game(REST)];
+const ROOTS: [Plan; 3] = [
+    Plan::Game(4 * TRY),
+    Plan::Search(NEEDED, TRY),
+    Plan::Game(REST),
+];
 
 /// With integers the game may have to tell many remainders apart.
 const INTEGERS: [Plan; 9] = [
     Plan::Game(TRY),
-    TRIES[0],
-    TRIES[1],
-    TRIES[3],
+    Plan::Search(NEEDED, TRY),
+    Plan::Search(HASTY, TRY),
+    Plan::Search(EAGER, TRY),
     Plan::Game(4 * TRY),
     Plan::Search(OWN, 4 * TRY),
     Plan::Game(16 * TRY),
@@ -275,6 +300,13 @@ impl<'a> Budget<'a> {
         }
         Ok(())
     }
+}
+
+/// What searches one after the other have in common.
+struct Run<'r, 'a> {
+    budget: &'r mut Budget<'a>,
+    limits: &'r mut (usize, u64),
+    closures: &'r mut instances::Closures,
 }
 
 #[derive(Clone, Copy)]
@@ -428,6 +460,7 @@ impl Theory {
             None => plans.iter().copied().collect(),
         };
         let mut least: Option<Vec<Vec<Expr>>> = None;
+        let mut explorer: Option<Option<explore::Explorer>> = None;
         // The share up to which turns for recursion are worth their time.
         let mut most_ruled = 2 * TRY;
         while !plans.is_empty() || later.is_some() {
@@ -458,7 +491,10 @@ impl Theory {
                 continue;
             };
             let left = work - used;
-            let (Plan::Search(_, share) | Plan::Game(share) | Plan::Least(share)) = plan;
+            let (Plan::Search(_, share)
+            | Plan::Game(share)
+            | Plan::Least(share)
+            | Plan::Explore(share)) = plan;
             let mut budget = Budget::new(left.min(share.saturating_mul(SHORT)), deadline);
             let mut limits = (cfg.max_nodes, cfg.max_conflicts.saturating_sub(conflicts));
             let mut more = simplify::Solved::default();
@@ -467,38 +503,42 @@ impl Theory {
                     let (hard, soft) = &whole;
                     self.play(cx, hard, soft, &mut budget, &mut limits.1)
                 }
-                Plan::Least(_) => {
+                Plan::Least(_) | Plan::Explore(_) => {
                     let mut parts = read::Parts {
                         cx,
                         t: self.terms(),
                     };
+                    let mut run = Run {
+                        budget: &mut budget,
+                        limits: &mut limits,
+                        closures: &mut closures,
+                    };
                     if least.is_none() {
-                        least = Some(parts.least(&whole.0, &whole.1)?);
+                        let found = parts.least(&whole.0, &whole.1)?;
+                        if found.is_empty() {
+                            // What is claimed is not about recursion then: a short try is enough.
+                            most_ruled = 4;
+                        }
+                        least = Some(found);
                     }
+                    // Without anything to do induction by, what could be found is no help either.
                     let all = least.as_ref().expect("made before");
                     if all.is_empty() {
                         continue;
                     }
-                    let mut outcome = Err(engine::incomplete());
-                    for more in all {
-                        let share = budget.left() / all.len() as u64;
-                        let hard: Vec<Expr> = whole.0.iter().chain(more).copied().collect();
-                        let words = &self.words;
-                        let (store, sorts) = (&mut self.store, &mut self.sorts);
-                        let own = Budget::new(share, deadline);
-                        let mut engine = engine::Engine::new(cx, store, sorts, words, own, limits);
-                        engine.way = NEEDED;
-                        engine.instances.closures = std::mem::take(&mut closures);
-                        outcome = engine.solve(&hard, &whole.1);
-                        closures = std::mem::take(&mut engine.instances.closures);
-                        budget.used += engine.budget.used;
-                        limits = engine.limits;
-                        match &outcome {
-                            Ok(_) | Err(Stop(Unknown::Deadline)) => break,
-                            Err(_) => {}
+                    if matches!(plan, Plan::Least(_)) {
+                        let share = run.budget.left() / all.len() as u64;
+                        self.by_least(cx, &whole, all, share, &mut run)
+                    } else {
+                        if explorer.is_none() {
+                            explorer =
+                                Some(explore::Explorer::new(&mut parts, &whole.0, &whole.1)?);
                         }
+                        let Some(Some(e)) = &mut explorer else {
+                            continue;
+                        };
+                        self.explore(cx, e, &whole, &mut run)
                     }
-                    outcome
                 }
                 Plan::Search(way, _) if way.ruled && share > most_ruled => continue,
                 Plan::Search(way, _) => {
@@ -570,6 +610,97 @@ impl Theory {
             let why = "a combined model that does not replay".into();
             solver.arithmetic_unknown(Unknown::Unsupported(why))
         }))
+    }
+
+    /// Decides the assertions with each of these more, which would not matter if they had a
+    /// model.
+    fn by_least(
+        &mut self,
+        cx: &mut Context,
+        (hard, soft): &(Vec<Expr>, Vec<Expr>),
+        least: &[Vec<Expr>],
+        share: u64,
+        run: &mut Run<'_, '_>,
+    ) -> Result<engine::Outcome, Stop> {
+        let mut outcome = Err(engine::incomplete());
+        for more in least {
+            let hard: Vec<Expr> = hard.iter().chain(more).copied().collect();
+            let own = Budget::new(share.min(run.budget.left()), run.budget.deadline);
+            let (store, sorts) = (&mut self.store, &mut self.sorts);
+            let mut engine = engine::Engine::new(cx, store, sorts, &self.words, own, *run.limits);
+            engine.instances.closures = std::mem::take(run.closures);
+            outcome = engine.solve(&hard, soft);
+            *run.closures = std::mem::take(&mut engine.instances.closures);
+            run.budget.used += engine.budget.used;
+            *run.limits = engine.limits;
+            if matches!(&outcome, Ok(_) | Err(Stop(Unknown::Deadline))) {
+                break;
+            }
+        }
+        outcome
+    }
+
+    /// Decides the assertions with what can be found out about their functions.
+    fn explore(
+        &mut self,
+        cx: &mut Context,
+        explorer: &mut explore::Explorer,
+        whole: &(Vec<Expr>, Vec<Expr>),
+        run: &mut Run<'_, '_>,
+    ) -> Result<engine::Outcome, Stop> {
+        let mut parts = read::Parts {
+            cx,
+            t: self.terms(),
+        };
+        if let Some(values) = explorer.example(&mut parts, run.budget)? {
+            let hard: Vec<Expr> = whole.0.iter().chain(&values).copied().collect();
+            let own = Budget::new(run.budget.left() / 2, run.budget.deadline);
+            let (store, sorts) = (&mut self.store, &mut self.sorts);
+            let mut engine = engine::Engine::new(cx, store, sorts, &self.words, own, *run.limits);
+            engine.way = RULED;
+            let outcome = engine.solve(&hard, &whole.1);
+            run.budget.used += engine.budget.used;
+            *run.limits = engine.limits;
+            // That these values do not fit says nothing about others.
+            if matches!(
+                &outcome,
+                Ok(engine::Outcome::Sat(_)) | Err(Stop(Unknown::Deadline))
+            ) {
+                return outcome;
+            }
+        }
+        loop {
+            let start = run.budget.used;
+            let mut parts = read::Parts {
+                cx,
+                t: self.terms(),
+            };
+            if explorer.is_ready() {
+                let mut whole = whole.clone();
+                whole.0.extend(explorer.known());
+                let mut least = parts.least(&whole.0, &whole.1)?;
+                if least.is_empty() {
+                    least.push(Vec::new());
+                }
+                let share = if explorer.is_done() {
+                    REST
+                } else {
+                    let share = explorer.spent[0] / (CLAIM.2 * least.len() as u64);
+                    share.clamp(CLAIM.0, CLAIM.1)
+                };
+                let outcome = self.by_least(cx, &whole, &least, share, run);
+                explorer.spent[1] += run.budget.used - start;
+                if matches!(&outcome, Ok(_) | Err(Stop(Unknown::Deadline))) {
+                    return outcome;
+                }
+            } else if explorer.is_done() {
+                return Err(engine::incomplete());
+            } else {
+                let more = explorer.go_on(&mut parts, run);
+                explorer.spent[0] += run.budget.used - start;
+                more?;
+            }
+        }
     }
 
     /// Decides formulas with nothing but linear arithmetic between their quantifiers.

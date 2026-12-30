@@ -358,15 +358,21 @@ impl Engine<'_, '_> {
             };
             let up = !factor.is_negative();
             let strict = x < y;
+            // Integers that differ do so by one at least, and the products by the factor.
+            let whole = [a, b, c].iter().all(|&t| self.store.sort(t) == Sort::Int);
+            let step = if whole { factor.abs() } else { Rat::ZERO };
+            let (less, more) = if up { (v, w) } else { (w, v) };
             let wrong = if strict {
-                if up { v >= w } else { v <= w }
+                let least = less.add(&step);
+                if whole { least > *more } else { least >= *more }
             } else {
                 v != w
             };
             if !wrong {
                 continue;
             }
-            // c > 0 and a < b give a * c < b * c, and the same with the values equal.
+            // c > 0 and a < b give a * c < b * c, for integers a * c + c <= b * c, and the same
+            // with the values equal.
             let zero = Rat::ZERO;
             let side = if up {
                 self.at_most(c, &zero, false)?
@@ -375,8 +381,13 @@ impl Engine<'_, '_> {
             };
             if strict {
                 let apart = self.store.compare(self.cx, b, a, false)?;
-                let (less, more) = if up { (p, q) } else { (q, p) };
-                let e = self.store.compare(self.cx, less, more, true)?;
+                let (mut less, more) = if up { (p, q) } else { (q, p) };
+                if whole {
+                    let one = if up { Rat::ONE } else { Rat::MINUS_ONE };
+                    let items = [(less, Rat::ONE), (c, one)];
+                    less = self.store.sum(&items, Rat::ZERO, Sort::Int);
+                }
+                let e = self.store.compare(self.cx, less, more, !whole)?;
                 round.lemma(vec![side, apart, e]);
             } else {
                 let is = self.store.same(self.cx, a, b)?;

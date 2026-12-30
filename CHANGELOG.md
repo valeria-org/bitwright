@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.64.0
+
+- Find the lemmas that a proof by induction needs. For a claim such as `(= (rev (rev x)) x)` the solver looks for equations and implications between the functions involved that hold for many small values, proves them by induction one after the other, and uses only what it has proven. Such claims used to run until the limit. See [Recursive functions](book/src/smtlib.md#recursive-functions).
+- Find counterexamples to false claims about recursive functions sooner. The claim is computed for small values first, and a hit is confirmed as a model like any other.
+- Solve more formulas over integers with products, `div` and `mod` by a variable next to quantifiers. A remainder inside a product inside another remainder by the same divisor disappears when the formula is read. An equation between sums that share a factor says that the factor or the rest is zero. Of two products with a common factor, the solver now knows how far apart they are at least.
+- Give short tries to each order of quantifier instances, and most of the time to the two orders that find most. Verification conditions with many axioms gain most from this. Some checks that were decided by a lucky order take longer or end in `unknown`.
+- **Behavior change.** An unsatisfiable core of a script with quantifiers can contain formulas that it did not contain before. A core was never promised to be minimal.
+
 ## 0.63.0
 
 - Read `define-fun-rec` and `define-funs-rec`. A definition holds for all arguments, over integers, bit-vectors, datatypes, strings and mixtures of them, and functions may use each other. `sat` counts only once the solver has proven that there is such a function. A definition that no function satisfies makes a check `unsat`. See [Recursive functions](book/src/smtlib.md#recursive-functions).

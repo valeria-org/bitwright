@@ -337,14 +337,15 @@ fn a_model_gives_defined_functions_as_terms() {
 
 #[test]
 fn formulas_can_be_named_assumed_and_taken_back() {
+    // (A core has what is needed, and can have more.)
+    let core = answers(
+        "(set-logic ALL) (set-option :produce-unsat-cores true) (declare-fun f (Int) Int)
+         (declare-fun g (Int) Int) (assert (! (forall ((x Int)) (> (f x) x)) :named grows))
+         (assert (! (forall ((x Int)) (< (f x) 100)) :named small))
+         (assert (! (= (g 0) 1) :named other)) (check-sat) (get-unsat-core)",
+    );
+    assert!(core.starts_with("unsat (grows small"), "{core}");
     all(&[
-        (
-            "(set-option :produce-unsat-cores true) (declare-fun f (Int) Int)
-             (declare-fun g (Int) Int) (assert (! (forall ((x Int)) (> (f x) x)) :named grows))
-             (assert (! (forall ((x Int)) (< (f x) 100)) :named small))
-             (assert (! (= (g 0) 1) :named other)) (check-sat) (get-unsat-core)",
-            "unsat (grows small)",
-        ),
         (
             "(declare-fun f (Int) Int) (declare-const p Bool) (declare-const q Bool)
              (assert (=> p (forall ((x Int)) (= (f x) 0))))

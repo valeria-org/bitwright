@@ -146,6 +146,107 @@ fn products_follow_from_those_of_other_factors() {
     all(&[(&steps("9"), "unsat"), (&steps("8"), "sat")]);
 }
 
+/// Scripts for this engine: another one knows integers without quantifiers.
+fn quantified(cases: &[(&str, &str)]) {
+    for (script, want) in cases {
+        let script = format!(
+            "(declare-fun p (Int) Int) (assert (forall ((i Int)) (>= (p i) 1)))
+             (declare-const a Int) (declare-const b Int) (declare-const c Int)
+             (declare-const d Int) {script}"
+        );
+        all(&[(&script, want)]);
+    }
+}
+
+/// Integers in order are one apart at least, and their products with `c` are `c` apart.
+#[test]
+fn products_of_integers_in_order_leave_room_for_a_factor() {
+    quantified(&[
+        (
+            "(assert (< a b)) (push) (assert (> c 0)) (push)
+             (assert (> (+ (* a c) c) (* b c))) (check-sat) (pop)
+             (assert (>= (+ (* a c) c) (* b c))) (check-sat) (pop)
+             (assert (< c 0)) (push) (assert (< (+ (* a c) c) (* b c))) (check-sat) (pop)
+             (assert (<= (+ (* a c) c) (* b c))) (check-sat)",
+            "unsat sat unsat sat",
+        ),
+        // Fractions can be closer.
+        (
+            "(declare-const x Real) (declare-const y Real) (declare-const z Real)
+             (assert (< x y)) (assert (> z 0.0)) (assert (> (+ (* x z) z) (* y z))) (check-sat)",
+            "sat",
+        ),
+        // `d` divided by what is left of it gives back what that was.
+        (
+            "(assert (> a 0)) (assert (= b (div d a))) (assert (> b 0)) (assert (= c (div d b)))
+             (assert (> c 0)) (push) (assert (distinct (div d c) b)) (check-sat) (pop)
+             (push) (assert (< c a)) (check-sat) (pop) (assert (distinct c a)) (check-sat)",
+            "unsat unsat sat",
+        ),
+    ]);
+}
+
+#[test]
+fn a_factor_all_products_have_can_be_what_is_zero() {
+    quantified(&[
+        (
+            "(declare-const e Int) (assert (= (* e (- (* (+ (* 4 a) 1) b) c d)) 0))
+             (assert (distinct (* (+ (* 4 a) 1) b) (+ c d))) (push) (assert (distinct e 0))
+             (check-sat) (pop) (check-sat) (get-value (e))",
+            "unsat sat ((e 0))",
+        ),
+        (
+            "(assert (= (* a b) (* 3 a c))) (push) (assert (distinct b (* 3 c))) (push)
+             (assert (distinct a 0)) (check-sat) (pop) (check-sat) (get-value (a)) (pop)
+             (assert (distinct a 0)) (check-sat)",
+            "unsat sat ((a 0)) sat",
+        ),
+        // A number, or one term without the factor, is enough for that to say nothing.
+        (
+            "(assert (distinct a 0)) (push) (assert (= (* a b) (+ (* a c) 3)))
+             (assert (> a 1)) (check-sat) (get-value (a (- b c))) (pop) (push)
+             (assert (= (+ (* a b) 5) 0)) (assert (> b 1)) (check-sat) (get-value (a b)) (pop)
+             (assert (> (* a b) (* a c))) (declare-const e Int) (assert (= (* a b) (+ (* a c) e)))
+             (check-sat)",
+            "sat ((a 3) ((- b c) 1)) sat ((a (- 1)) (b 5)) sat",
+        ),
+    ]);
+}
+
+/// What a remainder is by zero can be asked deep inside another one by the same.
+#[test]
+fn remainders_of_products_of_remainders_are_the_same() {
+    let total = "(define-fun rest ((x Int) (y Int)) Int (ite (= y 0) x (mod x y)))";
+    let by = |rest: &str| {
+        format!(
+            "{total} (assert (distinct ({rest} (* ({rest} (* a (- d a)) d) b) d)
+                 ({rest} (* a ({rest} (* (- d a) b) d)) d)))"
+        )
+    };
+    quantified(&[
+        (
+            &format!("{} (assert (distinct d 0)) (check-sat)", by("rest")),
+            "unsat",
+        ),
+        // By zero the remainders of the script can be anything.
+        (
+            &format!(
+                "{} (push) (assert (distinct d 0)) (check-sat) (pop) (check-sat) (get-value (d))",
+                by("mod")
+            ),
+            "unsat sat ((d 0))",
+        ),
+        // The sum of remainders is not the remainder of the sum.
+        (
+            &format!(
+                "{total} (assert (> d 0)) (assert (distinct (rest (+ a b) d)
+                     (+ (rest a d) (rest b d)))) (check-sat)"
+            ),
+            "sat",
+        ),
+    ]);
+}
+
 #[test]
 fn a_list_of_one_can_be_joined() {
     all(&[(
