@@ -922,14 +922,15 @@ fn mini_sat_probe(
         .min(cfg.algebra_work)
         .min(max_algebra);
     if algebra_work != 0 {
-        let (verdict, stats) = anf::decide(&b.g, lit, &b.ext_axioms, algebra_work);
+        let alarm = super::Alarm::SILENT;
+        let (verdict, stats) = anf::decide(&b.g, lit, &b.ext_axioms, algebra_work, alarm);
         if !charge_work(allowance, stats.products) {
             return Ok(MiniSat::Unknown);
         }
         match verdict {
             anf::Verdict::Valid => return Ok(MiniSat::Proved),
             anf::Verdict::Fails(_) if !records => return Ok(MiniSat::Disproved),
-            anf::Verdict::Fails(_) | anf::Verdict::Unknown => {}
+            _ => {}
         }
     }
     if cfg.max_conflicts == 0

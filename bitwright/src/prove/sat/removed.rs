@@ -33,8 +33,8 @@ pub(super) struct Removed {
 }
 
 impl Removed {
-    pub(super) fn push_var(&mut self) {
-        self.group.push(PRESENT);
+    pub(super) fn add_vars(&mut self, n: usize) {
+        self.group.resize(self.group.len() + n, PRESENT);
     }
 
     pub(super) fn contains(&self, v: Var) -> bool {

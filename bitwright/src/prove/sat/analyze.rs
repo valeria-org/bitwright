@@ -55,7 +55,7 @@ impl Solver {
     /// does with a longer clause.
     fn implied_first(&mut self, l: Lit, other: Lit) {
         for (at, holds, first) in [(other, l, true), (l, other, false)] {
-            let bins = &mut self.lists[(!at).0 as usize].bins;
+            let bins = self.bins.of_mut((!at).0 as usize);
             if let Some(e) = bins.iter_mut().find(|e| e.lit() == holds) {
                 *e = Bin::new(holds, e.learnt(), first);
             }

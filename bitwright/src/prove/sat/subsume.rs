@@ -63,15 +63,15 @@ impl Solver {
         }
         self.ticks += plan.len() as u64;
         plan.sort_unstable();
-        let mut occurrences = vec![0u32; self.lists.len()];
+        let mut occurrences = vec![0u32; self.longs.count()];
         for &(_, c) in &plan {
             for l in self.arena.lits(c) {
                 occurrences[l.0 as usize] += 1;
             }
         }
         // Each clause that others are compared with, once: under its rarest literal.
-        let mut under: Vec<Vec<Cref>> = vec![Vec::new(); self.lists.len()];
-        let mut marks = Marks::over(self.lists.len());
+        let mut under: Vec<Vec<Cref>> = vec![Vec::new(); self.longs.count()];
+        let mut marks = Marks::over(self.longs.count());
         let mut lits: Vec<Lit> = Vec::new();
         for &(_, c) in &plan {
             if self.ticks >= stop {
@@ -137,10 +137,10 @@ impl Solver {
         for &l in lits {
             debug_assert!(self.value(l) == Value::Unset);
             // Binary clauses l ∨ x.
-            let bins = &self.lists[(!l).0 as usize].bins;
+            let bins = self.bins.range((!l).0 as usize);
             self.ticks += 1 + (bins.len() as u64 >> 4);
-            for k in 0..bins.len() {
-                let b = self.lists[(!l).0 as usize].bins[k];
+            for k in bins {
+                let b = self.bins.items()[k];
                 if marks.has(b.lit()) {
                     if formula && b.learnt() {
                         self.keep_binary(l, b.lit());
@@ -171,7 +171,7 @@ impl Solver {
     /// Makes a learned binary clause one of the formula.
     fn keep_binary(&mut self, a: Lit, b: Lit) {
         for (x, y) in [(a, b), (b, a)] {
-            let list = &mut self.lists[(!x).0 as usize].bins;
+            let list = self.bins.of_mut((!x).0 as usize);
             let e = (list.iter_mut())
                 .find(|e| e.lit() == y && e.learnt())
                 .expect("a learned binary clause is in both lists");

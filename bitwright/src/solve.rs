@@ -696,10 +696,10 @@ impl Solver {
 
     /// [`check_assuming`](Self::check_assuming), stopping once the deadline passes with
     /// [`Unknown::Deadline`]. The clock is read between attempts and every few thousand
-    /// conflicts of native search. Native simplification, word enumeration,
-    /// array refinement and array model replay also poll it.
-    /// Circuit construction and external backends can still overrun the deadline; bound
-    /// their work with [`prove::Config::max_nodes`] and the search limits.
+    /// conflicts of native search. Native simplification, word enumeration, array refinement,
+    /// array model replay and the construction of circuits and their clauses also poll it.
+    /// One very wide operation (its size bounded by [`prove::Config::max_nodes`]) and external
+    /// backends can still overrun the deadline.
     pub fn check_within(
         &mut self,
         cx: &mut Context,
@@ -1132,7 +1132,6 @@ impl Solver {
                 kept_budget = Some(s.conflicts.saturating_mul(4).max(32));
             }
         }
-        let passed = |d: Option<Deadline<'_>>| d.is_some_and(|d| d.clock.now_ticks() >= d.at);
         if passed(deadline) {
             return Ok((Err(Unknown::Deadline), None, DecidedBy::Cache, None, None));
         }
@@ -1263,13 +1262,19 @@ impl Solver {
                     RepairResult::Deadline => {
                         return Ok((Err(Unknown::Deadline), None, DecidedBy::Probe, None, None));
                     }
-                    RepairResult::Miss => match probe_with_best(cx, es, self.cfg.probes)? {
-                        ProbeHit::Solved(m) => Some(m),
-                        ProbeHit::Best(m) => {
-                            best_seed = m;
-                            None
+                    RepairResult::Miss => {
+                        match probe_with_best(cx, es, self.cfg.probes, deadline)? {
+                            ProbeHit::Solved(m) => Some(m),
+                            ProbeHit::Best(_) if passed(deadline) => {
+                                let why = Unknown::Deadline;
+                                return Ok((Err(why), None, DecidedBy::Probe, None, None));
+                            }
+                            ProbeHit::Best(m) => {
+                                best_seed = m;
+                                None
+                            }
                         }
-                    },
+                    }
                 }
             } else {
                 None
@@ -5083,9 +5088,19 @@ enum ProbeHit {
     Best(Option<Model>),
 }
 
+fn passed(deadline: Option<Deadline<'_>>) -> bool {
+    deadline.is_some_and(|d| d.clock.now_ticks() >= d.at)
+}
+
 /// Evaluates `es` on `tries` deterministic assignments, returning either a satisfying model or the
-/// assignment that left the fewest predicates false (for seeding local search).
-fn probe_with_best(cx: &mut Context, es: &[Expr], tries: u32) -> Result<ProbeHit, Error> {
+/// assignment that left the fewest predicates false (for seeding local search): of those tried
+/// before the deadline.
+fn probe_with_best(
+    cx: &mut Context,
+    es: &[Expr],
+    tries: u32,
+    deadline: Option<Deadline<'_>>,
+) -> Result<ProbeHit, Error> {
     let mut fp_formats: crate::hash::IdMap<crate::SymbolId, crate::fp::FpFormat> =
         Default::default();
     let mut seeds = roundoff::Seeds::default();
@@ -5156,6 +5171,9 @@ fn probe_with_best(cx: &mut Context, es: &[Expr], tries: u32) -> Result<ProbeHit
     };
     let mut best: Option<(usize, Model)> = None;
     for t in 0..tries {
+        if passed(deadline) {
+            break;
+        }
         let model: Model = (symbols.iter().enumerate())
             .map(|(si, (k, w, specials, scale))| {
                 let r = next();

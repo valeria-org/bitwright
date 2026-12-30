@@ -58,7 +58,8 @@ impl Solver {
         let opening = self.pace.opening.is_some();
         let Solver {
             arena,
-            lists,
+            bins,
+            longs,
             values,
             vars,
             trail,
@@ -82,9 +83,9 @@ impl Solver {
                 level
             };
             lower |= p_level < level;
-            let list = &mut lists[p.0 as usize];
             // Binary clauses with ¬p: the other literal holds.
-            for b in &list.bins {
+            let bins = bins.of(p.0 as usize);
+            for b in bins {
                 let q = b.lit();
                 let v = q.var() as usize;
                 match values[v][usize::from(q.is_neg())] {
@@ -105,19 +106,19 @@ impl Solver {
                 }
             }
             // About one cache line of the lists per tick, and one per clause visited.
-            ticks += 1 + (list.bins.len() as u64 >> 4);
+            ticks += 1 + (bins.len() as u64 >> 4);
             if conflict.is_some() {
                 break;
             }
-            // Skip the long-clause loop on a purely binary implication.
-            if list.longs.is_empty() {
-                continue;
-            }
-            let mut ws = core::mem::take(&mut list.longs);
-            ticks += ws.len() as u64 >> 3;
-            let mut out = 0;
-            let mut i = 0;
-            while let Some(&w) = ws.get(i) {
+            // (No watch comes into this list meanwhile, so it stays in its place: a new watch
+            // is of a literal that is not false, and this list's is.)
+            let list = longs.range(p.0 as usize);
+            ticks += list.len() as u64 >> 3;
+            let mut out = list.start;
+            let mut i = list.start;
+            while i < list.end {
+                let ws = longs.items();
+                let w = ws[i];
                 i += 1;
                 if values.as_flattened()[w.blocker.0 as usize] == Value::True {
                     ws[out] = w;
@@ -169,7 +170,7 @@ impl Solver {
                             continue;
                         }
                         core::mem::swap(b, new);
-                        lists[(!*b).0 as usize].longs.push(kept);
+                        longs.push((!*b).0 as usize, kept);
                         continue;
                     }
                     if value == Value::False {
@@ -199,10 +200,9 @@ impl Solver {
             // Keep the unexamined suffix, including watches after any that were moved to a
             // different list.
             if out < i {
-                ws.copy_within(i.., out);
-                ws.truncate(ws.len() - (i - out));
+                longs.items().copy_within(i..list.end, out);
+                longs.truncate(p.0 as usize, list.len() - (i - out));
             }
-            lists[p.0 as usize].longs = ws;
             if conflict.is_some() {
                 break;
             }

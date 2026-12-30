@@ -111,9 +111,7 @@ impl Relay {
                 return Answer::Unknown;
             }
             let mut other = handover.to.make();
-            for _ in 0..self.own.num_vars() {
-                other.new_var();
-            }
+            other.new_vars(self.own.num_vars());
             self.own.export(&mut |c| other.add_clause(c));
             self.other = Some(Mutex::new(other));
         }
@@ -127,6 +125,10 @@ impl Relay {
 impl Backend for Relay {
     fn new_var(&mut self) -> Var {
         self.current().new_var()
+    }
+
+    fn new_vars(&mut self, n: u32) -> core::ops::Range<Var> {
+        self.current().new_vars(n)
     }
 
     fn add_clause(&mut self, lits: &[Lit]) {

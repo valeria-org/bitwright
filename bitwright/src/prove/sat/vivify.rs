@@ -38,7 +38,7 @@ impl Solver {
         plan.truncate(most);
         // Clauses that share literals share decisions, if the literals that occur most are
         // decided first, and the clauses are tried in the order that this gives them.
-        let mut count = vec![0u32; self.lists.len()];
+        let mut count = vec![0u32; self.longs.count()];
         for &c in &plan {
             for l in self.arena.lits(c) {
                 count[l.0 as usize] += 1;

@@ -9,6 +9,8 @@
 use std::cell::Cell;
 
 use bitwright::engine::{Clock, Deadline, End, Engine, Exhausted, Run, Strategy};
+use bitwright::prove::{self, Unknown};
+use bitwright::solve::{Solver, Status};
 use bitwright::{Context, ParseOptions, Width};
 
 /// A clock that runs until it has been read `at` times, then stands past
@@ -95,6 +97,58 @@ fn a_fired_deadline_leaves_the_roots_after_it_as_they_were() {
             .all(|k| matches!(out.roots[k].end, End::BudgetTerminated(Exhausted::Deadline))),
         "a root after the deadline still ran"
     );
+}
+
+/// Wherever in a check the deadline passes, building the circuit and its clauses included, the
+/// check says so at that reading of the clock or the next few, and the solver goes on to answer
+/// as if the late check had never been.
+#[test]
+fn a_check_stops_where_its_deadline_passes_and_the_next_is_sound() {
+    let o = ParseOptions::width(Width::W32);
+    let sum = |f: &dyn Fn(usize) -> String| (0..24).map(f).collect::<Vec<_>>().join(" ^ ");
+    let left = sum(&|i| format!("((x{i} + {i}) * (y{i} ^ z) + x{i})"));
+    let right = sum(&|i| format!("((y{i} ^ z) * ({i} + x{i}) - ~x{i} - 1)"));
+    for simplify in [false, true] {
+        let cfg = bitwright::solve::Config::default()
+            .with_prove(prove::Config::default().with_simplify(simplify));
+        let mut cx = Context::new();
+        let mut solver = Solver::new(cfg);
+        let differ = cx.parse(&format!("{left} != {right}"), &o).unwrap();
+        let small = cx.parse("x0 * 3 == 21", &o).unwrap();
+        let wrong = cx.parse("(x0 | y0) + (x0 & y0) != x0 + y0", &o).unwrap();
+        let (mut late, mut stops) = (0, Vec::new());
+        for at in (0..400).chain((400..6_000).step_by(97)) {
+            let clock = FireAfter {
+                reads: Cell::new(0),
+                at,
+            };
+            let deadline = Deadline::new(&clock, u64::MAX);
+            let status = solver
+                .check_within(&mut cx, &[differ], Some(deadline))
+                .unwrap();
+            match status {
+                Status::Unknown(Unknown::Deadline) => late += 1,
+                Status::Unsat => break,
+                other => panic!("at reading {at}: {other:?}"),
+            }
+            stops.push(clock.reads.get() - at);
+            // The circuit kept from the check that was stopped answers others.
+            if at % 7 == 0 {
+                assert_eq!(
+                    solver.check_assuming(&mut cx, &[small]).unwrap(),
+                    Status::Sat
+                );
+                let status = solver.check_assuming(&mut cx, &[wrong]).unwrap();
+                assert_eq!(status, Status::Unsat);
+            }
+        }
+        assert!(late > 20, "stopped {late} times only");
+        assert!(stops.iter().all(|&n| n <= 16), "{stops:?}");
+        assert_eq!(
+            solver.check_assuming(&mut cx, &[differ]).unwrap(),
+            Status::Unsat
+        );
+    }
 }
 
 #[test]

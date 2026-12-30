@@ -19,6 +19,7 @@ mod backtrack;
 mod binary;
 mod decide;
 mod eliminate;
+mod lists;
 mod propagate;
 mod reduce;
 mod removed;
@@ -31,6 +32,7 @@ pub(super) mod tests;
 
 use arena::{Arena, Cref};
 use decide::{Order, Phases};
+use lists::Lists;
 use reduce::ClauseActivity;
 use removed::Removed;
 use upkeep::Upkeep;
@@ -105,6 +107,19 @@ pub trait Backend: core::fmt::Debug + Send {
     /// A new variable.
     fn new_var(&mut self) -> Var;
 
+    /// `n` new variables. The default makes them one by one.
+    fn new_vars(&mut self, n: u32) -> core::ops::Range<Var> {
+        let mut vars = 0..0;
+        for i in 0..n {
+            let v = self.new_var();
+            if i == 0 {
+                vars.start = v;
+            }
+            vars.end = v + 1;
+        }
+        vars
+    }
+
     /// Adds a clause.
     fn add_clause(&mut self, lits: &[Lit]);
 
@@ -148,6 +163,10 @@ impl Backend for Solver {
         Solver::new_var(self)
     }
 
+    fn new_vars(&mut self, n: u32) -> core::ops::Range<Var> {
+        Solver::new_vars(self, n)
+    }
+
     fn add_clause(&mut self, lits: &[Lit]) {
         Solver::add_clause(self, lits);
     }
@@ -180,6 +199,10 @@ impl Backend for Solver {
 impl<B: Backend + ?Sized> Backend for Box<B> {
     fn new_var(&mut self) -> Var {
         (**self).new_var()
+    }
+
+    fn new_vars(&mut self, n: u32) -> core::ops::Range<Var> {
+        (**self).new_vars(n)
     }
 
     fn add_clause(&mut self, lits: &[Lit]) {
@@ -280,15 +303,6 @@ impl Bin {
     fn seen_from(self, l: Lit) -> Bin {
         Bin(l.0 | (self.0 & Bin::LEARNT) | (!self.0 & Bin::FIRST))
     }
-}
-
-/// What follows from a literal that becomes true.
-#[derive(Clone, Default)]
-struct Lists {
-    /// Binary clauses with its negation.
-    bins: Vec<Bin>,
-    /// Longer clauses that watch its negation.
-    longs: Vec<Watch>,
 }
 
 /// Why a literal is on the trail: [`Because`], in a word.
@@ -457,8 +471,10 @@ pub struct Solver {
     activity: ClauseActivity,
     /// Entries of binary clauses in the lists, two a clause: irredundant and learned.
     binaries: [usize; 2],
-    /// By literal.
-    lists: Vec<Lists>,
+    /// What follows from a literal that becomes true: binary clauses with its negation, and
+    /// longer clauses that watch its negation.
+    bins: Lists<Bin>,
+    longs: Lists<Watch>,
     /// Positive and negative literal values, updated together on assignment/backtrack.
     /// Propagation can read its watch's literal directly without decoding polarity.
     values: Vec<[Value; 2]>,
@@ -664,7 +680,8 @@ impl Solver {
             learnt: Vec::new(),
             activity: ClauseActivity::default(),
             binaries: [0; 2],
-            lists: Vec::new(),
+            bins: Lists::default(),
+            longs: Lists::default(),
             values: Vec::new(),
             vars: Vec::new(),
             trail: Vec::new(),
@@ -742,9 +759,9 @@ impl Solver {
 
     /// Each binary clause once, the learned ones too if asked for.
     fn binary_clauses(&self, learnt: bool) -> impl Iterator<Item = [Lit; 2]> + Clone {
-        self.lists.iter().enumerate().flat_map(move |(i, list)| {
+        self.bins.iter().enumerate().flat_map(move |(i, bins)| {
             let a = !Lit(i as u32);
-            (list.bins.iter())
+            (bins.iter())
                 .filter(move |b| a < b.lit() && (learnt || !b.learnt()))
                 .map(move |b| [a, b.lit()])
         })
@@ -753,7 +770,7 @@ impl Solver {
     /// The immediate consequences of a literal through binary clauses.
     #[cfg(feature = "smtlib")]
     pub(crate) fn binary_implications(&self, l: Lit) -> impl Iterator<Item = Lit> + '_ {
-        self.lists[l.0 as usize].bins.iter().map(|b| b.lit())
+        self.bins.of(l.0 as usize).iter().map(|b| b.lit())
     }
 
     /// Every clause a search elsewhere needs to stand in for this one: together they are
@@ -809,21 +826,35 @@ impl Solver {
 
     /// A new variable.
     pub fn new_var(&mut self) -> Var {
-        let v = self.values.len() as u32;
-        self.values.push([Value::Unset; 2]);
-        self.vars.push(Assigned {
+        self.new_vars(1).start
+    }
+
+    /// `n` new variables.
+    pub(super) fn new_vars(&mut self, n: u32) -> core::ops::Range<Var> {
+        let from = self.num_vars();
+        let more = n as usize;
+        let len = self.values.len() + more;
+        if more > 1 {
+            // A gate of a circuit takes about so much.
+            self.arena.words.reserve(16 * more);
+            self.longs.reserve(16 * more);
+            self.bins.reserve(4 * more);
+        }
+        self.values.resize(len, [Value::Unset; 2]);
+        let unassigned = Assigned {
             level: 0,
             reason: Reason::NONE,
             at: 0,
-        });
-        self.phases.push();
-        self.seen.push(0);
-        self.lists.push(Lists::default());
-        self.lists.push(Lists::default());
-        self.removed.push_var();
-        self.upkeep.push_var();
-        self.order.push();
-        v
+        };
+        self.vars.resize(len, unassigned);
+        self.phases.add(more);
+        self.seen.resize(len, 0);
+        self.bins.add(2 * more);
+        self.longs.add(2 * more);
+        self.removed.add_vars(more);
+        self.upkeep.add_vars(more);
+        self.order.add(n);
+        from..from + n
     }
 
     fn value(&self, l: Lit) -> Value {
@@ -936,8 +967,8 @@ impl Solver {
     fn admit(&mut self, lits: &[Lit]) {
         self.cancel_until(0);
         for &l in lits {
-            while l.var() >= self.num_vars() {
-                self.new_var();
+            if l.var() >= self.num_vars() {
+                self.new_vars(l.var() + 1 - self.num_vars());
             }
         }
         self.readmit(lits);
@@ -957,12 +988,50 @@ impl Solver {
         if self.unsat {
             return false;
         }
+        let short = match *lits {
+            [a, b] => self.add_short_clause([a, b], learnt, watches),
+            [a, b, c] => self.add_short_clause([a, b, c], learnt, watches),
+            [a, b, c, d] => self.add_short_clause([a, b, c, d], learnt, watches),
+            _ => false,
+        };
+        if short {
+            return true;
+        }
         let mut buffer = core::mem::take(&mut self.clause_buffer);
         buffer.clear();
         buffer.extend_from_slice(lits);
         let result = self.add_buffered_clause(&mut buffer, learnt, watches);
         self.clause_buffer = buffer;
         result
+    }
+
+    /// Adds a clause that is nothing but new to a solver at the top level, as almost all of a
+    /// circuit's gates are: of different variables, all there and unassigned. Whether it did;
+    /// another clause is left to [`add_buffered_clause`](Self::add_buffered_clause), which does
+    /// the same with this one.
+    fn add_short_clause<const N: usize>(
+        &mut self,
+        mut c: [Lit; N],
+        learnt: bool,
+        watches: Option<[Lit; 2]>,
+    ) -> bool {
+        if !self.trail_lim.is_empty() || !self.removed.is_empty() {
+            return false;
+        }
+        for end in (1..N).rev() {
+            for i in 0..end {
+                if c[i + 1] < c[i] {
+                    c.swap(i, i + 1);
+                }
+            }
+        }
+        if c.windows(2).any(|w| w[0].var() == w[1].var())
+            || c.iter()
+                .any(|l| self.values.get(l.var() as usize) != Some(&[Value::Unset; 2]))
+        {
+            return false;
+        }
+        self.add_normalized_clause(&mut c, learnt, watches)
     }
 
     fn add_buffered_clause(
@@ -1050,8 +1119,8 @@ impl Solver {
     }
 
     fn add_binary(&mut self, a: Lit, b: Lit, learnt: bool) {
-        (self.lists[(!a).0 as usize].bins).push(Bin::new(b, learnt, false));
-        (self.lists[(!b).0 as usize].bins).push(Bin::new(a, learnt, true));
+        (self.bins).push((!a).0 as usize, Bin::new(b, learnt, false));
+        (self.bins).push((!b).0 as usize, Bin::new(a, learnt, true));
         self.binaries[usize::from(learnt)] += 2;
     }
 

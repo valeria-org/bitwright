@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.65.1
+
+- Prepare questions faster. Clauses and watch lists are built with a fraction of the allocations, a circuit is encoded once for the search and the sweep before it, the polynomials of a circuit are kept in one table, and a trial search that built the whole circuit hands it on. Answers, models and all counts of work are the same as in 0.65.0.
+- Stop sooner when a deadline passes or a batch question is cancelled while its circuit is built. Building circuits and clauses, reading them as polynomials, trial searches and sampling now read the clock. On large formulas this could take up to a second.
+- Let a search backend make many variables in one call (`Backend::new_vars`). The default makes them one by one.
+
 ## 0.65.0
 
 - Share threads between batch sessions. `Session::with_helpers` and `Portfolio::with_helpers` take a `Pool`, whose threads outlive calls and serve any number of sessions, or your own executor behind the new trait `Helpers`. A call offers work and never waits for a helper, so the calling thread goes on alone where none is free, a thread that frees up in the middle of a call joins it, and sessions asked from inside the tasks of others cannot run out of threads. Answers and costs are the same with any number of helpers. Without `with_helpers` nothing changes. See [Sharing threads between sessions](book/src/solving.md#sharing-threads-between-sessions).

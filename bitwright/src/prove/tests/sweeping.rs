@@ -3,6 +3,121 @@
 
 use super::*;
 
+/// A probe that does not decide a question hands on what it built. That is what building the
+/// question again gives: the search over it takes the same steps.
+#[test]
+fn a_probe_hands_on_the_circuit_that_would_be_built() {
+    let mut cx = Context::new();
+    let o = ParseOptions::width(Width::W32);
+    let texts = [
+        "((x * y) & 255) + z != (((y & 255) * (x & 255)) & 255) + z",
+        "((x * y) & 1023) + (x | z) == ((y * x) & 1023) + (x ^ z) + (x & z)",
+    ];
+    for text in texts {
+        let goal = cx.parse(text, &o).unwrap();
+        let guard = cx.parse("(x ^ z) & 3 == 1", &o).unwrap();
+        let (goal, cons) = (cx.id(goal).unwrap(), [cx.id(guard).unwrap()]);
+        let cfg = Config::default();
+        let probe = |cx: &mut Context, abstracted| {
+            try_bounded_sat_probe(
+                cx,
+                goal,
+                &cons,
+                &cfg,
+                None,
+                abstracted,
+                1 << 15,
+                1,
+                1 << 20,
+                false,
+                true,
+            )
+        };
+        let Some(ProbeOutcome::Undecided(probed)) = probe(&mut cx, true).unwrap() else {
+            panic!("a conflict decides {text}, or something was left out");
+        };
+        let mut b = Blaster::new(&mut cx, 1 << 20);
+        b.compact_adders = true;
+        let bits = b.blast(goal).unwrap()[0];
+        let extra = vec![b.blast(cons[0]).unwrap()[0]];
+        assert_eq!((probed.goal, &probed.extra), (bits, &extra));
+        assert_eq!(probed.symbols, b.symbols);
+        let gates = |g: &Aig| (0..g.len()).map(|n| g.gate(n)).collect::<Vec<_>>();
+        assert_eq!(gates(&probed.g), gates(&b.g));
+        let mut solver = Solver::new();
+        let cnf = aig::Cnf::encode(&b.g, &[bits, extra[0]], &mut solver, false);
+        let search = |(mut cnf, mut solver): (aig::Cnf, Solver)| {
+            cnf.assert(extra[0], &mut solver);
+            cnf.assert(bits ^ 1, &mut solver);
+            let answer = solver.solve_within(Limits::conflicts(2_000));
+            let work = (solver.conflicts, solver.decisions, solver.propagations);
+            (answer, work, cnf.emitted())
+        };
+        assert_eq!(search(probed.encoded), search((cnf, solver)));
+    }
+    // With a product left out it is another circuit, which nobody gets.
+    let whole = cx.parse("x * y == y * (x + 1) - y", &o).unwrap();
+    let goal = cx.id(whole).unwrap();
+    let cfg = Config::default();
+    let probed = try_bounded_sat_probe(
+        &mut cx,
+        goal,
+        &[],
+        &cfg,
+        None,
+        true,
+        1 << 15,
+        1,
+        1 << 20,
+        false,
+        true,
+    );
+    assert!(probed.unwrap().is_none());
+}
+
+/// A first encoding that a deadline stops half way is not gone on with: the next question, the
+/// same or another, is answered from a whole one.
+#[test]
+fn a_kept_circuit_survives_a_deadline() {
+    struct FireAfter(core::cell::Cell<u64>);
+    impl crate::engine::Clock for FireAfter {
+        fn now_ticks(&self) -> u64 {
+            let left = self.0.get();
+            self.0.set(left.saturating_sub(1));
+            u64::from(left == 0)
+        }
+    }
+    let mut cx = Context::new();
+    let o = ParseOptions::width(Width::W16);
+    let differ = |i| format!("(((x{i} | y{i}) + (x{i} & y{i})) ^ (x{i} + y{i}))");
+    let any = (0..32).map(differ).collect::<Vec<_>>().join(" | ");
+    let wrong = cx.parse(&format!("({any}) != 0"), &o).unwrap();
+    let limits = Limits::conflicts(100_000);
+    let mut late = 0;
+    for reads in (0..).step_by(4) {
+        let mut kept = Incremental::new(1 << 20);
+        let clock = FireAfter(core::cell::Cell::new(reads));
+        let deadline = Some(crate::engine::Deadline::new(&clock, 1));
+        let first = kept
+            .solve_until(&mut cx, &[wrong], limits, deadline)
+            .unwrap();
+        let next = kept.solve(&mut cx, &[wrong], limits).unwrap();
+        assert!(
+            matches!(next, incremental::Answer::Unsat(_)),
+            "after {reads} readings and {first:?}: {next:?}"
+        );
+        if matches!(first, incremental::Answer::Unsat(_)) {
+            break;
+        }
+        assert!(matches!(
+            first,
+            incremental::Answer::Unknown(Unknown::Deadline)
+        ));
+        late += 1;
+    }
+    assert!(late > 4, "stopped {late} times only");
+}
+
 /// `x + y` written as a ripple chain of `w` steps (each step's sum and carry as words).
 fn ripple(w: u16) -> String {
     let mut s = String::from("let a0 = x; let b0 = y; ");

@@ -136,7 +136,7 @@ impl Solver {
         let from = self.trail.len();
         // Learned clauses are left alone, and those with a removed variable deleted after.
         self.unwatch_all();
-        let mut count = vec![0u32; self.lists.len()];
+        let mut count = vec![0u32; self.bins.count()];
         for &c in &self.irredundant {
             for l in self.arena.lits(c) {
                 count[l.0 as usize] += 1;
@@ -146,11 +146,11 @@ impl Solver {
             under: (count.iter())
                 .map(|&n| Vec::with_capacity(n as usize))
                 .collect(),
-            marks: Marks::over(self.lists.len()),
+            marks: Marks::over(self.bins.count()),
             fresh: Vec::new(),
             queue: Queue {
                 heap: Vec::new(),
-                index: vec![NONE; self.lists.len() / 2],
+                index: vec![NONE; self.values.len()],
             },
             sides: [Vec::new(), Vec::new()],
             first: Vec::new(),
@@ -206,12 +206,11 @@ impl Solver {
                 !gone
             });
             self.learnt = learnt;
-            for i in 0..self.lists.len() {
+            for i in 0..self.bins.count() {
                 let gone_here = self.removed.contains(Lit(i as u32).var());
-                let list = &mut self.lists[i].bins;
                 let binaries = &mut self.binaries;
                 let removed = &self.removed;
-                list.retain(|b| {
+                self.bins.retain(i, |b| {
                     let keep = !gone_here && !removed.contains(b.lit().var());
                     binaries[usize::from(b.learnt())] -= usize::from(!keep);
                     keep
@@ -224,7 +223,7 @@ impl Solver {
     }
 
     fn occurrence_score(&self, w: &Work, v: Var) -> usize {
-        let of = |l: Lit| w.under[l.0 as usize].len() + self.lists[(!l).0 as usize].bins.len();
+        let of = |l: Lit| w.under[l.0 as usize].len() + self.bins.range((!l).0 as usize).len();
         let (a, b) = (of(Lit::pos(v)), of(Lit::neg(v)));
         a * b
     }
@@ -247,7 +246,7 @@ impl Solver {
     fn collect_side(&mut self, w: &mut Work, l: Lit, side: usize) -> bool {
         let out = &mut w.sides[side];
         out.clear();
-        let bins = &self.lists[(!l).0 as usize].bins;
+        let bins = self.bins.of((!l).0 as usize);
         self.ticks += 1 + (bins.len() as u64 >> 4);
         for b in bins {
             let x = b.lit();
@@ -493,8 +492,8 @@ impl Solver {
         while at < self.trail.len() && !self.unsat {
             let l = self.trail[at];
             at += 1;
-            for k in 0..self.lists[l.0 as usize].bins.len() {
-                let q = self.lists[l.0 as usize].bins[k].lit();
+            for k in self.bins.range(l.0 as usize) {
+                let q = self.bins.items()[k].lit();
                 if self.removed.contains(q.var()) {
                     continue;
                 }

@@ -651,6 +651,46 @@ const SLICE: Limits = Limits {
     propagations: 2_000_000,
 };
 
+/// Reads a deadline now and then inside one step of preparing a question, which takes long on a
+/// large circuit. Without a deadline it never rings, and what the step does is the same.
+#[derive(Copy, Clone)]
+pub(crate) struct Alarm<'a> {
+    deadline: Option<crate::engine::Deadline<'a>>,
+    /// The work until the next reading.
+    left: u64,
+}
+
+impl<'a> Alarm<'a> {
+    /// The work between two readings, in units of some ten nanoseconds.
+    const EVERY: u64 = 1 << 12;
+
+    pub(crate) const SILENT: Alarm<'static> = Alarm {
+        deadline: None,
+        left: u64::MAX,
+    };
+
+    pub(crate) fn new(deadline: Option<crate::engine::Deadline<'a>>) -> Alarm<'a> {
+        let left = deadline.map_or(u64::MAX, |_| Self::EVERY);
+        Alarm { deadline, left }
+    }
+
+    /// Whether the deadline was seen to pass, now that `work` more is about to be done.
+    #[inline]
+    pub(crate) fn rings(&mut self, work: u64) -> bool {
+        if work < self.left {
+            self.left -= work;
+            return false;
+        }
+        self.left = Self::EVERY;
+        self.passed()
+    }
+
+    #[cold]
+    fn passed(&self) -> bool {
+        (self.deadline).is_some_and(|d| d.clock.now_ticks() >= d.at)
+    }
+}
+
 /// The engines of the entry points that are given none.
 static PROCESS: Simplifiers = Simplifiers::new();
 
@@ -1177,6 +1217,9 @@ pub(crate) struct Blaster<'c> {
     max_nodes: usize,
     /// Blasting stopped at `max_nodes`.
     too_large: bool,
+    pub(crate) alarm: Alarm<'c>,
+    /// Blasting stopped when `alarm` rang.
+    late: bool,
 }
 
 impl<'c> Blaster<'c> {
@@ -1205,6 +1248,8 @@ impl<'c> Blaster<'c> {
             records: None,
             max_nodes,
             too_large: false,
+            alarm: Alarm::SILENT,
+            late: false,
         }
     }
 
@@ -1455,10 +1500,17 @@ impl<'c> Blaster<'c> {
                 products.insert(u, plan);
             }
         }
+        let mut built = self.g.len();
         for i in order {
             if self.bits.contains_key(&i) || skip.contains_key(&i) {
                 continue;
             }
+            // (Most of an operation's gates can be there already.)
+            if self.alarm.rings(256 + (self.g.len() - built) as u64) {
+                self.late = true;
+                return Err(Error::Unsupported("the deadline passed".into()));
+            }
+            built = self.g.len();
             if self.g.len() > self.max_nodes {
                 self.too_large = true;
                 return Err(Error::Unsupported("the circuit is too large".into()));
@@ -1992,6 +2044,7 @@ impl<'c> Blaster<'c> {
     /// of an unsupported operation. Other errors are errors.
     fn unknown(&self, e: Error) -> Result<Unknown, Error> {
         match e {
+            _ if self.late => Ok(Unknown::Deadline),
             _ if self.too_large => Ok(Unknown::TooLarge {
                 nodes: self.g.len(),
             }),
@@ -2325,6 +2378,7 @@ impl Question {
             );
             Ok(q)
         };
+        let late = || env.deadline.is_some_and(|d| d.clock.now_ticks() >= d.at);
         // Exact original constraints, including masks, signed/unsigned bounds and strides.
         let mut cons: Vec<u32> = Vec::new();
         if let Some(a) = assumptions {
@@ -2489,6 +2543,7 @@ impl Question {
                 assumptions,
                 (cfg.simplify_budget.node_visits / 4).clamp(1, opaque::LARGE),
                 cfg.affine_bits_max_bits != 0,
+                &late,
             )?
         {
             let goal = cx.handle(goal_node);
@@ -2706,6 +2761,7 @@ impl Question {
                         cfg.max_conflicts.min(max_conflicts),
                         cfg.max_propagations.min(max_props),
                         true,
+                        false,
                     )? {
                         Some(ProbeOutcome::Proved) => {
                             return decided(q, Outcome::Proved(None));
@@ -2716,7 +2772,11 @@ impl Question {
                                 return decided(q, outcome);
                             }
                         }
-                        None => {}
+                        // (Simplification comes next: the circuit built after it is another.)
+                        Some(ProbeOutcome::Undecided(_)) | None => {}
+                    }
+                    if late() {
+                        return decided(q, Outcome::Unknown(Unknown::Deadline));
                     }
                 }
             }
@@ -3613,7 +3673,7 @@ impl Question {
                     && !cfg.certificate
                     && env.opaque != 0
                     && matches!(out.end, crate::engine::End::BudgetTerminated(_))
-                    && opaque::find(cx, s, assumptions, 1, false)?.is_some();
+                    && opaque::find(cx, s, assumptions, 1, false, &late)?.is_some();
                 if !proved
                     && !cons.is_empty()
                     && !skip_joint_opaque
@@ -4140,7 +4200,7 @@ impl Question {
             && cfg.simplify
             && !cfg.certificate
             && env.opaque != 0
-            && let Some(check) = opaque::find(cx, goal_node, eff_assumptions, 0, false)?
+            && let Some(check) = opaque::find(cx, goal_node, eff_assumptions, 0, false, &late)?
         {
             let engine = (env.simplifiers).engine_of(cfg.strict, cfg.proved_words, env.escalated);
             let side_budget = split::half(&cfg.simplify_budget);
@@ -4333,34 +4393,57 @@ impl Question {
             return decided(q, Outcome::Unknown(why));
         }
         // (A search over unknown products starts with what this trial does.)
-        if !cfg.certificate
-            && env.lazy.is_none()
-            && has_heavy_div_or_mul(cx, goal_node, &cons)
-            && matches!(
-                try_bounded_sat_probe(
-                    cx,
-                    goal_node,
-                    &cons,
-                    cfg,
-                    env.deadline,
-                    true,
-                    cfg.max_nodes.min(32_768),
-                    cfg.max_conflicts.min(2_048),
-                    cfg.max_propagations.min(32_768),
-                    false,
-                )?,
-                Some(ProbeOutcome::Proved)
-            )
-        {
-            return decided(q, Outcome::Proved(None));
+        let mut probed: Option<Box<Probed>> = None;
+        if !cfg.certificate && env.lazy.is_none() && has_heavy_div_or_mul(cx, goal_node, &cons) {
+            // What it built is what is built next, if nothing was left out and no option asks
+            // for another circuit.
+            let same = !cfg.selector_branching
+                && !cfg.input_cancellation
+                && !cfg.join_factoring
+                && !cfg.carry_save_multiplication
+                && !cuts::constant_true(cx, goal_node);
+            match try_bounded_sat_probe(
+                cx,
+                goal_node,
+                &cons,
+                cfg,
+                env.deadline,
+                true,
+                cfg.max_nodes.min(32_768),
+                cfg.max_conflicts.min(2_048),
+                cfg.max_propagations.min(32_768),
+                false,
+                same,
+            )? {
+                Some(ProbeOutcome::Proved) => return decided(q, Outcome::Proved(None)),
+                Some(ProbeOutcome::Undecided(circuit)) => probed = Some(circuit),
+                Some(ProbeOutcome::Refuted(_)) | None => {}
+            }
+            if late() {
+                return decided(q, Outcome::Unknown(Unknown::Deadline));
+            }
         }
         let mut use_cons = true;
         let mut tried_asked = false;
         let mut compact_retry = false;
+        let mut encoded = None;
         let (mut b, goal, extra) = loop {
+            if let Some(p) = probed.take() {
+                encoded = Some(p.encoded);
+                let b = Blaster {
+                    g: p.g,
+                    bits: p.bits,
+                    symbols: p.symbols,
+                    compact_adders: true,
+                    alarm: Alarm::new(env.deadline),
+                    ..Blaster::new(cx, cfg.max_nodes)
+                };
+                break (b, p.goal, p.extra);
+            }
             // A certificate must encode the question's own circuit, not an uncertified cut.
             let constant_goal = !cfg.certificate && cuts::constant_true(cx, goal_node);
             let mut b = Blaster::new(cx, cfg.max_nodes);
+            b.alarm = Alarm::new(env.deadline);
             b.selector_hints = cfg.selector_branching;
             b.input_cancellation = cfg.input_cancellation || compact_retry;
             b.join_factoring = cfg.join_factoring || compact_retry;
@@ -4385,7 +4468,11 @@ impl Question {
                 extra.extend_from_slice(&b.ext_axioms);
                 Ok((goal, extra))
             };
-            match blasted() {
+            let blasted = blasted();
+            if b.late {
+                return decided(q, Outcome::Unknown(Unknown::Deadline));
+            }
+            match blasted {
                 Ok((goal, extra)) if b.g.len() <= cfg.max_nodes => break (b, goal, extra),
                 // (Written again by shared_sums the circuit is too large: try the question as
                 // asked with its original constraints before falling back to the joint form.)
@@ -4548,7 +4635,11 @@ impl Question {
             Some(eff) if batches > 0 && !eff.is_empty() => pins(&mut b, eff),
             _ => Vec::new(),
         };
+        let mut alarm = Alarm::new(env.deadline);
         for batch in 0..batches {
+            if alarm.rings(b.g.len() as u64 / 8) {
+                return decided(q, Outcome::Unknown(Unknown::Deadline));
+            }
             let input = |k: u32| {
                 if let Some(&Some(bit_val)) = pinned_inputs.get(k as usize) {
                     return if bit_val { u64::MAX } else { 0 };
@@ -4595,10 +4686,11 @@ impl Question {
             // (A product a node at least: a circuit whose polynomials are no larger than it
             // is is decided at any size, for less than writing its clauses takes.)
             let allowance = cfg.algebra_work.max(b.g.len() as u64);
-            let (verdict, algebra) = anf::decide(&b.g, goal, &extra, allowance);
+            let (verdict, algebra) = anf::decide(&b.g, goal, &extra, allowance, alarm);
             q.stats.algebra = algebra;
             let decided_here = match verdict {
                 anf::Verdict::Valid => Some(Outcome::Proved(None)),
+                anf::Verdict::Deadline => Some(Outcome::Unknown(Unknown::Deadline)),
                 // (The outputs of uninterpreted calls are inputs of the circuit, tied by
                 // clauses only the search adds: an assignment of them is not a model.)
                 anf::Verdict::Fails(ones) if !has_uf => {
@@ -4619,10 +4711,6 @@ impl Question {
         }
         // A certificate needs the proof only bitwright's own search logs.
         let handover = env.handover.filter(|_| !cfg.certificate).cloned();
-        let mut solver = Solver::new();
-        if cfg.certificate {
-            solver.log_proof();
-        }
         let mut roots = vec![goal];
         roots.extend_from_slice(&extra);
         if has_uf && !cfg.certificate {
@@ -4650,13 +4738,43 @@ impl Question {
             records.operands(read.iter().copied(), &mut roots);
             (records, read)
         });
-        let mut cnf = Cnf::encode_with_xor3(
-            &b.g,
-            &roots,
-            &mut solver,
-            cfg.certificate,
-            cfg.xor3_encoding,
-        );
+        let (mut cnf, mut solver) = match encoded {
+            Some(encoded) => encoded,
+            None => {
+                let mut solver = Solver::new();
+                if cfg.certificate {
+                    solver.log_proof();
+                }
+                let (keep, xor3) = (cfg.certificate, cfg.xor3_encoding);
+                match Cnf::encode_until(&b.g, &roots, &mut solver, keep, xor3, &mut alarm) {
+                    Some(cnf) => (cnf, solver),
+                    None => return decided(q, Outcome::Unknown(Unknown::Deadline)),
+                }
+            }
+        };
+        // Swept once, as part of preparing the question: within half of the configured limits,
+        // whatever the searches' own, so a question resumed in steps is swept as one asked at
+        // once. With another solver to follow, the sweep stays as short as the search here.
+        let most = handover.as_ref().map_or(cfg.limits(), |h| h.share());
+        let share = Limits {
+            conflicts: cfg.max_conflicts.min(most.conflicts) / 2,
+            propagations: cfg.max_propagations.min(most.propagations) / 2,
+        };
+        let mut swept = sweep::Work::default();
+        let mut plan = None;
+        if cfg.sweeping && !has_arrays && share.conflicts != 0 && share.propagations != 0 {
+            // The two sides of an equality, whose inner nodes a sweep can merge across.
+            let sides = match b.cx.node(goal_node) {
+                n if n.op == OpCode::Eq => match (b.literals(n.a), b.literals(n.b)) {
+                    (Some(x), Some(y)) => Some((x, y)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let words: Vec<_> = b.symbols.iter().map(|(_, bits)| &bits[..]).collect();
+            // (Before anything is asserted: the sweep's solver has the circuit's clauses alone.)
+            plan = sweep::Plan::new(&b.g, &cnf, &solver, &words, sides, &mut swept, &mut alarm);
+        }
         for &e in &extra {
             cnf.assert(e, &mut solver);
         }
@@ -4671,35 +4789,10 @@ impl Question {
                 }
             }
         }
-        // Swept once, as part of preparing the question: within half of the configured limits,
-        // whatever the searches' own, so a question resumed in steps is swept as one asked at
-        // once.
-        let mut swept = sweep::Work::default();
+        if let Some(plan) = plan {
+            plan.sweep(&mut solver, share, env.deadline, &mut swept);
+        }
         if cfg.sweeping && !has_arrays {
-            // The two sides of an equality, whose inner nodes a sweep can merge across.
-            let sides = match b.cx.node(goal_node) {
-                n if n.op == OpCode::Eq => match (b.literals(n.a), b.literals(n.b)) {
-                    (Some(x), Some(y)) => Some((x, y)),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let pending = sweep::Pending {
-                sides,
-                words: b.symbols.iter().map(|(_, bits)| bits.clone()).collect(),
-                aig: core::mem::take(&mut b.g),
-                roots,
-                xor3: cfg.xor3_encoding,
-                certificate: cfg.certificate,
-            };
-            // With another solver to follow, the sweep stays as short as the search here.
-            let most = handover.as_ref().map_or(cfg.limits(), |h| h.share());
-            let share = Limits {
-                conflicts: cfg.max_conflicts.min(most.conflicts) / 2,
-                propagations: cfg.max_propagations.min(most.propagations) / 2,
-            };
-            swept = sweep::sweep(&pending, &cnf, &mut solver, share, env.deadline);
-            b.g = pending.aig;
             q.stats.sweeping = Sweeping {
                 ran: swept.ran,
                 skipped: swept.skipped,
@@ -4806,6 +4899,9 @@ impl Question {
         deadline: Option<crate::engine::Deadline<'_>>,
     ) -> Result<Outcome, Error> {
         let before = self.stats();
+        if self.outcome().is_none() && deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
+            return Ok(Outcome::Unknown(Unknown::Deadline));
+        }
         loop {
             let now = self.stats();
             // What is left of the limits, counted from the first search as one search's are.
@@ -6552,6 +6648,19 @@ fn try_prove_common_mul_factor(
 enum ProbeOutcome {
     Proved,
     Refuted(Model),
+    /// Not within the probe's limits, but with the question's circuit built whole.
+    Undecided(Box<Probed>),
+}
+
+/// The circuit of a question and its clauses, before anything is asserted or searched: what
+/// [`Question::build`] would build again.
+struct Probed {
+    g: Aig,
+    bits: IdMap<u32, Bits>,
+    symbols: Vec<(u32, Bits)>,
+    goal: L,
+    extra: Vec<L>,
+    encoded: (Cnf, Solver),
 }
 
 /// Returns true when `goal` or any constraint in `cons` contains a wide division/remainder
@@ -6589,7 +6698,8 @@ fn has_heavy_div_or_mul(cx: &Context, goal: u32, cons: &[u32]) -> bool {
 
 /// Bounded AIG bit-blast + CDCL SAT probe, optionally abstracting wide non-constant
 /// divisions/multiplications as uninterpreted bit-vectors (sound for `Proved` on UNSAT;
-/// returns `Refuted` only when no abstraction or extension calls fired).
+/// returns `Refuted` only when no abstraction or extension calls fired). What it built goes to
+/// the caller with `hand_over`, if that is all of the question.
 #[allow(clippy::too_many_arguments)]
 fn try_bounded_sat_probe(
     cx: &mut Context,
@@ -6602,6 +6712,7 @@ fn try_bounded_sat_probe(
     max_conflicts: u64,
     max_propagations: u64,
     allow_refute: bool,
+    hand_over: bool,
 ) -> Result<Option<ProbeOutcome>, Error> {
     if max_nodes <= 1
         || max_conflicts == 0
@@ -6611,6 +6722,7 @@ fn try_bounded_sat_probe(
         return Ok(None);
     }
     let mut b = Blaster::new(cx, max_nodes);
+    b.alarm = Alarm::new(deadline);
     if abstract_heavy {
         b.records = Some(lazy::Records::new(lazy::Floor::TRIAL));
     }
@@ -6638,7 +6750,13 @@ fn try_bounded_sat_probe(
     let mut roots = Vec::with_capacity(1 + extra.len());
     roots.push(goal);
     roots.extend_from_slice(&extra);
-    let mut cnf = Cnf::encode_with_xor3(&b.g, &roots, &mut solver, false, cfg.xor3_encoding);
+    let (xor3, mut alarm) = (cfg.xor3_encoding, b.alarm);
+    let Some(mut cnf) = Cnf::encode_until(&b.g, &roots, &mut solver, false, xor3, &mut alarm)
+    else {
+        return Ok(None);
+    };
+    let whole = b.records.as_ref().is_none_or(|r| r.is_empty()) && b.ext_calls.is_empty();
+    let encoded = (hand_over && whole).then(|| (cnf.clone(), solver.clone()));
     for &e in &extra {
         cnf.assert(e, &mut solver);
     }
@@ -6647,13 +6765,12 @@ fn try_bounded_sat_probe(
         conflicts: max_conflicts,
         propagations: max_propagations,
     };
-    match solver.solve_within(limits) {
+    let Some(answer) = solve_by(&mut solver, limits, deadline) else {
+        return Ok(None);
+    };
+    match answer {
         Answer::Unsat => Ok(Some(ProbeOutcome::Proved)),
-        Answer::Sat(assign)
-            if allow_refute
-                && b.records.as_ref().is_none_or(|r| r.is_empty())
-                && b.ext_calls.is_empty() =>
-        {
+        Answer::Sat(assign) if allow_refute && whole => {
             let mut syms = Vec::with_capacity(b.symbols.len());
             for (s, bits) in &b.symbols {
                 let h = b.cx.handle(*s);
@@ -6668,6 +6785,48 @@ fn try_bounded_sat_probe(
             let model = Question::counterexample(&syms, |l| cnf.value(l, &assign));
             Ok(Some(ProbeOutcome::Refuted(model)))
         }
-        _ => Ok(None),
+        _ => Ok(encoded.map(|encoded| {
+            b.g.release_limit();
+            ProbeOutcome::Undecided(Box::new(Probed {
+                g: b.g,
+                bits: b.bits,
+                symbols: b.symbols,
+                goal,
+                extra,
+                encoded,
+            }))
+        })),
+    }
+}
+
+/// [`Solver::solve_within`] `limits`, in slices of a few milliseconds where there is a deadline:
+/// `None` once that passed. (A search goes on from where it stopped, so the slices together do
+/// what one call does.)
+fn solve_by(
+    solver: &mut Solver,
+    limits: Limits,
+    deadline: Option<crate::engine::Deadline<'_>>,
+) -> Option<Answer> {
+    const PROPAGATIONS: u64 = 1 << 13;
+    let (conflicts, propagations) = (solver.conflicts, solver.propagations);
+    loop {
+        let left = Limits {
+            conflicts: (limits.conflicts).saturating_sub(solver.conflicts - conflicts),
+            propagations: (limits.propagations).saturating_sub(solver.propagations - propagations),
+        };
+        let slice = Limits {
+            propagations: match deadline {
+                Some(_) => left.propagations.min(PROPAGATIONS),
+                None => left.propagations,
+            },
+            ..left
+        };
+        let answer = solver.solve_within(slice);
+        if !matches!(answer, Answer::Unknown) || slice == left {
+            return Some(answer);
+        }
+        if deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
+            return None;
+        }
     }
 }

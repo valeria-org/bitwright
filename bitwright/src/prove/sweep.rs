@@ -33,6 +33,7 @@
 
 use std::collections::HashMap;
 
+use super::Alarm;
 use super::aig::{Aig, Cnf, L};
 use super::sat::{Answer, Limits, Lit, Solver};
 
@@ -55,16 +56,19 @@ const SEPARATED_PER_MERGE: u64 = 4;
 /// The largest circuit swept (simulation keeps a word per node and word).
 const MAX_NODES: usize = 1 << 20;
 
-/// The circuit of a question, as its preparation hands it to the sweep.
-pub(super) struct Pending {
-    pub(super) aig: Aig,
-    pub(super) roots: Vec<L>,
-    /// The bits of each word of the question (symbol), low bit first.
-    pub(super) words: Vec<Vec<L>>,
-    /// The bits of the two sides, when the question is an equality.
-    pub(super) sides: Option<(Vec<L>, Vec<L>)>,
-    pub(super) xor3: bool,
-    pub(super) certificate: bool,
+/// A sweep that the simulation shows to be worth its proofs.
+pub(super) struct Plan<'a> {
+    aig: &'a Aig,
+    /// A solver with the circuit's clauses alone.
+    solver: Solver,
+    /// Candidates: the constant, then every node with a variable, in creation order (operands
+    /// before their gates); and that variable's literal.
+    cand: Vec<(usize, Option<Lit>)>,
+    /// The variables of the circuit's inputs.
+    inputs: Vec<Option<Lit>>,
+    sigs: Sigs,
+    /// The candidates that are 1 where the first assignment has all inputs 0.
+    pol: Vec<bool>,
 }
 
 /// What a sweep did and cost.
@@ -199,7 +203,7 @@ fn value(b: usize, lane: usize, s: usize, chunk: usize, bits: u32, prev: Option<
 /// The input words of simulation batch `b`, by input ordinal (`ordinal[node]`): each word of
 /// the question takes [`value`]s, transposed into its bits' inputs, and an input of no word
 /// a random word.
-fn batch(b: usize, words: &[Vec<L>], ordinal: &[Option<u32>], inputs: usize) -> Vec<u64> {
+fn batch(b: usize, words: &[&[L]], ordinal: &[Option<u32>], inputs: usize) -> Vec<u64> {
     let mut out: Vec<u64> = (0..inputs)
         .map(|k| {
             let z = mix((b as u64) << 40 ^ k as u64 ^ 0x5157);
@@ -237,179 +241,200 @@ fn batch(b: usize, words: &[Vec<L>], ordinal: &[Option<u32>], inputs: usize) -> 
     out
 }
 
-/// Sweeps the circuit of `p`, whose question's clauses `cnf` encoded into `main`, within
-/// `limits` and until `deadline`; the equivalences proved are added to `main`.
-pub(super) fn sweep(
-    p: &Pending,
-    cnf: &Cnf,
-    main: &mut Solver,
-    limits: Limits,
-    deadline: Option<crate::engine::Deadline<'_>>,
-) -> Work {
-    let mut work = Work::default();
-    let n = p.aig.len();
-    if n > MAX_NODES || limits.conflicts == 0 || limits.propagations == 0 {
-        return work;
-    }
-    // Candidates: the constant, then every node with a variable, in creation order (operands
-    // before their gates). The sweep's own encoding gives every node the variable the
-    // question's does (checked when it is made).
-    let lit = |node: usize| cnf.mapped_lit((node as u32) << 1);
-    let cand: Vec<usize> = core::iter::once(0)
-        .chain((1..n).filter(|&i| lit(i).is_some()))
-        .collect();
-    let inputs: Vec<usize> = (0..n).filter(|&i| p.aig.is_input(i)).collect();
-    let mut ordinal = vec![None; n];
-    for (k, &i) in inputs.iter().enumerate() {
-        ordinal[i] = Some(k as u32);
-    }
-
-    let mut sigs = Sigs::new(cand.len());
-    let mut pol = vec![false; cand.len()];
-    for b in 0..WORDS {
-        let input = batch(b, &p.words, &ordinal, inputs.len());
-        let vals = p.aig.eval_words(|k| input[k as usize]);
-        if b == 0 {
-            for (c, &i) in cand.iter().enumerate() {
-                pol[c] = vals[i] & 1 == 1;
-            }
+impl<'a> Plan<'a> {
+    /// Simulates `aig`, which `cnf` encoded into `solver` with nothing asserted yet. `words`
+    /// are the bits of each word of the question (symbol), low bit first, and `sides` those of
+    /// the two sides, when the question is an equality. `None` if the sweep is not worth it, the
+    /// circuit is too large for one, or `alarm` rings.
+    pub(super) fn new(
+        aig: &'a Aig,
+        cnf: &Cnf,
+        solver: &Solver,
+        words: &[&[L]],
+        sides: Option<(Vec<L>, Vec<L>)>,
+        work: &mut Work,
+        alarm: &mut Alarm<'_>,
+    ) -> Option<Plan<'a>> {
+        let n = aig.len();
+        if n > MAX_NODES {
+            return None;
         }
-        sigs.push(|c| {
-            let v = vals[cand[c]];
-            if pol[c] { !v } else { v }
-        });
-    }
-    let shape = shape(p, &cand, &sigs);
-    work.crossings = shape.cross as u64;
-    if !shape.worth_proving() {
-        work.skipped = true;
-        return work;
-    }
-    let mut s = Solver::new();
-    if p.certificate {
-        s.log_proof();
-    }
-    let scnf = Cnf::encode_with_xor3(&p.aig, &p.roots, &mut s, false, p.xor3);
-    if !scnf.same_variables(cnf) {
-        return work;
-    }
-    work.ran = true;
+        let lit = |node: usize| cnf.mapped_lit((node as u32) << 1);
+        let cand: Vec<_> = core::iter::once((0, lit(0)))
+            .chain((1..n).filter_map(|i| Some((i, Some(lit(i)?)))))
+            .collect();
+        let mut inputs = Vec::new();
+        let mut ordinal = vec![None; n];
+        for i in (0..n).filter(|&i| aig.is_input(i)) {
+            ordinal[i] = Some(inputs.len() as u32);
+            inputs.push(lit(i));
+        }
 
-    let (c0, p0) = (s.conflicts, s.propagations);
-    let (d0, l0) = (s.decisions, s.lemmas);
-    let mut reps: Vec<usize> = Vec::new();
-    let mut classes: HashMap<u64, Vec<usize>> = HashMap::new();
-    let mut eqs: Vec<Vec<Lit>> = Vec::new();
-    let mut refinements = 0u64;
-    'candidates: for c in 0..cand.len() {
-        loop {
-            let (spent_c, spent_p) = (s.conflicts - c0, s.propagations - p0);
-            if spent_c >= limits.conflicts || spent_p >= limits.propagations {
-                break 'candidates;
+        let mut sigs = Sigs::new(cand.len());
+        let mut pol = vec![false; cand.len()];
+        for b in 0..WORDS {
+            if alarm.rings(n as u64 / 4) {
+                return None;
             }
-            // A pair takes at most `PAIR_CONFLICTS`: the clock is read between pairs.
-            if deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
-                break 'candidates;
+            let input = batch(b, words, &ordinal, inputs.len());
+            let vals = aig.eval_words(|k| input[k as usize]);
+            if b == 0 {
+                for (pol, &(i, _)) in pol.iter_mut().zip(&cand) {
+                    *pol = vals[i] & 1 == 1;
+                }
             }
-            let key = sigs.key(c);
-            let rep = classes
-                .get(&key)
-                .and_then(|rs| rs.iter().copied().find(|&r| sigs.same(r, c)));
-            let Some(r) = rep else {
-                classes.entry(key).or_default().push(c);
-                reps.push(c);
-                break;
-            };
-            let pair = Limits {
-                conflicts: PAIR_CONFLICTS.min(limits.conflicts - spent_c),
-                propagations: limits.propagations - spent_p,
-            };
-            // `cand[c]` is `cand[r]`, complemented when their normalizations differ.
-            let flip = pol[c] != pol[r];
-            let Some(b) = lit(cand[c]) else { break };
-            let b = if flip { !b } else { b };
-            let fate = match (r, lit(cand[r])) {
-                // The constant false: `b` is false.
-                (0, _) => prove_clause(&mut s, &[!b], pair),
-                (_, Some(a)) => match prove_clause(&mut s, &[!a, b], pair) {
-                    Pair::Merged(mut first) => {
-                        let (spent_c2, spent_p2) = (s.conflicts - c0, s.propagations - p0);
-                        let pair2 = Limits {
-                            conflicts: PAIR_CONFLICTS
-                                .min(limits.conflicts.saturating_sub(spent_c2)),
-                            propagations: limits.propagations.saturating_sub(spent_p2),
-                        };
-                        match prove_clause(&mut s, &[a, !b], pair2) {
-                            Pair::Merged(second) => {
-                                first.extend(second);
-                                Pair::Merged(first)
+            sigs.push(|c| {
+                let v = vals[cand[c].0];
+                if pol[c] { !v } else { v }
+            });
+        }
+        let shape = shape(aig, sides, &cand, &sigs);
+        work.crossings = shape.cross as u64;
+        if !shape.worth_proving() {
+            work.skipped = true;
+            return None;
+        }
+        Some(Plan {
+            aig,
+            solver: solver.clone(),
+            cand,
+            inputs,
+            sigs,
+            pol,
+        })
+    }
+
+    /// Proves the candidates of a class equal, within `limits` and until `deadline`; the
+    /// equivalences proved are added to `main`, which has the circuit's clauses too.
+    pub(super) fn sweep(
+        self,
+        main: &mut Solver,
+        limits: Limits,
+        deadline: Option<crate::engine::Deadline<'_>>,
+        work: &mut Work,
+    ) {
+        let Plan {
+            aig,
+            solver: mut s,
+            cand,
+            inputs,
+            mut sigs,
+            pol,
+        } = self;
+        work.ran = true;
+
+        let (c0, p0) = (s.conflicts, s.propagations);
+        let (d0, l0) = (s.decisions, s.lemmas);
+        let mut reps: Vec<usize> = Vec::new();
+        let mut classes: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut eqs: Vec<Vec<Lit>> = Vec::new();
+        let mut refinements = 0u64;
+        'candidates: for c in 0..cand.len() {
+            loop {
+                let (spent_c, spent_p) = (s.conflicts - c0, s.propagations - p0);
+                if spent_c >= limits.conflicts || spent_p >= limits.propagations {
+                    break 'candidates;
+                }
+                // A pair takes at most `PAIR_CONFLICTS`: the clock is read between pairs.
+                if deadline.is_some_and(|d| d.clock.now_ticks() >= d.at) {
+                    break 'candidates;
+                }
+                let key = sigs.key(c);
+                let rep = classes
+                    .get(&key)
+                    .and_then(|rs| rs.iter().copied().find(|&r| sigs.same(r, c)));
+                let Some(r) = rep else {
+                    classes.entry(key).or_default().push(c);
+                    reps.push(c);
+                    break;
+                };
+                let pair = Limits {
+                    conflicts: PAIR_CONFLICTS.min(limits.conflicts - spent_c),
+                    propagations: limits.propagations - spent_p,
+                };
+                // `cand[c]` is `cand[r]`, complemented when their normalizations differ.
+                let flip = pol[c] != pol[r];
+                let Some(b) = cand[c].1 else { break };
+                let b = if flip { !b } else { b };
+                let fate = match (r, cand[r].1) {
+                    // The constant false: `b` is false.
+                    (0, _) => prove_clause(&mut s, &[!b], pair),
+                    (_, Some(a)) => match prove_clause(&mut s, &[!a, b], pair) {
+                        Pair::Merged(mut first) => {
+                            let (spent_c2, spent_p2) = (s.conflicts - c0, s.propagations - p0);
+                            let pair2 = Limits {
+                                conflicts: PAIR_CONFLICTS
+                                    .min(limits.conflicts.saturating_sub(spent_c2)),
+                                propagations: limits.propagations.saturating_sub(spent_p2),
+                            };
+                            match prove_clause(&mut s, &[a, !b], pair2) {
+                                Pair::Merged(second) => {
+                                    first.extend(second);
+                                    Pair::Merged(first)
+                                }
+                                other => other,
                             }
-                            other => other,
+                        }
+                        other => other,
+                    },
+                    (_, None) => Pair::Undecided,
+                };
+                match fate {
+                    Pair::Merged(clauses) => {
+                        work.merged += 1;
+                        eqs.extend(clauses);
+                        break;
+                    }
+                    Pair::Undecided => {
+                        work.undecided += 1;
+                        break;
+                    }
+                    Pair::Separated(model) => {
+                        work.separated += 1;
+                        // Simulation that keeps missing what tells candidates apart costs a model
+                        // of the circuit per pair: past a few per merge, the sweep stops.
+                        if work.separated > GRACE + SEPARATED_PER_MERGE * work.merged
+                            || (sigs.words() + 1) * cand.len() > MAX_SIGNATURE_WORDS
+                            || inputs.is_empty()
+                        {
+                            break 'candidates;
+                        }
+                        refinements += 1;
+                        // The counterexample, and in each other assignment of the word one input
+                        // bit flipped.
+                        let mut input_words: Vec<u64> = inputs
+                            .iter()
+                            .map(|l| match l {
+                                Some(l) if model[l.var() as usize] => u64::MAX,
+                                _ => 0,
+                            })
+                            .collect();
+                        let salt = mix(refinements);
+                        for lane in 1..64u64 {
+                            let target = (mix(salt ^ lane) % inputs.len() as u64) as usize;
+                            input_words[target] ^= 1 << lane;
+                        }
+                        let vals = aig.eval_words(|k| input_words[k as usize]);
+                        sigs.push(|c| {
+                            let v = vals[cand[c].0];
+                            if pol[c] { !v } else { v }
+                        });
+                        classes.clear();
+                        for &r in &reps {
+                            classes.entry(sigs.key(r)).or_default().push(r);
                         }
                     }
-                    other => other,
-                },
-                (_, None) => Pair::Undecided,
-            };
-            match fate {
-                Pair::Merged(clauses) => {
-                    work.merged += 1;
-                    eqs.extend(clauses);
-                    break;
-                }
-                Pair::Undecided => {
-                    work.undecided += 1;
-                    break;
-                }
-                Pair::Separated(model) => {
-                    work.separated += 1;
-                    // Simulation that keeps missing what tells candidates apart costs a model
-                    // of the circuit per pair: past a few per merge, the sweep stops.
-                    if work.separated > GRACE + SEPARATED_PER_MERGE * work.merged
-                        || (sigs.words() + 1) * cand.len() > MAX_SIGNATURE_WORDS
-                        || inputs.is_empty()
-                    {
-                        break 'candidates;
-                    }
-                    refinements += 1;
-                    // The counterexample, and in each other assignment of the word one input
-                    // bit flipped.
-                    let mut input_words: Vec<u64> = inputs
-                        .iter()
-                        .map(|&i| {
-                            if scnf.value((i as u32) << 1, &model) {
-                                u64::MAX
-                            } else {
-                                0
-                            }
-                        })
-                        .collect();
-                    let salt = mix(refinements);
-                    for lane in 1..64u64 {
-                        let target = (mix(salt ^ lane) % inputs.len() as u64) as usize;
-                        input_words[target] ^= 1 << lane;
-                    }
-                    let vals = p.aig.eval_words(|k| input_words[k as usize]);
-                    sigs.push(|c| {
-                        let v = vals[cand[c]];
-                        if pol[c] { !v } else { v }
-                    });
-                    classes.clear();
-                    for &r in &reps {
-                        classes.entry(sigs.key(r)).or_default().push(r);
-                    }
                 }
             }
         }
+        work.conflicts = s.conflicts - c0;
+        work.decisions = s.decisions - d0;
+        work.propagations = s.propagations - p0;
+        work.lemmas = s.lemmas - l0;
+        if !eqs.is_empty() {
+            main.import(s.take_proof().unwrap_or_default(), &eqs);
+        }
     }
-    work.conflicts = s.conflicts - c0;
-    work.decisions = s.decisions - d0;
-    work.propagations = s.propagations - p0;
-    work.lemmas = s.lemmas - l0;
-    if !eqs.is_empty() {
-        main.import(s.take_proof().unwrap_or_default(), &eqs);
-    }
-    work
 }
 
 /// What the first simulation shows of the candidates, before any proof.
@@ -445,11 +470,16 @@ impl Shape {
 }
 
 /// The [`Shape`] of the candidates `cand` under the signatures `sigs`.
-fn shape(p: &Pending, cand: &[usize], sigs: &Sigs) -> Shape {
-    let n = p.aig.len();
+fn shape(
+    aig: &Aig,
+    sides: Option<(Vec<L>, Vec<L>)>,
+    cand: &[(usize, Option<Lit>)],
+    sigs: &Sigs,
+) -> Shape {
+    let n = aig.len();
     // Bit 1: in the first side's cone; bit 2: in the second's.
     let mut side = vec![0u8; n];
-    if let Some((a, b)) = &p.sides {
+    if let Some((a, b)) = &sides {
         for (bit, roots) in [(1u8, a), (2u8, b)] {
             let mut stack: Vec<usize> = roots.iter().map(|&l| (l >> 1) as usize).collect();
             while let Some(i) = stack.pop() {
@@ -457,7 +487,7 @@ fn shape(p: &Pending, cand: &[usize], sigs: &Sigs) -> Shape {
                     continue;
                 }
                 side[i] |= bit;
-                if let Some((x, y)) = p.aig.gate(i) {
+                if let Some((x, y)) = aig.gate(i) {
                     stack.push((x >> 1) as usize);
                     stack.push((y >> 1) as usize);
                 }
@@ -466,14 +496,14 @@ fn shape(p: &Pending, cand: &[usize], sigs: &Sigs) -> Shape {
     } else {
         side.iter_mut().for_each(|s| *s = 3);
     }
-    let private = |c: usize| matches!(side[cand[c]], 1 | 2);
+    let private = |c: usize| matches!(side[cand[c].0], 1 | 2);
     let mut classes: HashMap<u64, Vec<usize>> = HashMap::new();
     for c in 1..cand.len() {
         classes.entry(sigs.key(c)).or_default().push(c);
     }
     let mut shape = Shape {
         private: (1..cand.len())
-            .filter(|&c| if p.sides.is_some() { private(c) } else { true })
+            .filter(|&c| if sides.is_some() { private(c) } else { true })
             .count(),
         ..Shape::default()
     };
@@ -483,9 +513,9 @@ fn shape(p: &Pending, cand: &[usize], sigs: &Sigs) -> Shape {
             shape.constant += members.len();
             continue;
         }
-        let crossing = if p.sides.is_some() {
-            members.iter().any(|&c| side[cand[c]] == 1)
-                && members.iter().any(|&c| side[cand[c]] == 2)
+        let crossing = if sides.is_some() {
+            members.iter().any(|&c| side[cand[c].0] == 1)
+                && members.iter().any(|&c| side[cand[c].0] == 2)
         } else {
             members.len() > 1
         };

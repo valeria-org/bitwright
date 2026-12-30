@@ -11,13 +11,14 @@ impl Solver {
     /// fixes `l` where there are both `l ∨ x` and `l ∨ ¬x`.
     pub(super) fn tidy_binaries(&mut self) {
         // By literal: the last list it was in, and where.
-        let mut seen: Vec<(u32, u32)> = vec![(UNSEEN, 0); self.lists.len()];
+        let mut seen: Vec<(u32, u32)> = vec![(UNSEEN, 0); self.bins.count()];
         let mut units = Vec::new();
-        for i in 0..self.lists.len() {
-            let mut bins = core::mem::take(&mut self.lists[i].bins);
-            self.ticks += 1 + (bins.len() as u64 >> 2);
+        for i in 0..self.bins.count() {
+            let len = self.bins.range(i).len();
+            self.ticks += 1 + (len as u64 >> 2);
             let mut out = 0;
-            for k in 0..bins.len() {
+            for k in 0..len {
+                let bins = self.bins.of_mut(i);
                 let b = bins[k];
                 let l = b.lit();
                 let (list, at) = seen[l.0 as usize];
@@ -41,8 +42,7 @@ impl Solver {
                 bins[out] = b;
                 out += 1;
             }
-            bins.truncate(out);
-            self.lists[i].bins = bins;
+            self.bins.truncate(i, out);
         }
         for l in units {
             if !self.fix(l) {
@@ -55,7 +55,7 @@ impl Solver {
     /// Replaces literals that are equal by binary clauses (the strongly connected components
     /// of the implications; Tarjan 1972) by one of them. The others are removed.
     pub(super) fn substitute(&mut self) {
-        let n = self.lists.len();
+        let n = self.bins.count();
         let Some(repr) = self.representatives() else {
             return;
         };
@@ -81,9 +81,7 @@ impl Solver {
             .chain(self.learnt_binaries().map(|c| (c, true)))
             .collect();
         self.ticks += old.len() as u64;
-        for list in &mut self.lists {
-            list.bins.clear();
-        }
+        self.bins.clear();
         self.binaries = [0; 2];
         let mut units = Vec::new();
         for (c, learnt) in old {
@@ -171,9 +169,9 @@ impl Solver {
     }
 
     fn learnt_binaries(&self) -> impl Iterator<Item = [Lit; 2]> {
-        self.lists.iter().enumerate().flat_map(move |(i, list)| {
+        self.bins.iter().enumerate().flat_map(move |(i, bins)| {
             let a = !Lit(i as u32);
-            (list.bins.iter())
+            (bins.iter())
                 .filter(move |b| a < b.lit() && b.learnt())
                 .map(move |b| [a, b.lit()])
         })
@@ -182,7 +180,7 @@ impl Solver {
     /// For each literal the least variable's among those equal to it. `None` if a literal is
     /// equal to its negation: that is a contradiction, which is recorded.
     fn representatives(&mut self) -> Option<Vec<Lit>> {
-        let n = self.lists.len();
+        let n = self.bins.count();
         let mut repr: Vec<Lit> = (0..n as u32).map(Lit).collect();
         let mut index = vec![UNSEEN; n];
         let mut low = vec![UNSEEN; n];
@@ -190,7 +188,7 @@ impl Solver {
         let mut component: Vec<u32> = Vec::new();
         let mut path: Vec<(u32, u32)> = Vec::new();
         for root in 0..n as u32 {
-            if index[root as usize] != UNSEEN || self.lists[root as usize].bins.is_empty() {
+            if index[root as usize] != UNSEEN || self.bins.of(root as usize).is_empty() {
                 continue;
             }
             path.push((root, 0));
@@ -203,7 +201,7 @@ impl Solver {
                     component.push(l);
                     self.ticks += 1;
                 }
-                if let Some(b) = self.lists[i].bins.get(*at as usize) {
+                if let Some(b) = self.bins.of(i).get(*at as usize) {
                     *at += 1;
                     let next = b.lit().0;
                     if index[next as usize] == UNSEEN {
@@ -248,7 +246,7 @@ impl Solver {
     /// Preprocessing Techniques", 2003), for about `limit` ticks: whether it tried them all.
     pub(super) fn probe_literals(&mut self, limit: u64) -> bool {
         let stop = self.ticks + limit;
-        let n = self.lists.len();
+        let n = self.bins.count();
         let from = self.upkeep.probe_from as usize;
         for k in 0..n {
             if self.ticks >= stop {
@@ -257,8 +255,8 @@ impl Solver {
             }
             let l = Lit(((from + k) % n) as u32);
             if self.value(l) != Value::Unset
-                || self.lists[l.0 as usize].bins.is_empty()
-                || !self.lists[(!l).0 as usize].bins.is_empty()
+                || self.bins.of(l.0 as usize).is_empty()
+                || !self.bins.of((!l).0 as usize).is_empty()
                 || self.upkeep.probed[l.0 as usize] == self.trail.len() as u32
             {
                 continue;

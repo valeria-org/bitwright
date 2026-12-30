@@ -366,6 +366,7 @@ impl<B: Backend> Incremental<B> {
             b.floats = core::mem::take(&mut self.floats);
             b.lowered = core::mem::take(&mut self.lowered);
             b.records = self.records.take();
+            b.alarm = super::Alarm::new(deadline);
             for &i in &ids {
                 if b.cx.width_of(i) != crate::Width::W1 {
                     failure = Some(Err(Error::Unsupported("a predicate must be 1 bit".into())));
@@ -431,8 +432,16 @@ impl<B: Backend> Incremental<B> {
             records.operands(prev_records as u32..records.len() as u32, &mut encode_roots);
         }
         if !encode_roots.is_empty() {
-            self.cnf
-                .extend(&self.g, &encode_roots, &mut self.solver, false);
+            // Stopped on the way an encoding cannot be gone on with. The first one takes nothing
+            // else with it; the later ones are of what one question adds.
+            let mut alarm = super::Alarm::new(deadline.filter(|_| self.cnf.emitted() == 0));
+            let done =
+                self.cnf
+                    .extend_until(&self.g, &encode_roots, &mut self.solver, false, &mut alarm);
+            if !done {
+                self.clear_circuit();
+                return Ok(Answer::Unknown(Unknown::Deadline));
+            }
         }
         for &ax in &new_axioms {
             let lit = self.cnf.lit(ax);

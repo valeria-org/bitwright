@@ -16,15 +16,15 @@ impl Solver {
     /// The structure that every step must leave: watches, counts, and no removed variable.
     fn verify(&self) {
         let mut watched = 0;
-        for (i, list) in self.lists.iter().enumerate() {
+        for (i, (bins, longs)) in self.bins.iter().zip(self.longs.iter()).enumerate() {
             let l = !Lit(i as u32);
-            for b in &list.bins {
+            for b in bins {
                 assert_ne!(b.lit().var(), l.var());
                 assert!(!self.removed.contains(l.var()) && !self.removed.contains(b.lit().var()));
-                let back = &self.lists[(!b.lit()).0 as usize].bins;
+                let back = self.bins.of((!b.lit()).0 as usize);
                 assert!(back.contains(&b.seen_from(l)));
             }
-            for w in &list.longs {
+            for w in longs {
                 if !self.arena.is_garbage(w.clause) {
                     watched += 1;
                     assert!(self.arena.lits(w.clause)[..2].contains(&l));
@@ -38,8 +38,8 @@ impl Solver {
                 assert!(self.arena.len(c) > 2);
                 assert!((self.arena.lits(c).iter()).all(|l| !self.removed.contains(l.var())));
             }
-            let half: usize = (self.lists.iter())
-                .map(|l| l.bins.iter().filter(|b| b.learnt() == (k == 1)).count())
+            let half: usize = (self.bins.iter())
+                .map(|l| l.iter().filter(|b| b.learnt() == (k == 1)).count())
                 .sum();
             assert_eq!(half, self.binaries[k]);
         }
@@ -113,6 +113,51 @@ fn holds(clauses: &[Vec<Lit>], model: &[bool]) -> bool {
     clauses
         .iter()
         .all(|c| c.iter().any(|l| model[l.var() as usize] != l.is_neg()))
+}
+
+/// Clauses of up to four literals have a way into the solver of their own, and variables are made
+/// many at a time: the solver is the same as with every clause and variable the long way, down to
+/// the order in which it decides. The clauses have repeated and complementary literals, fixed
+/// ones, and variables not made yet.
+#[test]
+fn a_short_clause_goes_in_as_a_long_one_does() {
+    let mut rng = Rng(0x5407);
+    for round in 0..400 {
+        let vars = 12 + rng.below(60) as u32;
+        let (mut quick, mut slow) = (Solver::new(), Solver::new());
+        quick.log_proof();
+        slow.log_proof();
+        quick.new_vars(vars / 2);
+        (0..vars / 2).for_each(|_| assert!(slow.new_var() < vars));
+        for k in 0..vars * 4 {
+            let len = if rng.chance(1, 40) {
+                1
+            } else {
+                2 + rng.below(3)
+            };
+            let lits = random_lits(&mut rng, vars, len);
+            let watches = rng.chance(1, 4).then(|| [lits[0], lits[lits.len() - 1]]);
+            let long = |s: &mut Solver| {
+                s.unsat || !s.add_buffered_clause(&mut lits.clone(), false, watches)
+            };
+            let unsat = !match watches {
+                Some(w) => quick.add_clause_watching(&lits, w),
+                None => quick.add_clause(&lits),
+            };
+            assert_eq!(unsat, long(&mut slow));
+            // Between searches too: at a level above, and with what they learned.
+            if k % 50 == 49 {
+                let limits = Limits::conflicts(3);
+                assert_eq!(quick.solve_within(limits), slow.solve_within(limits));
+            }
+        }
+        let limits = Limits::conflicts(if round % 2 == 0 { 20 } else { 100_000 });
+        assert_eq!(quick.solve_within(limits), slow.solve_within(limits));
+        quick.verify();
+        let work = |s: &Solver| (s.conflicts, s.decisions, s.propagations, s.num_clauses());
+        assert_eq!(work(&quick), work(&slow));
+        assert_eq!(quick.take_proof(), slow.take_proof());
+    }
 }
 
 fn random_lits(rng: &mut Rng, vars: u32, len: u64) -> Vec<Lit> {

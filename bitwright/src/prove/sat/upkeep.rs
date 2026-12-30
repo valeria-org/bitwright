@@ -110,10 +110,11 @@ impl Upkeep {
         self.paid + self.debt
     }
 
-    pub(super) fn push_var(&mut self) {
-        self.changed.push(true);
-        self.fresh.push(false);
-        self.probed.extend([u32::MAX; 2]);
+    pub(super) fn add_vars(&mut self, n: usize) {
+        let len = self.changed.len() + n;
+        self.changed.resize(len, true);
+        self.fresh.resize(len, false);
+        self.probed.resize(2 * len, u32::MAX);
     }
 }
 
@@ -152,7 +153,7 @@ impl Solver {
         if self.stressed {
             return true;
         }
-        let size = self.lists.len() + self.arena.words.len() + self.binaries[0] + self.binaries[1];
+        let size = self.bins.count() + self.arena.words.len() + self.binaries[0] + self.binaries[1];
         let searched = self.ticks - self.upkeep.spent - self.upkeep.seen;
         self.upkeep.step > 0 || searched >= size as u64
     }
@@ -260,10 +261,8 @@ impl Solver {
 
     /// Takes the watches of all long clauses away.
     pub(super) fn unwatch_all(&mut self) {
-        for list in &mut self.lists {
-            list.longs.clear();
-        }
-        self.ticks += self.lists.len() as u64 / 8;
+        self.longs.clear();
+        self.ticks += self.longs.count() as u64 / 8;
     }
 
     /// Puts the watches back after [`unwatch_all`](Self::unwatch_all), and propagates what

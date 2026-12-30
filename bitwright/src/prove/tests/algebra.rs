@@ -59,7 +59,8 @@ fn the_normal_form_decides_every_small_circuit() {
             constraints.iter().all(|&c| Aig::value(&vals, c)) && !Aig::value(&vals, goal)
         };
         let truth = (0..1u32 << inputs).all(|m| !fails_at(&|k| m >> k & 1 == 1));
-        let (verdict, stats) = anf::decide(&g, goal, &constraints, u64::MAX);
+        let alarm = super::super::Alarm::SILENT;
+        let (verdict, stats) = anf::decide(&g, goal, &constraints, u64::MAX, alarm);
         assert!(stats.ran && stats.decided);
         match verdict {
             Verdict::Valid => {
@@ -74,7 +75,9 @@ fn the_normal_form_decides_every_small_circuit() {
                 );
                 failed += 1;
             }
-            Verdict::Unknown => panic!("round {round}: undecided with no bound"),
+            Verdict::Unknown | Verdict::Deadline => {
+                panic!("round {round}: undecided with no bound")
+            }
         }
     }
     assert!(

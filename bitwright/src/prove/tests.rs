@@ -2502,6 +2502,7 @@ fn abstract_heavy_urem_proves_equivalent_spellings_and_never_falsely_refutes() {
         2_048,
         32_768,
         false,
+        false,
     )
     .unwrap();
     assert!(matches!(probe, Some(super::ProbeOutcome::Proved)));
@@ -2522,6 +2523,7 @@ fn abstract_heavy_urem_proves_equivalent_spellings_and_never_falsely_refutes() {
         5_000,
         2_048,
         32_768,
+        true,
         true,
     )
     .unwrap();

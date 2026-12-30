@@ -30,7 +30,7 @@ pub(super) struct Order {
     /// A binary max-heap by activity, with the keys inline. But in focused mode it holds every
     /// unassigned variable that is not removed (and some assigned ones, dropped when they
     /// reach the top).
-    heap: Vec<(f64, Var)>,
+    heap: Vec<Entry>,
     /// Places in the heap.
     index: Vec<u32>,
     links: Vec<[u32; 2]>,
@@ -64,15 +64,21 @@ const PREV: usize = 0;
 const NEXT: usize = 1;
 
 impl Order {
-    pub(super) fn push(&mut self) {
-        let v = self.scores.len() as u32;
-        self.scores.push(0.0);
-        self.index.push(NIL);
-        self.links.push([NIL; 2]);
-        self.stamps.push(0);
-        self.insert(v);
-        self.enqueue(v);
-        self.search = v;
+    /// `n` more variables, unassigned: the last of the heap, in front of the queue.
+    pub(super) fn add(&mut self, n: u32) {
+        let from = self.scores.len() as u32;
+        let vars = from..from + n;
+        self.scores.resize(vars.end as usize, 0.0);
+        // (No activity is less than theirs, and they were made last.)
+        let at = self.heap.len() as u32;
+        self.index.extend(at..at + n);
+        self.heap.extend(vars.clone().map(|v| (0.0, v)));
+        self.links.resize(vars.end as usize, [NIL; 2]);
+        self.stamps.resize(vars.end as usize, 0);
+        for v in vars {
+            self.enqueue(v);
+            self.search = v;
+        }
     }
 
     fn enqueue(&mut self, v: Var) {
@@ -155,20 +161,13 @@ impl Order {
         if self.focused() {
             self.stamps[a as usize] > self.stamps[b as usize]
         } else {
-            self.first((self.scores[a as usize], a), (self.scores[b as usize], b))
+            let (a, b) = ((self.scores[a as usize], a), (self.scores[b as usize], b));
+            if self.mode == Mode::Opening {
+                by_activity(a, b)
+            } else {
+                by_activity_and_age(a, b)
+            }
         }
-    }
-
-    /// Whether the heap has `a` before `b`: the more active. Of equals, in stable mode, the one
-    /// made first: in a circuit those are its inputs, and what they imply follows without a
-    /// decision.
-    fn first(&self, a: (f64, Var), b: (f64, Var)) -> bool {
-        a.0 > b.0 || a.0 == b.0 && a.1 < b.1 && self.mode != Mode::Opening
-    }
-
-    /// Whether the heap may have `a` above `b`.
-    fn above(&self, a: (f64, Var), b: (f64, Var)) -> bool {
-        !self.first(b, a)
     }
 
     /// Before the first search: `v` is decided before the variables not preferred.
@@ -323,12 +322,29 @@ impl Order {
     }
 
     /// Restores the heap at `i`, whose key may have grown: the new place.
-    fn up(&mut self, mut i: usize) -> usize {
+    fn up(&mut self, i: usize) -> usize {
+        if self.mode == Mode::Opening {
+            self.up_by(i, by_activity)
+        } else {
+            self.up_by(i, by_activity_and_age)
+        }
+    }
+
+    fn down(&mut self, i: usize) {
+        if self.mode == Mode::Opening {
+            self.down_by(i, by_activity);
+        } else {
+            self.down_by(i, by_activity_and_age);
+        }
+    }
+
+    #[inline]
+    fn up_by(&mut self, mut i: usize, first: impl Fn(Entry, Entry) -> bool) -> usize {
         let e = self.heap[i];
         while i > 0 {
             let parent = (i - 1) / 2;
             let p = self.heap[parent];
-            if self.above(p, e) {
+            if !first(e, p) {
                 break;
             }
             self.heap[i] = p;
@@ -340,28 +356,139 @@ impl Order {
         i
     }
 
-    fn down(&mut self, mut i: usize) {
-        let e = self.heap[i];
-        loop {
-            let l = 2 * i + 1;
-            let Some(&(mut c)) = self.heap.get(l) else {
-                break;
-            };
-            let mut at = l;
-            if let Some(&r) = self.heap.get(l + 1)
-                && self.first(r, c)
-            {
-                (c, at) = (r, l + 1);
-            }
-            if self.above(e, c) {
+    #[inline]
+    fn down_by(&mut self, mut i: usize, first: impl Fn(Entry, Entry) -> bool) {
+        let heap = &mut self.heap[..];
+        let e = heap[i];
+        while let Some(&[l, r]) = heap.get(2 * i + 1..2 * i + 3) {
+            // Which child is as good as random: added, not branched on.
+            let at = 2 * i + 1 + usize::from(first(r, l));
+            let c = heap[at];
+            if !first(c, e) {
                 break;
             }
-            self.heap[i] = c;
+            heap[i] = c;
             self.index[c.1 as usize] = i as u32;
             i = at;
         }
-        self.heap[i] = e;
+        // An only child is the last of the heap.
+        if 2 * i + 2 == heap.len() {
+            let c = heap[2 * i + 1];
+            if first(c, e) {
+                heap[i] = c;
+                self.index[c.1 as usize] = i as u32;
+                i = 2 * i + 1;
+            }
+        }
+        heap[i] = e;
         self.index[e.1 as usize] = i as u32;
+    }
+}
+
+/// An entry of the heap: a variable by its activity.
+type Entry = (f64, Var);
+
+/// The heap's order in the opening: of equals, neither is first.
+fn by_activity(a: Entry, b: Entry) -> bool {
+    a.0 > b.0
+}
+
+/// The heap's order in stable mode: of equals, the one made first is. In a circuit those are its
+/// inputs, and what they imply follows without a decision.
+fn by_activity_and_age(a: Entry, b: Entry) -> bool {
+    a.0 > b.0 || a.0 == b.0 && a.1 < b.1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::Rng;
+
+    /// The heap as it is told in a textbook. Which of equally active variables is decided first
+    /// is a matter of where it puts them, and with that the work of every search is.
+    #[derive(Default)]
+    struct Plain(Vec<Entry>);
+
+    impl Plain {
+        fn up(&mut self, mut i: usize, first: fn(Entry, Entry) -> bool) {
+            while i > 0 && first(self.0[i], self.0[(i - 1) / 2]) {
+                self.0.swap(i, (i - 1) / 2);
+                i = (i - 1) / 2;
+            }
+        }
+        fn pop(&mut self, first: fn(Entry, Entry) -> bool) -> Var {
+            let (_, top) = self.0.swap_remove(0);
+            let mut i = 0;
+            loop {
+                let mut c = 2 * i + 1;
+                if c + 1 < self.0.len() && first(self.0[c + 1], self.0[c]) {
+                    c += 1;
+                }
+                if c >= self.0.len() || !first(self.0[c], self.0[i]) {
+                    return top;
+                }
+                self.0.swap(i, c);
+                i = c;
+            }
+        }
+    }
+
+    #[test]
+    fn equally_active_variables_are_decided_in_the_order_of_a_plain_heap() {
+        for (mode, first) in [
+            (Mode::Opening, by_activity as fn(Entry, Entry) -> bool),
+            (Mode::Stable, by_activity_and_age),
+        ] {
+            let mut rng = Rng(0x4ea9);
+            let mut order = Order {
+                mode,
+                ..Order::default()
+            };
+            let mut plain = Plain::default();
+            let mut values: Vec<[Value; 2]> = Vec::new();
+            for _ in 0..30_000 {
+                match rng.below(8) {
+                    0 if values.len() < 300 => {
+                        let n = rng.below(20) as u32;
+                        order.add(n);
+                        for _ in 0..n {
+                            plain.0.push((0.0, values.len() as u32));
+                            plain.up(plain.0.len() - 1, first);
+                            values.push([Value::Unset; 2]);
+                        }
+                    }
+                    // (Few activities: most are equal to others.)
+                    1..=3 if !values.is_empty() => {
+                        let v = rng.below(values.len() as u64) as u32;
+                        if order.score(v) < 5.0 {
+                            order.bump_score(v);
+                            if let Some(at) = plain.0.iter().position(|e| e.1 == v) {
+                                plain.0[at].0 += 1.0;
+                                plain.up(at, first);
+                            }
+                        }
+                    }
+                    4 | 5 => {
+                        let v = order.take(&values);
+                        assert_eq!(v, (!plain.0.is_empty()).then(|| plain.pop(first)));
+                        if let Some(v) = v {
+                            values[v as usize] = [Value::True, Value::False];
+                        }
+                    }
+                    _ if !values.is_empty() => {
+                        let v = rng.below(values.len() as u64) as u32;
+                        if values[v as usize][0] != Value::Unset {
+                            values[v as usize] = [Value::Unset; 2];
+                            order.unassigned(&[Lit::pos(v)]);
+                            plain.0.push((order.score(v), v));
+                            plain.up(plain.0.len() - 1, first);
+                        }
+                    }
+                    _ => {}
+                }
+                assert_eq!(order.heap, plain.0);
+            }
+        }
     }
 }
 
@@ -379,11 +506,12 @@ pub(super) struct Phases {
 }
 
 impl Phases {
-    pub(super) fn push(&mut self) {
-        self.saved.push(false);
-        self.initial.push(false);
-        self.target.push(Value::Unset);
-        self.best.push(Value::Unset);
+    pub(super) fn add(&mut self, n: usize) {
+        let len = self.saved.len() + n;
+        self.saved.resize(len, false);
+        self.initial.resize(len, false);
+        self.target.resize(len, Value::Unset);
+        self.best.resize(len, Value::Unset);
     }
 
     pub(super) fn prefer(&mut self, v: Var, value: bool) {

@@ -140,6 +140,7 @@ pub(super) fn find(
     assumptions: Option<&Assumptions>,
     min_nodes: u64,
     allow_bit_table: bool,
+    late: &dyn Fn() -> bool,
 ) -> Result<Option<Check>, Error> {
     let upper = size_upper(cx, goal);
     let compares = |cx: &Context, i: u32| cx.meta[i as usize].ops & COMPARISONS != 0;
@@ -178,7 +179,7 @@ pub(super) fn find(
                 } else {
                     min_nodes
                 };
-            if let Some(common) = opaque(cx, i, n.a, n.b, assumptions, minimum)? {
+            if let Some(common) = opaque(cx, i, n.a, n.b, assumptions, minimum, late)? {
                 return Ok(Some(Check { node: i, common }));
             }
         }
@@ -320,7 +321,7 @@ fn sides(
 }
 
 /// Whether `g` (`a == b` or `a != b`) is a check no search here decides, and its value at
-/// every point if it is.
+/// every point if it is. Nothing is said once it is `late`.
 fn opaque(
     cx: &mut Context,
     g: u32,
@@ -328,6 +329,7 @@ fn opaque(
     b: u32,
     assumptions: Option<&Assumptions>,
     min_nodes: u64,
+    late: &dyn Fn() -> bool,
 ) -> Result<Option<bool>, Error> {
     let upper = size_upper(cx, g);
     // A bitwise-only difference moves at most one bit per point for each input flip.
@@ -377,6 +379,9 @@ fn opaque(
     let mut common = None;
     for p in 0..NEEDLE_POINTS {
         point(&mut env, &masks, p);
+        if late() {
+            return Ok(None);
+        }
         let vals = sides(cx, &roots, &env)?;
         let v = (vals[0] == vals[1]) == eq;
         if *common.get_or_insert(v) != v {
@@ -387,7 +392,7 @@ fn opaque(
     // The bits of the difference each of `n` evenly spaced open input bits moves, summed over
     // `points` points from `p0`, and the bits of the difference any of them moves.
     let mut spread =
-        |n: u64, p0: u64, points: u64| -> Result<([u64; FLIPPED as usize], u64), Error> {
+        |n: u64, p0: u64, points: u64| -> Result<Option<([u64; FLIPPED as usize], u64)>, Error> {
             let mut moved = [0u64; FLIPPED as usize];
             let mut any: Limbs = [0; wide::MAX_LIMBS];
             for p in p0..p0 + points {
@@ -395,6 +400,9 @@ fn opaque(
                 let vals = sides(cx, &roots, &env)?;
                 let base = BitVec::bin_unchecked(BinOp::Xor, &vals[0], &vals[1]);
                 for (k, m) in moved[..n as usize].iter_mut().enumerate() {
+                    if late() {
+                        return Ok(None);
+                    }
                     let flip = k as u64 * total_unknown / n;
                     let (symbol, local) = nth_open_bit(&masks, flip);
                     let original = env[symbol].1;
@@ -414,15 +422,19 @@ fn opaque(
                 .iter()
                 .map(|v| u64::from(v.count_ones()))
                 .sum();
-            Ok((moved, w))
+            Ok(Some((moved, w)))
         };
     // A few flips at one point first: an input bit read that moves under a sixteenth of the
     // bits compared is no hash's.
-    let (moved, _) = spread(SCREEN.min(total_unknown), NEEDLE_POINTS, 1)?;
+    let Some((moved, _)) = spread(SCREEN.min(total_unknown), NEEDLE_POINTS, 1)? else {
+        return Ok(None);
+    };
     if (moved.iter()).any(|&m| m != 0 && 16 * m < u64::from(width.bits())) {
         return Ok(None);
     }
-    let (moved, w) = spread(flips, NEEDLE_POINTS + 1, FLIP_POINTS)?;
+    let Some((moved, w)) = spread(flips, NEEDLE_POINTS + 1, FLIP_POINTS)? else {
+        return Ok(None);
+    };
     // The bits compared that the inputs move at all (a 32-bit hash extended to 64 bits
     // compares 32), the input bits read, and the ones that move an eighth to seven eighths
     // of those. All but a sixteenth of the bits read must: the high bits of a product's
@@ -453,7 +465,9 @@ mod tests {
         let mut cx = Context::new();
         let e = cx.parse(src, &ParseOptions::width(Width::W32)).unwrap();
         let g = cx.id(e).unwrap();
-        find(&mut cx, g, None, 0, false).unwrap().map(|c| c.common)
+        find(&mut cx, g, None, 0, false, &|| false)
+            .unwrap()
+            .map(|c| c.common)
     }
 
     /// A 32-bit FNV-1a hash of `x`'s bytes taken 16 times over.
@@ -483,13 +497,13 @@ mod tests {
         let Bounded::Exact(size) = cx.dag_size(&[hash], u32::MAX).unwrap() else {
             unreachable!();
         };
-        let check = find(&mut cx, g, None, u64::from(size), false)
+        let check = find(&mut cx, g, None, u64::from(size), false, &|| false)
             .unwrap()
             .unwrap();
         assert_eq!(check.node, cx.id(hash).unwrap());
         assert!(!check.common);
         assert!(
-            find(&mut cx, g, None, u64::from(size) + 1, false)
+            find(&mut cx, g, None, u64::from(size) + 1, false, &|| false)
                 .unwrap()
                 .is_none()
         );
@@ -548,10 +562,11 @@ mod tests {
         let mut a = Assumptions::default();
         a.assume_true(&mut cx, bound).unwrap();
         let g = cx.id(e).unwrap();
-        assert!(find(&mut cx, g, Some(&a), 0, false).unwrap().is_none());
-        assert!(find(&mut cx, g, None, 0, false).unwrap().is_some());
+        let find = |cx: &mut Context, a, n| find(cx, g, a, n, false, &|| false).unwrap();
+        assert!(find(&mut cx, Some(&a), 0).is_none());
+        assert!(find(&mut cx, None, 0).is_some());
         // A check smaller than the simplifier may read is the simplifier's to undo first.
-        assert!(find(&mut cx, g, None, 1 << 20, false).unwrap().is_none());
+        assert!(find(&mut cx, None, 1 << 20).is_none());
     }
 
     fn wide_bit_table_hash() -> String {
@@ -577,8 +592,12 @@ mod tests {
         let hash_cmp = format!("({}) == 0x123456789abcdef1:64", wide_bit_table_hash());
         let g_expr = cx.parse(&hash_cmp, &o).unwrap();
         let g = cx.id(g_expr).unwrap();
-        assert!(find(&mut cx, g, None, LARGE, false).unwrap().is_none());
-        let found = find(&mut cx, g, None, LARGE, true)
+        assert!(
+            find(&mut cx, g, None, LARGE, false, &|| false)
+                .unwrap()
+                .is_none()
+        );
+        let found = find(&mut cx, g, None, LARGE, true, &|| false)
             .unwrap()
             .expect("wide bit-table hash should bypass node threshold");
         assert_eq!(found.node, g);
@@ -625,7 +644,7 @@ mod tests {
         a.assume_true(&mut cx, assum_pred).unwrap();
 
         let g = cx.id(guard_expr).unwrap();
-        let found = find(&mut cx, g, Some(&a), LARGE, true)
+        let found = find(&mut cx, g, Some(&a), LARGE, true, &|| false)
             .unwrap()
             .expect("wide bit-table hash selected under assumption should be detected");
         assert_eq!(found.node, g);

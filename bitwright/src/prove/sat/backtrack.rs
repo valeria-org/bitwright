@@ -163,14 +163,15 @@ impl Solver {
                     let (old, new, other) = (lits[k], lits[top], lits[1 - k]);
                     self.arena.lits_mut(c).swap(k, top);
                     if top > 1 {
-                        let watches = &mut self.lists[(!old).0 as usize].longs;
-                        let at = (watches.iter().position(|w| w.clause == c))
+                        let list = (!old).0 as usize;
+                        let at = (self.longs.of(list).iter().position(|w| w.clause == c))
                             .expect("a clause is watched in its first two literals");
-                        watches.swap_remove(at);
-                        (self.lists[(!new).0 as usize].longs).push(super::Watch {
+                        self.longs.swap_remove(list, at);
+                        let watch = super::Watch {
                             clause: c,
                             blocker: other,
-                        });
+                        };
+                        self.longs.push((!new).0 as usize, watch);
                     }
                 }
                 let lits = self.arena.lits(c);

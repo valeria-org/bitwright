@@ -1025,7 +1025,7 @@ mod tests {
             let expect = cx.constant(&BitVec::from_f32(1.5))?;
             let target = cx.fp(FpOp::Eq, f, &[last, expect])?;
             assert!(matches!(
-                super::super::probe_with_best(&mut cx, &[target], 4)?,
+                super::super::probe_with_best(&mut cx, &[target], 4, None)?,
                 super::super::ProbeHit::Solved(_)
             ));
         }

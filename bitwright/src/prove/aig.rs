@@ -5,6 +5,7 @@
 
 use crate::hash::IdMap;
 
+use super::Alarm;
 use super::sat::{Backend, Lit, Solver};
 
 /// An AIG literal: `2·node` (the node's value) or `2·node + 1` (its negation). Node 0 is the
@@ -802,7 +803,7 @@ impl Aig {
 /// a private intermediate XOR into one variable and eight four-literal clauses. Encoding
 /// size and propagation behavior are measured separately: fewer variables alone need not
 /// make a search cheaper.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Cnf {
     /// AIG node → solver variable (`NONE` for a node without one).
     var: Vec<u32>,
@@ -851,6 +852,21 @@ impl Cnf {
         cnf
     }
 
+    /// [`encode_with_xor3`](Self::encode_with_xor3), unless `alarm` rings meanwhile. Then
+    /// `solver` has some of the clauses, and is of no use.
+    pub(super) fn encode_until(
+        aig: &Aig,
+        roots: &[L],
+        solver: &mut Solver,
+        keep: bool,
+        xor3: bool,
+        alarm: &mut Alarm<'_>,
+    ) -> Option<Cnf> {
+        let mut cnf = Cnf::empty(keep);
+        cnf.extend_until(aig, roots, solver, xor3, alarm)
+            .then_some(cnf)
+    }
+
     /// An encoding of nothing yet (see [`extend`](Self::extend)).
     pub(crate) fn empty(keep: bool) -> Cnf {
         Cnf {
@@ -874,14 +890,54 @@ impl Cnf {
         solver: &mut S,
         xor3: bool,
     ) {
+        self.extend_until(aig, roots, solver, xor3, &mut { Alarm::SILENT });
+    }
+
+    /// [`extend`](Self::extend), unless `alarm` rings meanwhile: whether it is done. If not,
+    /// neither this nor what `solver` was given is of use.
+    pub(super) fn extend_until<S: Backend + ?Sized>(
+        &mut self,
+        aig: &Aig,
+        roots: &[L],
+        solver: &mut S,
+        xor3: bool,
+        alarm: &mut Alarm<'_>,
+    ) -> bool {
         let n = aig.nodes.len();
+        let first = self.var.is_empty();
         self.var.resize(n, NONE);
         self.uses.resize(n, 0);
         self.need.resize(n, false);
         // The cone: the nodes without a variable that the roots reach through such nodes,
         // highest first (a node comes after its operands).
         let mut cone: Vec<u32> = Vec::new();
-        {
+        if first {
+            // The first encoding is of most of the graph, so it is read from the top down.
+            // `need` marks what is reached and not met yet, `open` nodes.
+            let need = &mut self.need;
+            let mut mark = |l: L| -> usize {
+                usize::from(!core::mem::replace(&mut need[(l >> 1) as usize], true))
+            };
+            let mut open: usize = roots.iter().map(|&r| mark(r)).sum();
+            let mut i = n;
+            while open > 0 {
+                i -= 1;
+                if self.need[i] {
+                    if alarm.rings(1) {
+                        return false;
+                    }
+                    self.need[i] = false;
+                    open -= 1;
+                    cone.push(i as u32);
+                    if let Node::And(a, b) = aig.nodes[i] {
+                        for l in [a, b] {
+                            let new = !core::mem::replace(&mut self.need[(l >> 1) as usize], true);
+                            open += usize::from(new);
+                        }
+                    }
+                }
+            }
+        } else {
             let mut stack: Vec<u32> = roots.iter().map(|r| r >> 1).collect();
             while let Some(i) = stack.pop() {
                 // `need` marks the visited here; it is reset below, before its own use.
@@ -1036,6 +1092,9 @@ impl Cnf {
             if !need[i] {
                 continue;
             }
+            if alarm.rings(8) {
+                return false;
+            }
             let Node::And(a, b) = aig.nodes[i] else {
                 continue;
             };
@@ -1116,8 +1175,8 @@ impl Cnf {
             self.uses[(r >> 1) as usize] = 0;
             self.need[(r >> 1) as usize] = false;
         }
-        for &i in &new {
-            self.var[i as usize] = solver.new_var();
+        for (&i, v) in new.iter().zip(solver.new_vars(new.len() as u32)) {
+            self.var[i as usize] = v;
         }
         let cnf = self;
         if new.first() == Some(&0) {
@@ -1126,6 +1185,9 @@ impl Cnf {
         }
         let mut long = Vec::new();
         for (i, gate) in gates.into_iter().rev() {
+            if alarm.rings(16) {
+                return false;
+            }
             let g = Lit::pos(cnf.var[i as usize]);
             match gate {
                 Gate::Xor(x, y) => {
@@ -1184,6 +1246,7 @@ impl Cnf {
                 }
             }
         }
+        true
     }
 
     /// The number of clauses given to the solver.
@@ -1204,12 +1267,6 @@ impl Cnf {
         let v = self.var[(l >> 1) as usize];
         debug_assert_ne!(v, NONE, "a node without a variable");
         Lit::new(v, l & 1 == 0)
-    }
-
-    /// Whether `other` gives every node the variable this does (an encoding of the same
-    /// graph and roots, in a fresh solver).
-    pub(super) fn same_variables(&self, other: &Cnf) -> bool {
-        self.var == other.var
     }
 
     pub(crate) fn mapped_lit(&self, l: L) -> Option<Lit> {

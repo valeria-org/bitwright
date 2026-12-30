@@ -27,52 +27,69 @@
 //! cannot both hold (one reads a literal and the other its complement, as the two arms of a
 //! multiplexer do) add up, with no product of the two.
 
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
-use std::rc::Rc;
+use hashbrown::HashTable;
+use hashbrown::hash_table::Entry;
 
+use super::Alarm;
 use super::aig::{Aig, L};
+use crate::hash::IdSet;
 
 /// A monomial: an index into [`Ring::monomials`]. Index 0 is the empty monomial, the
 /// constant 1.
 type Mono = u32;
 
-/// A polynomial: its monomials, in increasing order, each once.
-type Poly = Rc<[Mono]>;
+/// A polynomial: its monomials, in increasing order, each once. A part of [`Ring::terms`].
+#[derive(Copy, Clone)]
+struct Poly {
+    at: usize,
+    len: usize,
+    /// Part of another polynomial (which has one term more, the constant), made anew by every
+    /// [`Ring::not`]. The square of a polynomial that is kept costs no products, and that of
+    /// one made twice does: this keeps the work the same however the terms are stored.
+    part: bool,
+}
+
+impl Poly {
+    const ZERO: Poly = Poly {
+        at: 0,
+        len: 0,
+        part: false,
+    };
+
+    fn range(self) -> core::ops::Range<usize> {
+        self.at..self.at + self.len
+    }
+
+    fn is(self, other: Poly) -> bool {
+        self.range() == other.range() && !self.part && !other.part
+    }
+}
 
 /// The most monomials of a product: a circuit with a node over it is left to the search. The
 /// polynomials of the carries of an addition double at every bit, so this stops them a few
 /// thousand products in, where the allowance alone would be spent whole.
 const MAX_TERMS: usize = 4096;
 
-/// The allowance was spent, or a polynomial is over [`MAX_TERMS`].
-struct Over;
+/// Why the polynomials are not computed to the end.
+enum Over {
+    /// The allowance was spent, or a polynomial is over [`MAX_TERMS`].
+    Work,
+    Deadline,
+}
 
-/// The hash of a monomial's inputs: the table is private to one decision and its order is
-/// never read, so the function need only be fast.
-#[derive(Default)]
-struct Mix(u64);
+/// The hash of a monomial's inputs, half of which the table keeps: it is private to one
+/// decision and its order is never read, so the function need only be fast.
+fn hash(inputs: &[u32]) -> u32 {
+    let mix = |h: u64, v: u64| (h.rotate_left(5) ^ v).wrapping_mul(MIX);
+    let h = (inputs.iter()).fold(mix(0, inputs.len() as u64), |h, &v| mix(h, u64::from(v)));
+    (h >> 32) as u32
+}
 
-impl Hasher for Mix {
-    fn write(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(8) {
-            let mut word = [0u8; 8];
-            word[..chunk.len()].copy_from_slice(chunk);
-            self.write_u64(u64::from_le_bytes(word));
-        }
-    }
+const MIX: u64 = 0x9e37_79b9_7f4a_7c15;
 
-    fn write_u64(&mut self, v: u64) {
-        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    }
-
-    fn write_usize(&mut self, v: usize) {
-        self.write_u64(v as u64);
-    }
-
-    fn finish(&self) -> u64 {
-        self.0 ^ self.0 >> 32
-    }
+/// The hash the table goes by (its top bits as much as its lowest).
+fn spread(hash: u32) -> u64 {
+    u64::from(hash).wrapping_mul(MIX)
 }
 
 /// What the decision found.
@@ -84,6 +101,8 @@ pub(super) enum Verdict {
     Fails(Vec<u32>),
     /// Not decided within the allowance.
     Unknown,
+    /// Not decided before the deadline.
+    Deadline,
 }
 
 /// Statistics from the prover's algebraic normal form check.
@@ -108,15 +127,21 @@ struct Ring<'g> {
     pool: Vec<u32>,
     /// `(offset, len)` into [`pool`](Self::pool) for each monomial (`0` is the empty constant `1`).
     spans: Vec<(u32, u32)>,
-    /// Hash buckets from hashed input list to monomial id.
-    index: HashMap<u64, Vec<Mono>, BuildHasherDefault<Mix>>,
+    /// The monomials, by their inputs: each with its hash.
+    index: HashTable<(u32, Mono)>,
     /// The inputs of the monomial being formed.
     scratch: Vec<u32>,
-    /// The polynomial of each node whose polynomial was needed.
-    polys: HashMap<u32, Poly>,
+    /// The monomials of every polynomial, one after another.
+    terms: Vec<Mono>,
+    /// By node: the place of its polynomial in `polys` and one more, once it was needed.
+    place: Vec<u32>,
+    polys: Vec<Poly>,
+    /// The products being summed.
+    products_of: Vec<Mono>,
     /// Products left.
     left: u64,
     products: u64,
+    alarm: Alarm<'g>,
 }
 
 /// How a gate's polynomial is computed from those of other nodes.
@@ -131,29 +156,24 @@ enum Shape {
 }
 
 impl<'g> Ring<'g> {
-    fn new(g: &'g Aig, allowance: u64) -> Ring<'g> {
-        let mut index: HashMap<u64, Vec<Mono>, BuildHasherDefault<Mix>> = HashMap::default();
-        index.insert(Self::hash_slice(&[]), vec![0]);
+    fn new(g: &'g Aig, allowance: u64, alarm: Alarm<'g>) -> Ring<'g> {
+        let mut index = HashTable::new();
+        let one = hash(&[]);
+        index.insert_unique(spread(one), (one, 0), |m| spread(m.0));
         Ring {
             g,
             pool: Vec::new(),
             spans: vec![(0, 0)],
             index,
             scratch: Vec::new(),
-            polys: HashMap::new(),
+            terms: Vec::new(),
+            place: vec![0; g.len()],
+            polys: Vec::new(),
+            products_of: Vec::new(),
             left: allowance,
             products: 0,
+            alarm,
         }
-    }
-
-    #[inline]
-    fn hash_slice(xs: &[u32]) -> u64 {
-        let mut h = Mix(0);
-        h.write_u64(xs.len() as u64);
-        for &v in xs {
-            h.write_u64(u64::from(v));
-        }
-        h.finish()
     }
 
     #[inline]
@@ -163,19 +183,19 @@ impl<'g> Ring<'g> {
     }
 
     fn intern(&mut self, xs: &[u32]) -> Mono {
-        let h = Self::hash_slice(xs);
-        if let Some(bucket) = self.index.get(&h) {
-            for &m in bucket {
-                if self.mono_slice(m) == xs {
-                    return m;
-                }
-            }
-        }
-        let m = self.spans.len() as Mono;
+        let (spans, pool) = (&self.spans, &self.pool);
+        let h = hash(xs);
+        let known = |&(its, m): &(u32, Mono)| {
+            let (off, len) = spans[m as usize];
+            its == h && &pool[off as usize..(off + len) as usize] == xs
+        };
+        let m = match self.index.entry(spread(h), known, |m| spread(m.0)) {
+            Entry::Occupied(m) => return m.get().1,
+            Entry::Vacant(at) => at.insert((h, spans.len() as Mono)).get().1,
+        };
         let off = self.pool.len() as u32;
         self.pool.extend_from_slice(xs);
         self.spans.push((off, xs.len() as u32));
-        self.index.entry(h).or_default().push(m);
         m
     }
 
@@ -203,34 +223,56 @@ impl<'g> Ring<'g> {
         Shape::And(x, y)
     }
 
-    /// `p ⊕ q`.
-    fn add(p: &[Mono], q: &[Mono]) -> Poly {
-        let mut out = Vec::with_capacity(p.len() + q.len());
-        let (mut i, mut j) = (0, 0);
-        while i < p.len() && j < q.len() {
-            match p[i].cmp(&q[j]) {
-                core::cmp::Ordering::Less => {
-                    out.push(p[i]);
-                    i += 1;
-                }
-                core::cmp::Ordering::Greater => {
-                    out.push(q[j]);
-                    j += 1;
-                }
-                core::cmp::Ordering::Equal => {
-                    i += 1;
-                    j += 1;
-                }
-            }
+    /// The polynomial of the terms from `at` on.
+    fn since(&self, at: usize) -> Poly {
+        Poly {
+            at,
+            len: self.terms.len() - at,
+            part: false,
         }
-        out.extend_from_slice(&p[i..]);
-        out.extend_from_slice(&q[j..]);
-        out.into()
+    }
+
+    /// `p ⊕ q`.
+    fn add(&mut self, p: Poly, q: Poly) -> Poly {
+        let at = self.terms.len();
+        self.terms.resize(at + p.len + q.len, 0);
+        let (old, out) = self.terms.split_at_mut(at);
+        let (p, q) = (&old[p.range()], &old[q.range()]);
+        let (mut i, mut j, mut len) = (0, 0, 0);
+        while i < p.len() && j < q.len() {
+            let (a, b) = (p[i], q[j]);
+            // (Which is less is as good as random. Equal terms cancel: the place is reused.)
+            out[len] = a.min(b);
+            len += usize::from(a != b);
+            i += usize::from(a <= b);
+            j += usize::from(b <= a);
+        }
+        for rest in [&p[i..], &q[j..]] {
+            out[len..len + rest.len()].copy_from_slice(rest);
+            len += rest.len();
+        }
+        self.terms.truncate(at + len);
+        self.since(at)
     }
 
     /// `p ⊕ 1`.
-    fn not(p: &[Mono]) -> Poly {
-        Self::add(p, &[0])
+    fn not(&mut self, p: Poly) -> Poly {
+        // (The constant is the least monomial.)
+        if self.terms[p.range()].first() == Some(&0) {
+            return Poly {
+                at: p.at + 1,
+                len: p.len - 1,
+                part: true,
+            };
+        }
+        let at = self.terms.len();
+        self.terms.push(0);
+        self.terms.extend_from_within(p.range());
+        self.since(at)
+    }
+
+    fn is_one(&self, p: Poly) -> bool {
+        self.terms[p.range()] == [0]
     }
 
     /// The monomial `a · b`: the union of their inputs.
@@ -273,53 +315,80 @@ impl<'g> Ring<'g> {
     }
 
     /// `p · q`.
-    fn mul(&mut self, p: &Poly, q: &Poly) -> Result<Poly, Over> {
-        if p.is_empty() || q.is_empty() {
-            return Ok(Rc::from([]));
+    fn mul(&mut self, p: Poly, q: Poly) -> Result<Poly, Over> {
+        if p.len == 0 || q.len == 0 {
+            return Ok(Poly::ZERO);
         }
-        if **p == [0] {
-            return Ok(q.clone());
+        if self.is_one(p) {
+            return Ok(q);
         }
-        if **q == [0] || Rc::ptr_eq(p, q) {
-            return Ok(p.clone());
+        if self.is_one(q) || p.is(q) {
+            return Ok(p);
         }
-        let cost = p.len() as u64 * q.len() as u64;
+        let cost = p.len as u64 * q.len as u64;
         if cost > self.left {
             self.left = 0;
-            return Err(Over);
+            return Err(Over::Work);
         }
         self.left -= cost;
         self.products += cost;
-        let mut out = Vec::with_capacity(p.len() * q.len());
-        for &a in p.iter() {
-            for &b in q.iter() {
+        let mut out = core::mem::take(&mut self.products_of);
+        out.clear();
+        out.reserve(p.len * q.len);
+        for i in p.range() {
+            if self.alarm.rings(q.len as u64) {
+                return Err(Over::Deadline);
+            }
+            let a = self.terms[i];
+            for j in q.range() {
+                let b = self.terms[j];
                 out.push(self.join(a, b));
             }
         }
         // Over GF(2) a monomial formed an even number of times is gone.
         out.sort_unstable();
-        let mut sum: Vec<Mono> = Vec::with_capacity(out.len());
-        for m in out {
-            if sum.last() == Some(&m) {
-                sum.pop();
+        let at = self.terms.len();
+        for &m in &out {
+            if self.terms.len() > at && self.terms.last() == Some(&m) {
+                self.terms.pop();
             } else {
-                sum.push(m);
+                self.terms.push(m);
             }
         }
-        if sum.len() > MAX_TERMS {
+        self.products_of = out;
+        let sum = self.since(at);
+        if sum.len > MAX_TERMS {
             self.left = 0;
-            return Err(Over);
+            return Err(Over::Work);
         }
-        Ok(sum.into())
+        Ok(sum)
     }
 
     /// The polynomial of a literal whose node's is known.
-    fn lit(&self, l: L) -> Poly {
-        let p = self
-            .polys
-            .get(&(l >> 1))
-            .expect("the node's polynomial is computed first");
-        if l & 1 == 1 { Self::not(p) } else { p.clone() }
+    fn lit(&mut self, l: L) -> Poly {
+        let place = self.place[(l >> 1) as usize] as usize;
+        let p = self.polys[place
+            .checked_sub(1)
+            .expect("the node's polynomial is first")];
+        if l & 1 == 1 { self.not(p) } else { p }
+    }
+
+    /// Keeps `p` as the polynomial of node `n`, and no other of the terms from `mark` on.
+    fn keep(&mut self, n: u32, mark: usize, p: Poly) {
+        let mut kept = p;
+        if p.at >= mark {
+            self.terms.copy_within(p.range(), mark);
+            self.terms.truncate(mark + p.len);
+            kept = self.since(mark);
+        } else {
+            self.terms.truncate(mark);
+            if p.part {
+                self.terms.extend_from_within(p.range());
+                kept = self.since(mark);
+            }
+        }
+        self.polys.push(kept);
+        self.place[n as usize] = self.polys.len() as u32;
     }
 
     /// The polynomial of the literal `l`.
@@ -327,16 +396,21 @@ impl<'g> Ring<'g> {
         let mut stack = vec![(l >> 1, false)];
         while let Some((n, expanded)) = stack.pop() {
             let i = n as usize;
-            if self.polys.contains_key(&n) {
+            if self.place[i] != 0 {
                 continue;
             }
+            if self.alarm.rings(1) {
+                return Err(Over::Deadline);
+            }
+            let mark = self.terms.len();
             if n == 0 {
-                self.polys.insert(n, Rc::from([]));
+                self.keep(n, mark, Poly::ZERO);
                 continue;
             }
             if self.g.is_input(i) {
                 let m = self.intern(&[n]);
-                self.polys.insert(n, Rc::from([m]));
+                self.terms.push(m);
+                self.keep(n, mark, self.since(mark));
                 continue;
             }
             let shape = self.shape(i);
@@ -347,7 +421,7 @@ impl<'g> Ring<'g> {
                     Shape::NotMux(c, t, e) => &[*c, *t, *e],
                 };
                 for &x in needs {
-                    if !self.polys.contains_key(&(x >> 1)) {
+                    if self.place[(x >> 1) as usize] == 0 {
                         stack.push((x >> 1, false));
                     }
                 }
@@ -356,24 +430,29 @@ impl<'g> Ring<'g> {
             let p = match shape {
                 Shape::And(x, y) => {
                     let (x, y) = (self.lit(x), self.lit(y));
-                    self.mul(&x, &y)?
+                    self.mul(x, y)?
                 }
-                Shape::Xor(u, v) => Self::add(&self.lit(u), &self.lit(v)),
+                Shape::Xor(u, v) => {
+                    let (u, v) = (self.lit(u), self.lit(v));
+                    self.add(u, v)
+                }
                 Shape::NotMux(c, t, e) => {
                     let (c, t, e) = (self.lit(c), self.lit(t), self.lit(e));
-                    let gated = self.mul(&c, &Self::add(&t, &e))?;
-                    Self::not(&Self::add(&e, &gated))
+                    let differ = self.add(t, e);
+                    let gated = self.mul(c, differ)?;
+                    let picked = self.add(e, gated);
+                    self.not(picked)
                 }
             };
-            self.polys.insert(n, p);
+            self.keep(n, mark, p);
         }
         Ok(self.lit(l))
     }
 
     /// The inputs of a monomial of least degree of `p`, which is not zero: `p` is 1 where
     /// exactly they are.
-    fn witness(&self, p: &[Mono]) -> Vec<u32> {
-        let least = p
+    fn witness(&self, p: Poly) -> Vec<u32> {
+        let least = self.terms[p.range()]
             .iter()
             .min_by_key(|&&m| (self.spans[m as usize].1, m))
             .expect("a polynomial that is not zero");
@@ -385,7 +464,7 @@ impl<'g> Ring<'g> {
 /// uncomplemented.
 fn conjuncts(g: &Aig, goal: L) -> Vec<L> {
     let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen: IdSet<u32> = IdSet::default();
     let mut stack = vec![goal];
     while let Some(l) = stack.pop() {
         match g.gate((l >> 1) as usize) {
@@ -402,35 +481,44 @@ fn conjuncts(g: &Aig, goal: L) -> Vec<L> {
 }
 
 /// Whether `goal` holds wherever every one of `constraints` does, decided by the polynomials
-/// of the graph within `allowance` products of monomials.
-pub(super) fn decide(g: &Aig, goal: L, constraints: &[L], allowance: u64) -> (Verdict, Algebra) {
-    let mut ring = Ring::new(g, allowance);
+/// of the graph within `allowance` products of monomials, before `alarm` rings.
+pub(super) fn decide(
+    g: &Aig,
+    goal: L,
+    constraints: &[L],
+    allowance: u64,
+    alarm: Alarm<'_>,
+) -> (Verdict, Algebra) {
+    let mut ring = Ring::new(g, allowance, alarm);
     let verdict = (|| -> Result<Verdict, Over> {
         // Check each goal conjunct first so non-GF(2) constraints never abort a pure-GF(2)
         // unconditionally valid goal; for non-trivial conjuncts, multiply constraints
         // incrementally and stop as soon as the product vanishes.
         for c in conjuncts(g, goal) {
             let mut fails = ring.poly(c ^ 1)?;
-            if fails.is_empty() {
+            if fails.len == 0 {
                 continue;
             }
             for &con in constraints {
                 let pc = ring.poly(con)?;
-                fails = ring.mul(&fails, &pc)?;
-                if fails.is_empty() {
+                fails = ring.mul(fails, pc)?;
+                if fails.len == 0 {
                     break;
                 }
             }
-            if !fails.is_empty() {
-                return Ok(Verdict::Fails(ring.witness(&fails)));
+            if fails.len != 0 {
+                return Ok(Verdict::Fails(ring.witness(fails)));
             }
         }
         Ok(Verdict::Valid)
     })()
-    .unwrap_or(Verdict::Unknown);
+    .unwrap_or_else(|over| match over {
+        Over::Work => Verdict::Unknown,
+        Over::Deadline => Verdict::Deadline,
+    });
     let stats = Algebra {
         ran: true,
-        decided: !matches!(verdict, Verdict::Unknown),
+        decided: matches!(verdict, Verdict::Valid | Verdict::Fails(_)),
         products: ring.products,
         monomials: ring.spans.len() as u64 - 1,
     };

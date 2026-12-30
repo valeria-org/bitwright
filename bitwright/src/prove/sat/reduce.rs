@@ -1,7 +1,7 @@
 //! The clause database: which learned clauses are kept, and compaction of the arena.
 
 use super::arena::Cref;
-use super::{Because, Bin, Lists, Lit, Reason, Solver, Step, TIER1, Value, Watch};
+use super::{Because, Lit, Reason, Solver, Step, TIER1, Value, Watch};
 
 /// Learned clauses of at most this glue are never deleted in the opening.
 pub(super) const OPENING_TIER: u32 = 2;
@@ -178,7 +178,7 @@ impl Solver {
         order.sort_unstable_by_key(|&v| core::cmp::Reverse(self.order.stamp(v)));
         for v in order {
             for l in [v << 1, v << 1 | 1] {
-                self.lists[l as usize].longs.retain_mut(|w| {
+                self.longs.retain(l as usize, |w| {
                     match self.arena.move_to(w.clause, &mut to) {
                         Some(c) => {
                             w.clause = c;
@@ -267,20 +267,16 @@ impl Solver {
         }
         self.clause_buffer = buffer;
         // A binary clause with a fixed literal holds.
-        for i in 0..self.lists.len() {
-            let mut bins = core::mem::take(&mut self.lists[i].bins);
-            if self.value(Lit(i as u32)) == Value::Unset {
-                bins.retain(|b: &Bin| {
-                    let keep = self.value(b.lit()) == Value::Unset;
-                    self.binaries[usize::from(b.learnt())] -= usize::from(!keep);
-                    keep
-                });
-                self.lists[i].bins = bins;
-            } else {
-                for b in &bins {
-                    self.binaries[usize::from(b.learnt())] -= 1;
-                }
-                self.lists[i] = Lists::default();
+        for i in 0..self.bins.count() {
+            let open = |l: Lit| self.values[l.var() as usize][0] == Value::Unset;
+            let here = open(Lit(i as u32));
+            self.bins.retain(i, |b| {
+                let keep = here && open(b.lit());
+                self.binaries[usize::from(b.learnt())] -= usize::from(!keep);
+                keep
+            });
+            if !here {
+                self.longs.truncate(i, 0);
             }
         }
     }
@@ -317,9 +313,9 @@ impl Solver {
         }
         for k in 0..2 {
             let w = self.arena.lits(c)[k];
-            let watches = &mut self.lists[(!w).0 as usize].longs;
-            self.ticks += watches.len() as u64 >> 3;
-            watches.retain(|x| x.clause != c);
+            let list = (!w).0 as usize;
+            self.ticks += self.longs.range(list).len() as u64 >> 3;
+            self.longs.retain(list, |x| x.clause != c);
         }
         self.arena.lits_mut(c)[..lits.len()].copy_from_slice(lits);
         self.arena.truncate(c, lits.len());
@@ -331,7 +327,7 @@ impl Solver {
     pub(super) fn watch(&mut self, c: Cref) {
         let [a, b] = [self.arena.lits(c)[0], self.arena.lits(c)[1]];
         for (w, blocker) in [(a, b), (b, a)] {
-            (self.lists[(!w).0 as usize].longs).push(Watch { clause: c, blocker });
+            (self.longs).push((!w).0 as usize, Watch { clause: c, blocker });
         }
     }
 
